@@ -266,6 +266,58 @@ describe('readOriginRemote', () => {
       await expect(readOriginRemote(withConfig(`[remote "origin"]\n\t${line}\n`))).resolves.toBeUndefined()
     })
 
+    describe('a remote named origin that appears more than once, merged the way git merges sections', () => {
+      const OTHER = 'https://github.com/other/thing.git'
+      const FIRST = 'https://github.com/acme/first.git'
+
+      it('finds the url in a later origin section when the first has none', async () => {
+        // #given two origin sections, the first with only a fetch refspec
+        const text = `[remote "origin"]\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n[remote "origin"]\n\turl = ${ORIGIN}\n`
+
+        // #then
+        await expect(readOriginRemote(withConfig(text))).resolves.toBe(ORIGIN)
+      })
+
+      it('goes past another remote to the origin section that has the url', async () => {
+        // #given origin without a url, a different remote with one, then origin again
+        const text = [
+          '[remote "origin"]',
+          '\tfetch = +refs/heads/*:refs/remotes/origin/*',
+          '[remote "upstream"]',
+          `\turl = ${OTHER}`,
+          '[remote "origin"]',
+          `\turl = ${ORIGIN}`,
+        ].join('\n')
+
+        // #then the other remote's url is never taken for origin's
+        await expect(readOriginRemote(withConfig(text))).resolves.toBe(ORIGIN)
+      })
+
+      it('takes the first url when several origin sections have one', async () => {
+        // #given
+        const text = `[remote "origin"]\n\turl = ${FIRST}\n[remote "origin"]\n\turl = ${ORIGIN}\n`
+
+        // #then
+        await expect(readOriginRemote(withConfig(text))).resolves.toBe(FIRST)
+      })
+
+      it('finds no url when a continuation sits in an origin section reached before the url', async () => {
+        // #given a continued value in the first origin section, and the url in the second
+        const text = `[remote "origin"]\n\tfetch = +refs/heads/*:\\\nrefs/remotes/origin/*\n[remote "origin"]\n\turl = ${ORIGIN}\n`
+
+        // #then the first section may hide a header, so nothing after it is trusted
+        await expect(readOriginRemote(withConfig(text))).resolves.toBeUndefined()
+      })
+
+      it('is not troubled by a later origin section once the url is found', async () => {
+        // #given a url, a clean end of its section, and another origin section with a continued value
+        const text = `[remote "origin"]\n\turl = ${ORIGIN}\n[remote "origin"]\n\tfetch = a\\\nb\n`
+
+        // #then
+        await expect(readOriginRemote(withConfig(text))).resolves.toBe(ORIGIN)
+      })
+    })
+
     describe('continuation lines (a trailing backslash joins the next line, so they are not guessed at)', () => {
       it('finds no url for an origin url split across two lines', async () => {
         // #given a valid github.com url that git would join into one value

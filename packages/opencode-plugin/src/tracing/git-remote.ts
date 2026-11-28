@@ -220,7 +220,7 @@ function parseValue(raw: string): string | undefined {
 }
 
 /**
- * The first `url` of the `[remote "origin"]` section of a git config's text, or `undefined`. Section names are case-insensitive
+ * The first `url` of the `[remote "origin"]` sections of a git config's text (git merges repeated sections), or `undefined`. Section names are case-insensitive
  * and subsection names are not, as in git: `[REMOTE "origin"]` is origin and `[remote "Origin"]` is not.
  */
 function originUrlOf(config: Bounded): string | undefined {
@@ -236,7 +236,9 @@ function originUrlOf(config: Bounded): string | undefined {
     // the section (it could continue the url). After the section has ended, such lines no longer matter.
     if (line.endsWith('\\') && (inOrigin || found === undefined)) return undefined
     if (line.startsWith('[')) {
-      if (inOrigin) return found
+      // The section that held the url has ended; a later one cannot change it (the first url wins). Without a url yet, go on:
+      // git merges every `[remote "origin"]` section.
+      if (found !== undefined) return found
       const section = parseSection(line)
       inOrigin = section !== undefined && section.name.toLowerCase() === 'remote' && section.subsection === 'origin'
       continue
