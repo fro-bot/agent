@@ -18,6 +18,10 @@ type AfterCallback = (event: unknown) => void
 /** An environment with no launcher variable, no headless marker and no user file anywhere. */
 const LOCAL_WITHOUT_FILE = {HOME: '/nonexistent/fro-bot-home', XDG_CONFIG_HOME: '/nonexistent/fro-bot-xdg'}
 
+/** The Action's launcher document with tracing off: enough for the resume guard, which reads only the host. */
+const ACTION = JSON.stringify({version: 1, host: 'action', tracing: 'off'})
+const ACTION_ENV = {[TRACING_LAUNCHER_ENV]: ACTION}
+
 function fakeHost() {
   const added: Added[] = []
   const order: string[] = []
@@ -64,6 +68,13 @@ function fakeHost() {
   return {host, session, added, order, before: () => before, after: () => afters[0]}
 }
 
+async function started(launcher: string | undefined) {
+  const fake = fakeHost()
+  const env = launcher === undefined ? LOCAL_WITHOUT_FILE : {[TRACING_LAUNCHER_ENV]: launcher}
+  await setupFroBotPlugin(fake.host, {env, log: () => {}})
+  return fake
+}
+
 describe('plugin identity', () => {
   it('has a stable, explicit id and a setup function', () => {
     // #given the default export the host loads
@@ -75,21 +86,34 @@ describe('plugin identity', () => {
 })
 
 describe('setupFroBotPlugin', () => {
-  it('registers the reuse guard before the tools', async () => {
+  it('registers the reuse guard before the tools when a Fro Bot launcher started the server', async () => {
     // #given
     const {host, order} = fakeHost()
 
     // #when
-    await setupFroBotPlugin(host)
+    await setupFroBotPlugin(host, {env: ACTION_ENV, log: () => {}})
 
     // #then a failure to register either guard hook must surface before anything else is exposed
     expect(order).toEqual(['hook:execute.before', 'hook:execute.after', 'tools'])
   })
 
+  it('registers no guard hook without a launcher: local and consumer use is stock OpenCode', async () => {
+    // #given a workstation: no launcher variable
+    const {host, order, before, after} = fakeHost()
+
+    // #when
+    await setupFroBotPlugin(host, {env: LOCAL_WITHOUT_FILE, log: () => {}})
+
+    // #then neither hook is registered, so a subagent resume reaches the tool unchecked, and the tools are still exposed
+    expect(order).toEqual(['tools'])
+    expect(before()).toBeUndefined()
+    expect(after()).toBeUndefined()
+  })
+
   it('wires the guard hook to the subagent rule', async () => {
     // #given
     const {host, before} = fakeHost()
-    await setupFroBotPlugin(host)
+    await setupFroBotPlugin(host, {env: ACTION_ENV, log: () => {}})
 
     // #when / #then
     const hook = before()
@@ -103,7 +127,6 @@ describe('setupFroBotPlugin', () => {
   describe('the same-run resume wiring', () => {
     const PARENT = 'ses_parent0000000000000000'
     const CHILD = 'ses_child00000000000000000'
-    const ACTION = JSON.stringify({version: 1, host: 'action', tracing: 'off'})
     const WORKSPACE = JSON.stringify({version: 1, host: 'workspace'})
 
     const dispatchEvent = (overrides: Record<string, unknown> = {}) => ({
@@ -120,13 +143,6 @@ describe('setupFroBotPlugin', () => {
       input: {agent: 'general', prompt: 'again', sessionID},
     })
 
-    async function started(launcher: string | undefined) {
-      const fake = fakeHost()
-      const env = launcher === undefined ? LOCAL_WITHOUT_FILE : {[TRACING_LAUNCHER_ENV]: launcher}
-      await setupFroBotPlugin(fake.host, {env, log: () => {}})
-      return fake
-    }
-
     it('admits a resume of a child the same run dispatched, on the Action host only', async () => {
       // #given an Action launcher, and a fresh dispatch seen by the after hook
       const {before, after} = await started(ACTION)
@@ -139,13 +155,22 @@ describe('setupFroBotPlugin', () => {
       )
     })
 
+    it('lets a resume through with no launcher: no guard is registered', async () => {
+      // #given a workstation, where a model resumes a child by session id
+      const {before, after} = await started(undefined)
+
+      // #when / #then there is no guard to refuse it, recorded child or not
+      expect(before()).toBeUndefined()
+      expect(after()).toBeUndefined()
+    })
+
     it.each([
       ['the workspace launcher', WORKSPACE],
-      ['no launcher', undefined],
       ['a malformed launcher', '{"version":1,'],
+      ['an empty launcher', ''],
       ['an unsupported version', JSON.stringify({version: 2, host: 'action'})],
     ])('refuses a recorded child with %s', async (_label, launcher) => {
-      // #given a host that is not the Action, and a recorded child
+      // #given a Fro Bot launcher that is not the Action, and a recorded child
       const {before, after} = await started(launcher)
       after()?.(dispatchEvent())
 
@@ -236,7 +261,9 @@ describe('setupFroBotPlugin', () => {
     }
 
     // #when / #then
-    await expect(setupFroBotPlugin(broken)).rejects.toThrow('hook registration refused')
+    await expect(setupFroBotPlugin(broken, {env: ACTION_ENV, log: () => {}})).rejects.toThrow(
+      'hook registration refused',
+    )
   })
 })
 
@@ -263,13 +290,10 @@ describe('the lazy tracing entry', () => {
   })
 
   it.each([
-    ['no launcher and no user file', LOCAL_WITHOUT_FILE],
-    [
-      'a launcher that says off',
-      {[TRACING_LAUNCHER_ENV]: JSON.stringify({version: 1, host: 'action', tracing: 'off'})},
-    ],
-    ['a headless host with no launcher', {OPENCODE_PASSWORD: 'x', OPENCODE_CONFIG_CONTENT: '{}'}],
-  ])('never evaluates the tracing module with %s', async (_label, env) => {
+    ['no launcher and no user file', LOCAL_WITHOUT_FILE, ['tools']],
+    ['a launcher that says off', ACTION_ENV, ['hook:execute.before', 'hook:execute.after', 'tools']],
+    ['a headless host with no launcher', {OPENCODE_PASSWORD: 'x', OPENCODE_CONFIG_CONTENT: '{}'}, ['tools']],
+  ])('never evaluates the tracing module with %s', async (_label, env, expectedOrder) => {
     // #given a tracing module that counts its evaluations
     const evaluated = vi.fn()
     vi.doMock('./tracing/index.js', () => {
@@ -282,8 +306,8 @@ describe('the lazy tracing entry', () => {
     // #when the plugin sets up
     await setup(host, {env, log: () => {}})
 
-    // #then the plugin is registered as usual and the tracing module was never loaded
-    expect(order).toEqual(['hook:execute.before', 'hook:execute.after', 'tools'])
+    // #then the plugin is registered as usual (the guard only under a launcher) and the tracing module was never loaded
+    expect(order).toEqual(expectedOrder)
     expect(evaluated).not.toHaveBeenCalled()
   })
 

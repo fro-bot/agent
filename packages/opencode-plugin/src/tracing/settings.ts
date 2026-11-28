@@ -338,6 +338,18 @@ export function readLauncherHost(env: Readonly<Record<string, string | undefined
   return document.host === 'action' ? 'action' : undefined
 }
 
+/**
+ * Whether a Fro Bot launcher started this server, for the subagent resume guard: `'none'` when the launcher variable is
+ * absent (a workstation, the TUI, `opencode run`, any consumer), `'action'` when it names the Action (see
+ * `readLauncherHost`), and `'other'` for any variable that is present but does not: the workspace, an unknown host, or a
+ * malformed document. Presence alone means a Fro Bot launcher, so a present but unreadable variable stays fail-closed.
+ * Pure and never throws.
+ */
+export function readLauncherKind(env: Readonly<Record<string, string | undefined>>): 'action' | 'other' | 'none' {
+  if (env[TRACING_LAUNCHER_ENV] === undefined) return 'none'
+  return readLauncherHost(env) === 'action' ? 'action' : 'other'
+}
+
 /** Header names the exporter or the transport owns. A user file cannot set them. */
 const REFUSED_HEADER_NAMES: ReadonlySet<string> = new Set([
   'host',

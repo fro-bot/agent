@@ -1,4 +1,4 @@
-/** Plugin setup: registers the subagent session-reuse guard (two hooks), then the four session tools. */
+/** Plugin setup: registers the subagent session-reuse guard (two hooks, Fro Bot launchers only), then the four session tools. */
 
 import type {Plugin} from '@opencode/plugin'
 import type {PluginSessionApi} from './session-client.js'
@@ -9,7 +9,7 @@ import {logPluginLine} from './log.js'
 import {createPluginSessionClient} from './session-client.js'
 import {createSessionTools} from './session-tools.js'
 import {createSubagentResumeGuard} from './task-reuse-guard.js'
-import {readLauncherHost, resolveTracingSettings, type TracingSettings} from './tracing/settings.js'
+import {readLauncherKind, resolveTracingSettings, type TracingSettings} from './tracing/settings.js'
 
 type ToolEditor = Parameters<Parameters<Plugin.Context['tool']['transform']>[0]>[0]
 type ToolInfo = Parameters<ToolEditor['add']>[0]
@@ -85,16 +85,21 @@ export async function setupFroBotPlugin(
   host: HostSurface,
   options: SetupOptions = {},
 ): Promise<PluginCleanup | undefined> {
-  // The guard goes first: if it cannot be registered the plugin fails before exposing any tool. Its record of dispatched
-  // children lives in this closure, so a reload starts empty and refuses every resume until a new dispatch is seen.
+  // The guard goes first: if it cannot be registered the plugin fails before exposing any tool. It exists only for Fro
+  // Bot's own launchers (the Action, the workspace), told by the launcher variable: with none, resumes are stock
+  // OpenCode and no hook is registered. Its record of dispatched children lives in this closure, so a reload starts empty
+  // and refuses every resume until a new dispatch is seen.
   const env = options.env ?? process.env
-  const guard = createSubagentResumeGuard({actionHost: readLauncherHost(env) === 'action'})
-  await host.tool.hook('execute.before', async event => {
-    guard.before(event)
-  })
-  await host.tool.hook('execute.after', event => {
-    guard.after(event)
-  })
+  const launcher = readLauncherKind(env)
+  if (launcher !== 'none') {
+    const guard = createSubagentResumeGuard({actionHost: launcher === 'action'})
+    await host.tool.hook('execute.before', async event => {
+      guard.before(event)
+    })
+    await host.tool.hook('execute.after', event => {
+      guard.after(event)
+    })
+  }
 
   const tools = createSessionTools({
     client: createPluginSessionClient(host.session),
