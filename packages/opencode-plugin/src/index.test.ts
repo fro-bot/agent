@@ -197,6 +197,11 @@ describe('setupFroBotPlugin', () => {
       try {
         const fake = fakeHost()
         await setupFroBotPlugin(fake.host, {log: () => {}})
+
+        // #then both guard hooks were registered from the marker, not merely tolerated when absent
+        expect(fake.order).toEqual(['hook:execute.before', 'hook:execute.after', 'tools'])
+        expect(fake.before()).toBeDefined()
+        expect(fake.after()).toBeDefined()
         fake.after()?.(dispatchEvent())
 
         // #when / #then

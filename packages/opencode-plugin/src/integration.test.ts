@@ -458,6 +458,14 @@ describe.skipIf(!runnable)('same-run subagent resume in a real opencode V2', () 
     // #given a server no Fro Bot launcher started (a workstation, the TUI, a consumer) and a parent whose child B ran
     const rig = await launch({})
     const marker = 'RESUME_NO_LAUNCHER'
+
+    // #and the plugin is loaded and active: a skipped plugin would let a stock resume through for the wrong reason
+    const entry = await waitFor('the fro-bot plugin to be listed', async () => {
+      const response = await rig.server.api('GET', '/api/plugin')
+      return records(dataOf(response)).find(plugin => plugin.id === FRO_BOT_PLUGIN_ID)
+    })
+    expect(entry.state).toEqual({status: 'active'})
+
     // #when B reports and the parent resumes B by its actual id
     const {parentID, childID} = await dispatchChild(rig, marker, id => [
       {
