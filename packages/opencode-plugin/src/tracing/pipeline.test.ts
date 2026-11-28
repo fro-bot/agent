@@ -1775,6 +1775,27 @@ describe('the repository of a trace', () => {
     for (const span of spans) expect(span.attributes['langfuse.trace.metadata.repository']).toBeUndefined()
   })
 
+  it('exports every trace, unlabelled, while a stalled lookup holds the only slot, and starts no second lookup', async () => {
+    // #given a reader that never settles, and sessions created in several directories (each one asks for a lookup)
+    const {sink, spans} = collectingSink()
+    const read = vi.fn(async () => new Promise<string | undefined>(() => {}))
+    const repository = createRepositoryResolver({read, budgetMs: 10, limit: 2})
+    const pipeline = createTracePipeline({sink, scrubber, directory: '/work/host', repository})
+    for (const [index, directory] of ['/work/a', '/work/b', '/work/c', '/work/d'].entries()) {
+      pipeline.observe(created(`ses_${index + 10}`, directory))
+    }
+    for (const observation of fixture('text-turn')) pipeline.observe(observation)
+    await flush()
+
+    // #when
+    pipeline.stop()
+
+    // #then spans were exported without a label, and only the first lookup ever ran
+    expect(spans.length).toBeGreaterThan(0)
+    for (const span of spans) expect(span.attributes['langfuse.trace.metadata.repository']).toBeUndefined()
+    expect(read).toHaveBeenCalledTimes(1)
+  })
+
   it('asks nothing when the pipeline has no resolver, as in Action mode', () => {
     // #given a pipeline with no resolver
     const {sink, spans} = collectingSink()

@@ -321,6 +321,13 @@ async function within<T>(work: () => Promise<T>, ms: number): Promise<T | undefi
   })
 }
 
+/**
+ * How many directories are being looked up for real at once. Discovery runs on the runtime's shared file-work threads (four by
+ * default, shared with everything else OpenCode does), and a read on a stalled mount holds one for as long as the mount stalls, so
+ * it takes one at most. A directory asked for while the slot is taken is skipped, not queued.
+ */
+const MAX_LOOKUPS_IN_FLIGHT = 1
+
 export function createRepositoryResolver(
   options: {
     /** The origin url of a directory's checkout. Tests replace it; production reads the checkout's git files. */
@@ -334,18 +341,29 @@ export function createRepositoryResolver(
   const limit = options.limit ?? MAX_CACHED_DIRECTORIES
   const read = options.read ?? (async directory => readOriginRemote(directory, performance.now() + budgetMs))
   const cache = new Map<string, {slug: string | undefined}>()
+  /**
+   * The directories whose read has not returned, whatever the cache says: an entry the cache forgot, or whose budget ran out,
+   * still has a read on a thread. A slot is held until that read settles, never until its budget ends.
+   */
+  const running = new Set<string>()
 
   const prefetch = (directory: string): void => {
-    if (cache.has(directory)) return
+    if (cache.has(directory) || running.has(directory) || running.size >= MAX_LOOKUPS_IN_FLIGHT) return
     if (cache.size >= limit) {
       const oldest = cache.keys().next()
       if (oldest.done !== true) cache.delete(oldest.value)
     }
     const entry: {slug: string | undefined} = {slug: undefined}
     cache.set(directory, entry)
-    within(async () => read(directory), budgetMs)
+    running.add(directory)
+    const started = Promise.resolve().then(async () => read(directory))
+    const release = (): void => {
+      running.delete(directory)
+    }
+    started.then(release, release)
+    within(async () => started, budgetMs)
       .then(remote => {
-        // Set only while the budget holds: a timed-out read never reaches here with a value.
+        // Set only while the budget holds: a read that finishes after it never reaches here with a value.
         entry.slug = remote === undefined ? undefined : slugFromRemote(remote)
       })
       .catch(() => {})

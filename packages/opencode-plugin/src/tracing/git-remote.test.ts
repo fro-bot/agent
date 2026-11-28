@@ -483,11 +483,14 @@ describe('createRepositoryResolver', () => {
     const read = vi.fn(async (directory: string) => (directory === '/a' ? REMOTE : undefined))
     const resolver = createRepositoryResolver({read})
 
-    // #when each is prefetched and looked at twice
+    // #when each is prefetched (one lookup runs at a time, so the second starts once the first has returned) and looked at twice
     resolver.prefetch('/a')
-    resolver.prefetch('/b')
     await vi.waitFor(() => {
       expect(resolver.peek('/a')).toBe('acme/widget')
+    })
+    resolver.prefetch('/b')
+    await vi.waitFor(() => {
+      expect(read).toHaveBeenCalledTimes(2)
     })
     resolver.peek('/a')
     resolver.peek('/b')
@@ -557,6 +560,99 @@ describe('createRepositoryResolver', () => {
 
     // #then the late answer is not taken: the budget decided
     expect(resolver.peek('/slow')).toBeUndefined()
+  })
+
+  describe('the cap on discovery that is actually running', () => {
+    /** A reader whose reads stay open until the test lets each one go, and which counts what is outstanding. */
+    const stalled = () => {
+      const open: (() => void)[] = []
+      const state = {started: 0, outstanding: 0}
+      const read = vi.fn(async () => {
+        state.started += 1
+        state.outstanding += 1
+        await new Promise<void>(resolve => {
+          open.push(resolve)
+        })
+        state.outstanding -= 1
+        return REMOTE
+      })
+      return {read, state, release: () => open.splice(0).forEach(resolve => resolve())}
+    }
+    const pause = async (ms = 60): Promise<void> => new Promise(resolve => setTimeout(resolve, ms))
+
+    it('runs one lookup at a time, and holds the slot until the read really settles, not until the budget ends', async () => {
+      // #given reads that outlive their budget
+      const {read, state, release} = stalled()
+      const resolver = createRepositoryResolver({read, budgetMs: 20, limit: 2})
+
+      // #when the first is started, its budget passes, and many more directories are asked for, with the cache churning
+      resolver.prefetch('/a')
+      await pause()
+      for (const directory of ['/b', '/c', '/d', '/e', '/f']) {
+        resolver.prefetch(directory)
+        resolver.peek(directory)
+      }
+      // and the evicted first directory is asked for again while its read is still running
+      resolver.prefetch('/a')
+      resolver.peek('/a')
+      await pause()
+
+      // #then only the one read was ever started, and it is still outstanding
+      expect(read).toHaveBeenCalledTimes(1)
+      expect(state.outstanding).toBe(1)
+      for (const directory of ['/a', '/b', '/c', '/d', '/e', '/f']) expect(resolver.peek(directory)).toBeUndefined()
+
+      // #and once it settles, nothing is left outstanding
+      release()
+      await vi.waitFor(() => {
+        expect(state.outstanding).toBe(0)
+      })
+    })
+
+    it('lets a later lookup proceed once the slow read has settled, and does not remember the skipped directory as "none"', async () => {
+      // #given a slow read holding the only slot, and a second directory asked for meanwhile (so skipped)
+      const {read, state, release} = stalled()
+      const resolver = createRepositoryResolver({read, budgetMs: 150})
+      resolver.prefetch('/slow')
+      await pause(200)
+      expect(resolver.peek('/later')).toBeUndefined()
+      expect(read).toHaveBeenCalledTimes(1)
+
+      // #when the slow read settles
+      release()
+      await vi.waitFor(() => {
+        expect(state.outstanding).toBe(0)
+      })
+
+      // #then the skipped directory is looked up on a later ask, and finds its repository
+      resolver.prefetch('/later')
+      await vi.waitFor(() => {
+        expect(read).toHaveBeenCalledTimes(2)
+      })
+      release()
+      await vi.waitFor(() => {
+        expect(resolver.peek('/later')).toBe('acme/widget')
+      })
+    })
+
+    it('frees the slot when a read fails, so one failure does not end discovery', async () => {
+      // #given a first read that rejects and a second that finds a remote
+      const read = vi.fn(async (directory: string) => {
+        if (directory === '/bad') throw new Error('EIO')
+        return REMOTE
+      })
+      const resolver = createRepositoryResolver({read})
+      resolver.prefetch('/bad')
+      await vi.waitFor(() => {
+        expect(read).toHaveBeenCalledTimes(1)
+      })
+      await pause(20)
+
+      // #then
+      resolver.prefetch('/good')
+      await settled(resolver, '/good')
+      expect(resolver.peek('/good')).toBe('acme/widget')
+    })
   })
 
   it('keeps a bounded number of directories', async () => {
