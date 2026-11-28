@@ -365,7 +365,7 @@ describe('the lazy tracing entry', () => {
       endpoint: RELAY,
       identity: {repository: 'fro-bot/agent', runId: '1', attempt: '1', job: 'j', trigger: 'push'},
     })
-    expect(deps).toEqual({env, log})
+    expect(deps).toEqual({env, log, directory: '/work/repo'})
 
     // #and the host gets a cleanup that stops tracing
     await cleanup?.()
@@ -392,9 +392,9 @@ describe('the lazy tracing entry', () => {
     // #then only the host that named a version handed one over
     const deps = startTracing.mock.calls.map(call => call[2])
     expect(deps).toEqual([
-      {env, log, opencodeVersion: '2.4.2'},
-      {env, log},
-      {env, log},
+      {env, log, directory: '/work/repo', opencodeVersion: '2.4.2'},
+      {env, log, directory: '/work/repo'},
+      {env, log, directory: '/work/repo'},
     ])
   })
 

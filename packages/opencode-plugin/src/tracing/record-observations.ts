@@ -228,6 +228,7 @@ export function observeEvent(raw: unknown, snapshot: SnapshotContext = {}): Obse
         sessionId,
         parentSessionId: asString(data.parentID),
         agent: asString(data.agent),
+        directory: asString(asRecord(data.location)?.directory),
       }
     case 'session.inbox.enqueued': {
       const inboxId = asString(data.inboxID)

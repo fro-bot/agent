@@ -12,6 +12,7 @@ import type {TracingSettings} from './settings.js'
 import {createSpanExporter} from '@fro-bot/runtime/tracing/exporter'
 import {readPackageVersion} from '../package-version.js'
 import {createScrubber, type Scrubber} from './content.js'
+import {createRepositoryResolver} from './git-remote.js'
 import {createTracePipeline} from './pipeline.js'
 import {registerObservers, type ObserverHost} from './record-observations.js'
 import {createSnapshotLedger, type PendingLimits} from './snapshot.js'
@@ -31,6 +32,9 @@ export const CLEANUP_BOUND_MS = 3_000
  * rest (about two thirds) to deliver the final batch. What the pipeline has not done by then is dropped and counted.
  */
 export const DRAIN_BOUND_MS = 1_000
+
+/** What a local session's trace is called in Langfuse. The Action's turn traces keep `fro-bot run`. */
+const LOCAL_TRACE_NAME = 'opencode session'
 
 /** The `service.name` of every span this plugin exports. The Action's own spans carry a different one. */
 const PLUGIN_SERVICE_NAME = 'fro-bot-opencode-plugin'
@@ -53,6 +57,8 @@ export interface StartTracingOptions {
   readonly drainBoundMs?: number
   /** Replaces the scrubber (tests that force the safety net). Production builds its own from `env`. */
   readonly scrubber?: Scrubber
+  /** The host's own `location.directory`: the local repository of a session whose creation event names no directory. */
+  readonly directory?: string | undefined
   /** The host's OpenCode version (`Plugin.Context.app.version`). Absent or not a plain version: the resource carries none. */
   readonly opencodeVersion?: string | undefined
   /** Reads this plugin's own version. Tests replace it; production reads the `package.json` beside the built files. */
@@ -133,7 +139,12 @@ export async function startTracing(
           invocationId: settings.invocationId,
           serverUrl: settings.serverUrl,
         }
-      : {}),
+      : {
+          // Local mode names its own traces, and says which repository they ran in (a label read from the checkout, never trusted).
+          traceName: LOCAL_TRACE_NAME,
+          directory: options.directory,
+          repositoryOfDirectory: createRepositoryResolver(),
+        }),
     ...(options.now === undefined ? {} : {now: options.now}),
   })
 

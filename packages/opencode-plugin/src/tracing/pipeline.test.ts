@@ -1645,3 +1645,80 @@ describe('a sink that throws while the pipeline reports a drop', () => {
     expect(JSON.stringify(spans)).toContain('first answer')
   })
 })
+
+describe('the directory of a session', () => {
+  const created = (sessionId: string, directory: string | undefined): Observation => ({
+    kind: 'session.created',
+    at: 0,
+    sessionId,
+    directory,
+  })
+  const turn = (session: string): Observation[] =>
+    fixture('text-turn').map(observation =>
+      'sessionId' in observation ? {...observation, sessionId: session} : observation,
+    )
+
+  const exportWith = (
+    first: Observation,
+    options: {readonly host?: string; readonly directories?: Record<string, string>} = {},
+  ): {repositories: (string | undefined)[]; asked: string[]} => {
+    const {sink, spans} = collectingSink()
+    const asked: string[] = []
+    const pipeline = createTracePipeline({
+      sink,
+      scrubber,
+      directory: options.host,
+      repositoryOfDirectory: directory => {
+        asked.push(directory)
+        return options.directories?.[directory]
+      },
+    })
+    pipeline.observe(first)
+    for (const observation of turn('ses_1')) pipeline.observe(observation)
+    pipeline.stop()
+    return {
+      repositories: spans.map(span => span.attributes['langfuse.trace.metadata.repository'] as string | undefined),
+      asked,
+    }
+  }
+
+  it('is asked for once per span, at export, with the directory the session was created in', () => {
+    // #given
+    const {repositories, asked} = exportWith(created('ses_1', '/work/widget'), {
+      host: '/work/host',
+      directories: {'/work/widget': 'acme/widget', '/work/host': 'acme/host'},
+    })
+
+    // #then
+    expect(repositories.length).toBeGreaterThan(0)
+    expect(new Set(repositories)).toEqual(new Set(['acme/widget']))
+    expect(new Set(asked)).toEqual(new Set(['/work/widget']))
+  })
+
+  it('does not keep a directory over the bound, and the creation event still reaches the model', () => {
+    // #given a path no filesystem would give
+    const long = `/${'d'.repeat(5_000)}`
+    const {repositories, asked} = exportWith(created('ses_1', long), {
+      host: '/work/host',
+      directories: {'/work/host': 'acme/host', [long]: 'acme/long'},
+    })
+
+    // #then the host's directory stands, and spans were exported
+    expect(repositories.length).toBeGreaterThan(0)
+    expect(new Set(repositories)).toEqual(new Set(['acme/host']))
+    expect(asked).not.toContain(long)
+  })
+
+  it('asks nothing when the pipeline has no resolver, as in Action mode', () => {
+    // #given a pipeline with identity and no resolver
+    const {sink, spans} = collectingSink()
+    const pipeline = createTracePipeline({sink, scrubber, directory: '/work/host'})
+    pipeline.observe(created('ses_1', '/work/widget'))
+    for (const observation of turn('ses_1')) pipeline.observe(observation)
+    pipeline.stop()
+
+    // #then
+    expect(spans.length).toBeGreaterThan(0)
+    for (const span of spans) expect(span.attributes['langfuse.trace.metadata.repository']).toBeUndefined()
+  })
+})

@@ -70,6 +70,12 @@ export interface TracePipelineOptions extends ActionRunContext {
   readonly scrubber: Scrubber
   /** Action mode only. */
   readonly identity?: ActionIdentity | undefined
+  /** What a trace's root span is named in Langfuse. Absent: the Action's name. */
+  readonly traceName?: string | undefined
+  /** Local mode: the directory of the host's own location, for a session whose creation event named none. */
+  readonly directory?: string | undefined
+  /** Local mode: a directory to the `owner/repo` of its checkout, or `undefined`. Called when a span is exported, never when observed. */
+  readonly repositoryOfDirectory?: ((directory: string) => string | undefined) | undefined
   /** Frees each snapshot as its span leaves the pipeline. Absent: nothing is counted. */
   readonly ledger?: SnapshotLedger | undefined
   readonly now?: () => number
@@ -150,6 +156,10 @@ const FREE_TEXT_KEYS: ReadonlySet<string> = new Set([
   'result',
 ])
 const MAX_IDENTIFIER_CHARS = 512
+/** A directory longer than this is not kept: it names no repository. */
+const MAX_DIRECTORY_CHARS = 4096
+/** Sessions whose directory is remembered at once. */
+const MAX_SESSION_DIRECTORIES = 1024
 
 interface Measured {
   /** Characters of omittable free text. */
@@ -219,12 +229,56 @@ export function createTracePipeline(options: TracePipelineOptions): TracePipelin
     ids: options.ids ?? randomIds(),
     ...(options.modelLimits === undefined ? {} : {limits: options.modelLimits}),
   })
+  /**
+   * The directory each session was created in, from its `session.created` event. Bounded: the oldest is forgotten first, and a
+   * session whose directory is forgotten, or was never seen, takes the host's.
+   */
+  const sessionDirectories = new Map<string, string>()
+  const {repositoryOfDirectory} = options
   const attributeOptions: AttributeOptions = {
     identity: options.identity,
     rootSpan: options.rootSpan,
     sessionId: options.sessionId,
     invocationId: options.invocationId,
     serverUrl: options.serverUrl,
+    traceName: options.traceName,
+    repositoryOf:
+      repositoryOfDirectory === undefined
+        ? undefined
+        : record => {
+            // The trace's root session decides, so every span of a trace names one repository.
+            const directory =
+              sessionDirectories.get(record.rootSessionId) ??
+              sessionDirectories.get(record.sessionId) ??
+              options.directory
+            return directory === undefined ? undefined : repositoryOfDirectory(directory)
+          },
+  }
+
+  /** Keeps a session's directory, and hands the observation on without it: the model has no use for a path. */
+  function takeDirectory(observation: Observation): Observation {
+    try {
+      if (!isPlainRecord(observation) || observation.kind !== 'session.created') return observation
+      const {directory, sessionId} = observation
+      if (directory === undefined) return observation
+      if (
+        repositoryOfDirectory !== undefined &&
+        typeof directory === 'string' &&
+        typeof sessionId === 'string' &&
+        directory.length <= MAX_DIRECTORY_CHARS &&
+        sessionId.length <= MAX_IDENTIFIER_CHARS
+      ) {
+        sessionDirectories.delete(sessionId)
+        sessionDirectories.set(sessionId, directory)
+        if (sessionDirectories.size > MAX_SESSION_DIRECTORIES) {
+          const oldest = sessionDirectories.keys().next()
+          if (oldest.done !== true) sessionDirectories.delete(oldest.value)
+        }
+      }
+      return {...observation, directory: undefined}
+    } catch {
+      return observation
+    }
   }
   /** Observations waiting for the model, each with the raw text it holds against `maxInboxChars`. */
   const inbox: {readonly observation: Observation; readonly chars: number}[] = []
@@ -461,8 +515,9 @@ export function createTracePipeline(options: TracePipelineOptions): TracePipelin
   tick.unref()
 
   return {
-    observe: observation => {
+    observe: arrived => {
       if (stopped) return
+      const observation = takeDirectory(arrived)
       if (inbox.length - markers >= limits.maxInbox) {
         observationsDropped += 1
         releaseObservation(observation)
