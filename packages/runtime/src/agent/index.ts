@@ -431,6 +431,7 @@ export {
   isUsableTracingField,
   isUsableTracingIdentity,
   isUsableTracingRootSpan,
+  isUsableTracingServerUrl,
   TRACING_IDENTITY_FIELD_MAX_CHARS,
   TRACING_LAUNCHER_MAX_CHARS,
   TRACING_LAUNCHER_VERSION,

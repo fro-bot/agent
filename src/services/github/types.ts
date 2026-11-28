@@ -157,6 +157,8 @@ export interface GitHubContext {
   readonly ref: string
   readonly sha: string
   readonly runId: number
+  /** `GITHUB_SERVER_URL` as `@actions/github` reads it (`https://github.com` when unset). */
+  readonly serverUrl?: string
   readonly actor: string
   readonly payload: unknown
   readonly event: NormalizedEvent

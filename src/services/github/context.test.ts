@@ -11,6 +11,7 @@ vi.mock('@actions/github', () => ({
     ref: 'refs/heads/main',
     sha: 'abc123',
     runId: 12345,
+    serverUrl: 'https://ghe.example.com',
     actor: 'test-actor',
     payload: {
       action: 'created',
@@ -126,6 +127,7 @@ describe('parseGitHubContext', () => {
     expect(ctx.ref).toBe('refs/heads/main')
     expect(ctx.sha).toBe('abc123')
     expect(ctx.runId).toBe(12345)
+    expect(ctx.serverUrl).toBe('https://ghe.example.com')
     expect(ctx.actor).toBe('test-actor')
     expect(ctx.event.type).toBe('issue_comment')
   })

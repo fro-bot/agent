@@ -626,7 +626,7 @@ async function runWithTrace(trace: RunTrace, startTime: number, bootstrapLogger:
             tracingHost = liveActionTracingHost(
               started.data,
               identity.data,
-              buildTracingRunLink(tracer.ids, traceSessionId),
+              buildTracingRunLink(tracer.ids, traceSessionId, routing.serverUrl),
             )
             if (sandboxLifecycle === null && !isolationRequested) bootstrapLogger.warning(TRACE_EXPOSURE_WARNING)
             return {outcome: 'succeeded', reason: 'started'}
