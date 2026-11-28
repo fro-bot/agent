@@ -52,11 +52,6 @@ export interface AttributeOptions extends ActionRunContext {
   readonly identity?: ActionIdentity | undefined
   /** What a trace's root span is named in Langfuse. Absent: `fro-bot run`, the Action's name. Local mode names its traces itself. */
   readonly traceName?: string | undefined
-  /**
-   * Local mode only: the `owner/repo` a span's session works in, or `undefined` when it is not known. Read on the export path, never
-   * on the host's. Ignored when `identity` is set: the Action run's repository is declared by the launcher and is never replaced.
-   */
-  readonly repositoryOf?: ((record: SpanRecord) => string | undefined) | undefined
 }
 
 type Attributes = Record<string, PendingAttributeValue>
@@ -66,18 +61,8 @@ function set(attributes: Attributes, name: string, value: PendingAttributeValue 
   if (value !== undefined) attributes[name] = value
 }
 
-/** The Langfuse trace metadata key the Action's run identity also sets; the identity wins wherever both exist. */
+/** The Langfuse trace metadata key the Action's run identity also sets; the identity wins wherever both exist (local mode only sets it from the trace's pinned `repository`). */
 const REPOSITORY_ATTRIBUTE = 'langfuse.trace.metadata.repository'
-
-/** The local repository of a span, or `undefined`: a resolver that fails is a repository that is not known. */
-function localRepository(record: SpanRecord, options: AttributeOptions): string | undefined {
-  if (options.repositoryOf === undefined) return undefined
-  try {
-    return options.repositoryOf(record)
-  } catch {
-    return undefined
-  }
-}
 
 function identityAttributes(record: SpanRecord, options: AttributeOptions): Attributes {
   const attributes: Attributes = {
@@ -97,7 +82,7 @@ function identityAttributes(record: SpanRecord, options: AttributeOptions): Attr
   set(attributes, 'gen_ai.agent.name', record.agent)
   if (options.identity === undefined) {
     // A declared label, never an input to anything: it goes through the scrub with every other value of the span.
-    set(attributes, REPOSITORY_ATTRIBUTE, localRepository(record, options))
+    set(attributes, REPOSITORY_ATTRIBUTE, record.repository)
   } else {
     Object.assign(attributes, actionIdentityAttributes(options.identity, options.invocationId, options.serverUrl))
   }

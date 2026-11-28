@@ -85,13 +85,12 @@ describe('the automation label', () => {
 })
 
 describe('the local repository', () => {
-  const resolved = (record: SpanRecord): string | undefined =>
-    record.rootSessionId === 'ses_root' ? 'acme/widget' : undefined
+  const pinned = (overrides: {sessionId?: string; rootSessionId?: string} = {}): SpanRecord[] =>
+    kinds(overrides).map(record => ({...record, repository: 'acme/widget'}))
 
-  it('sets the repository as Langfuse trace metadata on every span, and nothing else of the run identity', () => {
-    // #given a resolver that knows the span's root session
-    for (const record of kinds()) {
-      const {attributes} = exported(record, {repositoryOf: resolved})
+  it('sets the repository the trace pinned as Langfuse trace metadata on every span, and nothing else of the run identity', () => {
+    for (const record of pinned()) {
+      const {attributes} = exported(record)
 
       // #then only the one Langfuse key is set
       expect(attributes[REPOSITORY]).toBe('acme/widget')
@@ -100,27 +99,14 @@ describe('the local repository', () => {
     }
   })
 
-  it('sets nothing when the resolver has no answer, or throws', () => {
-    // #given
-    const records = kinds({rootSessionId: 'ses_elsewhere'})
-
-    for (const record of records) {
-      // #then an unknown repository is an absent attribute, and a failing resolver never fails the export
-      expect(exported(record, {repositoryOf: resolved}).attributes[REPOSITORY]).toBeUndefined()
-      expect(
-        exported(record, {
-          repositoryOf: () => {
-            throw new Error('disk on fire')
-          },
-        }).attributes[REPOSITORY],
-      ).toBeUndefined()
-    }
+  it('sets nothing for a trace that pinned none', () => {
+    for (const record of kinds()) expect(exported(record).attributes[REPOSITORY]).toBeUndefined()
   })
 
   it('never overwrites the Action run’s repository', () => {
-    // #given both the run identity and a resolver that disagrees with it
-    for (const record of kinds()) {
-      const {attributes} = exported(record, {identity: IDENTITY, repositoryOf: () => 'acme/widget'})
+    // #given records that carry a pinned repository, in a run whose launcher declared another
+    for (const record of pinned()) {
+      const {attributes} = exported(record, {identity: IDENTITY})
 
       // #then the run's identity stands
       expect(attributes[REPOSITORY]).toBe('fro-bot/agent')
@@ -130,7 +116,8 @@ describe('the local repository', () => {
 
   it('goes through the scrub like every other attribute', () => {
     // #given a scrubber that rewrites every string it sees
-    const span = exported(invoke(), {repositoryOf: () => 'acme/widget'}, rewritingScrubber)
+    const [record] = pinned()
+    const span = exported(record as SpanRecord, {}, rewritingScrubber)
 
     // #then the value is what the scrubber made it
     expect(span.attributes[REPOSITORY]).toBe('[REDACTED:11]')

@@ -229,16 +229,26 @@ function withoutText(observation: Observation): Observation {
 export function createTracePipeline(options: TracePipelineOptions): TracePipeline {
   const limits: PipelineLimits = {...DEFAULT_PIPELINE_LIMITS, ...options.limits}
   const now = options.now ?? Date.now
-  const model = createTurnModel({
-    ids: options.ids ?? randomIds(),
-    ...(options.modelLimits === undefined ? {} : {limits: options.modelLimits}),
-  })
   /**
    * The directory each session was created in, from its `session.created` event. Bounded: the oldest is forgotten first, and a
    * session whose directory is forgotten, or was never seen, takes the host's.
    */
   const sessionDirectories = new Map<string, string>()
   const {repository} = options
+  const model = createTurnModel({
+    ids: options.ids ?? randomIds(),
+    ...(options.modelLimits === undefined ? {} : {limits: options.modelLimits}),
+    ...(repository === undefined
+      ? {}
+      : {
+          // Asked once per trace. The trace's ROOT session decides, falling back to the host's directory, whatever its linked
+          // children were created in: one trace, one repository. Never waits: a lookup not finished yet is no repository.
+          repositoryOf: (rootSessionId: string) => {
+            const directory = sessionDirectories.get(rootSessionId) ?? options.directory
+            return directory === undefined ? undefined : repository.peek(directory)
+          },
+        }),
+  })
   const attributeOptions: AttributeOptions = {
     identity: options.identity,
     rootSpan: options.rootSpan,
@@ -246,19 +256,7 @@ export function createTracePipeline(options: TracePipelineOptions): TracePipelin
     invocationId: options.invocationId,
     serverUrl: options.serverUrl,
     traceName: options.traceName,
-    repositoryOf:
-      repository === undefined
-        ? undefined
-        : record => {
-            // The trace's root session decides, so every span of a trace names one repository.
-            const directory =
-              sessionDirectories.get(record.rootSessionId) ??
-              sessionDirectories.get(record.sessionId) ??
-              options.directory
-            return directory === undefined ? undefined : repository.peek(directory)
-          },
   }
-
   /** Keeps a session's directory, and hands the observation on without it: the model has no use for a path. */
   function takeDirectory(observation: Observation): Observation {
     try {

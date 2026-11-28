@@ -1646,22 +1646,25 @@ describe('a sink that throws while the pipeline reports a drop', () => {
   })
 })
 
-describe('the directory of a session', () => {
-  const created = (sessionId: string, directory: string | undefined): Observation => ({
+describe('the repository of a trace', () => {
+  const created = (sessionId: string, directory: string | undefined, parentSessionId?: string): Observation => ({
     kind: 'session.created',
     at: 0,
     sessionId,
     directory,
+    parentSessionId,
   })
-  const turn = (session: string): Observation[] =>
-    fixture('text-turn').map(observation =>
-      'sessionId' in observation ? {...observation, sessionId: session} : observation,
-    )
+  const REPOSITORIES: Record<string, string> = {
+    '/work/widget': 'acme/widget',
+    '/work/other': 'acme/other',
+    '/work/host': 'acme/host',
+  }
 
-  const exportWith = (
-    first: Observation,
-    options: {readonly host?: string; readonly directories?: Record<string, string>} = {},
-  ): {repositories: (string | undefined)[]; asked: string[]} => {
+  /** The recorded nested-subagent turn (root `ses_1`, children `ses_2` and `ses_3`), with creation events put in front of it. */
+  const exportNested = (
+    creations: readonly Observation[],
+    options: {readonly host?: string; readonly answers?: (directory: string, call: number) => string | undefined} = {},
+  ): {repositories: (string | undefined)[]; asked: string[]; traces: number} => {
     const {sink, spans} = collectingSink()
     const asked: string[] = []
     const pipeline = createTracePipeline({
@@ -1672,39 +1675,58 @@ describe('the directory of a session', () => {
         prefetch: () => {},
         peek: directory => {
           asked.push(directory)
-          return options.directories?.[directory]
+          return options.answers === undefined ? REPOSITORIES[directory] : options.answers(directory, asked.length)
         },
       },
     })
-    pipeline.observe(first)
-    for (const observation of turn('ses_1')) pipeline.observe(observation)
+    for (const observation of creations) pipeline.observe(observation)
+    for (const observation of fixture('subagent-nested').filter(candidate => candidate.kind !== 'session.created')) {
+      pipeline.observe(observation)
+    }
     pipeline.stop()
     return {
       repositories: spans.map(span => span.attributes['langfuse.trace.metadata.repository'] as string | undefined),
       asked,
+      traces: new Set(spans.map(span => span.traceId)).size,
     }
   }
 
-  it('is asked for once per span, at export, with the directory the session was created in', () => {
-    // #given
-    const {repositories, asked} = exportWith(created('ses_1', '/work/widget'), {
-      host: '/work/host',
-      directories: {'/work/widget': 'acme/widget', '/work/host': 'acme/host'},
-    })
+  it('is asked once per trace, for the root session’s directory', () => {
+    // #given a root created in one checkout and a linked child created in another
+    const {repositories, asked, traces} = exportNested(
+      [
+        created('ses_1', '/work/widget'),
+        created('ses_2', '/work/other', 'ses_1'),
+        created('ses_3', '/work/other', 'ses_2'),
+      ],
+      {host: '/work/host'},
+    )
 
-    // #then
-    expect(repositories.length).toBeGreaterThan(0)
+    // #then every span of the trace names the root's repository, and nothing else was looked up
+    expect(traces).toBe(1)
+    expect(repositories.length).toBeGreaterThan(2)
     expect(new Set(repositories)).toEqual(new Set(['acme/widget']))
-    expect(new Set(asked)).toEqual(new Set(['/work/widget']))
+    expect(asked).toEqual(['/work/widget'])
+  })
+
+  it('uses the host’s directory for a resumed root that has no creation event, whatever its linked children say', () => {
+    // #given a root the plugin never saw created, and children created in another checkout
+    const {repositories, asked, traces} = exportNested(
+      [created('ses_2', '/work/other', 'ses_1'), created('ses_3', '/work/other', 'ses_2')],
+      {host: '/work/host'},
+    )
+
+    // #then one repository across the whole trace: the host's, never the children's
+    expect(traces).toBe(1)
+    expect(repositories.length).toBeGreaterThan(2)
+    expect(new Set(repositories)).toEqual(new Set(['acme/host']))
+    expect(asked).toEqual(['/work/host'])
   })
 
   it('does not keep a directory over the bound, and the creation event still reaches the model', () => {
     // #given a path no filesystem would give
     const long = `/${'d'.repeat(5_000)}`
-    const {repositories, asked} = exportWith(created('ses_1', long), {
-      host: '/work/host',
-      directories: {'/work/host': 'acme/host', [long]: 'acme/long'},
-    })
+    const {repositories, asked} = exportNested([created('ses_1', long)], {host: '/work/host'})
 
     // #then the host's directory stands, and spans were exported
     expect(repositories.length).toBeGreaterThan(0)
@@ -1712,12 +1734,33 @@ describe('the directory of a session', () => {
     expect(asked).not.toContain(long)
   })
 
+  it('pins a trace with no repository when discovery had not finished, and never labels part of it', () => {
+    // #given a lookup with no answer the first time and an answer after
+    const {repositories} = exportNested([created('ses_1', '/work/widget')], {
+      answers: (_directory, call) => (call === 1 ? undefined : 'acme/late'),
+    })
+
+    // #then the trace exports whole and has none
+    expect(repositories.length).toBeGreaterThan(2)
+    expect(repositories.every(repository => repository === undefined)).toBe(true)
+  })
+
+  it('keeps the pinned value when the lookup would now say something else', () => {
+    // #given a lookup that changes its mind after the first answer (a cache that evicted and read again)
+    const {repositories} = exportNested([created('ses_1', '/work/widget')], {
+      answers: (_directory, call) => (call === 1 ? 'acme/widget' : 'acme/changed'),
+    })
+
+    // #then
+    expect(new Set(repositories)).toEqual(new Set(['acme/widget']))
+  })
+
   it('asks nothing when the pipeline has no resolver, as in Action mode', () => {
-    // #given a pipeline with identity and no resolver
+    // #given a pipeline with no resolver
     const {sink, spans} = collectingSink()
     const pipeline = createTracePipeline({sink, scrubber, directory: '/work/host'})
     pipeline.observe(created('ses_1', '/work/widget'))
-    for (const observation of turn('ses_1')) pipeline.observe(observation)
+    for (const observation of fixture('text-turn')) pipeline.observe(observation)
     pipeline.stop()
 
     // #then
