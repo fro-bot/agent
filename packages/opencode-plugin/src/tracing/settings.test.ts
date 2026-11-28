@@ -11,6 +11,7 @@ import {
   MAX_LAUNCHER_CHARS,
   MAX_SETTINGS_FILE_BYTES,
   readLauncherHost,
+  readLauncherKind,
   resolveTracingSettings,
   TRACING_LAUNCHER_ENV,
   userSettingsFilePath,
@@ -849,6 +850,35 @@ describe.skipIf(!isPosix)('local session', () => {
 
     // #then nothing in the checkout turned tracing on
     expect(settings).toEqual({mode: 'off', reason: 'no-settings-file'})
+  })
+})
+
+describe('readLauncherKind', () => {
+  const kind = (value: string | undefined) =>
+    readLauncherKind(value === undefined ? {} : {[TRACING_LAUNCHER_ENV]: value})
+
+  it('answers none with no launcher variable, whatever else the environment holds', () => {
+    // #given / #when / #then a workstation, and a headless host without the launcher, are not Fro Bot launchers
+    expect(kind(undefined)).toBe('none')
+    expect(readLauncherKind({OPENCODE_PASSWORD: 'x', OPENCODE_CONFIG_CONTENT: '{}'})).toBe('none')
+  })
+
+  it('answers action for the Action launcher, tracing on or off', () => {
+    // #given / #when / #then
+    expect(kind(launcher())).toBe('action')
+    expect(kind(launcher({tracing: 'off'}))).toBe('action')
+  })
+
+  it.each([
+    ['the workspace host', launcher({host: 'workspace'})],
+    ['an unknown host', launcher({host: 'local'})],
+    ['an unsupported version', launcher({version: 2})],
+    ['malformed JSON', '{"version":1,"host":"action"'],
+    ['an empty variable', ''],
+    ['null', 'null'],
+  ])('answers other for %s: a present launcher stays fail-closed', (_label, value) => {
+    // #given / #when / #then
+    expect(kind(value)).toBe('other')
   })
 })
 
