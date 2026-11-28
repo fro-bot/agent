@@ -50,6 +50,8 @@ export const GENAI_SEMCONV_REVISION = 'open-telemetry/semantic-conventions-genai
 export interface AttributeOptions extends ActionRunContext {
   /** Set in Action mode: repository and run identity go on every span. Absent in local mode: none do. */
   readonly identity?: ActionIdentity | undefined
+  /** What a trace's root span is named in Langfuse. Absent: `fro-bot run`, the Action's name. Local mode names its traces itself. */
+  readonly traceName?: string | undefined
 }
 
 type Attributes = Record<string, PendingAttributeValue>
@@ -58,6 +60,9 @@ type Attributes = Record<string, PendingAttributeValue>
 function set(attributes: Attributes, name: string, value: PendingAttributeValue | undefined): void {
   if (value !== undefined) attributes[name] = value
 }
+
+/** The Langfuse trace metadata key the Action's run identity also sets; the identity wins wherever both exist (local mode only sets it from the trace's pinned `repository`). */
+const REPOSITORY_ATTRIBUTE = 'langfuse.trace.metadata.repository'
 
 function identityAttributes(record: SpanRecord, options: AttributeOptions): Attributes {
   const attributes: Attributes = {
@@ -75,7 +80,10 @@ function identityAttributes(record: SpanRecord, options: AttributeOptions): Attr
     'langfuse.session.id': options.sessionId ?? record.rootSessionId,
   }
   set(attributes, 'gen_ai.agent.name', record.agent)
-  if (options.identity !== undefined) {
+  if (options.identity === undefined) {
+    // A declared label, never an input to anything: it goes through the scrub with every other value of the span.
+    set(attributes, REPOSITORY_ATTRIBUTE, record.repository)
+  } else {
     Object.assign(attributes, actionIdentityAttributes(options.identity, options.invocationId, options.serverUrl))
   }
   return attributes
@@ -334,21 +342,36 @@ const SESSION_ATTRIBUTE = 'langfuse.session.id'
 
 /**
  * The trace's name in Langfuse, whose OTLP ingestion reads it from this attribute on the trace's root span (the span names
- * `invoke_agent <agent>` name observations, not the trace). One fixed string for every trace, so it holds no content.
+ * `invoke_agent <agent>` name observations, not the trace). One fixed string per mode (`traceName` replaces it in local mode), so it holds no content.
  */
 export const TRACE_NAME_ATTRIBUTE = 'langfuse.trace.name'
 export const TRACE_NAME = 'fro-bot run'
 
 /**
- * Names the trace on a span that is its root, and on nothing else. A span with no parent is the root: the turn model opens
- * every trace with a parentless `invoke_agent` (a continuation of a closed trace included) and gives every other span a parent.
- *
- * Added after the scrub, never through it: the string is fixed text, and a scrubber that rewrote it (a registered value that
- * happens to match a word of it) would split one name into several in Langfuse. A span that is not a root is returned as is.
+ * OpenCode's own prefix for an automation session (`isRunSession` in core: such a session is an automation child that finishes
+ * quietly). It is a naming convention, not proof of where a session came from: any caller may pick a session id.
  */
-function withTraceName(span: ScrubbedSpan): ScrubbedSpan {
-  if (span.parentSpanId !== undefined) return span
-  return {...span, attributes: {...span.attributes, [TRACE_NAME_ATTRIBUTE]: TRACE_NAME}}
+const AUTOMATION_SESSION_PREFIX = 'ses_aut_'
+export const ENVIRONMENT_ATTRIBUTE = 'langfuse.environment'
+export const AUTOMATION_ENVIRONMENT = 'automation'
+
+/**
+ * What the trace says about itself, added to a span after its scrub: its name, on the span that is its root, and its environment,
+ * on every span of an automation trace.
+ *
+ * A span with no parent is the root: the turn model opens every trace with a parentless `invoke_agent` (a continuation of a closed
+ * trace included) and gives every other span a parent. The environment follows the trace's ROOT session, not the span's own, so a
+ * subagent of an automation session is labelled with it; any other trace sets none, which Langfuse reads as `default`.
+ *
+ * Both values are fixed text, never passed through the scrub: a scrubber that rewrote one (a registered value that happens to
+ * match a word of it) would split one name or environment into several in Langfuse. The one value that is not fixed, the local
+ * repository, is set before the scrub. A span with nothing to add is returned as is.
+ */
+function withTraceIdentity(span: ScrubbedSpan, record: SpanRecord, options: AttributeOptions): ScrubbedSpan {
+  const added: Record<string, string> = {}
+  if (record.rootSessionId.startsWith(AUTOMATION_SESSION_PREFIX)) added[ENVIRONMENT_ATTRIBUTE] = AUTOMATION_ENVIRONMENT
+  if (span.parentSpanId === undefined) added[TRACE_NAME_ATTRIBUTE] = options.traceName ?? TRACE_NAME
+  return Object.keys(added).length === 0 ? span : {...span, attributes: {...span.attributes, ...added}}
 }
 
 /**
@@ -380,6 +403,12 @@ export function toExportSpan(
   limits?: ContentLimits,
 ): ScrubbedSpan {
   const span = scrubSpan(toPendingSpan(record, options), scrubber, limits)
-  if (options.sessionId === undefined || sessionIdExportedAsGiven(span, options.sessionId)) return withTraceName(span)
-  return withTraceName(scrubSpan(toPendingSpan(record, {...options, sessionId: undefined}), scrubber, limits))
+  if (options.sessionId === undefined || sessionIdExportedAsGiven(span, options.sessionId)) {
+    return withTraceIdentity(span, record, options)
+  }
+  return withTraceIdentity(
+    scrubSpan(toPendingSpan(record, {...options, sessionId: undefined}), scrubber, limits),
+    record,
+    options,
+  )
 }

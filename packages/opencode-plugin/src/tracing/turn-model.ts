@@ -51,6 +51,11 @@ interface RecordBase {
   readonly sessionId: string
   /** The session whose turn this trace is: the grouping key for a whole tree. */
   readonly rootSessionId: string
+  /**
+   * The repository the trace was pinned to (local mode): the same on every span of the trace, or on none. Set by the model's
+   * `repositoryOf` lookup, asked once per trace.
+   */
+  readonly repository?: string | undefined
   readonly agent: string | undefined
   /** Fields that were not captured, by name. Absent means not captured, never empty. */
   readonly gaps: readonly string[]
@@ -305,6 +310,9 @@ interface TraceState {
   activeExecutions: number
   openSpans: number
   closed: boolean
+  /** The repository the trace was pinned to, once `repositoryPinned`: asked for once, when its first span is built. */
+  repository: string | undefined
+  repositoryPinned: boolean
 }
 
 interface PendingItem {
@@ -332,8 +340,11 @@ interface Settlement {
   stepEnded: boolean
   /** The request has been emitted: nothing more will settle it. */
   closed: boolean
-  /** Tool spans that ended before it settled, waiting for the verdict to be settled. */
-  held: ToolRecord[]
+  /**
+   * Tool spans that ended before it settled, waiting for the verdict to be settled. Each carries the agent it takes if the request
+   * turns uncertain: the request's agent was copied from a binding that then cannot be vouched for.
+   */
+  held: {readonly record: ToolRecord; readonly unboundAgent: string | undefined}[]
 }
 
 interface RequestState {
@@ -506,6 +517,12 @@ const isSubagentDispatch = (tool: {readonly tool: string}): boolean => tool.tool
 export function createTurnModel(options: {
   readonly ids: IdSource
   readonly limits?: Partial<TurnModelLimits>
+  /**
+   * Local mode: the repository a trace's root session works in, or `undefined` when it is not known (yet). Asked ONCE per trace,
+   * when its first span is built, and the answer (or its absence) is pinned: every span of the trace carries it or none does. It
+   * must not wait for anything. A lookup that throws is no answer.
+   */
+  readonly repositoryOf?: (rootSessionId: string) => string | undefined
 }): TurnModel {
   const limits: TurnModelLimits = {...DEFAULT_LIMITS, ...options.limits}
   const {ids} = options
@@ -548,6 +565,19 @@ export function createTurnModel(options: {
 
   const emit = (record: SpanRecord): void => {
     out.push(record)
+  }
+
+  /** The repository every span of `trace` carries: asked for on the first call, then the same answer for the trace's life. */
+  function repositoryOf(trace: TraceState): string | undefined {
+    if (!trace.repositoryPinned) {
+      trace.repositoryPinned = true
+      try {
+        trace.repository = options.repositoryOf?.(trace.rootSessionId)
+      } catch {
+        trace.repository = undefined
+      }
+    }
+    return trace.repository
   }
 
   // ------------------------------------------------------------------ traces and sessions
@@ -604,6 +634,8 @@ export function createTurnModel(options: {
       activeExecutions: 0,
       openSpans: 0,
       closed: false,
+      repository: undefined,
+      repositoryPinned: false,
     }
     traces.add(trace)
     return trace
@@ -711,6 +743,7 @@ export function createTurnModel(options: {
       error: invoke.error,
       sessionId: invoke.sessionId,
       rootSessionId: trace.rootSessionId,
+      repository: repositoryOf(trace),
       agent: invoke.agent,
       gaps: [...invoke.gaps],
       marks: [...invoke.marks, ...extraMarks],
@@ -756,6 +789,7 @@ export function createTurnModel(options: {
       error: unbound ? undefined : error,
       sessionId: request.sessionId,
       rootSessionId: request.trace.rootSessionId,
+      repository: repositoryOf(request.trace),
       agent: request.agent ?? (unbound ? undefined : request.stepAgent),
       gaps: unbound
         ? ['step-binding-uncertain', ...(request.gaps.has('request') ? ['request'] : [])]
@@ -804,7 +838,9 @@ export function createTurnModel(options: {
       error: failed ? {type: extra.errorType ?? 'tool.execution', message: extra.message} : undefined,
       sessionId: tool.sessionId,
       rootSessionId: tool.trace.rootSessionId,
-      agent: tool.agent ?? tool.askedAgent ?? tool.ownerAgent,
+      repository: repositoryOf(tool.trace),
+      // The asking request's agent is only as good as its binding: one already uncertain names no agent (the hook's or the session's do).
+      agent: tool.agent ?? (tool.offerBasis?.certain === false ? undefined : tool.askedAgent) ?? tool.ownerAgent,
       gaps: [...tool.gaps],
       marks: [...(extra.marks ?? [])],
       tool: tool.tool,
@@ -820,16 +856,20 @@ export function createTurnModel(options: {
       discarded: tool.discarded,
     }
     const basis = tool.offerBasis
-    // The verdict is provisional until the request that asked for the call settles. A settled request (its step ended, still
-    // certain) lets it stand. One that is still open holds the span, boundedly; the span never waits past the request's close. In
-    // every other case (uncertain, closed unsettled, no room) the span exports at once with no verdict. It always exports.
-    if (record.offered !== undefined && basis !== undefined && !(basis.certain && basis.stepEnded)) {
+    // What the span claims from the request that asked for the call is provisional until that request settles: the `offered` verdict,
+    // and the agent when no hook named one (it was copied from the request or its step). A settled request (its step ended, still
+    // certain) lets both stand. One that is still open holds the span, boundedly; the span never waits past the request's close. In
+    // every other case (uncertain, closed unsettled, no room) the span exports at once with no verdict and without the request's
+    // agent: the before hook's agent, then the session's, or none. It always exports.
+    const unboundAgent = tool.agent ?? tool.ownerAgent
+    const dependsOnRequest = record.offered !== undefined || (tool.agent === undefined && tool.askedAgent !== undefined)
+    if (basis !== undefined && dependsOnRequest && !(basis.certain && basis.stepEnded)) {
       if (basis.certain && !basis.closed && heldToolSpans < limits.maxHeldToolSpans) {
-        basis.held.push(record)
+        basis.held.push({record, unboundAgent})
         heldToolSpans += 1
         return
       }
-      emit({...record, offered: undefined})
+      emit({...record, offered: undefined, agent: unboundAgent})
       return
     }
     emit(record)
@@ -842,7 +882,12 @@ export function createTurnModel(options: {
     basis.held = []
     heldToolSpans = Math.max(0, heldToolSpans - held.length)
     const trusted = basis.certain && basis.stepEnded
-    for (const record of held) emit(trusted ? record : {...record, offered: undefined})
+    for (const {record, unboundAgent} of held) {
+      if (trusted) emit(record)
+      // The request did not settle certain (a loss, or it closed first): the agent copied from it goes with the verdict, and the
+      // call's own (the before hook's, then the session's) stands.
+      else emit({...record, offered: undefined, agent: unboundAgent})
+    }
   }
 
   // ------------------------------------------------------------------ closing
