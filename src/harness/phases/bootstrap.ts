@@ -29,6 +29,11 @@ import {STATE_KEYS} from '../config/state-keys.js'
 import {recordRunGhConfigDir} from './gh-config.js'
 import {createSandboxLifecycle, type SandboxLifecycle, type SandboxSignalTrace} from './sandbox-lifecycle.js'
 
+/** The root outcome reason, and the first word of the failure message, of a run stopped because the model cannot reach GitHub. */
+export const GITHUB_AUTH_UNAVAILABLE = 'github-auth-unavailable'
+
+const GITHUB_AUTH_UNAVAILABLE_MESSAGE = `${GITHUB_AUTH_UNAVAILABLE}: the GitHub CLI could not be authenticated for the agent, and this run must deliver its result through GitHub. The run stopped before the agent started. Check that the \`github-token\` input holds a valid token.`
+
 export interface BootstrapPhaseResult {
   readonly inputs: ActionInputs
   readonly logger: Logger
@@ -79,6 +84,8 @@ export interface BootstrapOptions {
   readonly traceSpan?: LifecycleSpan
   /** What the lifecycle trace does when a signal reaches the sandbox's handler. Only an isolated run has one. */
   readonly signalTrace?: SandboxSignalTrace
+  /** Told the stable reason code when bootstrap returns `null` for a cause the run's outcome should name. */
+  readonly onFailureReason?: (reason: string) => void
 }
 
 export async function runBootstrap(
@@ -157,6 +164,8 @@ export async function runBootstrap(
 
   const responseFile = await resolveResponseFilePath(delivery, logger)
 
+  // Set by setup while it runs: the model's own `gh` is left without a credential although the run was to provision one.
+  let ghChildAuthUnavailable = false
   const opencodeResult = await ensureOpenCodeAvailable(
     {
       logger,
@@ -170,11 +179,24 @@ export async function runBootstrap(
     },
     createRuntimeSetupAdapter({
       recordGhConfigDir: recordRunGhConfigDir,
+      onGhChildAuthUnavailable: () => {
+        ghChildAuthUnavailable = true
+      },
       ...(bootstrapOptions.traceSpan === undefined ? {} : {traceSpan: bootstrapOptions.traceSpan}),
     }),
   )
 
   logger.info('OpenCode ready', {version: opencodeResult.version})
+
+  // `model-gh` is the only delivery where the model itself writes to GitHub through `gh` (`resolveResponseDelivery`:
+  // `schedule` and `workflow_dispatch` with a response mode other than `none`). Without a credential it can deliver
+  // nothing, so stop here: no server, no model run. Every other delivery posts through the Action's own client, or posts
+  // nothing, and keeps setup's warning.
+  if (ghChildAuthUnavailable && delivery === 'model-gh') {
+    core.setFailed(GITHUB_AUTH_UNAVAILABLE_MESSAGE)
+    bootstrapOptions.onFailureReason?.(GITHUB_AUTH_UNAVAILABLE)
+    return null
+  }
 
   core.saveState(STATE_KEYS.S3_ENABLED, String(inputs.storeConfig.enabled))
   core.saveState(STATE_KEYS.S3_BUCKET, inputs.storeConfig.bucket)

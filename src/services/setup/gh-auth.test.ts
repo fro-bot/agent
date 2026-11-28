@@ -417,6 +417,100 @@ describe('gh-auth', () => {
       expect(result.botLogin).toBe('fro-bot[bot]')
       expect(result.authenticated).toBe(true)
     })
+
+    describe('childAuthUnavailable', () => {
+      it('is true when gh auth login exits non-zero', async () => {
+        // #given a provisioned run whose gh login fails
+        const getExecOutput = vi.fn().mockResolvedValue({exitCode: 1, stdout: '', stderr: 'auth failed'})
+        const mockExec = createMockExecAdapter({getExecOutput})
+
+        // #when
+        const result = await configureGhAuth(createMockOctokit(), 'app-token', 'default', mockLogger, mockExec)
+
+        // #then the model's gh has no credential, and the result says so
+        expect(result.childAuthUnavailable).toBe(true)
+      })
+
+      it('is true when gh auth login times out', async () => {
+        // #given
+        const execWithTimeout = vi.fn().mockResolvedValue('timed-out')
+        const mockExec = createMockExecAdapter({execWithTimeout})
+
+        // #when
+        const result = await configureGhAuth(createMockOctokit(), 'app-token', 'default', mockLogger, mockExec)
+
+        // #then
+        expect(result.childAuthUnavailable).toBe(true)
+      })
+
+      it('is true when the off-environment auth block throws', async () => {
+        // #given the config directory cannot be created
+        vi.mocked(fs.mkdtemp).mockRejectedValueOnce(new Error('EACCES: permission denied'))
+
+        // #when
+        const result = await configureGhAuth(
+          createMockOctokit(),
+          'app-token',
+          'default',
+          mockLogger,
+          createMockExecAdapter(),
+        )
+
+        // #then
+        expect(result.childAuthUnavailable).toBe(true)
+      })
+
+      it('is true when no token is available to provision', async () => {
+        // #given a provisioned run with no token at all
+        // #when
+        const result = await configureGhAuth(null, null, '', mockLogger, createMockExecAdapter())
+
+        // #then
+        expect(result.childAuthUnavailable).toBe(true)
+      })
+
+      it('is false when gh auth login succeeds', async () => {
+        // #given
+        delete process.env.GH_CONFIG_DIR
+
+        // #when
+        const result = await configureGhAuth(
+          createMockOctokit(),
+          'app-token',
+          'default',
+          mockLogger,
+          createMockExecAdapter(),
+        )
+
+        // #then
+        expect(result.childAuthUnavailable).toBe(false)
+        if (process.env.GH_CONFIG_DIR != null) {
+          await fs.rm(process.env.GH_CONFIG_DIR, {recursive: true, force: true})
+        }
+      })
+
+      it('is false when the child credential is withheld, even with no token', async () => {
+        // #given a withhold run: gh login is never attempted, so its absence is not a failure
+        const getExecOutput = vi.fn()
+        const mockExec = createMockExecAdapter({getExecOutput})
+
+        // #when
+        const withToken = await configureGhAuth(
+          createMockOctokit(),
+          'app-token',
+          'default',
+          mockLogger,
+          mockExec,
+          false,
+        )
+        const withoutToken = await configureGhAuth(null, null, '', mockLogger, mockExec, false)
+
+        // #then
+        expect(withToken.childAuthUnavailable).toBe(false)
+        expect(withoutToken.childAuthUnavailable).toBe(false)
+        expect(getExecOutput).not.toHaveBeenCalled()
+      })
+    })
   })
 
   describe('getBotLogin', () => {

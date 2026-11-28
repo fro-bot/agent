@@ -923,3 +923,106 @@ describe('runBootstrap gh config directory recording (#2156)', () => {
     expect(mocks.saveState).toHaveBeenCalledWith('ghConfigDir', '')
   })
 })
+
+describe('runBootstrap GitHub authentication gate (#2414)', () => {
+  interface SetupOptions {
+    readonly onGhChildAuthUnavailable?: () => void
+  }
+
+  /** Stands in for setup reporting that the model's own `gh` has no credential, when `unavailable`. */
+  function arrangeSetup(unavailable: boolean): void {
+    mocks.runSetup.mockImplementation(async (_inputs: unknown, _token: string, options: SetupOptions) => {
+      if (unavailable) options.onGhChildAuthUnavailable?.()
+      return null
+    })
+    mocks.ensureOpenCodeAvailable.mockImplementation(
+      async (_options: unknown, adapter: {runSetup: (inputs: unknown, token: string) => Promise<unknown>}) => {
+        await adapter.runSetup({}, 'ghp_test')
+        return {path: OPENCODE_BINARY, version: DEFAULT_OPENCODE_VERSION}
+      },
+    )
+  }
+
+  beforeEach(() => {
+    vi.clearAllMocks()
+    mocks.parseActionInputs.mockReturnValue({success: true, data: createActionInputs({responseMode: 'github'})})
+    mocks.assertNoPersistedGitCredentials.mockResolvedValue(ok(undefined))
+  })
+
+  afterEach(() => {
+    vi.restoreAllMocks()
+  })
+
+  it.each(['schedule', 'workflow_dispatch'] as const)(
+    'stops a %s run with response-mode github when the model cannot authenticate to GitHub',
+    async eventName => {
+      // #given a trigger that provisions the credential and must deliver through GitHub, and a `gh` login that failed
+      mocks.githubContext.eventName = eventName
+      arrangeSetup(true)
+      const onFailureReason = vi.fn()
+      const {runBootstrap} = await import('./bootstrap.js')
+
+      // #when bootstrap runs
+      const result = await runBootstrap(createMockLogger(), {onFailureReason})
+
+      // #then it stops before execution, naming the cause and no value
+      expect(result).toBeNull()
+      expect(onFailureReason).toHaveBeenCalledWith('github-auth-unavailable')
+      expect(mocks.setFailed).toHaveBeenCalledTimes(1)
+      const message = String(mocks.setFailed.mock.calls[0]?.[0])
+      expect(message).toContain('github-auth-unavailable')
+      expect(message).not.toContain('ghp_test')
+    },
+  )
+
+  it('keeps the warning-and-continue for a scheduled run with response-mode none', async () => {
+    // #given a run that delivers nothing through GitHub, and the same failed login
+    mocks.githubContext.eventName = 'schedule'
+    mocks.parseActionInputs.mockReturnValue({success: true, data: createActionInputs({responseMode: 'none'})})
+    arrangeSetup(true)
+    const onFailureReason = vi.fn()
+    const {runBootstrap} = await import('./bootstrap.js')
+
+    // #when
+    const result = await runBootstrap(createMockLogger(), {onFailureReason})
+
+    // #then the run goes on
+    expect(result).not.toBeNull()
+    expect(result?.delivery).toBe('none')
+    expect(onFailureReason).not.toHaveBeenCalled()
+    expect(mocks.setFailed).not.toHaveBeenCalled()
+  })
+
+  it('does not stop a withheld-credential trigger, which never relies on the model gh', async () => {
+    // #given a mention trigger (file-convention delivery), even if setup were to report an unavailable login
+    mocks.githubContext.eventName = 'issues'
+    vi.stubEnv('RUNNER_TEMP', os.tmpdir())
+    arrangeSetup(true)
+    const onFailureReason = vi.fn()
+    const {runBootstrap} = await import('./bootstrap.js')
+
+    // #when
+    const result = await runBootstrap(createMockLogger(), {onFailureReason})
+    vi.unstubAllEnvs()
+
+    // #then the Action's own response post is the delivery, so the run is not stopped
+    expect(result).not.toBeNull()
+    expect(result?.delivery).toBe('file-convention')
+    expect(onFailureReason).not.toHaveBeenCalled()
+    expect(mocks.setFailed).not.toHaveBeenCalled()
+  })
+
+  it('lets a scheduled run with response-mode github continue when the model authenticated', async () => {
+    // #given
+    mocks.githubContext.eventName = 'schedule'
+    arrangeSetup(false)
+    const {runBootstrap} = await import('./bootstrap.js')
+
+    // #when
+    const result = await runBootstrap(createMockLogger())
+
+    // #then
+    expect(result).not.toBeNull()
+    expect(mocks.setFailed).not.toHaveBeenCalled()
+  })
+})

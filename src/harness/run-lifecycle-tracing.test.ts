@@ -96,6 +96,8 @@ const RELAY_CREDENTIAL = 'Basic cmVsYXktY2FuYXJ5OnJlbGF5LXNlY3JldA=='
 interface RunPlan {
   /** `forward-trace-inputs`: the fixture takes the trace inputs `run` hands bootstrap, as the real bootstrap does. */
   readonly bootstrap?: 'null' | 'real-parser' | 'forward-trace-inputs'
+  /** With `bootstrap: 'null'`: bootstrap says why it stopped, as it does when the model cannot reach GitHub. */
+  readonly bootstrapFailure?: 'github-auth-unavailable'
   readonly routing?: 'skip'
   readonly repo?: {readonly owner: string; readonly repo: string}
   readonly dedup?: 'duplicate'
@@ -242,8 +244,13 @@ async function arrange(plan: RunPlan): Promise<void> {
   const repo = plan.repo ?? DEFAULT_REPO
   const sandbox = plan.sandboxRestore === undefined ? undefined : fakeSandbox(plan.sandboxRestore)
 
-  if (plan.bootstrap === 'null') vi.mocked(runBootstrap).mockResolvedValue(null)
-  else if (plan.bootstrap === 'real-parser') {
+  if (plan.bootstrap === 'null') {
+    const failure = plan.bootstrapFailure
+    vi.mocked(runBootstrap).mockImplementation(async (_logger, options) => {
+      if (failure !== undefined) options?.onFailureReason?.(failure)
+      return null
+    })
+  } else if (plan.bootstrap === 'real-parser') {
     const actual = await vi.importActual<typeof import('./phases/bootstrap.js')>('./phases/bootstrap.js')
     vi.mocked(runBootstrap).mockImplementation(actual.runBootstrap)
   } else if (plan.bootstrap === 'forward-trace-inputs') {
@@ -543,6 +550,19 @@ describe('run with lifecycle tracing', () => {
       expect(phaseNames(spans)).toEqual(['bootstrap', 'cleanup', 'report'])
       expect(attr(byName(spans, 'bootstrap'), 'fro_bot.outcome')).toBe('failed')
       expect(attr(rootOf(spans), 'fro_bot.outcome')).toBe('failed')
+      expect(attr(rootOf(spans), 'fro_bot.exit_code')).toBe(1)
+      expect(attr(byName(spans, 'bootstrap'), 'fro_bot.reason')).toBe('bootstrap-failed')
+      expect(attr(rootOf(spans), 'fro_bot.reason')).toBeUndefined()
+    })
+
+    it('bootstrap stops because the model cannot reach GitHub: the root and the bootstrap span both say github-auth-unavailable; exit 1', async () => {
+      const {exitCode, spans} = await execute({bootstrap: 'null', bootstrapFailure: 'github-auth-unavailable'})
+      expect(exitCode).toBe(1)
+      expect(phaseNames(spans)).toEqual(['bootstrap', 'cleanup', 'report'])
+      expect(attr(byName(spans, 'bootstrap'), 'fro_bot.outcome')).toBe('failed')
+      expect(attr(byName(spans, 'bootstrap'), 'fro_bot.reason')).toBe('github-auth-unavailable')
+      expect(attr(rootOf(spans), 'fro_bot.outcome')).toBe('failed')
+      expect(attr(rootOf(spans), 'fro_bot.reason')).toBe('github-auth-unavailable')
       expect(attr(rootOf(spans), 'fro_bot.exit_code')).toBe(1)
     })
 

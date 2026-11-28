@@ -361,6 +361,9 @@ async function runWithTrace(trace: RunTrace, startTime: number, bootstrapLogger:
   let skipDetail: InvocationSkipDetail | null = null
   // The same fact for the lifecycle trace, which also covers the dedup and lock skips: a stable code, never free text.
   let traceSkipReason: string | null = null
+  // A stable code for a failure the root should name: set by the phase that learned it (bootstrap, finalize), read only for a
+  // run that ends `failed`. Never free text.
+  let failureReason: string | null = null
 
   const createUnavailableOutputModeMigration = (): OutputModeMigrationState => ({
     requested: requestedOutputModeState,
@@ -446,8 +449,18 @@ async function runWithTrace(trace: RunTrace, startTime: number, bootstrapLogger:
     requestedOutputModeState = resolveRequestedOutputModeState()
     const bootstrap = await phase(
       'bootstrap',
-      async span => runBootstrap(bootstrapLogger, {registry, tracing: traceInputs, traceSpan: span, signalTrace}),
-      started => (started == null ? {outcome: 'failed', reason: 'bootstrap-failed'} : {outcome: 'succeeded'}),
+      async span =>
+        runBootstrap(bootstrapLogger, {
+          registry,
+          tracing: traceInputs,
+          traceSpan: span,
+          signalTrace,
+          onFailureReason: reason => {
+            failureReason = reason
+          },
+        }),
+      started =>
+        started == null ? {outcome: 'failed', reason: failureReason ?? 'bootstrap-failed'} : {outcome: 'succeeded'},
     )
     if (bootstrap == null) {
       deliveryOutcome = 'failed'
@@ -1087,7 +1100,9 @@ async function runWithTrace(trace: RunTrace, startTime: number, bootstrapLogger:
         ? {outcome: 'skipped', reason: traceSkipReason ?? 'skipped'}
         : finalIncompleteReasons.length > 0
           ? {outcome: finalOutcome, reason: finalIncompleteReasons.join(',')}
-          : {outcome: finalOutcome}
+          : finalOutcome === 'failed' && failureReason !== null
+            ? {outcome: finalOutcome, reason: failureReason}
+            : {outcome: finalOutcome}
 
     // The final writes (the dedup marker, the terminal reaction, outputs, the job summary, the blocked-label clear) run after
     // cleanup, so they are their own span after it rather than part of finalize.
