@@ -856,16 +856,20 @@ export function createTurnModel(options: {
       discarded: tool.discarded,
     }
     const basis = tool.offerBasis
-    // The verdict is provisional until the request that asked for the call settles. A settled request (its step ended, still
-    // certain) lets it stand. One that is still open holds the span, boundedly; the span never waits past the request's close. In
-    // every other case (uncertain, closed unsettled, no room) the span exports at once with no verdict. It always exports.
-    if (record.offered !== undefined && basis !== undefined && !(basis.certain && basis.stepEnded)) {
+    // What the span claims from the request that asked for the call is provisional until that request settles: the `offered` verdict,
+    // and the agent when no hook named one (it was copied from the request or its step). A settled request (its step ended, still
+    // certain) lets both stand. One that is still open holds the span, boundedly; the span never waits past the request's close. In
+    // every other case (uncertain, closed unsettled, no room) the span exports at once with no verdict and without the request's
+    // agent: the before hook's agent, then the session's, or none. It always exports.
+    const unboundAgent = tool.agent ?? tool.ownerAgent
+    const dependsOnRequest = record.offered !== undefined || (tool.agent === undefined && tool.askedAgent !== undefined)
+    if (basis !== undefined && dependsOnRequest && !(basis.certain && basis.stepEnded)) {
       if (basis.certain && !basis.closed && heldToolSpans < limits.maxHeldToolSpans) {
-        basis.held.push({record, unboundAgent: tool.agent ?? tool.ownerAgent})
+        basis.held.push({record, unboundAgent})
         heldToolSpans += 1
         return
       }
-      emit({...record, offered: undefined})
+      emit({...record, offered: undefined, agent: unboundAgent})
       return
     }
     emit(record)
@@ -880,9 +884,9 @@ export function createTurnModel(options: {
     const trusted = basis.certain && basis.stepEnded
     for (const {record, unboundAgent} of held) {
       if (trusted) emit(record)
-      // The binding went uncertain while the span waited: the agent copied from the request goes with the verdict, and the call's
-      // own (the before hook's, then the session's) stands. A request that merely closed unsettled never lost its binding.
-      else emit({...record, offered: undefined, ...(basis.certain ? {} : {agent: unboundAgent})})
+      // The request did not settle certain (a loss, or it closed first): the agent copied from it goes with the verdict, and the
+      // call's own (the before hook's, then the session's) stands.
+      else emit({...record, offered: undefined, agent: unboundAgent})
     }
   }
 
