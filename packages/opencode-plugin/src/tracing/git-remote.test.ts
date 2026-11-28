@@ -1,8 +1,17 @@
 /** The local repository slug: a strict github.com remote parser, and a non-blocking reader of a checkout's `origin`. */
 
 import {execFileSync} from 'node:child_process'
-import {mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync} from 'node:fs'
-import {lstat} from 'node:fs/promises'
+import {
+  closeSync,
+  constants,
+  mkdirSync,
+  mkdtempSync,
+  openSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+  writeSync,
+} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import process from 'node:process'
@@ -366,9 +375,21 @@ describe('readOriginRemote', () => {
   })
 
   describe.skipIf(process.platform === 'win32')('a named pipe where a file is expected', () => {
+    const pipes: string[] = []
     const fifo = (path: string): void => {
       execFileSync('mkfifo', [path])
+      pipes.push(path)
     }
+    // A test that fails by hanging leaves a read open waiting for a writer: holding the pipe open for writing lets it finish.
+    afterEach(() => {
+      for (const path of pipes.splice(0)) {
+        try {
+          closeSync(openSync(path, constants.O_RDWR | constants.O_NONBLOCK))
+        } catch {
+          // Nothing was waiting on it.
+        }
+      }
+    })
     /** Resolves to `'hung'` when `work` has not settled in `ms`: a blocked open never does. */
     const settles = async <T>(work: Promise<T>, ms = 2_000): Promise<T | 'hung'> =>
       Promise.race([work, new Promise<'hung'>(resolve => setTimeout(() => resolve('hung'), ms))])
@@ -408,24 +429,31 @@ describe('readOriginRemote', () => {
       await expect(settles(readOriginRemote(directory))).resolves.toBeUndefined()
     })
 
-    it('refuses a pipe by its lstat, without opening it', async () => {
-      // #given a FIFO
+    it('refuses a pipe at once, whatever the path is read as', async () => {
+      // #given a FIFO with no writer
       const path = join(root, 'pipe')
       fifo(path)
 
-      // #then
+      // #then a non-blocking open and the handle's own stat turn it away: no wait
       await expect(settles(readRegularFile(path, 1_024))).resolves.toBeUndefined()
     })
 
-    it('still does not block when the pipe replaced a regular file after the lstat (the race)', async () => {
-      // #given an lstat that says "regular file" for a path that is a pipe by the time it is opened
-      const path = join(root, 'swapped')
+    it('does not read what a pipe holds', async () => {
+      // #given a checkout whose config is a pipe with a complete config already written into it, and a writer holding it open
+      const directory = join(root, 'full-pipe')
+      mkdirSync(join(directory, '.git'), {recursive: true})
+      const path = join(directory, '.git', 'config')
       fifo(path)
-      writeFileSync(join(root, 'regular'), 'x')
-      const regular = await lstat(join(root, 'regular'))
+      const writer = openSync(path, constants.O_RDWR | constants.O_NONBLOCK)
+      try {
+        writeSync(writer, config('https://github.com/acme/widget.git'))
 
-      // #then the open is non-blocking and the handle's own stat refuses it
-      await expect(settles(readRegularFile(path, 1_024, async () => regular))).resolves.toBeUndefined()
+        // #then the data is there to be read and is not: a pipe is not a config
+        await expect(settles(readOriginRemote(directory))).resolves.toBeUndefined()
+        await expect(settles(readRegularFile(path, 1_024))).resolves.toBeUndefined()
+      } finally {
+        closeSync(writer)
+      }
     })
   })
 })

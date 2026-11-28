@@ -9,7 +9,7 @@
 
 import {Buffer} from 'node:buffer'
 import {constants} from 'node:fs'
-import {lstat, open, type FileHandle} from 'node:fs/promises'
+import {open, type FileHandle} from 'node:fs/promises'
 import {dirname, isAbsolute, join, resolve} from 'node:path'
 import {performance} from 'node:perf_hooks'
 
@@ -65,35 +65,38 @@ interface Bounded {
   readonly truncated: boolean
 }
 
-type StatPath = (path: string) => Promise<{isFile: () => boolean; dev: number | bigint; ino: number | bigint}>
+/** What a path turned out to be, decided on ONE open handle: there is no check of the path by name before the open. */
+type Probe =
+  | {readonly kind: 'missing'}
+  | {readonly kind: 'unreadable'}
+  | {readonly kind: 'directory'}
+  | {readonly kind: 'file'; readonly content: Bounded}
 
 /**
- * The first `limit` bytes of a REGULAR file as text, or `undefined`: a missing file, a symlink, a directory, a named pipe or
- * any other kind of file, a failure of any step. Never throws, and never waits on a file that is not a plain file.
+ * Opens `path` once and says what it is, reading it only if it is a regular file (the first `limit` bytes).
  *
- * A path is `lstat`ed first, and anything that is not a regular file is refused without being opened: opening a named pipe for
- * reading waits for a writer, and each such wait would hold one of the few threads the runtime does file work on, for as long as
- * the pipe lives. The open is `O_NONBLOCK` as well, and the handle's own `fstat` must say regular file and name the same file the
- * `lstat` did, so a path swapped for a pipe between the two steps is refused too, still without waiting.
+ * The open is `O_RDONLY | O_NONBLOCK | O_NOFOLLOW`: a named pipe opens at once instead of waiting for a writer (a wait would hold
+ * one of the few threads the runtime does file work on, for as long as the pipe lives), and a symlink is refused, so nothing but the
+ * path's own file is ever read. The kind comes from `fstat` of the handle, never from a look at the path before the open, so
+ * there is no gap for the path to change in: a pipe, a directory or any other kind of file is closed unread. A missing path is
+ * `missing`; every other failure is `unreadable`. Never throws.
  */
-export async function readRegularFile(
-  path: string,
-  limit: number,
-  statPath: StatPath = lstat,
-): Promise<Bounded | undefined> {
+async function probe(path: string, limit: number): Promise<Probe> {
   let handle: FileHandle | undefined
   try {
-    const before = await statPath(path)
-    if (!before.isFile()) return undefined
     handle = await open(path, constants.O_RDONLY | NONBLOCKING | NO_FOLLOW)
-    const after = await handle.stat()
-    if (!after.isFile() || after.ino !== before.ino || after.dev !== before.dev) return undefined
+    const stats = await handle.stat()
+    if (stats.isDirectory()) return {kind: 'directory'}
+    if (!stats.isFile()) return {kind: 'unreadable'}
     // One byte more than the bound says whether there was more.
     const buffer = Buffer.alloc(limit + 1)
     const {bytesRead} = await handle.read(buffer, 0, limit + 1, 0)
-    return {text: buffer.toString('utf8', 0, Math.min(bytesRead, limit)), truncated: bytesRead > limit}
-  } catch {
-    return undefined
+    return {
+      kind: 'file',
+      content: {text: buffer.toString('utf8', 0, Math.min(bytesRead, limit)), truncated: bytesRead > limit},
+    }
+  } catch (error) {
+    return {kind: (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'missing' : 'unreadable'}
   } finally {
     try {
       await handle?.close()
@@ -103,27 +106,18 @@ export async function readRegularFile(
   }
 }
 
-type Entry = 'directory' | 'file' | 'missing' | 'unreadable'
-
-/** What a path is, without following a link: a symlink is `unreadable`, not whatever it points at. */
-async function entryAt(path: string): Promise<Entry> {
-  try {
-    const stats = await lstat(path)
-    return stats.isDirectory() ? 'directory' : stats.isFile() ? 'file' : 'unreadable'
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'missing' : 'unreadable'
-  }
+/** The first `limit` bytes of a REGULAR file as text, or `undefined` for anything else or any failure. Never throws, never waits. */
+export async function readRegularFile(path: string, limit: number): Promise<Bounded | undefined> {
+  const found = await probe(path, limit)
+  return found.kind === 'file' ? found.content : undefined
 }
 
 /** A path a git file names, resolved against the directory of that file when it is relative. */
 const resolveFrom = (base: string, path: string): string => (isAbsolute(path) ? path : resolve(base, path))
 
-/** The directory git keeps a checkout's own files in: `.git` itself, or the `gitdir:` a `.git` file points at. */
-async function gitDirectoryOf(checkout: string, kind: 'directory' | 'file'): Promise<string | undefined> {
-  const dotGit = join(checkout, '.git')
-  if (kind === 'directory') return dotGit
-  const text = (await readRegularFile(dotGit, MAX_POINTER_BYTES))?.text ?? ''
-  const pointer = text
+/** The directory a `.git` file's `gitdir:` line points at, relative to the checkout when it is not absolute. */
+function gitdirPointer(checkout: string, content: Bounded): string | undefined {
+  const pointer = content.text
     .split(/\r?\n/)
     .find(line => line.startsWith('gitdir:'))
     ?.slice('gitdir:'.length)
@@ -133,16 +127,15 @@ async function gitDirectoryOf(checkout: string, kind: 'directory' | 'file'): Pro
 
 /**
  * Where the `config` of a git directory lives: a linked worktree's `commondir` names the main one, relative to it. A `commondir`
- * that exists but cannot be read as a regular file (a named pipe, a link, a directory) leaves the config's place unknown, and the
- * answer is `undefined`: the git directory's own `config` is not the one git would use.
+ * that exists but is not a plain file (a named pipe, a link, a directory) leaves the config's place unknown, and the answer is
+ * `undefined`: the git directory's own `config` is not the one git would use.
  */
 async function configPathOf(gitDirectory: string): Promise<string | undefined> {
-  const commondir = join(gitDirectory, 'commondir')
-  const kind = await entryAt(commondir)
-  if (kind === 'missing') return join(gitDirectory, 'config')
-  if (kind !== 'file') return undefined
-  const common = (await readRegularFile(commondir, MAX_POINTER_BYTES))?.text.trim()
-  return common === undefined || common === '' ? undefined : join(resolveFrom(gitDirectory, common), 'config')
+  const found = await probe(join(gitDirectory, 'commondir'), MAX_POINTER_BYTES)
+  if (found.kind === 'missing') return join(gitDirectory, 'config')
+  if (found.kind !== 'file') return undefined
+  const common = found.content.text.trim()
+  return common === '' ? undefined : join(resolveFrom(gitDirectory, common), 'config')
 }
 
 const isSpace = (character: string | undefined): boolean => character === ' ' || character === '\t'
@@ -256,8 +249,8 @@ function originUrlOf(config: Bounded): string | undefined {
 /**
  * The `origin` url of the checkout that holds `directory`: `.git` as a directory, or as a file naming a `gitdir` (a linked
  * worktree's `commondir` is followed for the config), found in `directory` or one of its parents. `undefined` for anything else,
- * and for any failure: this never throws. Every path is checked with `lstat` and read only as a regular file (see
- * `readRegularFile`); a `.git` that is a symlink is not followed. It stops, with no answer, once `performance.now()` passes
+ * and for any failure: this never throws. Every path is opened once and read through that handle only if it is a regular file (see
+ * `probe`); a `.git` that is a symlink is not followed. It stops, with no answer, once `performance.now()` passes
  * `deadline`.
  */
 export async function readOriginRemote(
@@ -269,10 +262,11 @@ export async function readOriginRemote(
     let current = resolve(directory)
     for (let depth = 0; depth <= MAX_PARENTS; depth += 1) {
       if (expired()) return undefined
-      const dotGit = await entryAt(join(current, '.git'))
-      if (dotGit === 'unreadable') return undefined
-      if (dotGit !== 'missing') {
-        const gitDirectory = await gitDirectoryOf(current, dotGit)
+      const dotGit = await probe(join(current, '.git'), MAX_POINTER_BYTES)
+      if (dotGit.kind === 'unreadable') return undefined
+      if (dotGit.kind !== 'missing') {
+        const gitDirectory =
+          dotGit.kind === 'directory' ? join(current, '.git') : gitdirPointer(current, dotGit.content)
         if (gitDirectory === undefined || expired()) return undefined
         const configPath = await configPathOf(gitDirectory)
         if (configPath === undefined || expired()) return undefined
