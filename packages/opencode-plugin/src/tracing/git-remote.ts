@@ -137,7 +137,91 @@ async function configPathOf(gitDirectory: string): Promise<string> {
   return join(common === undefined || common === '' ? gitDirectory : resolveFrom(gitDirectory, common), 'config')
 }
 
-/** The first `url` of the `[remote "origin"]` section of a git config's text, or `undefined`. */
+const isSpace = (character: string | undefined): boolean => character === ' ' || character === '\t'
+const isCommentStart = (character: string | undefined): boolean => character === '#' || character === ';'
+const isSectionNameCharacter = (character: string): boolean => /^[\w.-]$/.test(character)
+
+interface Section {
+  readonly name: string
+  readonly subsection: string | undefined
+}
+
+/**
+ * A config section header: `[name]` or `[name "subsection"]`, then nothing or a `#`/`;` comment. In a subsection a backslash
+ * takes the next character literally. `undefined` for a header that is not well formed, which opens no section.
+ */
+function parseSection(line: string): Section | undefined {
+  let index = 1
+  let name = ''
+  while (index < line.length && isSectionNameCharacter(line.charAt(index))) {
+    name += line.charAt(index)
+    index += 1
+  }
+  if (name === '') return undefined
+  let subsection: string | undefined
+  if (line.charAt(index) !== ']') {
+    while (isSpace(line.charAt(index))) index += 1
+    if (line.charAt(index) !== '"') return undefined
+    index += 1
+    subsection = ''
+    for (;;) {
+      if (index >= line.length) return undefined
+      const character = line.charAt(index)
+      index += 1
+      if (character === '"') break
+      if (character === '\\') {
+        if (index >= line.length) return undefined
+        subsection += line.charAt(index)
+        index += 1
+        continue
+      }
+      subsection += character
+    }
+    if (line.charAt(index) !== ']') return undefined
+  }
+  const rest = line.slice(index + 1).trim()
+  return rest === '' || isCommentStart(rest.charAt(0)) ? {name, subsection} : undefined
+}
+
+/**
+ * A config value as git reads it, kept to what is safe: surrounding whitespace goes, `"` toggles quoting, a `#` or `;` outside
+ * quotes starts a comment, and the only escapes are `\"` and `\\`. `undefined` for anything else (another escape, a quote that
+ * is never closed, a backslash at the end of the line): an odd value is not guessed at.
+ */
+function parseValue(raw: string): string | undefined {
+  const text = raw.trimStart()
+  let value = ''
+  let quoted = false
+  // Whitespace outside quotes is kept only when something follows it: the end of an unquoted value is trimmed.
+  let pending = ''
+  for (let index = 0; index < text.length; index += 1) {
+    const character = text.charAt(index)
+    if (character === '\\') {
+      const next = text.charAt(index + 1)
+      if (next !== '"' && next !== '\\') return undefined
+      value += pending + next
+      pending = ''
+      index += 1
+    } else if (character === '"') {
+      quoted = !quoted
+      value += pending
+      pending = ''
+    } else if (!quoted && isCommentStart(character)) {
+      break
+    } else if (!quoted && isSpace(character)) {
+      pending += character
+    } else {
+      value += pending + character
+      pending = ''
+    }
+  }
+  return quoted ? undefined : value
+}
+
+/**
+ * The first `url` of the `[remote "origin"]` section of a git config's text, or `undefined`. Section names are case-insensitive
+ * and subsection names are not, as in git: `[REMOTE "origin"]` is origin and `[remote "Origin"]` is not.
+ */
 function originUrlOf(config: Bounded): string | undefined {
   let inOrigin = false
   // A read that stopped at the bound ends mid-line: that last line is not a line.
@@ -146,13 +230,16 @@ function originUrlOf(config: Bounded): string | undefined {
   for (const raw of lines) {
     const line = raw.trim()
     if (line.startsWith('[')) {
-      inOrigin = /^\[remote[\t ]+"origin"\]$/i.test(line)
+      const section = parseSection(line)
+      inOrigin = section !== undefined && section.name.toLowerCase() === 'remote' && section.subsection === 'origin'
       continue
     }
-    if (!inOrigin) continue
+    if (!inOrigin || isCommentStart(line.charAt(0))) continue
     const separator = line.indexOf('=')
     if (separator === -1 || line.slice(0, separator).trim().toLowerCase() !== 'url') continue
-    const value = line.slice(separator + 1).trim()
+    const value = parseValue(line.slice(separator + 1))
+    // The first url decides: one that cannot be read is no url, not a reason to try the next.
+    if (value === undefined) return undefined
     if (value !== '') return value
   }
   return undefined

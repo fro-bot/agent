@@ -170,6 +170,102 @@ describe('readOriginRemote', () => {
     await expect(readOriginRemote(directory)).resolves.toBe('https://github.com/acme/widget.git')
   })
 
+  describe('the config syntax', () => {
+    /** A checkout whose whole config is `text`. */
+    const withConfig = (text: string): string => {
+      const directory = checkout('syntax', undefined)
+      writeFileSync(join(directory, '.git', 'config'), text)
+      return directory
+    }
+    const ORIGIN = 'https://github.com/acme/widget.git'
+
+    it('matches the remote’s name exactly, because git’s subsection names are case-sensitive', async () => {
+      // #given a remote named Origin, which is not origin
+      const directory = withConfig(`[remote "Origin"]\n\turl = ${ORIGIN}\n`)
+
+      // #then
+      await expect(readOriginRemote(directory)).resolves.toBeUndefined()
+    })
+
+    it('keeps section names case-insensitive, as git does', async () => {
+      await expect(readOriginRemote(withConfig(`[REMOTE "origin"]\n\tURL = ${ORIGIN}\n`))).resolves.toBe(ORIGIN)
+    })
+
+    it.each([
+      ['another section that has an origin subsection', `[remotes "origin"]\n\turl = ${ORIGIN}\n`],
+      ['a subsection that merely contains origin', `[remote "origin2"]\n\turl = ${ORIGIN}\n`],
+      ['a subsection with a bracket in it', `[remote "o]rigin"]\n\turl = ${ORIGIN}\n`],
+      ['text after the header that is not a comment', `[remote "origin"] url = ${ORIGIN}\n`],
+      ['an unterminated subsection', `[remote "origin]\n\turl = ${ORIGIN}\n`],
+      ['a header that is never closed', `[remote "origin"\n\turl = ${ORIGIN}\n`],
+    ])('does not take %s for origin', async (_label, text) => {
+      await expect(readOriginRemote(withConfig(text))).resolves.toBeUndefined()
+    })
+
+    it.each([
+      ['a hash', '[remote "origin"] # the main remote'],
+      ['a semicolon', '[remote "origin"] ; the main remote'],
+      ['a hash with no space', '[remote "origin"]#main'],
+      ['spaces inside the header', '[remote   "origin"]'],
+    ])('reads a section header with %s after it', async (_label, header) => {
+      await expect(readOriginRemote(withConfig(`${header}\n\turl = ${ORIGIN}\n`))).resolves.toBe(ORIGIN)
+    })
+
+    it.each([
+      ['a quoted value', `url = "${ORIGIN}"`, ORIGIN],
+      ['a quoted value with a comment after it', `url = "${ORIGIN}" # main`, ORIGIN],
+      ['a hash comment after the value', `url = ${ORIGIN} # main`, ORIGIN],
+      ['a semicolon comment after the value', `url = ${ORIGIN} ; main`, ORIGIN],
+      ['a comment with no space before it', `url = ${ORIGIN}#main`, ORIGIN],
+      [
+        'a hash kept inside quotes',
+        'url = "https://github.com/acme/widget.git#x"',
+        'https://github.com/acme/widget.git#x',
+      ],
+      [
+        'a semicolon kept inside quotes',
+        'url = "https://github.com/acme/widget.git;x"',
+        'https://github.com/acme/widget.git;x',
+      ],
+      [
+        'a value quoted in two parts',
+        'url = "https://github.com/"acme/widget.git',
+        'https://github.com/acme/widget.git',
+      ],
+      [
+        'an escaped quote',
+        String.raw`url = "https://github.com/acme/wid\"get.git"`,
+        'https://github.com/acme/wid"get.git',
+      ],
+      [
+        'an escaped backslash',
+        String.raw`url = "https://github.com/acme\\widget.git"`,
+        String.raw`https://github.com/acme\widget.git`,
+      ],
+      ['spaces around the equals sign', `url   =   ${ORIGIN}   `, ORIGIN],
+    ])('reads %s', async (_label, line, expected) => {
+      await expect(readOriginRemote(withConfig(`[remote "origin"]\n\t${line}\n`))).resolves.toBe(expected)
+    })
+
+    it.each([
+      ['an unterminated quote', 'url = "https://github.com/acme/widget.git'],
+      ['an escape other than a quote or a backslash', String.raw`url = "https://github.com/acme/wid\nget.git"`],
+      ['an escape outside quotes', String.raw`url = https://github.com/acme/wid\nget.git`],
+      ['a value that is only a comment', 'url = # nothing'],
+      ['a value that ends in a backslash', 'url = https://github.com/acme/widget.git\\'],
+    ])('finds no url for %s', async (_label, line) => {
+      await expect(readOriginRemote(withConfig(`[remote "origin"]\n\t${line}\n`))).resolves.toBeUndefined()
+    })
+
+    it('goes on to a url that is not preceded by a bare key or a comment line', async () => {
+      // #given
+      const text = `[remote "origin"]\n\tprune\n\t# url = https://github.com/other/thing.git\n\turl = ${ORIGIN}\n`
+
+      // #then
+      await expect(readOriginRemote(withConfig(text))).resolves.toBe(ORIGIN)
+    })
+  })
+
   it('is undefined when there is no origin, or origin has no url', async () => {
     await expect(readOriginRemote(checkout('none', undefined))).resolves.toBeUndefined()
     const bare = checkout('bare', undefined, '[remote "origin"]\n\tfetch = +refs/heads/*:refs/remotes/origin/*')
