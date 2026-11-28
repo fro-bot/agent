@@ -199,6 +199,7 @@ function createRouting(repo: {owner: string; repo: string}, dispatch = false): R
       isRequestedReviewer: false,
     },
     botLogin: 'fro-bot',
+    serverUrl: 'https://ghe.example.com',
   }
 }
 
@@ -814,6 +815,8 @@ describe('run with lifecycle tracing', () => {
         rootSpan: {traceId: root.traceId, spanId: root.spanId},
         sessionId: 'fro-bot/agent:issue-42',
         invocationId: attr(root, 'fro_bot.invocation.id'),
+        // #and the routed run's GitHub server, for the run's URL
+        serverUrl: 'https://ghe.example.com',
       })
       // #and every lifecycle span exported that very session
       expect(sessionsOf(spans)).toEqual(new Set(['fro-bot/agent:issue-42']))

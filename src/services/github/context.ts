@@ -231,6 +231,7 @@ export function parseGitHubContext(logger: Logger): GitHubContext {
     ref: ctx.ref,
     sha: ctx.sha,
     runId: ctx.runId,
+    serverUrl: ctx.serverUrl,
     actor: ctx.actor,
     payload: ctx.payload,
     event,

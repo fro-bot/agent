@@ -14,6 +14,8 @@ export interface RoutingPhaseResult {
   readonly triggerResult: TriggerResultProcess
   readonly agentContext: AgentContext
   readonly botLogin: string | null
+  /** The run's GitHub server (`GITHUB_SERVER_URL`) from the parsed context, for the trace's run link. */
+  readonly serverUrl?: string
 }
 
 /** Routing declined the event; carries the skip reason so the run can surface it outside the logs. */
@@ -102,5 +104,6 @@ export async function runRouting(
     triggerResult,
     agentContext,
     botLogin,
+    serverUrl: githubContext.serverUrl,
   }
 }

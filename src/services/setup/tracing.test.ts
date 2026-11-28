@@ -285,6 +285,45 @@ describe('buildTracingRunLink', () => {
     expect(value).not.toContain(CREDENTIAL_CANARY)
   })
 
+  it.each([
+    ['github.com', 'https://github.com'],
+    ['a GitHub Enterprise origin', 'https://ghe.example.com'],
+    ['a GitHub Enterprise origin with a port', 'https://ghe.example.com:8443'],
+  ])('carries the server of %s, and writes it into a launcher document that stays on', (_name, serverUrl) => {
+    // #given a usable GITHUB_SERVER_URL
+    const link = buildTracingRunLink(ids, 'fro-bot/agent:issue-42', serverUrl)
+    const identity = unwrapOk(buildTracingRunIdentity(FACTS))
+
+    // #then the link names it, and the document the writer builds carries it with tracing on
+    expect(link.serverUrl).toBe(serverUrl)
+    expect(JSON.parse(buildTracingLauncherValue(buildActionTracingHost(43_210, identity, link)))).toMatchObject({
+      tracing: 'on',
+      serverUrl,
+    })
+  })
+
+  it.each([
+    ['plain http', 'http://github.com'],
+    ['a path', 'https://github.com/org'],
+    ['a query', 'https://github.com?x=1'],
+    ['userinfo', 'https://user:pw@github.com'],
+    ['an upper-case host', 'https://GitHub.com'],
+    ['no scheme', 'github.com'],
+    ['an empty string', ''],
+    ['nothing', undefined],
+  ])('leaves the server out for %s, and tracing stays on', (_name, serverUrl) => {
+    // #given a GITHUB_SERVER_URL the plugin would refuse, or none
+    const link = buildTracingRunLink(ids, 'fro-bot/agent:issue-42', serverUrl)
+    const identity = unwrapOk(buildTracingRunIdentity(FACTS))
+
+    // #then no key for it, and the document is still the "on" one (a refused field must never switch tracing off)
+    expect('serverUrl' in link).toBe(false)
+    expect(JSON.parse(buildTracingLauncherValue(buildActionTracingHost(43_210, identity, link)))).toMatchObject({
+      tracing: 'on',
+      sessionId: 'fro-bot/agent:issue-42',
+    })
+  })
+
   it('writes the same bytes as before the plugin learned serverUrl: no key for it, so the pinned plugin keeps accepting the document', () => {
     // #given today's Action inputs: the run identity and the link the harness builds, with no server URL anywhere
     const identity = unwrapOk(buildTracingRunIdentity(FACTS))
