@@ -8,6 +8,7 @@
 import type {FakeStep, OtlpSink, OtlpSinkOptions, RunningServer, SandboxPaths} from '../integration.fixture.js'
 import type {DecodedSpan} from './tracing.integration.fixture.js'
 
+import {execFileSync} from 'node:child_process'
 import {existsSync, mkdirSync, readFileSync, writeFileSync} from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -883,6 +884,47 @@ describe.skipIf(!runnable)('tracing in a real opencode V2', () => {
           expect(spans.some(isRoot)).toBe(true)
           expect(spans.some(span => span.attrs['gen_ai.operation.name'] === 'chat')).toBe(true)
           expect(spans.every(span => span.attrs['fro_bot.repository'] === undefined)).toBe(true)
+        },
+      )
+    }, 120_000)
+
+    it('names a local trace "opencode session" and labels it with the repository of its directory’s origin', async () => {
+      // #given a local session in a real git checkout whose origin is a github.com remote
+      const origin = (sandbox: SandboxPaths, sink: OtlpSink): void => {
+        writeFile(sandbox, sink)
+        for (const args of [
+          ['init', '-q'],
+          ['remote', 'add', 'origin', 'https://github.com/acme/widget.git'],
+        ]) {
+          execFileSync('git', args, {cwd: sandbox.repo, stdio: 'ignore'})
+        }
+      }
+      await run(
+        {steps: [{all: ['S-ONE'], text: 'stdio answer'}], localMode: true, env: () => ({}), beforeStart: origin},
+        async h => {
+          const session = await h.session()
+
+          // #when a turn runs
+          await prompt(h.api, session, 'S-ONE hello')
+          await waitUntil('the root span', () => h.spans().some(isRoot), 60_000)
+          await h.stop()
+
+          // #then every span carries the slug, the root carries the local trace name, and nothing is an Action run's
+          const spans = h.spans()
+          expect(spans.some(isRoot)).toBe(true)
+          for (const span of spans) {
+            expect(span.attrs['langfuse.trace.metadata.repository']).toBe('acme/widget')
+            expect(span.attrs['fro_bot.repository']).toBeUndefined()
+            expect(span.attrs['langfuse.environment']).toBeUndefined()
+          }
+          for (const traceId of new Set(spans.map(span => span.traceId))) {
+            const named = spans.filter(
+              span => span.traceId === traceId && span.attrs['langfuse.trace.name'] !== undefined,
+            )
+            expect(named).toHaveLength(1)
+            expect(named[0] !== undefined && isRoot(named[0])).toBe(true)
+            expect(named[0]?.attrs['langfuse.trace.name']).toBe('opencode session')
+          }
         },
       )
     }, 120_000)
