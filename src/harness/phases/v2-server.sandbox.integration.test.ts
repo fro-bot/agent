@@ -3366,7 +3366,12 @@ describe.skipIf(!tracingGated)('run tracing through the relay: isolated, not iso
     env: {},
   })
   const lifecycleSession = buildTraceSessionId('owner', 'repo', 'issue-42', createRegistryScrubber(lifecycleRegistry))
-  const runLink = buildTracingRunLink(lifecycleTracer.ids, lifecycleSession)
+  // A re-run on a GitHub Enterprise server: the one run URL form a github.com first attempt never takes. The plugin builds it only
+  // from the launcher's `serverUrl` and the run identity (`pipelineRunUrl`).
+  const runAttempt = 2
+  const gheServerUrl = 'https://ghe.example.com'
+  const expectedRunUrl = `${gheServerUrl}/owner/repo/actions/runs/4242/attempts/${runAttempt}`
+  const runLink = buildTracingRunLink(lifecycleTracer.ids, lifecycleSession, gheServerUrl)
   /** The Action's identity record and session, as `core.saveState` writes them: one `name=value` line each. */
   const stateText = `lifecycleTrace=${JSON.stringify(lifecycleTracer.ids)}\nlifecycleSession=${lifecycleSession ?? ''}\n`
   const scanSpecFor = (workspace: string): ScanSpec => ({
@@ -3456,7 +3461,7 @@ describe.skipIf(!tracingGated)('run tracing through the relay: isolated, not iso
       buildTracingRunIdentity({
         repository: 'owner/repo',
         runId: '4242',
-        attempt: 1,
+        attempt: runAttempt,
         job: 'sandbox-it',
         trigger: 'workflow_dispatch',
       }),
@@ -3664,7 +3669,7 @@ describe.skipIf(!tracingGated)('run tracing through the relay: isolated, not iso
           buildTracingRunIdentity({
             repository: 'owner/repo',
             runId: '4242',
-            attempt: 1,
+            attempt: runAttempt,
             job: 'sandbox-it',
             trigger: 'workflow_dispatch',
           }),
@@ -3678,6 +3683,7 @@ describe.skipIf(!tracingGated)('run tracing through the relay: isolated, not iso
       rootSpan: {traceId: lifecycleTracer.ids?.traceId, spanId: lifecycleTracer.ids?.rootSpanId},
       sessionId: 'owner/repo:issue-42',
       invocationId: lifecycleTracer.ids?.invocationId,
+      serverUrl: gheServerUrl,
     })
     expect(canaryForms(Buffer.from(document), TRACE_CANARY)).toEqual([])
     expect(document).not.toContain('Authorization')
@@ -3713,6 +3719,19 @@ describe.skipIf(!tracingGated)('run tracing through the relay: isolated, not iso
       ])
       expect(roots[0]?.attributes['langfuse.session.id']).toBe('owner/repo:issue-42')
       expect(roots[0]?.attributes['fro_bot.invocation.id']).toBe(lifecycleTracer.ids?.invocationId)
+    }
+  })
+
+  it('exports the run’s page on a turn span, built from the launcher’s server and the re-run’s attempt', () => {
+    for (const turn of [isolated, plain]) {
+      // #given the traced turn's root span as the collector received it, from a re-run (attempt 2) on a GitHub Enterprise server
+      const roots = turnRootSpans(turn?.requests ?? [])
+
+      // #then it carries the run's identity and the exact page of that attempt, which the installed plugin built from `serverUrl`
+      expect(roots).toHaveLength(1)
+      expect(roots[0]?.attributes['fro_bot.run.attempt']).toBe(String(runAttempt))
+      expect(roots[0]?.attributes['cicd.pipeline.run.id']).toBe('4242')
+      expect(roots[0]?.attributes['cicd.pipeline.run.url.full']).toBe(expectedRunUrl)
     }
   })
 
