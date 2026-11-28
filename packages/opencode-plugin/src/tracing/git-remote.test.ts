@@ -266,6 +266,53 @@ describe('readOriginRemote', () => {
       await expect(readOriginRemote(withConfig(`[remote "origin"]\n\t${line}\n`))).resolves.toBeUndefined()
     })
 
+    describe('continuation lines (a trailing backslash joins the next line, so they are not guessed at)', () => {
+      it('finds no url for an origin url split across two lines', async () => {
+        // #given a valid github.com url that git would join into one value
+        const text = `[remote "origin"]\n\turl = https://github.com/acme/\\\nwidget.git\n`
+
+        // #then
+        await expect(readOriginRemote(withConfig(text))).resolves.toBeUndefined()
+      })
+
+      it.each([
+        ['before the url', '\tfetch = +refs/heads/*:\\\nrefs/remotes/origin/*\n\turl = '],
+        ['after the url', '\turl = '],
+      ])('finds no url when another value of the origin section is continued, %s', async (_label, shape) => {
+        // #given a clean url and a continued fetch refspec in the same section
+        const text = shape.startsWith('\turl')
+          ? `[remote "origin"]\n\turl = ${ORIGIN}\n\tfetch = +refs/heads/*:\\\nrefs/remotes/origin/*\n`
+          : `[remote "origin"]\n${shape}${ORIGIN}\n`
+
+        // #then the section is not trusted
+        await expect(readOriginRemote(withConfig(text))).resolves.toBeUndefined()
+      })
+
+      it('does not let a continued value fake a section header', async () => {
+        // #given a value whose continuation line looks like the origin header, and a url below it
+        const text = `[core]\n\tnote = look \\\n[remote "origin"]\n\turl = ${ORIGIN}\n`
+
+        // #then the header is part of the value, so there is no origin
+        await expect(readOriginRemote(withConfig(text))).resolves.toBeUndefined()
+      })
+
+      it('gives up on any continued line before the origin header, comments included', async () => {
+        // #given
+        const text = `# a note \\\n[remote "origin"]\n\turl = ${ORIGIN}\n`
+
+        // #then
+        await expect(readOriginRemote(withConfig(text))).resolves.toBeUndefined()
+      })
+
+      it('is not troubled by a continued value in a section after origin has ended', async () => {
+        // #given a complete origin section, then something continued elsewhere
+        const text = `[remote "origin"]\n\turl = ${ORIGIN}\n[core]\n\tnote = a \\\nb\n`
+
+        // #then
+        await expect(readOriginRemote(withConfig(text))).resolves.toBe(ORIGIN)
+      })
+    })
+
     it('goes on to a url that is not preceded by a bare key or a comment line', async () => {
       // #given
       const text = `[remote "origin"]\n\tprune\n\t# url = https://github.com/other/thing.git\n\turl = ${ORIGIN}\n`

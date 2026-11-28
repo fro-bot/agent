@@ -225,25 +225,31 @@ function parseValue(raw: string): string | undefined {
  */
 function originUrlOf(config: Bounded): string | undefined {
   let inOrigin = false
+  let found: string | undefined
   // A read that stopped at the bound ends mid-line: that last line is not a line.
   const lines = config.text.split(/\r?\n/)
   if (config.truncated) lines.pop()
   for (const raw of lines) {
     const line = raw.trim()
+    // A trailing backslash joins the next line to this one, which this parser does not follow. Rather than guess where a logical
+    // line ends, it gives up: on any such line before the origin section (it could hide the header, or fake one) and on any in
+    // the section (it could continue the url). After the section has ended, such lines no longer matter.
+    if (line.endsWith('\\') && (inOrigin || found === undefined)) return undefined
     if (line.startsWith('[')) {
+      if (inOrigin) return found
       const section = parseSection(line)
       inOrigin = section !== undefined && section.name.toLowerCase() === 'remote' && section.subsection === 'origin'
       continue
     }
-    if (!inOrigin || isCommentStart(line.charAt(0))) continue
+    if (!inOrigin || found !== undefined || isCommentStart(line.charAt(0))) continue
     const separator = line.indexOf('=')
     if (separator === -1 || line.slice(0, separator).trim().toLowerCase() !== 'url') continue
     const value = parseValue(line.slice(separator + 1))
     // The first url decides: one that cannot be read is no url, not a reason to try the next.
     if (value === undefined) return undefined
-    if (value !== '') return value
+    if (value !== '') found = value
   }
-  return undefined
+  return found
 }
 
 /**
