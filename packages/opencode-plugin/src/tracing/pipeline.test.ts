@@ -5,6 +5,7 @@ import type {SpanSink} from './pipeline.js'
 import {describe, expect, it, vi} from 'vitest'
 
 import {createScrubber} from './content.js'
+import {createRepositoryResolver} from './git-remote.js'
 import {createTracePipeline, randomIds} from './pipeline.js'
 import {
   createSnapshotLedger,
@@ -1753,6 +1754,25 @@ describe('the repository of a trace', () => {
 
     // #then
     expect(new Set(repositories)).toEqual(new Set(['acme/widget']))
+  })
+
+  it('exports every span at once, without a repository, when discovery never finishes', () => {
+    // #given a resolver whose reader never answers, and a pipeline that is stopped as soon as the turn is observed
+    const {sink, spans} = collectingSink()
+    const repository = createRepositoryResolver({
+      read: async () => new Promise<string | undefined>(() => {}),
+      budgetMs: 60_000,
+    })
+    const pipeline = createTracePipeline({sink, scrubber, directory: '/work/host', repository})
+    pipeline.observe(created('ses_1', '/work/widget'))
+    for (const observation of fixture('text-turn')) pipeline.observe(observation)
+
+    // #when
+    pipeline.stop()
+
+    // #then the export did not wait for discovery: every span is out, none has a repository
+    expect(spans.length).toBeGreaterThan(0)
+    for (const span of spans) expect(span.attributes['langfuse.trace.metadata.repository']).toBeUndefined()
   })
 
   it('asks nothing when the pipeline has no resolver, as in Action mode', () => {

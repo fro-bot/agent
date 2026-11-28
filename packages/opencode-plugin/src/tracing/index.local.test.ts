@@ -3,9 +3,11 @@
 import type {OnSettings} from './index.js'
 import type {ObserverHost} from './record-observations.js'
 
+import {execFileSync} from 'node:child_process'
 import {mkdirSync, mkdtempSync, rmSync, writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
+import process from 'node:process'
 
 import {afterEach, beforeEach, describe, expect, it} from 'vitest'
 
@@ -270,6 +272,44 @@ describe('a local trace', () => {
       expect(spans.length).toBeGreaterThan(1)
       for (const span of spans) expect(attribute(span, REPOSITORY)).toBeUndefined()
     }
+  })
+
+  describe.skipIf(process.platform === 'win32')('a named pipe where git metadata should be', () => {
+    it('exports every span, without a repository, when .git/config is a named pipe', async () => {
+      // #given a checkout whose config is a FIFO with no writer: opening it for reading would wait forever
+      const directory = join(root, 'pipe-config')
+      mkdirSync(join(directory, '.git'), {recursive: true})
+      execFileSync('mkfifo', [join(directory, '.git', 'config')])
+
+      // #when a turn runs and the server stops, within the test's own time limit
+      const spans = await exportTurn(LOCAL, {session: 'ses_root', created: {directory}}, {directory})
+
+      // #then the host was not held up, and nothing carries a repository
+      expect(spans.length).toBeGreaterThan(1)
+      for (const span of spans) expect(attribute(span, REPOSITORY)).toBeUndefined()
+    })
+
+    it('exports every span, without a repository, when a worktree’s commondir is a named pipe', async () => {
+      // #given a linked worktree whose commondir is a FIFO
+      const gitdir = join(root, 'store')
+      mkdirSync(gitdir)
+      writeFileSync(join(gitdir, 'config'), '[remote "origin"]\n\turl = https://github.com/acme/widget.git\n')
+      execFileSync('mkfifo', [join(gitdir, 'commondir')])
+      const worktree = join(root, 'wt')
+      mkdirSync(worktree)
+      writeFileSync(join(worktree, '.git'), `gitdir: ${gitdir}\n`)
+
+      // #when
+      const spans = await exportTurn(
+        LOCAL,
+        {session: 'ses_root', created: {directory: worktree}},
+        {directory: worktree},
+      )
+
+      // #then
+      expect(spans.length).toBeGreaterThan(1)
+      for (const span of spans) expect(attribute(span, REPOSITORY)).toBeUndefined()
+    })
   })
 
   it('labels an automation root’s spans, and no other trace’s', async () => {

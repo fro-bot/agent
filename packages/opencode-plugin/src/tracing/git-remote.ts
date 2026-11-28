@@ -131,10 +131,18 @@ async function gitDirectoryOf(checkout: string, kind: 'directory' | 'file'): Pro
   return pointer === undefined || pointer === '' ? undefined : resolveFrom(checkout, pointer)
 }
 
-/** Where the `config` of a git directory lives: a linked worktree's `commondir` names the main one, relative to it. */
-async function configPathOf(gitDirectory: string): Promise<string> {
-  const common = (await readRegularFile(join(gitDirectory, 'commondir'), MAX_POINTER_BYTES))?.text.trim()
-  return join(common === undefined || common === '' ? gitDirectory : resolveFrom(gitDirectory, common), 'config')
+/**
+ * Where the `config` of a git directory lives: a linked worktree's `commondir` names the main one, relative to it. A `commondir`
+ * that exists but cannot be read as a regular file (a named pipe, a link, a directory) leaves the config's place unknown, and the
+ * answer is `undefined`: the git directory's own `config` is not the one git would use.
+ */
+async function configPathOf(gitDirectory: string): Promise<string | undefined> {
+  const commondir = join(gitDirectory, 'commondir')
+  const kind = await entryAt(commondir)
+  if (kind === 'missing') return join(gitDirectory, 'config')
+  if (kind !== 'file') return undefined
+  const common = (await readRegularFile(commondir, MAX_POINTER_BYTES))?.text.trim()
+  return common === undefined || common === '' ? undefined : join(resolveFrom(gitDirectory, common), 'config')
 }
 
 const isSpace = (character: string | undefined): boolean => character === ' ' || character === '\t'
@@ -266,7 +274,9 @@ export async function readOriginRemote(
       if (dotGit !== 'missing') {
         const gitDirectory = await gitDirectoryOf(current, dotGit)
         if (gitDirectory === undefined || expired()) return undefined
-        const config = await readRegularFile(await configPathOf(gitDirectory), MAX_CONFIG_BYTES)
+        const configPath = await configPathOf(gitDirectory)
+        if (configPath === undefined || expired()) return undefined
+        const config = await readRegularFile(configPath, MAX_CONFIG_BYTES)
         return config === undefined || expired() ? undefined : originUrlOf(config)
       }
       const parent = dirname(current)

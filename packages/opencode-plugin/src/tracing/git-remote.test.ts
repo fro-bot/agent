@@ -394,7 +394,8 @@ describe('readOriginRemote', () => {
       writeFileSync(join(worktree, '.git'), `gitdir: ${gitdir}\n`)
 
       // #then
-      await expect(settles(readOriginRemote(worktree))).resolves.not.toBe('hung')
+      // #then the config's place is unknown, so nothing is read: not the git directory's own config either
+      await expect(settles(readOriginRemote(worktree))).resolves.toBeUndefined()
     })
 
     it('does not wait on a FIFO .git', async () => {
