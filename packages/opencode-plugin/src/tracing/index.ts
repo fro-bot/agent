@@ -125,6 +125,9 @@ export async function startTracing(
       log('tracing stopped exporting after repeated failures')
     },
   })
+  // Local mode: the repository of the host's own directory is looked up now, in the background, so it is known by the first span.
+  const repository = local ? createRepositoryResolver() : undefined
+  if (options.directory !== undefined) repository?.prefetch(options.directory)
   // Snapshots pending export are counted apart from the exporter's queue; the pipeline frees each as its span leaves.
   const ledger = createSnapshotLedger(options.pending)
   const pipeline = createTracePipeline({
@@ -143,7 +146,7 @@ export async function startTracing(
           // Local mode names its own traces, and says which repository they ran in (a label read from the checkout, never trusted).
           traceName: LOCAL_TRACE_NAME,
           directory: options.directory,
-          repositoryOfDirectory: createRepositoryResolver(),
+          repository,
         }),
     ...(options.now === undefined ? {} : {now: options.now}),
   })

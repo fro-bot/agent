@@ -2,13 +2,16 @@
  * The repository a local session works in, as the `owner/repo` of its checkout's `origin` remote on github.com.
  *
  * A DECLARED label, never an input to anything: a checkout can point `origin` anywhere, so only a validated slug is ever
- * returned, and it is exported through the same scrub as every other attribute. It is read with `node:fs` alone (no `git`
- * process, no network), off the host's request path, and every failure leaves it unset.
+ * returned, and it is exported through the same scrub as every other attribute. It is read from the checkout's git files with
+ * `node:fs/promises` alone (no `git` process, no network), asynchronously and under one time budget per directory, and nothing
+ * ever waits for it: every failure, and an answer that is not ready, leave it unset.
  */
 
 import {Buffer} from 'node:buffer'
-import {closeSync, fstatSync, openSync, readSync, statSync} from 'node:fs'
+import {constants} from 'node:fs'
+import {lstat, open, type FileHandle} from 'node:fs/promises'
 import {dirname, isAbsolute, join, resolve} from 'node:path'
+import {performance} from 'node:perf_hooks'
 
 /** A remote longer than this is not a remote anyone typed. */
 const MAX_REMOTE_CHARS = 512
@@ -49,6 +52,12 @@ const MAX_CONFIG_BYTES = 64 * 1024
 const MAX_POINTER_BYTES = 4 * 1024
 /** How many parent directories are tried for a `.git`. A session may start in a subdirectory of its checkout. */
 const MAX_PARENTS = 32
+/** The one budget discovery has for a directory, all of it. Past it the answer is "none". */
+export const DISCOVERY_BUDGET_MS = 250
+
+// `O_NONBLOCK` and `O_NOFOLLOW` do not exist on every platform; a missing one is no flag.
+const NONBLOCKING = Number(constants.O_NONBLOCK) || 0
+const NO_FOLLOW = Number(constants.O_NOFOLLOW) || 0
 
 interface Bounded {
   readonly text: string
@@ -56,34 +65,50 @@ interface Bounded {
   readonly truncated: boolean
 }
 
-/** The first `limit` bytes of a file as text, or `undefined` when it cannot be read. Never throws. */
-function readBounded(path: string, limit: number): Bounded | undefined {
-  let descriptor: number | undefined
+type StatPath = (path: string) => Promise<{isFile: () => boolean; dev: number | bigint; ino: number | bigint}>
+
+/**
+ * The first `limit` bytes of a REGULAR file as text, or `undefined`: a missing file, a symlink, a directory, a named pipe or
+ * any other kind of file, a failure of any step. Never throws, and never waits on a file that is not a plain file.
+ *
+ * A path is `lstat`ed first, and anything that is not a regular file is refused without being opened: opening a named pipe for
+ * reading waits for a writer, and each such wait would hold one of the few threads the runtime does file work on, for as long as
+ * the pipe lives. The open is `O_NONBLOCK` as well, and the handle's own `fstat` must say regular file and name the same file the
+ * `lstat` did, so a path swapped for a pipe between the two steps is refused too, still without waiting.
+ */
+export async function readRegularFile(
+  path: string,
+  limit: number,
+  statPath: StatPath = lstat,
+): Promise<Bounded | undefined> {
+  let handle: FileHandle | undefined
   try {
-    descriptor = openSync(path, 'r')
-    if (!fstatSync(descriptor).isFile()) return undefined
+    const before = await statPath(path)
+    if (!before.isFile()) return undefined
+    handle = await open(path, constants.O_RDONLY | NONBLOCKING | NO_FOLLOW)
+    const after = await handle.stat()
+    if (!after.isFile() || after.ino !== before.ino || after.dev !== before.dev) return undefined
     // One byte more than the bound says whether there was more.
     const buffer = Buffer.alloc(limit + 1)
-    const read = readSync(descriptor, buffer, 0, limit + 1, 0)
-    return {text: buffer.toString('utf8', 0, Math.min(read, limit)), truncated: read > limit}
+    const {bytesRead} = await handle.read(buffer, 0, limit + 1, 0)
+    return {text: buffer.toString('utf8', 0, Math.min(bytesRead, limit)), truncated: bytesRead > limit}
   } catch {
     return undefined
   } finally {
-    if (descriptor !== undefined) {
-      try {
-        closeSync(descriptor)
-      } catch {
-        // Nothing more can be done with a descriptor that will not close.
-      }
+    try {
+      await handle?.close()
+    } catch {
+      // Nothing more can be done with a descriptor that will not close.
     }
   }
 }
 
 type Entry = 'directory' | 'file' | 'missing' | 'unreadable'
 
-function entryAt(path: string): Entry {
+/** What a path is, without following a link: a symlink is `unreadable`, not whatever it points at. */
+async function entryAt(path: string): Promise<Entry> {
   try {
-    const stats = statSync(path)
+    const stats = await lstat(path)
     return stats.isDirectory() ? 'directory' : stats.isFile() ? 'file' : 'unreadable'
   } catch (error) {
     return (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'missing' : 'unreadable'
@@ -94,12 +119,10 @@ function entryAt(path: string): Entry {
 const resolveFrom = (base: string, path: string): string => (isAbsolute(path) ? path : resolve(base, path))
 
 /** The directory git keeps a checkout's own files in: `.git` itself, or the `gitdir:` a `.git` file points at. */
-function gitDirectoryOf(checkout: string): string | undefined {
+async function gitDirectoryOf(checkout: string, kind: 'directory' | 'file'): Promise<string | undefined> {
   const dotGit = join(checkout, '.git')
-  const kind = entryAt(dotGit)
   if (kind === 'directory') return dotGit
-  if (kind !== 'file') return undefined
-  const text = readBounded(dotGit, MAX_POINTER_BYTES)?.text ?? ''
+  const text = (await readRegularFile(dotGit, MAX_POINTER_BYTES))?.text ?? ''
   const pointer = text
     .split(/\r?\n/)
     .find(line => line.startsWith('gitdir:'))
@@ -109,8 +132,8 @@ function gitDirectoryOf(checkout: string): string | undefined {
 }
 
 /** Where the `config` of a git directory lives: a linked worktree's `commondir` names the main one, relative to it. */
-function configPathOf(gitDirectory: string): string {
-  const common = readBounded(join(gitDirectory, 'commondir'), MAX_POINTER_BYTES)?.text.trim()
+async function configPathOf(gitDirectory: string): Promise<string> {
+  const common = (await readRegularFile(join(gitDirectory, 'commondir'), MAX_POINTER_BYTES))?.text.trim()
   return join(common === undefined || common === '' ? gitDirectory : resolveFrom(gitDirectory, common), 'config')
 }
 
@@ -138,19 +161,26 @@ function originUrlOf(config: Bounded): string | undefined {
 /**
  * The `origin` url of the checkout that holds `directory`: `.git` as a directory, or as a file naming a `gitdir` (a linked
  * worktree's `commondir` is followed for the config), found in `directory` or one of its parents. `undefined` for anything else,
- * and for any failure: this never throws.
+ * and for any failure: this never throws. Every path is checked with `lstat` and read only as a regular file (see
+ * `readRegularFile`); a `.git` that is a symlink is not followed. It stops, with no answer, once `performance.now()` passes
+ * `deadline`.
  */
-export function readOriginRemote(directory: string): string | undefined {
+export async function readOriginRemote(
+  directory: string,
+  deadline: number = Number.POSITIVE_INFINITY,
+): Promise<string | undefined> {
+  const expired = (): boolean => performance.now() > deadline
   try {
     let current = resolve(directory)
     for (let depth = 0; depth <= MAX_PARENTS; depth += 1) {
-      const dotGit = entryAt(join(current, '.git'))
+      if (expired()) return undefined
+      const dotGit = await entryAt(join(current, '.git'))
       if (dotGit === 'unreadable') return undefined
       if (dotGit !== 'missing') {
-        const gitDirectory = gitDirectoryOf(current)
-        if (gitDirectory === undefined) return undefined
-        const config = readBounded(configPathOf(gitDirectory), MAX_CONFIG_BYTES)
-        return config === undefined ? undefined : originUrlOf(config)
+        const gitDirectory = await gitDirectoryOf(current, dotGit)
+        if (gitDirectory === undefined || expired()) return undefined
+        const config = await readRegularFile(await configPathOf(gitDirectory), MAX_CONFIG_BYTES)
+        return config === undefined || expired() ? undefined : originUrlOf(config)
       }
       const parent = dirname(current)
       if (parent === current) return undefined
@@ -166,28 +196,75 @@ export function readOriginRemote(directory: string): string | undefined {
 const MAX_CACHED_DIRECTORIES = 256
 
 /**
- * A directory to its repository slug, read once per directory (the answer, found or not, is kept) and never on the host's
- * request path: callers ask when a span is exported. A reader that throws is an unset value. The oldest directory goes first.
+ * Directories to their repository slugs, discovered in the background and read without waiting.
+ *
+ * `prefetch` starts discovery for a directory (once: the answer, found or not, is kept) and returns at once. `peek` returns the
+ * slug if discovery has already finished with one, and `undefined` otherwise: not started (it starts then), still running, over
+ * its budget, failed, or no github.com origin. Nothing on the host's request path or the export path ever waits for either.
  */
+export interface RepositoryResolver {
+  readonly prefetch: (directory: string) => void
+  readonly peek: (directory: string) => string | undefined
+}
+
+/** `work`'s result, or `undefined` once `ms` have passed or it has failed: a reader that never answers is a reader that found nothing. */
+async function within<T>(work: () => Promise<T>, ms: number): Promise<T | undefined> {
+  return new Promise<T | undefined>(settle => {
+    const timer = setTimeout(() => {
+      settle(undefined)
+    }, ms)
+    // The timer must never keep a process alive.
+    timer.unref()
+    Promise.resolve()
+      .then(work)
+      .then(
+        value => {
+          clearTimeout(timer)
+          settle(value)
+        },
+        () => {
+          clearTimeout(timer)
+          settle(undefined)
+        },
+      )
+  })
+}
+
 export function createRepositoryResolver(
-  read: (directory: string) => string | undefined = readOriginRemote,
-  limit: number = MAX_CACHED_DIRECTORIES,
-): (directory: string) => string | undefined {
-  const cache = new Map<string, string | undefined>()
-  return directory => {
-    if (cache.has(directory)) return cache.get(directory)
-    let slug: string | undefined
-    try {
-      const remote = read(directory)
-      slug = remote === undefined ? undefined : slugFromRemote(remote)
-    } catch {
-      slug = undefined
-    }
+  options: {
+    /** The origin url of a directory's checkout. Tests replace it; production reads the checkout's git files. */
+    readonly read?: (directory: string) => Promise<string | undefined>
+    readonly limit?: number
+    /** The one overall budget for a directory. */
+    readonly budgetMs?: number
+  } = {},
+): RepositoryResolver {
+  const budgetMs = options.budgetMs ?? DISCOVERY_BUDGET_MS
+  const limit = options.limit ?? MAX_CACHED_DIRECTORIES
+  const read = options.read ?? (async directory => readOriginRemote(directory, performance.now() + budgetMs))
+  const cache = new Map<string, {slug: string | undefined}>()
+
+  const prefetch = (directory: string): void => {
+    if (cache.has(directory)) return
     if (cache.size >= limit) {
       const oldest = cache.keys().next()
       if (oldest.done !== true) cache.delete(oldest.value)
     }
-    cache.set(directory, slug)
-    return slug
+    const entry: {slug: string | undefined} = {slug: undefined}
+    cache.set(directory, entry)
+    within(async () => read(directory), budgetMs)
+      .then(remote => {
+        // Set only while the budget holds: a timed-out read never reaches here with a value.
+        entry.slug = remote === undefined ? undefined : slugFromRemote(remote)
+      })
+      .catch(() => {})
+  }
+
+  return {
+    prefetch,
+    peek: directory => {
+      prefetch(directory)
+      return cache.get(directory)?.slug
+    },
   }
 }

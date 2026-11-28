@@ -1,12 +1,15 @@
-/** The local repository slug: a strict github.com remote parser, and a `node:fs`-only reader of a checkout's `origin`. */
+/** The local repository slug: a strict github.com remote parser, and a non-blocking reader of a checkout's `origin`. */
 
+import {execFileSync} from 'node:child_process'
 import {mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync} from 'node:fs'
+import {lstat} from 'node:fs/promises'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
+import process from 'node:process'
 
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest'
 
-import {createRepositoryResolver, readOriginRemote, slugFromRemote} from './git-remote.js'
+import {createRepositoryResolver, readOriginRemote, readRegularFile, slugFromRemote} from './git-remote.js'
 
 describe('slugFromRemote', () => {
   it.each([
@@ -120,13 +123,13 @@ describe('readOriginRemote', () => {
     return directory
   }
 
-  it('reads origin from a .git directory', () => {
-    expect(readOriginRemote(checkout('repo', 'https://github.com/acme/widget.git'))).toBe(
+  it('reads origin from a .git directory', async () => {
+    await expect(readOriginRemote(checkout('repo', 'https://github.com/acme/widget.git'))).resolves.toBe(
       'https://github.com/acme/widget.git',
     )
   })
 
-  it('reads origin and not another remote', () => {
+  it('reads origin and not another remote', async () => {
     // #given a checkout whose upstream is listed before its origin
     const directory = checkout('repo', 'https://github.com/acme/widget.git')
     writeFileSync(
@@ -142,10 +145,10 @@ describe('readOriginRemote', () => {
     )
 
     // #then
-    expect(readOriginRemote(directory)).toBe('https://github.com/acme/widget.git')
+    await expect(readOriginRemote(directory)).resolves.toBe('https://github.com/acme/widget.git')
   })
 
-  it('reads the first url of origin, ignoring comments and a url outside the section', () => {
+  it('reads the first url of origin, ignoring comments and a url outside the section', async () => {
     // #given
     const directory = checkout('repo', undefined)
     writeFileSync(
@@ -164,33 +167,33 @@ describe('readOriginRemote', () => {
     )
 
     // #then
-    expect(readOriginRemote(directory)).toBe('https://github.com/acme/widget.git')
+    await expect(readOriginRemote(directory)).resolves.toBe('https://github.com/acme/widget.git')
   })
 
-  it('is undefined when there is no origin, or origin has no url', () => {
-    expect(readOriginRemote(checkout('none', undefined))).toBeUndefined()
+  it('is undefined when there is no origin, or origin has no url', async () => {
+    await expect(readOriginRemote(checkout('none', undefined))).resolves.toBeUndefined()
     const bare = checkout('bare', undefined, '[remote "origin"]\n\tfetch = +refs/heads/*:refs/remotes/origin/*')
-    expect(readOriginRemote(bare)).toBeUndefined()
+    await expect(readOriginRemote(bare)).resolves.toBeUndefined()
   })
 
-  it('is undefined for a directory that is not in a checkout, or does not exist', () => {
+  it('is undefined for a directory that is not in a checkout, or does not exist', async () => {
     const plain = join(root, 'plain')
     mkdirSync(plain)
-    expect(readOriginRemote(plain)).toBeUndefined()
-    expect(readOriginRemote(join(root, 'missing'))).toBeUndefined()
+    await expect(readOriginRemote(plain)).resolves.toBeUndefined()
+    await expect(readOriginRemote(join(root, 'missing'))).resolves.toBeUndefined()
   })
 
-  it('finds the checkout from a directory inside it', () => {
+  it('finds the checkout from a directory inside it', async () => {
     // #given a session started in a subdirectory
     const directory = checkout('repo', 'https://github.com/acme/widget.git')
     const inside = join(directory, 'packages', 'a')
     mkdirSync(inside, {recursive: true})
 
     // #then
-    expect(readOriginRemote(inside)).toBe('https://github.com/acme/widget.git')
+    await expect(readOriginRemote(inside)).resolves.toBe('https://github.com/acme/widget.git')
   })
 
-  it('follows a .git file that names a gitdir, relative to the file', () => {
+  it('follows a .git file that names a gitdir, relative to the file', async () => {
     // #given a checkout whose .git is a file pointing at a sibling directory (a submodule or a separate git dir)
     const directory = join(root, 'sub')
     mkdirSync(directory)
@@ -199,10 +202,10 @@ describe('readOriginRemote', () => {
     writeFileSync(join(directory, '.git'), 'gitdir: ../store\n')
 
     // #then
-    expect(readOriginRemote(directory)).toBe('git@github.com:acme/widget.git')
+    await expect(readOriginRemote(directory)).resolves.toBe('git@github.com:acme/widget.git')
   })
 
-  it('follows a worktree to the common directory for the config', () => {
+  it('follows a worktree to the common directory for the config', async () => {
     // #given a main checkout and a linked worktree: .git file -> .git/worktrees/wt, whose commondir is ../..
     const main = checkout('main', 'https://github.com/acme/widget.git')
     const gitdir = join(main, '.git', 'worktrees', 'wt')
@@ -214,10 +217,10 @@ describe('readOriginRemote', () => {
     writeFileSync(join(worktree, '.git'), `gitdir: ${gitdir}\n`)
 
     // #then the origin is the main checkout's
-    expect(readOriginRemote(worktree)).toBe('https://github.com/acme/widget.git')
+    await expect(readOriginRemote(worktree)).resolves.toBe('https://github.com/acme/widget.git')
   })
 
-  it('is undefined for a .git file that is not a gitdir pointer, or points nowhere', () => {
+  it('is undefined for a .git file that is not a gitdir pointer, or points nowhere', async () => {
     const a = join(root, 'a')
     mkdirSync(a)
     writeFileSync(join(a, '.git'), 'not a pointer')
@@ -225,11 +228,11 @@ describe('readOriginRemote', () => {
     mkdirSync(b)
     writeFileSync(join(b, '.git'), 'gitdir: /no/such/place\n')
 
-    expect(readOriginRemote(a)).toBeUndefined()
-    expect(readOriginRemote(b)).toBeUndefined()
+    await expect(readOriginRemote(a)).resolves.toBeUndefined()
+    await expect(readOriginRemote(b)).resolves.toBeUndefined()
   })
 
-  it('reads at most a bounded amount of a config, and is undefined rather than wrong when the url is past it', () => {
+  it('reads at most a bounded amount of a config, and is undefined rather than wrong when the url is past it', async () => {
     // #given a config padded far past the bound before its origin section
     const directory = checkout('big', undefined)
     writeFileSync(
@@ -238,74 +241,214 @@ describe('readOriginRemote', () => {
     )
 
     // #then
-    expect(readOriginRemote(directory)).toBeUndefined()
+    await expect(readOriginRemote(directory)).resolves.toBeUndefined()
   })
 
-  it('does not throw on a symlink loop', () => {
+  it('does not throw on a symlink loop, and does not follow a symlinked .git or config', async () => {
     // #given a .git that is a link to itself
     const directory = join(root, 'loop')
     mkdirSync(directory)
     symlinkSync(join(directory, '.git'), join(directory, '.git'))
 
+    // #and a checkout whose config is a link to a real file
+    const linked = checkout('linked', undefined)
+    writeFileSync(join(root, 'real-config'), config('https://github.com/acme/widget.git'))
+    rmSync(join(linked, '.git', 'config'))
+    symlinkSync(join(root, 'real-config'), join(linked, '.git', 'config'))
+
+    // #then neither is read
+    await expect(readOriginRemote(directory)).resolves.toBeUndefined()
+    await expect(readOriginRemote(linked)).resolves.toBeUndefined()
+  })
+
+  it('gives up once its deadline has passed, without reading anything', async () => {
+    // #given a readable checkout and a deadline already behind us
+    const directory = checkout('repo', 'https://github.com/acme/widget.git')
+
     // #then
-    expect(readOriginRemote(directory)).toBeUndefined()
+    await expect(readOriginRemote(directory, performance.now() - 1)).resolves.toBeUndefined()
+  })
+
+  describe.skipIf(process.platform === 'win32')('a named pipe where a file is expected', () => {
+    const fifo = (path: string): void => {
+      execFileSync('mkfifo', [path])
+    }
+    /** Resolves to `'hung'` when `work` has not settled in `ms`: a blocked open never does. */
+    const settles = async <T>(work: Promise<T>, ms = 2_000): Promise<T | 'hung'> =>
+      Promise.race([work, new Promise<'hung'>(resolve => setTimeout(() => resolve('hung'), ms))])
+
+    it('does not wait on a FIFO config: the origin is simply not found', async () => {
+      // #given a checkout whose .git/config is a named pipe with no writer
+      const directory = join(root, 'pipe')
+      mkdirSync(join(directory, '.git'), {recursive: true})
+      fifo(join(directory, '.git', 'config'))
+
+      // #then discovery answers at once with nothing, and does not hang
+      await expect(settles(readOriginRemote(directory))).resolves.toBeUndefined()
+    })
+
+    it('does not wait on a FIFO commondir', async () => {
+      // #given a linked worktree whose commondir is a named pipe
+      const gitdir = join(root, 'store')
+      mkdirSync(gitdir)
+      writeFileSync(join(gitdir, 'config'), config('https://github.com/acme/widget.git'))
+      fifo(join(gitdir, 'commondir'))
+      const worktree = join(root, 'wt')
+      mkdirSync(worktree)
+      writeFileSync(join(worktree, '.git'), `gitdir: ${gitdir}\n`)
+
+      // #then
+      await expect(settles(readOriginRemote(worktree))).resolves.not.toBe('hung')
+    })
+
+    it('does not wait on a FIFO .git', async () => {
+      // #given
+      const directory = join(root, 'pipe-git')
+      mkdirSync(directory)
+      fifo(join(directory, '.git'))
+
+      // #then
+      await expect(settles(readOriginRemote(directory))).resolves.toBeUndefined()
+    })
+
+    it('refuses a pipe by its lstat, without opening it', async () => {
+      // #given a FIFO
+      const path = join(root, 'pipe')
+      fifo(path)
+
+      // #then
+      await expect(settles(readRegularFile(path, 1_024))).resolves.toBeUndefined()
+    })
+
+    it('still does not block when the pipe replaced a regular file after the lstat (the race)', async () => {
+      // #given an lstat that says "regular file" for a path that is a pipe by the time it is opened
+      const path = join(root, 'swapped')
+      fifo(path)
+      writeFileSync(join(root, 'regular'), 'x')
+      const regular = await lstat(join(root, 'regular'))
+
+      // #then the open is non-blocking and the handle's own stat refuses it
+      await expect(settles(readRegularFile(path, 1_024, async () => regular))).resolves.toBeUndefined()
+    })
   })
 })
 
 describe('createRepositoryResolver', () => {
-  it('resolves a directory to the slug of its origin', () => {
-    // #given
-    const resolve = createRepositoryResolver(() => 'https://github.com/acme/widget.git')
-
-    // #then
-    expect(resolve('/work/widget')).toBe('acme/widget')
-  })
-
-  it('is undefined for a remote that is not a github.com slug', () => {
-    expect(createRepositoryResolver(() => 'https://gitlab.com/acme/widget.git')('/work/x')).toBeUndefined()
-    expect(createRepositoryResolver(() => undefined)('/work/x')).toBeUndefined()
-  })
-
-  it('reads each directory once, whatever the answer', () => {
-    // #given a reader that finds a slug for one directory and none for the other
-    const read = vi.fn((directory: string) => (directory === '/a' ? 'https://github.com/acme/widget.git' : undefined))
-    const resolve = createRepositoryResolver(read)
-
-    // #when each is asked twice
-    resolve('/a')
-    resolve('/a')
-    resolve('/b')
-    resolve('/b')
-
-    // #then
-    expect(read).toHaveBeenCalledTimes(2)
-  })
-
-  it('leaves the value unset when the reader throws, and does not read again', () => {
-    // #given a reader that always fails
-    const read = vi.fn(() => {
-      throw new Error('EACCES')
+  const REMOTE = 'https://github.com/acme/widget.git'
+  const settled = async (resolver: ReturnType<typeof createRepositoryResolver>, directory: string): Promise<void> => {
+    await vi.waitFor(() => {
+      expect(resolver.peek(directory)).toBeDefined()
     })
-    const resolve = createRepositoryResolver(read)
+  }
 
-    // #then
-    expect(resolve('/a')).toBeUndefined()
-    expect(resolve('/a')).toBeUndefined()
+  it('never answers on the spot: a first look starts discovery and finds nothing yet', async () => {
+    // #given
+    const read = vi.fn(async () => REMOTE)
+    const resolver = createRepositoryResolver({read})
+
+    // #then the caller is not made to wait, and a later look has the slug
+    expect(resolver.peek('/work/widget')).toBeUndefined()
+    await settled(resolver, '/work/widget')
+    expect(resolver.peek('/work/widget')).toBe('acme/widget')
     expect(read).toHaveBeenCalledTimes(1)
   })
 
-  it('keeps a bounded number of directories', () => {
+  it('starts discovery early with prefetch, and once per directory, whatever the answer', async () => {
+    // #given a reader that finds a slug for one directory and none for the other
+    const read = vi.fn(async (directory: string) => (directory === '/a' ? REMOTE : undefined))
+    const resolver = createRepositoryResolver({read})
+
+    // #when each is prefetched and looked at twice
+    resolver.prefetch('/a')
+    resolver.prefetch('/b')
+    await vi.waitFor(() => {
+      expect(resolver.peek('/a')).toBe('acme/widget')
+    })
+    resolver.peek('/a')
+    resolver.peek('/b')
+    resolver.prefetch('/b')
+
+    // #then
+    expect(resolver.peek('/b')).toBeUndefined()
+    expect(read).toHaveBeenCalledTimes(2)
+  })
+
+  it('is undefined for a remote that is not a github.com slug', async () => {
+    const resolver = createRepositoryResolver({read: async () => 'https://gitlab.com/acme/widget.git'})
+    resolver.prefetch('/x')
+    await new Promise(resolve => setTimeout(resolve, 20))
+    expect(resolver.peek('/x')).toBeUndefined()
+  })
+
+  it('leaves the value unset when the reader rejects or throws, and does not read again', async () => {
+    // #given readers that fail both ways
+    const rejecting = vi.fn(async () => {
+      throw new Error('EACCES')
+    })
+    const throwing = vi.fn(() => {
+      throw new Error('EACCES')
+    })
+    const a = createRepositoryResolver({read: rejecting})
+    const b = createRepositoryResolver({read: throwing})
+
+    // #then
+    for (const resolver of [a, b]) {
+      resolver.prefetch('/a')
+      await new Promise(resolve => setTimeout(resolve, 20))
+      expect(resolver.peek('/a')).toBeUndefined()
+    }
+    expect(rejecting).toHaveBeenCalledTimes(1)
+    expect(throwing).toHaveBeenCalledTimes(1)
+  })
+
+  it('gives up on a reader that never answers, once its budget is spent, and leaves the value unset', async () => {
+    // #given a reader whose promise never settles
+    const read = vi.fn(async () => new Promise<string | undefined>(() => {}))
+    const resolver = createRepositoryResolver({read, budgetMs: 20})
+
+    // #when
+    resolver.prefetch('/hung')
+    expect(resolver.peek('/hung')).toBeUndefined()
+    await new Promise(resolve => setTimeout(resolve, 80))
+
+    // #then the answer is "none", and it is not asked again
+    expect(resolver.peek('/hung')).toBeUndefined()
+    expect(read).toHaveBeenCalledTimes(1)
+  })
+
+  it('does not use an answer that arrives after the budget', async () => {
+    // #given a reader slower than its budget
+    const read = vi.fn(
+      async () =>
+        new Promise<string | undefined>(resolve => {
+          setTimeout(() => resolve(REMOTE), 60)
+        }),
+    )
+    const resolver = createRepositoryResolver({read, budgetMs: 10})
+
+    // #when
+    resolver.prefetch('/slow')
+    await new Promise(resolve => setTimeout(resolve, 120))
+
+    // #then the late answer is not taken: the budget decided
+    expect(resolver.peek('/slow')).toBeUndefined()
+  })
+
+  it('keeps a bounded number of directories', async () => {
     // #given a resolver that holds two
-    const read = vi.fn(() => 'https://github.com/acme/widget.git')
-    const resolve = createRepositoryResolver(read, 2)
+    const read = vi.fn(async () => REMOTE)
+    const resolver = createRepositoryResolver({read, limit: 2})
 
     // #when three directories are read, then the first again
-    resolve('/a')
-    resolve('/b')
-    resolve('/c')
-    resolve('/a')
+    for (const directory of ['/a', '/b', '/c']) {
+      resolver.prefetch(directory)
+      await settled(resolver, directory)
+    }
+    resolver.prefetch('/a')
 
-    // #then the oldest was forgotten
-    expect(read).toHaveBeenCalledTimes(4)
+    // #then the oldest was forgotten and is read again
+    await vi.waitFor(() => {
+      expect(read).toHaveBeenCalledTimes(4)
+    })
   })
 })

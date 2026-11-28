@@ -1668,9 +1668,12 @@ describe('the directory of a session', () => {
       sink,
       scrubber,
       directory: options.host,
-      repositoryOfDirectory: directory => {
-        asked.push(directory)
-        return options.directories?.[directory]
+      repository: {
+        prefetch: () => {},
+        peek: directory => {
+          asked.push(directory)
+          return options.directories?.[directory]
+        },
       },
     })
     pipeline.observe(first)

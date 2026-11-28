@@ -81,6 +81,7 @@ function fakeHost() {
 }
 
 const event = (type: string, data: Record<string, unknown>, created: number): unknown => ({type, created, data})
+const settle = async (): Promise<void> => new Promise(resolve => setTimeout(resolve, 60))
 
 interface Turn {
   /** The root session. */
@@ -90,7 +91,7 @@ interface Turn {
 }
 
 /** One text turn of `session`. */
-function playTurn(fake: ReturnType<typeof fakeHost>, turn: Turn): void {
+async function playTurn(fake: ReturnType<typeof fakeHost>, turn: Turn): Promise<void> {
   const {session} = turn
   const t = 1_700_000_000_000
   if (turn.created !== 'none') {
@@ -104,6 +105,8 @@ function playTurn(fake: ReturnType<typeof fakeHost>, turn: Turn): void {
         t - 1,
       ),
     )
+    // Discovery runs in the background and is never waited for: a real prompt comes long after the session is created.
+    await settle()
   }
   fake.call('session.prompt', {sessionID: session, messageID: 'msg_1', delivery: 'steer', prompt: {text: 'hello'}})
   fake.emit(event('session.inbox.enqueued', {sessionID: session, inboxID: 'msg_1', item: {type: 'user'}}, t))
@@ -185,7 +188,9 @@ async function exportTurn(
     {...settings, endpoint: target.url},
     {env: {}, log: () => {}, ...(options.directory === undefined ? {} : {directory: options.directory})},
   )
-  playTurn(fake, turn)
+  // The host's own directory is looked up when tracing starts.
+  await settle()
+  await playTurn(fake, turn)
   await new Promise(resolve => setTimeout(resolve, 50))
   await handle.stop()
   fake.end()

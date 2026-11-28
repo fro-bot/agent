@@ -15,6 +15,7 @@
 
 import type {ScrubbedSpan, Scrubber} from './content.js'
 import type {AttributeOptions} from './genai-attributes.js'
+import type {RepositoryResolver} from './git-remote.js'
 import type {Observation} from './observation.js'
 import type {ActionIdentity, ActionRunContext} from './settings.js'
 import type {SnapshotLedger} from './snapshot.js'
@@ -74,8 +75,11 @@ export interface TracePipelineOptions extends ActionRunContext {
   readonly traceName?: string | undefined
   /** Local mode: the directory of the host's own location, for a session whose creation event named none. */
   readonly directory?: string | undefined
-  /** Local mode: a directory to the `owner/repo` of its checkout, or `undefined`. Called when a span is exported, never when observed. */
-  readonly repositoryOfDirectory?: ((directory: string) => string | undefined) | undefined
+  /**
+   * Local mode: directories to the `owner/repo` of their checkouts. Discovery is started when a directory is first seen and never
+   * waited for: a span exports with the repository only if discovery had already finished.
+   */
+  readonly repository?: RepositoryResolver | undefined
   /** Frees each snapshot as its span leaves the pipeline. Absent: nothing is counted. */
   readonly ledger?: SnapshotLedger | undefined
   readonly now?: () => number
@@ -234,7 +238,7 @@ export function createTracePipeline(options: TracePipelineOptions): TracePipelin
    * session whose directory is forgotten, or was never seen, takes the host's.
    */
   const sessionDirectories = new Map<string, string>()
-  const {repositoryOfDirectory} = options
+  const {repository} = options
   const attributeOptions: AttributeOptions = {
     identity: options.identity,
     rootSpan: options.rootSpan,
@@ -243,7 +247,7 @@ export function createTracePipeline(options: TracePipelineOptions): TracePipelin
     serverUrl: options.serverUrl,
     traceName: options.traceName,
     repositoryOf:
-      repositoryOfDirectory === undefined
+      repository === undefined
         ? undefined
         : record => {
             // The trace's root session decides, so every span of a trace names one repository.
@@ -251,7 +255,7 @@ export function createTracePipeline(options: TracePipelineOptions): TracePipelin
               sessionDirectories.get(record.rootSessionId) ??
               sessionDirectories.get(record.sessionId) ??
               options.directory
-            return directory === undefined ? undefined : repositoryOfDirectory(directory)
+            return directory === undefined ? undefined : repository.peek(directory)
           },
   }
 
@@ -262,7 +266,7 @@ export function createTracePipeline(options: TracePipelineOptions): TracePipelin
       const {directory, sessionId} = observation
       if (directory === undefined) return observation
       if (
-        repositoryOfDirectory !== undefined &&
+        repository !== undefined &&
         typeof directory === 'string' &&
         typeof sessionId === 'string' &&
         directory.length <= MAX_DIRECTORY_CHARS &&
@@ -270,6 +274,8 @@ export function createTracePipeline(options: TracePipelineOptions): TracePipelin
       ) {
         sessionDirectories.delete(sessionId)
         sessionDirectories.set(sessionId, directory)
+        // Early: by the time a span exports, the answer is usually there.
+        repository.prefetch(directory)
         if (sessionDirectories.size > MAX_SESSION_DIRECTORIES) {
           const oldest = sessionDirectories.keys().next()
           if (oldest.done !== true) sessionDirectories.delete(oldest.value)
