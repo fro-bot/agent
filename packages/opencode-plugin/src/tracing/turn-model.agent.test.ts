@@ -75,6 +75,129 @@ describe('the agent of a tool span', () => {
   })
 })
 
+describe('the agent of a hookless call once its request’s binding turns uncertain (#683 item 1)', () => {
+  /**
+   * The session ran `build` first, then a request as `plan` asked for a refused call (no hook fires). `lost` says when the loss
+   * lands: after the call ended but before its step did (the span is held), or before the call ends (it is not).
+   */
+  const replayPlanCall = (options: {
+    readonly loss: 'none' | 'before-end' | 'after-end'
+    readonly hookAgent?: string
+    readonly sessionAgent?: string | undefined
+  }): ReturnType<typeof byCall> => {
+    let time = 0
+    const at = (): number => (time += 1)
+    const sessionAgent = 'sessionAgent' in options ? options.sessionAgent : 'build'
+    const observations: Observation[] = [
+      {kind: 'prompt', at: at(), sessionId: SES, messageId: 'm1', delivery: 'steer', content: 'hi'},
+      {kind: 'inbox.enqueued', at: at(), sessionId: SES, inboxId: 'm1', item: 'user'},
+      {kind: 'execution.started', at: at(), sessionId: SES},
+      {kind: 'inbox.delivered', at: at(), sessionId: SES, inboxId: 'm1'},
+    ]
+    const hook = at()
+    // The session's first request names the session's agent; the second, which asks for the call, names another.
+    observations.push(
+      {
+        kind: 'request',
+        at: hook,
+        sessionId: SES,
+        requestKind: 'primary',
+        agent: sessionAgent,
+        model: 'm',
+        provider: 'p',
+      },
+      {kind: 'step.started', at: at(), sessionId: SES, messageId: 's1', started: hook, agent: sessionAgent},
+      {kind: 'step.ended', at: at(), sessionId: SES, messageId: 's1', finish: 'stop', rawFinish: 'stop'},
+    )
+    const second = at()
+    observations.push(
+      {
+        kind: 'request',
+        at: second,
+        sessionId: SES,
+        requestKind: 'primary',
+        // With no session agent the request's hook names none either: only its step does, so only the (uncertain) binding knows.
+        agent: sessionAgent === undefined ? undefined : 'plan',
+        model: 'm',
+        provider: 'p',
+        // A known tool list is what holds the span for its verdict.
+        content: {tools: {read: {description: 'Read a file'}}},
+      },
+      {kind: 'step.started', at: at(), sessionId: SES, messageId: 's2', started: second, agent: 'plan'},
+      {kind: 'tool.named', at: at(), sessionId: SES, callId: 'c-plan', tool: 'write'},
+      {kind: 'tool.called', at: at(), sessionId: SES, callId: 'c-plan', messageId: 's2', executed: false},
+    )
+    if (options.hookAgent !== undefined) {
+      observations.push({
+        kind: 'tool.before',
+        at: at(),
+        sessionId: SES,
+        callId: 'c-plan',
+        tool: 'write',
+        agent: options.hookAgent,
+        input: {},
+      })
+    }
+    if (options.loss === 'before-end') observations.push({kind: 'loss', at: at(), sessionIds: [SES], reason: 'test'})
+    observations.push({kind: 'tool.ended', at: at(), sessionId: SES, callId: 'c-plan', succeeded: false})
+    if (options.loss === 'after-end') observations.push({kind: 'loss', at: at(), sessionIds: [SES], reason: 'test'})
+    observations.push(
+      {kind: 'step.ended', at: at(), sessionId: SES, messageId: 's2', finish: 'stop', rawFinish: 'stop'},
+      {kind: 'execution.ended', at: at(), sessionId: SES, outcome: 'succeeded'},
+    )
+    return byCall(replay(observations).records, 'c-plan')
+  }
+
+  it('keeps the asking request’s agent while its binding stays certain', () => {
+    // #given no loss
+    const refused = replayPlanCall({loss: 'none'})
+
+    // #then the request that asked is the agent, as before
+    expect(refused?.agent).toBe('plan')
+  })
+
+  it('falls back to the session’s agent when a loss lands before the held span is released', () => {
+    // #given a hookless call whose request agent ('plan') and session agent ('build') differ, and a loss after the call ended and
+    // before its step did: the span is held, then released with the binding uncertain
+    const refused = replayPlanCall({loss: 'after-end'})
+
+    // #then the copied request agent is not trusted: the session's agent stands, and the verdict is gone as before
+    expect(refused?.agent).toBe('build')
+    expect(refused?.offered).toBeUndefined()
+  })
+
+  it('falls back to the session’s agent when a loss lands while the call is still running', () => {
+    // #given the same call, with the loss before it ends
+    const refused = replayPlanCall({loss: 'before-end'})
+
+    // #then
+    expect(refused?.agent).toBe('build')
+    expect(refused?.offered).toBeUndefined()
+  })
+
+  it.each(['after-end', 'before-end'] as const)(
+    'prefers the before-hook agent over both when the loss lands %s',
+    loss => {
+      // #given a hook that named its own agent
+      const refused = replayPlanCall({loss, hookAgent: 'review'})
+
+      // #then the hook's agent is the call's own, whatever the binding did
+      expect(refused?.agent).toBe('review')
+    },
+  )
+
+  it.each(['after-end', 'before-end'] as const)(
+    'leaves the agent unset when none but the request’s is known (%s)',
+    loss => {
+      // #given a session with no agent of its own and no hook: only the (now uncertain) request named one
+      const refused = replayPlanCall({loss, sessionAgent: undefined})
+
+      // #then nothing is guessed
+      expect(refused?.agent).toBeUndefined()
+    },
+  )
+})
+
 describe('requests that are not an agent’s', () => {
   it.each(['title', 'compaction'] as const)(
     'records no agent for a %s request, whose name is a framework constant',
