@@ -107,6 +107,8 @@ async function probe(path: string, limit: number, expired: () => boolean): Promi
   try {
     const flags = safeOpenFlags()
     if (flags === undefined) return {kind: 'unreadable'}
+    // A slow close of the previous probe's handle can end past the deadline: then no new open is started.
+    if (expired()) return {kind: 'timeout'}
     handle = await open(path, flags)
     if (expired()) return {kind: 'timeout'}
     const stats = await handle.stat()
