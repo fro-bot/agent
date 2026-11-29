@@ -15,6 +15,7 @@ function createV2Handle(quiesced: boolean): OpenCodeV2ServerHandle {
     authorizationHeader: () => 'Basic x',
     exited: Promise.resolve({code: 0, signal: null}),
     registerOwnedSession: vi.fn(),
+    endStdin: vi.fn(),
     shutdown: vi.fn().mockResolvedValue({
       interrupts: {stopped: [], notRunning: [], unconfirmed: []},
       exit: {outcome: quiesced ? 'graceful' : 'unconfirmed', code: 0, signal: null},
