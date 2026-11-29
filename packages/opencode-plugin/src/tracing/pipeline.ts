@@ -240,26 +240,40 @@ export function createTracePipeline(options: TracePipelineOptions): TracePipelin
     serverUrl: options.serverUrl,
     traceName: options.traceName,
   }
-  /** Starts a session's one repository lookup from its first step's directory, and hands the step on without it: the model has no use for a path. */
-  function takeDirectory(observation: Observation): Observation {
+  /** A session whose first step gave no usable directory, or found the discovery slot taken: no repository, for good. */
+  const NO_REPOSITORY: RepositoryLookup = () => undefined
+  /** A step's directory and session, taken off the step: the model has no use for a path. */
+  interface StepStart {
+    readonly sessionId: string
+    readonly directory: string | undefined
+  }
+  function takeDirectory(observation: Observation): {readonly observation: Observation; readonly step?: StepStart} {
     try {
-      if (!isPlainRecord(observation) || observation.kind !== 'step.started' || observation.directory === undefined) {
-        return observation
-      }
+      if (!isPlainRecord(observation) || observation.kind !== 'step.started') return {observation}
       const {directory, sessionId} = observation
-      if (repository !== undefined && typeof sessionId === 'string' && !lookups.has(sessionId)) {
-        const lookup = repository.discover(directory)
-        if (lookup !== undefined) {
-          lookups.set(sessionId, lookup)
-          if (lookups.size > MAX_SESSION_LOOKUPS) {
-            const oldest = lookups.keys().next()
-            if (oldest.done !== true) lookups.delete(oldest.value)
-          }
-        }
-      }
-      return {...observation, directory: undefined}
+      const step = typeof sessionId === 'string' ? {sessionId, directory} : undefined
+      return {observation: directory === undefined ? observation : {...observation, directory: undefined}, step}
     } catch {
-      return observation
+      return {observation}
+    }
+  }
+  /**
+   * A session's first step decides its repository, once: its directory is looked up in the background, or the session has none
+   * (no usable directory, or the slot was taken: not queued, not retried). A later step never supplies it. Called only for an
+   * observation the inbox has admitted, so a discarded step starts nothing and keeps no key.
+   */
+  function decideRepository(step: StepStart): void {
+    if (repository === undefined || lookups.has(step.sessionId)) return
+    let lookup = NO_REPOSITORY
+    try {
+      if (step.directory !== undefined) lookup = repository.discover(step.directory) ?? NO_REPOSITORY
+    } catch {
+      // No answer is no repository.
+    }
+    lookups.set(step.sessionId, lookup)
+    if (lookups.size > MAX_SESSION_LOOKUPS) {
+      const oldest = lookups.keys().next()
+      if (oldest.done !== true) lookups.delete(oldest.value)
     }
   }
   /** Observations waiting for the model, each with the raw text it holds against `maxInboxChars`. */
@@ -507,7 +521,7 @@ export function createTracePipeline(options: TracePipelineOptions): TracePipelin
   return {
     observe: arrived => {
       if (stopped) return
-      const observation = takeDirectory(arrived)
+      const {observation, step} = takeDirectory(arrived)
       if (inbox.length - markers >= limits.maxInbox) {
         observationsDropped += 1
         releaseObservation(observation)
@@ -531,6 +545,7 @@ export function createTracePipeline(options: TracePipelineOptions): TracePipelin
         heldChars = measured.identifiers
         observationsOmitted += 1
       }
+      if (step !== undefined) decideRepository(step)
       inboxChars += heldChars
       inbox.push({observation: held, chars: heldChars})
       schedule()

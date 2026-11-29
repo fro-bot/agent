@@ -1657,7 +1657,12 @@ describe('the repository of a trace', () => {
   /** The recorded nested-subagent turn (root `ses_1`, children `ses_2` and `ses_3`), each session's steps run in `directories`. */
   const exportNested = (
     discovery: RepositoryDiscovery | undefined,
-    options: {readonly directories?: Record<string, string>; readonly identity?: ActionIdentity} = {},
+    options: {
+      readonly directories?: Record<string, string>
+      /** The root's own steps, in order: step n runs in `rootSteps[n]` (`undefined`: its envelope names no usable location). */
+      readonly rootSteps?: readonly (string | undefined)[]
+      readonly identity?: ActionIdentity
+    } = {},
   ): ScrubbedSpan[] => {
     const {sink, spans} = collectingSink()
     const directories = options.directories ?? DIRECTORIES
@@ -1667,12 +1672,16 @@ describe('the repository of a trace', () => {
       repository: discovery,
       ...(options.identity === undefined ? {} : {identity: options.identity}),
     })
+    let rootStep = 0
     for (const observation of fixture('subagent-nested')) {
       if (observation.kind !== 'step.started') {
         pipeline.observe(observation)
         continue
       }
-      const directory = directories[observation.sessionId]
+      const directory =
+        options.rootSteps !== undefined && observation.sessionId === 'ses_1'
+          ? options.rootSteps[rootStep++]
+          : directories[observation.sessionId]
       pipeline.observe(directory === undefined ? observation : {...observation, directory})
     }
     pipeline.stop()
@@ -1708,18 +1717,61 @@ describe('the repository of a trace', () => {
     expect(asked).toEqual(['/work/widget', '/work/other', '/work/other'])
   })
 
-  it('asks again at the session’s next step when the slot was taken for the first', () => {
-    // #given a slot that is taken the first time it is asked
-    let calls = 0
+  it.each([
+    ['its first step names no usable location', [undefined, '/work/widget'], resolved],
+    [
+      'the slot is taken at its first step',
+      ['/work/other', '/work/widget'],
+      discovering(d => (d === '/work/other' ? undefined : () => REPOSITORIES[d])),
+    ],
+  ])('never takes the repository from a later root step when %s', (_name, rootSteps, discovery) => {
+    // #given a root whose first step has no answer and whose later steps ran in a real checkout
+    const asked: string[] = []
     const spans = exportNested(
       discovering(directory => {
-        calls += 1
-        return calls === 1 ? undefined : () => REPOSITORIES[directory]
+        asked.push(directory)
+        return discovery.discover(directory)
       }),
+      {rootSteps},
     )
 
-    // #then the root still gets its repository from a later step
-    expect(labelled(spans).map(span => span.attributes[REPOSITORY])).toEqual(['acme/widget'])
+    // #then the root stays unset, and the later step's checkout was never even looked up
+    expect(spans.length).toBeGreaterThan(2)
+    expect(labelled(spans)).toEqual([])
+    expect(asked).not.toContain('/work/widget')
+  })
+
+  it('does not start discovery for a step the inbox refused, or whose session id is too long', () => {
+    // #given an inbox with room for one observation, and a discovery that records what it is asked
+    const asked: string[] = []
+    const {sink} = collectingSink()
+    const pipeline = createTracePipeline({
+      sink,
+      scrubber,
+      repository: {
+        discover: directory => {
+          asked.push(directory)
+          return () => 'acme/widget'
+        },
+      },
+      limits: {maxInbox: 1},
+    })
+    const step = (sessionId: string): Observation => ({
+      kind: 'step.started',
+      at: 1,
+      sessionId,
+      messageId: 'msg_1',
+      directory: '/work/widget',
+    })
+
+    // #when an oversized session id arrives, then the inbox is filled, then a step finds it full
+    pipeline.observe(step('s'.repeat(600)))
+    pipeline.observe({kind: 'execution.started', at: 0, sessionId: 'ses_1'})
+    pipeline.observe(step('ses_full'))
+    pipeline.stop()
+
+    // #then neither started a lookup
+    expect(asked).toEqual([])
   })
 
   it.each([
