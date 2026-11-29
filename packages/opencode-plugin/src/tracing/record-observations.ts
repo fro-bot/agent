@@ -10,6 +10,7 @@
 import type {ErrorInfo, Observation, RequestKind, Usage} from './observation.js'
 import type {SnapshotContext} from './snapshot.js'
 
+import {isAbsolute} from 'node:path'
 import {snapshotPrompt, snapshotRequest, snapshotSize, snapshotToolArguments, snapshotToolResult} from './snapshot.js'
 
 type Json = Record<string, unknown>
@@ -209,6 +210,26 @@ function itemKind(item: Json | undefined): 'user' | 'synthetic' | 'compaction' |
   return type === 'user' || type === 'synthetic' || type === 'compaction' ? type : 'other'
 }
 
+/** The longest directory kept: it is an identifier like any other the pipeline holds, and a path longer than that names no checkout. */
+const MAX_DIRECTORY_CHARS = 512
+
+/**
+ * The directory a step ran in, from the `location` the server stamps on the event's envelope (the instance the session's turn
+ * executes in; `bus.ts` `makePayload`, stamped by the fiber that publishes the event). Only a bounded, absolute path with no
+ * NUL, and no workspace behind it: a workspace-backed location may name a path on another machine, so it names no local checkout.
+ * Anything else is no directory. Never inferred from the event's routing, the host's own directory or `session.created`.
+ */
+export function executionDirectoryOf(location: unknown): string | undefined {
+  const ref = asRecord(location)
+  if (ref === undefined) return undefined
+  const workspace = ref.workspaceID
+  if (workspace !== undefined && workspace !== null) return undefined
+  const directory = asString(ref.directory)
+  if (directory === undefined || directory === '' || directory.length > MAX_DIRECTORY_CHARS) return undefined
+  if (directory.includes('\0') || !isAbsolute(directory)) return undefined
+  return directory
+}
+
 /** One bus event as an observation. Events the model does not read (deltas, config updates, usage detail) yield none. */
 export function observeEvent(raw: unknown, snapshot: SnapshotContext = {}): Observation | undefined {
   const event = asRecord(raw)
@@ -228,7 +249,6 @@ export function observeEvent(raw: unknown, snapshot: SnapshotContext = {}): Obse
         sessionId,
         parentSessionId: asString(data.parentID),
         agent: asString(data.agent),
-        directory: asString(asRecord(data.location)?.directory),
       }
     case 'session.inbox.enqueued': {
       const inboxId = asString(data.inboxID)
@@ -271,6 +291,7 @@ export function observeEvent(raw: unknown, snapshot: SnapshotContext = {}): Obse
         agent: asString(data.agent),
         model,
         provider,
+        directory: executionDirectoryOf(event.location),
       }
     }
     case 'session.step.ended':

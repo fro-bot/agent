@@ -525,6 +525,10 @@ export async function runFinalizeWithResult(
   const commentTarget = resolveCommentTarget(routing)
 
   if (isResolvedCommentTarget(commentTarget)) {
+    // response-mode: none posts nothing; exit status is unchanged.
+    if (bootstrap.delivery === 'none') {
+      return finish(0)
+    }
     const errorCommentBody = formatErrorComment(execution.llmError)
     const posted = await postErrorComment(routing, commentTarget, errorCommentBody, metrics, logger)
     return finish(0, posted ? 'comment' : 'none')

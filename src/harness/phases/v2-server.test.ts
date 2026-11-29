@@ -805,17 +805,17 @@ describe('startActionOpenCodeV2', () => {
     expect(calls).not.toContain('import-wait')
   })
 
-  it('asks the gate about the provider of the config model when no model input is given', async () => {
-    // #given
+  it('does not gate the provider of the config model when no model input is given', async () => {
+    // #given a config whose top-level model (never the session's model) names a provider with no credential
     const server = fakeServer()
     const opencodeConfig = JSON.stringify({model: 'google/gemini-pro'})
 
     // #when
     const result = await startActionOpenCodeV2(options({deps: recordingDeps(server), model: null, opencodeConfig}))
 
-    // #then
-    expect(result).toMatchObject({success: false, error: {stage: 'credential-gate'}})
-    expect(unwrapErr(result).message).toContain('google')
+    // #then the config model's provider is neither gated nor named: the session runs on the default model
+    expect(server.fetch.mock.calls.map(call => call[0])).not.toContain('/api/integration/google')
+    expect(result.success).toBe(true)
   })
 
   it('names the disabled default model before the credential gate asks for the config model provider', async () => {
@@ -3016,6 +3016,7 @@ describe('startActionOpenCodeV2 with isolate-agent', () => {
       overrides: {
         readonly model?: string | null
         readonly authJson?: string
+        readonly opencodeConfig?: string
         readonly logger?: ReturnType<typeof createMockLogger>
       } = {},
     ) {
@@ -3023,7 +3024,7 @@ describe('startActionOpenCodeV2 with isolate-agent', () => {
         binaryPath: '/opt/opencode',
         workspacePath: '/workspace',
         authJson: overrides.authJson ?? TWO_KEYS,
-        opencodeConfig: null,
+        opencodeConfig: overrides.opencodeConfig ?? null,
         credential: 'provision',
         systematicVersion: 'latest',
         model: overrides.model === undefined ? 'anthropic/claude-sonnet' : overrides.model,
@@ -3218,6 +3219,17 @@ describe('startActionOpenCodeV2 with isolate-agent', () => {
       expect(result.success).toBe(true)
       expect(deps.probeKeyProxy).not.toHaveBeenCalled()
       expect(logger.info).toHaveBeenCalledWith(expect.stringContaining('probe skipped'), expect.anything())
+    })
+
+    it('does not probe the config model provider when no model input is given', async () => {
+      const server = fakeServer()
+      const deps = depsFor(server)
+      const opencodeConfig = JSON.stringify({model: 'anthropic/claude-sonnet-4-6'})
+
+      const result = await runWith(fakeSandbox().sandbox, deps, {model: null, opencodeConfig})
+
+      expect(result.success).toBe(true)
+      expect(deps.probeKeyProxy).not.toHaveBeenCalled()
     })
 
     it('skips the probe when the selected model is on a provider the proxy does not serve', async () => {

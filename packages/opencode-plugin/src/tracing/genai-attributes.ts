@@ -50,6 +50,8 @@ export const GENAI_SEMCONV_REVISION = 'open-telemetry/semantic-conventions-genai
 export interface AttributeOptions extends ActionRunContext {
   /** Set in Action mode: repository and run identity go on every span. Absent in local mode: none do. */
   readonly identity?: ActionIdentity | undefined
+  /** Local mode: the `owner/repo` of the root session's checkout. Only a root span (no parent) carries it; the Action's identity wins. */
+  readonly repository?: string | undefined
   /** What a trace's root span is named in Langfuse. Absent: `fro-bot run`, the Action's name. Local mode names its traces itself. */
   readonly traceName?: string | undefined
 }
@@ -61,7 +63,7 @@ function set(attributes: Attributes, name: string, value: PendingAttributeValue 
   if (value !== undefined) attributes[name] = value
 }
 
-/** The Langfuse trace metadata key the Action's run identity also sets; the identity wins wherever both exist (local mode only sets it from the trace's pinned `repository`). */
+/** The Langfuse trace metadata key the Action's run identity also sets. Local mode sets it on the root span alone, and only when there is no identity. */
 const REPOSITORY_ATTRIBUTE = 'langfuse.trace.metadata.repository'
 
 function identityAttributes(record: SpanRecord, options: AttributeOptions): Attributes {
@@ -80,13 +82,23 @@ function identityAttributes(record: SpanRecord, options: AttributeOptions): Attr
     'langfuse.session.id': options.sessionId ?? record.rootSessionId,
   }
   set(attributes, 'gen_ai.agent.name', record.agent)
-  if (options.identity === undefined) {
-    // A declared label, never an input to anything: it goes through the scrub with every other value of the span.
-    set(attributes, REPOSITORY_ATTRIBUTE, record.repository)
-  } else {
+  // Local mode's repository is not here: it goes on after the scrub, and only if the scrub leaves it as it is (`withTraceIdentity`).
+  if (options.identity !== undefined) {
     Object.assign(attributes, actionIdentityAttributes(options.identity, options.invocationId, options.serverUrl))
   }
   return attributes
+}
+
+/** `value` when the scrub returns it exactly and no literal of it survives the safety net, else `undefined`. Never throws. */
+function unchangedByScrub(value: string | undefined, scrubber: Scrubber): string | undefined {
+  if (value === undefined) return undefined
+  try {
+    const result = scrubber.scrub(value)
+    if (!result.ok || result.text !== value || scrubber.survived?.(value) === true) return undefined
+    return value
+  } catch {
+    return undefined
+  }
 }
 
 /**
@@ -365,10 +377,21 @@ export const AUTOMATION_ENVIRONMENT = 'automation'
  *
  * Both values are fixed text, never passed through the scrub: a scrubber that rewrote one (a registered value that happens to
  * match a word of it) would split one name or environment into several in Langfuse. The one value that is not fixed, the local
- * repository, is set before the scrub. A span with nothing to add is returned as is.
+ * repository (the root span's alone), is scrubbed once here, apart from the span, and attached only if it comes back exactly as
+ * it went in and no literal of it survived: a label the scrub would change is left off, never exported as a redaction marker or
+ * a half-rewritten slug. A span with nothing to add is returned as is.
  */
-function withTraceIdentity(span: ScrubbedSpan, record: SpanRecord, options: AttributeOptions): ScrubbedSpan {
+function withTraceIdentity(
+  span: ScrubbedSpan,
+  record: SpanRecord,
+  options: AttributeOptions,
+  scrubber: Scrubber,
+): ScrubbedSpan {
   const added: Record<string, string> = {}
+  if (options.identity === undefined && span.parentSpanId === undefined) {
+    const repository = unchangedByScrub(options.repository, scrubber)
+    if (repository !== undefined) added[REPOSITORY_ATTRIBUTE] = repository
+  }
   if (record.rootSessionId.startsWith(AUTOMATION_SESSION_PREFIX)) added[ENVIRONMENT_ATTRIBUTE] = AUTOMATION_ENVIRONMENT
   if (span.parentSpanId === undefined) added[TRACE_NAME_ATTRIBUTE] = options.traceName ?? TRACE_NAME
   return Object.keys(added).length === 0 ? span : {...span, attributes: {...span.attributes, ...added}}
@@ -404,11 +427,12 @@ export function toExportSpan(
 ): ScrubbedSpan {
   const span = scrubSpan(toPendingSpan(record, options), scrubber, limits)
   if (options.sessionId === undefined || sessionIdExportedAsGiven(span, options.sessionId)) {
-    return withTraceIdentity(span, record, options)
+    return withTraceIdentity(span, record, options, scrubber)
   }
   return withTraceIdentity(
     scrubSpan(toPendingSpan(record, {...options, sessionId: undefined}), scrubber, limits),
     record,
     options,
+    scrubber,
   )
 }

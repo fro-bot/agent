@@ -750,7 +750,7 @@ export async function startActionOpenCodeV2(
 
     // --- 6a. Default model's provider ---------------------------------------------------------------------
     //
-    // Before the key proxy probe and the credential gate, which ask about `options.model ?? <config model>`: with no model
+    // Before the key proxy probe and the credential gate, which ask about `options.model` only: with no model
     // input the session is created on the default model whatever the config's top-level `model` says, so a key for that
     // provider cannot help when the default model's own provider is gone. This is the cause to report first. The default
     // model is free and needs no credential, so no later gate covers it; without this check a caller config that removes
@@ -766,7 +766,7 @@ export async function startActionOpenCodeV2(
     }
 
     const spawnConfig = spawnConfigFromConfig(built.content)
-    const modelProvider = modelProviderId(options.model ?? spawnConfig.model)
+    const modelProvider = modelProviderId(options.model ?? undefined)
 
     // --- 6b. Key proxy probe (isolate-agent) ---------------------------------------------------------------
     //
