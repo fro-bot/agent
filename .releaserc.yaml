@@ -8,6 +8,10 @@ plugins:
 
   - - '@semantic-release/exec'
     - verifyReleaseCmd: 'echo "version=${nextRelease.version}" >> "$GITHUB_OUTPUT"'
+      # Rebuild dist/ with the release version baked in: `prepare` runs before @semantic-release/git commits dist/, and
+      # `nextRelease.version` is first known here (the workflow's earlier build runs before semantic-release picks a version).
+      # The variable is set for this command alone; the Action's lifecycle trace reads it back as `service.version`.
+      prepareCmd: 'FRO_BOT_ACTION_VERSION="${nextRelease.version}" bun run build-release'
       successCmd: 'node --experimental-strip-types --experimental-transform-types scripts/release/dispatch-release-notes.ts "${nextRelease.gitTag}"'
 
   - '@semantic-release/npm'
