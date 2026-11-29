@@ -45,6 +45,11 @@ export interface BootstrapPhaseResult {
    */
   readonly credential: CredentialDisposition
   /**
+   * `true` only for a `model-gh` run whose own `gh` ended up with no credential; absent otherwise. The run decides what that
+   * costs, after routing has said the event is worth running at all.
+   */
+  readonly githubAuthUnavailable?: boolean
+  /**
    * The exact run+attempt+nonce scoped path (outside the checkout, under
    * `RUNNER_TEMP`) the model must write its response to, generated once here
    * and shared verbatim with the prompt and the finalize reader. Non-null iff
@@ -157,6 +162,12 @@ export async function runBootstrap(
 
   const responseFile = await resolveResponseFilePath(delivery, logger)
 
+  // Set by setup while it runs: the model's own `gh` is left without a credential although the run was to provision one.
+  // Only a `model-gh` run listens: it is the one delivery where the model itself writes to GitHub through `gh`
+  // (`resolveResponseDelivery`: `schedule` and `workflow_dispatch` with a response mode other than `none`). Listening hands
+  // setup's decision to the run, which stops the run once it knows the run has something to deliver (`githubAuthUnavailable`).
+  // Every other delivery posts through the Action's own client, or posts nothing, and keeps setup's warning and its failures.
+  let ghChildAuthUnavailable = false
   const opencodeResult = await ensureOpenCodeAvailable(
     {
       logger,
@@ -170,6 +181,13 @@ export async function runBootstrap(
     },
     createRuntimeSetupAdapter({
       recordGhConfigDir: recordRunGhConfigDir,
+      ...(delivery === 'model-gh'
+        ? {
+            onGhChildAuthUnavailable: () => {
+              ghChildAuthUnavailable = true
+            },
+          }
+        : {}),
       ...(bootstrapOptions.traceSpan === undefined ? {} : {traceSpan: bootstrapOptions.traceSpan}),
     }),
   )
@@ -193,6 +211,7 @@ export async function runBootstrap(
     opencodeResult,
     delivery,
     credential,
+    githubAuthUnavailable: ghChildAuthUnavailable,
     responseFilePath: responseFile?.responseFilePath ?? null,
     responseFilePathCandidates: responseFile?.responseFilePathCandidates ?? null,
     trustedHeadSha: inputs.trustedHeadSha,
