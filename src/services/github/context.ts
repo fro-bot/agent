@@ -17,7 +17,6 @@ export function classifyEventType(eventName: string): EventType {
   switch (eventName) {
     case 'issue_comment':
       return 'issue_comment'
-    case 'discussion':
     case 'discussion_comment':
       return 'discussion_comment'
     case 'workflow_dispatch':
