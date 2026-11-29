@@ -22,6 +22,8 @@ import {
   createPrivilegedRun,
   createSandboxLifecycle,
   DEFAULT_PRIVILEGED_TIMEOUT_MS,
+  SIGNAL_BEFORE_KILL_BOUND_MS,
+  SIGNAL_TEARDOWN_BUDGET_MS,
   SIGNAL_TRACE_FLUSH_BOUND_MS,
 } from './sandbox-lifecycle.js'
 import {createTraceRelayLaunch, startTraceRelayProcess} from './trace-relay-process.js'
@@ -3370,6 +3372,96 @@ describe('createSandboxLifecycle', () => {
         expect(host.killed).toEqual(['4242:SIGINT'])
       })
       expect(states.at(-1)).toBe('restored')
+    })
+
+    describe('a stop registered to run before the kill', () => {
+      it('runs first and alone: the other stops and the release start once it settles, then the signal is re-raised', async () => {
+        // #given a before-kill stop that is pending, a relay stop, and a sandbox stop that note when they start
+        const {harness, host, lifecycle} = await preparedWith()
+        const events: string[] = []
+        const endStdin = deferred<void>()
+        lifecycle.registerSignalStop(
+          async () => {
+            events.push('endStdin')
+            return endStdin.promise
+          },
+          {beforeKill: true},
+        )
+        lifecycle.registerSignalStop(async () => {
+          events.push('relay')
+        })
+        harness.mocks.stop.mockImplementation(async () => {
+          events.push('release')
+          return 'stopped'
+        })
+
+        // #when SIGTERM arrives
+        host.emitter.emit('SIGTERM')
+        await vi.waitFor(() => {
+          expect(events).toEqual(['endStdin'])
+        })
+        await new Promise(resolve => setTimeout(resolve, 30))
+
+        // #then neither the relay stop nor the release has started while it is pending
+        expect(events).toEqual(['endStdin'])
+        expect(host.killed).toEqual([])
+
+        // #when it settles
+        endStdin.resolve()
+        await vi.waitFor(() => {
+          expect(host.killed).toEqual(['4242:SIGTERM'])
+        })
+
+        // #then the relay stop comes before the release, and the signal after both
+        expect(events).toEqual(['endStdin', 'relay', 'release'])
+      })
+
+      it('is cut at its cap when it stalls: the release starts then and the signal is re-raised within the budget', async () => {
+        // #given a before-kill stop that never settles
+        const {harness, host, lifecycle} = await preparedWith()
+        lifecycle.registerSignalStop(async () => new Promise<never>(() => undefined), {beforeKill: true})
+        const relay = vi.fn(async () => undefined)
+        lifecycle.registerSignalStop(relay)
+        vi.useFakeTimers()
+        try {
+          // #when SIGTERM arrives
+          host.emitter.emit('SIGTERM')
+          await vi.advanceTimersByTimeAsync(SIGNAL_BEFORE_KILL_BOUND_MS - 1)
+
+          // #then nothing else has started just short of the cap
+          expect(relay).not.toHaveBeenCalled()
+          expect(harness.mocks.stop).not.toHaveBeenCalled()
+
+          // #when the cap passes
+          await vi.advanceTimersByTimeAsync(1)
+
+          // #then the relay stop and the release start, and the signal is re-raised well inside the budget
+          expect(relay).toHaveBeenCalledTimes(1)
+          expect(harness.mocks.stop).toHaveBeenCalledTimes(1)
+          await vi.advanceTimersByTimeAsync(SIGNAL_TEARDOWN_BUDGET_MS - SIGNAL_BEFORE_KILL_BOUND_MS - 1)
+          expect(host.killed).toEqual(['4242:SIGTERM'])
+        } finally {
+          vi.useRealTimers()
+        }
+      })
+
+      it('does not stop the release or the re-raise when it throws', async () => {
+        const {harness, host, lifecycle} = await preparedWith()
+        lifecycle.registerSignalStop(
+          () => {
+            throw new Error('sync boom')
+          },
+          {beforeKill: true},
+        )
+
+        host.emitter.emit('SIGTERM')
+
+        await vi.waitFor(() => {
+          expect(host.killed).toEqual(['4242:SIGTERM'])
+        })
+        expect(harness.mocks.stop).toHaveBeenCalledTimes(1)
+        expect(harness.mocks.deleteAccount).toHaveBeenCalledTimes(1)
+      })
     })
 
     describe('with the real relay supervisor', () => {

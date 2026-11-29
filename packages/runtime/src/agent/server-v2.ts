@@ -166,6 +166,11 @@ export interface OpenCodeV2ServerHandle {
    * the first call or after an abort are not interrupted.
    */
   readonly shutdown: (options?: OpenCodeV2ShutdownOptions) => Promise<OpenCodeV2ShutdownResult>
+  /**
+   * Closes stdin and waits up to `boundMs` for the server to exit, so it flushes its open turn. Sends no signal and
+   * interrupts nothing: for a caller about to kill the server's namespace anyway. Never rejects.
+   */
+  readonly endStdin: (boundMs: number) => Promise<void>
 }
 
 export interface OpenCodeV2Deps {
@@ -1103,5 +1108,13 @@ export async function startOpenCodeV2Server(
       ownedSessionIds.add(sessionId)
     },
     shutdown,
+    endStdin: async boundMs => {
+      try {
+        state.process.stdin?.end()
+      } catch {
+        // The pipe is already closed; the wait below decides.
+      }
+      await settlesWithin(state.exited, boundMs)
+    },
   })
 }

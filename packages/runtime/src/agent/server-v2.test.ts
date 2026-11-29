@@ -1152,6 +1152,41 @@ describe('startOpenCodeV2Server', () => {
       expect(isAlive(created.readRecord().pid)).toBe(false)
     })
 
+    it('endStdin closes stdin and resolves once the server has exited, with no signal sent', async () => {
+      // #given a server that exits on EOF
+      const created = fixture({})
+      const killGroup = vi.fn<(pid: number, signal: NodeJS.Signals) => void>()
+      const result = await start(created, {deps: {killGroup}})
+      expect(result.success).toBe(true)
+      if (!result.success) return
+
+      // #when stdin is ended with a generous bound
+      await result.data.endStdin(5000)
+
+      // #then the child is gone and nothing was killed
+      expect(created.readLog()).toContain('stdin-closed')
+      expect(isAlive(created.readRecord().pid)).toBe(false)
+      expect(killGroup).not.toHaveBeenCalled()
+    })
+
+    it('endStdin resolves at its bound when the server ignores the stdin close, leaving it running', async () => {
+      // #given a server that does not exit on EOF
+      const created = fixture({ignoreStdinClose: true})
+      const result = await start(created)
+      expect(result.success).toBe(true)
+      if (!result.success) return
+
+      // #when
+      const began = Date.now()
+      await result.data.endStdin(150)
+
+      // #then it resolved at the bound, not on an exit
+      expect(Date.now() - began).toBeGreaterThanOrEqual(140)
+      expect(isAlive(result.data.pid)).toBe(true)
+      // cleanup
+      await result.data.shutdown()
+    })
+
     it('reports the exit as unconfirmed when the child cannot be confirmed gone', async () => {
       // #given a server that ignores EOF and a kill that does not take effect
       const created = fixture({ignoreStdinClose: true})

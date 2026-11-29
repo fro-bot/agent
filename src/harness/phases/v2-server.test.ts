@@ -8,7 +8,6 @@ import type {
 import type {ActionTracingSource} from '../../services/setup/tracing.js'
 import type {KeyProxyProbeResult} from './key-proxy-probe.js'
 import type {KeyProxyProcess} from './key-proxy-process.js'
-import type {SandboxLifecycle} from './sandbox-lifecycle.js'
 import type {StartActionOpenCodeV2Deps, StartActionOpenCodeV2Options} from './v2-server.js'
 import {execFileSync} from 'node:child_process'
 import * as fs from 'node:fs'
@@ -26,6 +25,7 @@ import {createRecordingTracer, spanNamed} from '../../shared/lifecycle-tracer.te
 import {createMockLogger, serializeLoggerCalls, unwrapErr, unwrapOk} from '../../shared/test-helpers.js'
 import {ok} from '../../shared/types.js'
 import {startKeyProxyProcess} from './key-proxy-process.js'
+import {SIGNAL_BEFORE_KILL_BOUND_MS, type SandboxLifecycle} from './sandbox-lifecycle.js'
 import {startActionOpenCodeV2} from './v2-server.js'
 
 // Passes straight through to the real scan; the spy lets one test read what the start hands it (both config variants).
@@ -78,6 +78,7 @@ function fakeServer(
     exited: new Promise(() => undefined),
     registerOwnedSession: () => undefined,
     shutdown,
+    endStdin: vi.fn(async () => undefined),
   }
   return {
     handle,
@@ -1709,6 +1710,7 @@ describe('startActionOpenCodeV2 with isolate-agent', () => {
     readonly release: ReturnType<typeof vi.fn>
     readonly launch: ReturnType<typeof vi.fn>
     readonly startKeyProxy: ReturnType<typeof vi.fn>
+    readonly registerSignalStop: Mock<SandboxLifecycle['registerSignalStop']>
     readonly log: LaunchLog
     readonly abort: () => void
   } {
@@ -1739,12 +1741,20 @@ describe('startActionOpenCodeV2 with isolate-agent', () => {
       log.reports.push(report)
       return ok(report.value)
     })
+    const registerSignalStop = vi.fn<SandboxLifecycle['registerSignalStop']>()
     return {
-      sandbox: {prepare: prepareMock, release, launch, startKeyProxy} as unknown as SandboxLifecycle,
+      sandbox: {
+        prepare: prepareMock,
+        release,
+        launch,
+        startKeyProxy,
+        registerSignalStop,
+      } as unknown as SandboxLifecycle,
       prepare: prepareMock,
       release,
       launch,
       startKeyProxy,
+      registerSignalStop,
       log,
       abort: () => controller.abort(),
     }
@@ -3271,6 +3281,23 @@ describe('startActionOpenCodeV2 with isolate-agent', () => {
       sandbox.abort()
       expect(startOptions?.signal?.aborted).toBe(true)
       expect(sandbox.log.reports.map(report => report.unconfirmed)).toEqual([false])
+    })
+
+    it('registers the server to end its stdin before the kill, bounded by the pre-kill cap', async () => {
+      // #given a prepared sandbox
+      const server = fakeServer()
+      const sandbox = fakeSandbox()
+
+      // #when the start runs
+      const result = await run(sandbox.sandbox, depsFor(server))
+
+      // #then a before-kill stop was registered, and running it ends the server's stdin with the cap
+      expect(result.success).toBe(true)
+      expect(sandbox.registerSignalStop).toHaveBeenCalledTimes(1)
+      const [stop, stopOptions] = sandbox.registerSignalStop.mock.calls[0] ?? []
+      expect(stopOptions).toEqual({beforeKill: true})
+      await stop()
+      expect(server.handle.endStdin).toHaveBeenCalledWith(SIGNAL_BEFORE_KILL_BOUND_MS)
     })
 
     it('never spawns when the lifecycle refuses the launch (the teardown has begun), and releases', async () => {
