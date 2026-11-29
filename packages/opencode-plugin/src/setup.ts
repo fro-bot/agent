@@ -37,6 +37,24 @@ export interface HostSurface {
 export type PluginCleanup = () => Promise<void>
 
 /**
+ * The directory a session itself was created in: `location.directory` of its record, as `ctx.session.get` returns it (the record
+ * itself, or wrapped in `data` as the HTTP API does), or `undefined` for any failure, absence or oddity. Never the host's own.
+ */
+async function sessionDirectoryOf(session: PluginSessionApi, sessionId: string): Promise<string | undefined> {
+  // The server rejects any other id with a schema error, which would only be noise here.
+  if (!sessionId.startsWith('ses')) return undefined
+  try {
+    const record = (value: unknown): Readonly<Record<string, unknown>> | undefined =>
+      typeof value === 'object' && value !== null ? (value as Readonly<Record<string, unknown>>) : undefined
+    const found = record(await session.get({sessionID: sessionId}))
+    const directory = record((record(found?.data) ?? found)?.location)?.directory
+    return typeof directory === 'string' && directory.length > 0 ? directory : undefined
+  } catch {
+    return undefined
+  }
+}
+
+/**
  * The only way into the tracing chunk. Called only when settings resolved to on, so with tracing off the dynamic import never
  * runs and the chunk and the SDK inside it are never evaluated. Every step (the import, SDK construction, hook
  * registration, and later the cleanup) is wrapped: a failure leaves the plugin exactly as it was, and the one log line
@@ -64,6 +82,7 @@ async function startTracing(
         env,
         log,
         directory: host.location.directory,
+        directoryOf: async sessionId => sessionDirectoryOf(host.session, sessionId),
         ...(typeof host.app?.version === 'string' ? {opencodeVersion: host.app.version} : {}),
       },
     )

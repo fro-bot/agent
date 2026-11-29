@@ -22,6 +22,9 @@ const LOCAL_WITHOUT_FILE = {HOME: '/nonexistent/fro-bot-home', XDG_CONFIG_HOME: 
 const ACTION = JSON.stringify({version: 1, host: 'action', tracing: 'off'})
 const ACTION_ENV = {[TRACING_LAUNCHER_ENV]: ACTION}
 
+/** `expect.any(Function)` is typed `any`; the matcher is only ever used as an expected value. */
+const anyFunction = expect.any(Function) as unknown
+
 function fakeHost() {
   const added: Added[] = []
   const order: string[] = []
@@ -370,7 +373,7 @@ describe('the lazy tracing entry', () => {
       endpoint: RELAY,
       identity: {repository: 'fro-bot/agent', runId: '1', attempt: '1', job: 'j', trigger: 'push'},
     })
-    expect(deps).toEqual({env, log, directory: '/work/repo'})
+    expect(deps).toEqual({env, log, directory: '/work/repo', directoryOf: anyFunction})
 
     // #and the host gets a cleanup that stops tracing
     await cleanup?.()
@@ -397,10 +400,61 @@ describe('the lazy tracing entry', () => {
     // #then only the host that named a version handed one over
     const deps = startTracing.mock.calls.map(call => call[2])
     expect(deps).toEqual([
-      {env, log, directory: '/work/repo', opencodeVersion: '2.4.2'},
-      {env, log, directory: '/work/repo'},
-      {env, log, directory: '/work/repo'},
+      {env, log, directory: '/work/repo', directoryOf: anyFunction, opencodeVersion: '2.4.2'},
+      {env, log, directory: '/work/repo', directoryOf: anyFunction},
+      {env, log, directory: '/work/repo', directoryOf: anyFunction},
     ])
+  })
+
+  describe('the directory lookup handed to tracing', () => {
+    const lookupWith = async (get: (input: {sessionID: string}) => Promise<unknown>) => {
+      const startTracing = vi.fn(
+        async (
+          _host: unknown,
+          _settings: unknown,
+          _deps: {directoryOf?: (sessionId: string) => Promise<string | undefined>},
+        ) => {
+          return {stop: async () => {}}
+        },
+      )
+      vi.doMock('./tracing/index.js', () => ({startTracing}))
+      const {setupFroBotPlugin: setup} = await freshSetup()
+      const {host} = fakeHost()
+      host.session.get = vi.fn(get)
+      await setup(host, {env: {[TRACING_LAUNCHER_ENV]: ON}, log: () => {}})
+      const directoryOf = startTracing.mock.calls[0]?.[2].directoryOf
+      if (directoryOf === undefined) throw new Error('no directoryOf handed over')
+      return {directoryOf, get: host.session.get as ReturnType<typeof vi.fn>}
+    }
+
+    it('reads the session’s own location.directory through `session.get`, bare or wrapped in data', async () => {
+      // #given hosts that return the record both ways
+      const bare = await lookupWith(async () => ({id: 'ses_9', location: {directory: '/work/other'}}))
+      const wrapped = await lookupWith(async () => ({data: {id: 'ses_9', location: {directory: '/work/other'}}}))
+
+      // #then each answers with that session's directory, not the host's (/work/repo)
+      await expect(bare.directoryOf('ses_9')).resolves.toBe('/work/other')
+      await expect(wrapped.directoryOf('ses_9')).resolves.toBe('/work/other')
+      expect(bare.get).toHaveBeenCalledWith({sessionID: 'ses_9'})
+    })
+
+    it.each([
+      ['rejects', async () => Promise.reject(new Error('boom'))],
+      ['finds nothing', async () => null],
+      ['has no location', async () => ({id: 'ses_9'})],
+      ['has a location with no directory', async () => ({location: {}})],
+      ['has a directory that is not text', async () => ({location: {directory: 7}})],
+      ['has an empty directory', async () => ({location: {directory: ''}})],
+    ])('is no directory when the host %s', async (_how, get) => {
+      const {directoryOf} = await lookupWith(get)
+      await expect(directoryOf('ses_9')).resolves.toBeUndefined()
+    })
+
+    it('does not ask the host about an id the server would reject', async () => {
+      const {directoryOf, get} = await lookupWith(async () => ({location: {directory: '/work/other'}}))
+      await expect(directoryOf('not-a-session')).resolves.toBeUndefined()
+      expect(get).not.toHaveBeenCalled()
+    })
   })
 
   it('routes the observer hooks to the host, by name', async () => {

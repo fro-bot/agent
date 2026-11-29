@@ -78,6 +78,13 @@ export interface TracePipelineOptions extends ActionRunContext {
    * waited for: a span exports with the repository only if discovery had already finished.
    */
   readonly repository?: RepositoryResolver | undefined
+  /**
+   * Local mode: asks the host for the directory a session was created in, for a session whose `session.created` the plugin never
+   * saw (it was created before the plugin was listening). It is that session's own directory, never the host's. Started as soon as
+   * such a session is first seen, bounded by `DIRECTORY_LOOKUP_TIMEOUT_MS`, and never waited for: a trace that exports before it
+   * settles has no repository. Any failure, a rejection included, is no directory.
+   */
+  readonly directoryOf?: ((sessionId: string) => Promise<string | undefined>) | undefined
   /** Frees each snapshot as its span leaves the pipeline. Absent: nothing is counted. */
   readonly ledger?: SnapshotLedger | undefined
   readonly now?: () => number
@@ -162,6 +169,10 @@ const MAX_IDENTIFIER_CHARS = 512
 const MAX_DIRECTORY_CHARS = 4096
 /** Sessions whose directory is remembered at once. */
 const MAX_SESSION_DIRECTORIES = 1024
+/** How long a host lookup of a session's directory may take. Past it the session has no directory. */
+export const DIRECTORY_LOOKUP_TIMEOUT_MS = 500
+/** Host lookups of a session's directory running at once. A session seen while all are taken is looked up on a later sighting. */
+const MAX_DIRECTORY_LOOKUPS = 4
 /** Traces whose repository is remembered at once. */
 const MAX_PINNED_TRACES = 1024
 
@@ -279,6 +290,19 @@ export function createTracePipeline(options: TracePipelineOptions): TracePipelin
     serverUrl: options.serverUrl,
     traceName: options.traceName,
   }
+  /** Remembers the directory a session was created in, and starts finding its repository. Bounded: the oldest is forgotten first. */
+  function rememberDirectory(sessionId: string, directory: string): void {
+    if (repository === undefined) return
+    sessionDirectories.delete(sessionId)
+    sessionDirectories.set(sessionId, directory)
+    // Early: by the time a span exports, the answer is usually there.
+    repository.prefetch(directory)
+    if (sessionDirectories.size > MAX_SESSION_DIRECTORIES) {
+      const oldest = sessionDirectories.keys().next()
+      if (oldest.done !== true) sessionDirectories.delete(oldest.value)
+    }
+  }
+
   /** Keeps a session's directory, and hands the observation on without it: the model has no use for a path. */
   function takeDirectory(observation: Observation): Observation {
     try {
@@ -292,20 +316,14 @@ export function createTracePipeline(options: TracePipelineOptions): TracePipelin
         directory.length <= MAX_DIRECTORY_CHARS &&
         sessionId.length <= MAX_IDENTIFIER_CHARS
       ) {
-        sessionDirectories.delete(sessionId)
-        sessionDirectories.set(sessionId, directory)
-        // Early: by the time a span exports, the answer is usually there.
-        repository.prefetch(directory)
-        if (sessionDirectories.size > MAX_SESSION_DIRECTORIES) {
-          const oldest = sessionDirectories.keys().next()
-          if (oldest.done !== true) sessionDirectories.delete(oldest.value)
-        }
+        rememberDirectory(sessionId, directory)
       }
       return {...observation, directory: undefined}
     } catch {
       return observation
     }
   }
+
   /** Observations waiting for the model, each with the raw text it holds against `maxInboxChars`. */
   const inbox: {readonly observation: Observation; readonly chars: number}[] = []
   /**
@@ -541,6 +559,73 @@ export function createTracePipeline(options: TracePipelineOptions): TracePipelin
     setImmediate(run)
   }
 
+  /** Sessions the host was asked about, running or finished, so none is asked twice. Bounded like `sessionDirectories`. */
+  const askedHost = new Set<string>()
+  /** Sessions the host is being asked about right now. */
+  const askingHost = new Set<string>()
+  const markAsked = (sessionId: string): void => {
+    askedHost.add(sessionId)
+    if (askedHost.size > MAX_SESSION_DIRECTORIES) {
+      const oldest = askedHost.values().next()
+      if (oldest.done !== true) askedHost.delete(oldest.value)
+    }
+  }
+
+  /**
+   * Asks the host where a session was created when no `session.created` has named it. The first sighting of such a session
+   * starts the lookup, in the background; one that settles with a directory is remembered as a creation event would have been.
+   * A session is asked once (a failure is not asked again), never twice at once, and a few at a time. Every failure, a late
+   * answer included, leaves the session without a directory, and so its trace without a repository. `arrived` is the observation
+   * as it came in, before `takeDirectory` took the directory off it.
+   */
+  function wantDirectory(arrived: Observation): void {
+    const {directoryOf} = options
+    if (repository === undefined || directoryOf === undefined) return
+    try {
+      const sessionId = sessionOf(arrived)
+      if (sessionId === undefined || sessionId.length > MAX_IDENTIFIER_CHARS) return
+      if (isPlainRecord(arrived) && arrived.kind === 'session.created') {
+        // A child created with a parent is not a root: its own directory decides nothing, so it is never asked about. A creation
+        // event that names its directory needs no lookup.
+        if (arrived.parentSessionId !== undefined) markAsked(sessionId)
+        if (arrived.directory !== undefined || arrived.parentSessionId !== undefined) return
+      }
+      if (sessionDirectories.has(sessionId) || askedHost.has(sessionId) || askingHost.has(sessionId)) return
+      if (askingHost.size >= MAX_DIRECTORY_LOOKUPS) return
+      askingHost.add(sessionId)
+      markAsked(sessionId)
+      let timer: NodeJS.Timeout | undefined
+      const timedOut = new Promise<undefined>(resolve => {
+        timer = setTimeout(() => {
+          resolve(undefined)
+        }, DIRECTORY_LOOKUP_TIMEOUT_MS)
+        // The timer must never keep a process alive.
+        timer.unref()
+      })
+      Promise.race([Promise.resolve().then(async () => directoryOf(sessionId)), timedOut])
+        .then(directory => {
+          // A creation event that arrived meanwhile has the same answer and is kept.
+          if (
+            stopped ||
+            typeof directory !== 'string' ||
+            directory.length === 0 ||
+            directory.length > MAX_DIRECTORY_CHARS ||
+            sessionDirectories.has(sessionId)
+          ) {
+            return
+          }
+          rememberDirectory(sessionId, directory)
+        })
+        .catch(() => {})
+        .finally(() => {
+          clearTimeout(timer)
+          askingHost.delete(sessionId)
+        })
+    } catch {
+      // A failure to ask is no directory.
+    }
+  }
+
   tick = setInterval(() => {
     inbox.push({observation: {kind: 'tick', at: now()}, chars: 0})
     schedule()
@@ -551,6 +636,7 @@ export function createTracePipeline(options: TracePipelineOptions): TracePipelin
     observe: arrived => {
       if (stopped) return
       const observation = takeDirectory(arrived)
+      wantDirectory(arrived)
       if (inbox.length - markers >= limits.maxInbox) {
         observationsDropped += 1
         releaseObservation(observation)

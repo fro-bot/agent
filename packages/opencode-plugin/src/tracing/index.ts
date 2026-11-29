@@ -59,6 +59,11 @@ export interface StartTracingOptions {
   readonly scrubber?: Scrubber
   /** The host's own `location.directory`, looked up early so the common one-project case is known by the first span. It is never a session's repository. */
   readonly directory?: string | undefined
+  /**
+   * Local mode: the directory a session was created in, from the host, for a session whose creation event the plugin never saw
+   * (the first one a server hosts is created before the plugin is listening). Never the host's own directory.
+   */
+  readonly directoryOf?: ((sessionId: string) => Promise<string | undefined>) | undefined
   /** The host's OpenCode version (`Plugin.Context.app.version`). Absent or not a plain version: the resource carries none. */
   readonly opencodeVersion?: string | undefined
   /** Reads this plugin's own version. Tests replace it; production reads the `package.json` beside the built files. */
@@ -146,6 +151,7 @@ export async function startTracing(
           // Local mode names its own traces, and says which repository they ran in (a label read from the checkout, never trusted).
           traceName: LOCAL_TRACE_NAME,
           repository,
+          directoryOf: options.directoryOf,
         }),
     ...(options.now === undefined ? {} : {now: options.now}),
   })

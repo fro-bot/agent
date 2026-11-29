@@ -889,6 +889,47 @@ describe.skipIf(!runnable)('tracing in a real opencode V2', () => {
     }, 120_000)
 
     it('names a local trace "opencode session" and labels it with the repository of its directory’s origin', async () => {
+      // #given a local session, created by the server's very first request (before the plugin is listening), in a real git checkout whose origin is a github.com remote
+      const origin = (sandbox: SandboxPaths, sink: OtlpSink): void => {
+        writeFile(sandbox, sink)
+        for (const args of [
+          ['init', '-q'],
+          ['remote', 'add', 'origin', 'https://github.com/acme/widget.git'],
+        ]) {
+          execFileSync('git', args, {cwd: sandbox.repo, stdio: 'ignore'})
+        }
+      }
+      await run(
+        {steps: [{all: ['S-ONE'], text: 'stdio answer'}], localMode: true, env: () => ({}), beforeStart: origin},
+        async h => {
+          const session = await h.session()
+
+          // #when a turn runs
+          await prompt(h.api, session, 'S-ONE hello')
+          await waitUntil('the root span', () => h.spans().some(isRoot), 60_000)
+          await h.stop()
+
+          // #then every span carries the slug, the root carries the local trace name, and nothing is an Action run's
+          const spans = h.spans()
+          expect(spans.some(isRoot)).toBe(true)
+          for (const span of spans) {
+            expect(span.attrs['langfuse.trace.metadata.repository']).toBe('acme/widget')
+            expect(span.attrs['fro_bot.repository']).toBeUndefined()
+            expect(span.attrs['langfuse.environment']).toBeUndefined()
+          }
+          for (const traceId of new Set(spans.map(span => span.traceId))) {
+            const named = spans.filter(
+              span => span.traceId === traceId && span.attrs['langfuse.trace.name'] !== undefined,
+            )
+            expect(named).toHaveLength(1)
+            expect(named[0] !== undefined && isRoot(named[0])).toBe(true)
+            expect(named[0]?.attrs['langfuse.trace.name']).toBe('opencode session')
+          }
+        },
+      )
+    }, 120_000)
+
+    it('labels a session created after the plugin was listening, from its creation event', async () => {
       // #given a local session in a real git checkout whose origin is a github.com remote
       const origin = (sandbox: SandboxPaths, sink: OtlpSink): void => {
         writeFile(sandbox, sink)
@@ -910,10 +951,9 @@ describe.skipIf(!runnable)('tracing in a real opencode V2', () => {
           beforeStart: origin,
         },
         async h => {
-          // The plugin hears of a session only if it was created after the plugin subscribed to the server's events: a session
-          // created before that (the first request boots the location and loads the plugin, which subscribes a moment later) is
-          // never announced to it, and its trace is left without a repository on purpose. A turn that has already exported a trace
-          // proves the subscription is live, so the session under test is created after one.
+          // A session created after the plugin subscribed to the server's events is announced to it by `session.created`, which names
+          // its directory. A turn that has already exported a trace proves the subscription is live, so this session is created after
+          // one; the case above covers a session the plugin was never told about.
           const warm = await h.session()
           await prompt(h.api, warm, 'S-WARM hello')
           await waitUntil('the warm-up trace', () => h.spans().some(isRoot), 60_000)

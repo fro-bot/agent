@@ -7,7 +7,7 @@ import {describe, expect, it, vi} from 'vitest'
 
 import {createScrubber} from './content.js'
 import {createRepositoryResolver} from './git-remote.js'
-import {createTracePipeline, randomIds} from './pipeline.js'
+import {createTracePipeline, DIRECTORY_LOOKUP_TIMEOUT_MS, randomIds} from './pipeline.js'
 import {
   createSnapshotLedger,
   snapshotPrompt,
@@ -1746,6 +1746,207 @@ describe('the repository of a trace', () => {
     } finally {
       clock.mockRestore()
     }
+  })
+
+  describe('a root whose creation the plugin never saw, asked of the host', () => {
+    /** Runs the nested-subagent turn through a live pipeline, with no creation event, and a host lookup the test controls. */
+    const unseenRoot = (directoryOf: (sessionId: string) => Promise<string | undefined>) => {
+      const {sink, spans} = collectingSink()
+      const peeked: string[] = []
+      const pipeline = createTracePipeline({
+        sink,
+        scrubber,
+        directoryOf,
+        repository: {
+          prefetch: () => {},
+          peek: directory => {
+            peeked.push(directory)
+            return REPOSITORIES[directory]
+          },
+        },
+      })
+      const observeTurn = (): void => {
+        for (const observation of fixture('subagent-nested').filter(
+          candidate => candidate.kind !== 'session.created',
+        )) {
+          pipeline.observe(observation)
+        }
+      }
+      const repositories = (): (string | undefined)[] =>
+        spans.map(span => span.attributes['langfuse.trace.metadata.repository'] as string | undefined)
+      return {pipeline, spans, peeked, observeTurn, repositories}
+    }
+
+    it('labels the trace with the session’s own directory when the answer is there before the first export', async () => {
+      // #given a host that knows where ses_1 was created
+      const directoryOf = vi.fn(async (sessionId: string) => (sessionId === 'ses_1' ? '/work/widget' : undefined))
+      const {pipeline, spans, observeTurn, repositories, peeked} = unseenRoot(directoryOf)
+
+      // #when the turn is observed with no creation event, and runs
+      observeTurn()
+      await flush()
+      pipeline.stop()
+
+      // #then every span names the root's repository, from the host's answer, and the root was asked about once
+      expect(spans.length).toBeGreaterThan(2)
+      expect(new Set(repositories())).toEqual(new Set(['acme/widget']))
+      expect(peeked).toEqual(['/work/widget'])
+      expect(directoryOf.mock.calls.filter(([sessionId]) => sessionId === 'ses_1')).toHaveLength(1)
+    })
+
+    it('asks about a session once, however often it is seen, and never twice at the same time', async () => {
+      // #given a host that is slow to answer
+      let release: ((directory: string) => void) | undefined
+      const directoryOf = vi.fn(
+        async (_sessionId: string) =>
+          new Promise<string | undefined>(resolve => {
+            release = resolve
+          }),
+      )
+      const {pipeline, observeTurn} = unseenRoot(directoryOf)
+
+      // #when the same turn (many observations of the same sessions) is seen, and again after the answer
+      observeTurn()
+      await flush()
+      const whileRunning = directoryOf.mock.calls.length
+      release?.('/work/widget')
+      await flush()
+      observeTurn()
+      await flush()
+      pipeline.stop()
+
+      // #then each session was asked about once: not again while running, and not again once answered
+      expect(new Set(directoryOf.mock.calls.map(([sessionId]) => sessionId)).size).toBe(directoryOf.mock.calls.length)
+      expect(directoryOf.mock.calls.length).toBe(whileRunning)
+    })
+
+    it.each([
+      ['rejects', async () => Promise.reject(new Error('boom'))],
+      [
+        'throws',
+        () => {
+          throw new Error('boom')
+        },
+      ],
+      ['finds no session', async () => undefined],
+      ['answers with something that is not a directory', async () => 42 as unknown as string],
+      ['answers with an empty directory', async () => ''],
+    ])(
+      'leaves the trace without a repository, and exports every span, when the host lookup %s',
+      async (_how, lookup) => {
+        // #given
+        const {pipeline, spans, observeTurn, repositories, peeked} = unseenRoot(lookup)
+
+        // #when
+        observeTurn()
+        await flush()
+        pipeline.stop()
+
+        // #then
+        expect(spans.length).toBeGreaterThan(2)
+        expect(repositories().every(repository => repository === undefined)).toBe(true)
+        expect(peeked).toEqual([])
+      },
+    )
+
+    it('gives up on a host that never answers, after its timeout, and leaves the trace without a repository', async () => {
+      // #given a host that never answers, and a clock for the timeout only
+      vi.useFakeTimers({toFake: ['setTimeout', 'clearTimeout']})
+      try {
+        const directoryOf = vi.fn(async (_sessionId: string) => new Promise<string | undefined>(() => {}))
+        const {pipeline, spans, observeTurn, repositories, peeked} = unseenRoot(directoryOf)
+
+        // #when the turn runs, and the timeout passes
+        observeTurn()
+        await new Promise(resolve => setImmediate(resolve))
+        pipeline.stop()
+        await vi.advanceTimersByTimeAsync(DIRECTORY_LOOKUP_TIMEOUT_MS + 1)
+
+        // #then nothing waited for it: every span exported, none has a repository, and it was asked once per session
+        expect(spans.length).toBeGreaterThan(2)
+        expect(repositories().every(repository => repository === undefined)).toBe(true)
+        expect(peeked).toEqual([])
+        expect(new Set(directoryOf.mock.calls.map(([sessionId]) => sessionId)).size).toBe(directoryOf.mock.calls.length)
+      } finally {
+        vi.useRealTimers()
+      }
+    })
+
+    it('asks about only a few sessions at a time, and frees a place when a host that never answers times out', async () => {
+      // #given a host that never answers, and five sessions seen in a row
+      vi.useFakeTimers({toFake: ['setTimeout', 'clearTimeout']})
+      try {
+        const directoryOf = vi.fn(async (_sessionId: string) => new Promise<string | undefined>(() => {}))
+        const {pipeline} = unseenRoot(directoryOf)
+        const seen = (sessionId: string): Observation => ({kind: 'execution.started', at: 1, sessionId})
+        for (const sessionId of ['ses_a', 'ses_b', 'ses_c', 'ses_d', 'ses_e']) pipeline.observe(seen(sessionId))
+        await vi.advanceTimersByTimeAsync(0)
+
+        // #then only four are being asked about; the fifth waits for a later sighting
+        expect(directoryOf.mock.calls.map(([sessionId]) => sessionId)).toEqual(['ses_a', 'ses_b', 'ses_c', 'ses_d'])
+
+        // #when their timeout passes, and the fifth is seen again
+        await vi.advanceTimersByTimeAsync(DIRECTORY_LOOKUP_TIMEOUT_MS + 1)
+        pipeline.observe(seen('ses_e'))
+        await vi.advanceTimersByTimeAsync(0)
+        pipeline.stop()
+
+        // #then the places were freed, and it was asked about
+        expect(directoryOf.mock.calls.map(([sessionId]) => sessionId)).toEqual([
+          'ses_a',
+          'ses_b',
+          'ses_c',
+          'ses_d',
+          'ses_e',
+        ])
+      } finally {
+        vi.useRealTimers()
+      }
+    })
+
+    it('does not label a trace whose first span exported before the host answered, and never half labels it', async () => {
+      // #given a host that answers only after the first export
+      let release: ((directory: string) => void) | undefined
+      const directoryOf = vi.fn(
+        async (_sessionId: string) =>
+          new Promise<string | undefined>(resolve => {
+            release = resolve
+          }),
+      )
+      const {pipeline, spans, observeTurn, repositories, peeked} = unseenRoot(directoryOf)
+      observeTurn()
+      await flush()
+      const exported = spans.length
+      expect(exported).toBeGreaterThan(0)
+
+      // #when the answer arrives late, and the rest of the turn exports
+      release?.('/work/widget')
+      await flush()
+      pipeline.stop()
+
+      // #then the trace was pinned with none: no span, early or late, carries the late answer
+      expect(spans.length).toBeGreaterThanOrEqual(exported)
+      expect(repositories().every(repository => repository === undefined)).toBe(true)
+      expect(peeked).toEqual([])
+    })
+
+    it('asks nothing in Action mode, nor about a session a creation event named, nor about a child created with a parent', async () => {
+      // #given a lookup that would answer, with no repository resolver (Action mode), and a root created with its directory
+      const directoryOf = vi.fn(async (_sessionId: string) => '/work/widget')
+      const action = createTracePipeline({sink: collectingSink().sink, scrubber, directoryOf})
+      for (const observation of fixture('text-turn')) action.observe(observation)
+      action.stop()
+      const {pipeline, observeTurn} = unseenRoot(directoryOf)
+      pipeline.observe(created('ses_1', '/work/widget'))
+      pipeline.observe(created('ses_2', undefined, 'ses_1'))
+      observeTurn()
+      await flush()
+      pipeline.stop()
+
+      // #then the host was never asked about the root that had a creation event, or the child created with a parent
+      expect(directoryOf.mock.calls.flat()).not.toContain('ses_1')
+      expect(directoryOf.mock.calls.flat()).not.toContain('ses_2')
+    })
   })
 
   it('exports every span, without a repository, when the lookup throws', () => {
