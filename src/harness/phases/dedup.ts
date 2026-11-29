@@ -55,10 +55,8 @@ export async function runDedup(
     return {shouldProceed: true, entity: null}
   }
 
-  if (triggerContext.action != null && DEDUP_BYPASS_ACTIONS.has(triggerContext.action)) {
-    logger.debug('Dedup bypassed for action', {action: triggerContext.action})
-    return {shouldProceed: true, entity}
-  }
+  const headSha = triggerContext.target?.headSha
+  logger.info('Dedup check', {eventType: triggerContext.eventType, action: triggerContext.action, headSha})
 
   const marker = await restoreDeduplicationMarker(repo, entity, logger, cacheAdapter)
   if (marker == null) {
@@ -92,6 +90,14 @@ export async function runDedup(
     return {shouldProceed: true, entity}
   }
 
+  // With a known head on both sides, only the same head is a duplicate. Otherwise (legacy marker) fall back to the
+  // action bypass so `synchronize`/`reopened` keep running.
+  const headsKnown = marker.headSha != null && headSha != null
+  const action = triggerContext.action
+  if (headsKnown ? marker.headSha !== headSha : action != null && DEDUP_BYPASS_ACTIONS.has(action)) {
+    return {shouldProceed: true, entity}
+  }
+
   logger.info('Skipping duplicate trigger within dedup window', {
     eventType: triggerContext.eventType,
     action: triggerContext.action,
@@ -122,6 +128,7 @@ export async function saveDedupMarker(
     eventType: triggerContext.eventType,
     entityType: entity.entityType,
     entityNumber: entity.entityNumber,
+    headSha: triggerContext.target?.headSha,
   }
 
   await saveDeduplicationMarker(repo, entity, marker, logger, cacheAdapter)
