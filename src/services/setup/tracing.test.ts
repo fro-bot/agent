@@ -285,6 +285,71 @@ describe('buildTracingRunLink', () => {
     expect(value).not.toContain(CREDENTIAL_CANARY)
   })
 
+  it.each([
+    ['github.com', 'https://github.com'],
+    ['a GitHub Enterprise origin', 'https://ghe.example.com'],
+    ['a GitHub Enterprise origin with a port', 'https://ghe.example.com:8443'],
+  ])('carries the server of %s, and writes it into a launcher document that stays on', (_name, serverUrl) => {
+    // #given a usable GITHUB_SERVER_URL
+    const link = buildTracingRunLink(ids, 'fro-bot/agent:issue-42', serverUrl)
+    const identity = unwrapOk(buildTracingRunIdentity(FACTS))
+
+    // #then the link names it, and the document the writer builds carries it with tracing on
+    expect(link.serverUrl).toBe(serverUrl)
+    expect(JSON.parse(buildTracingLauncherValue(buildActionTracingHost(43_210, identity, link)))).toMatchObject({
+      tracing: 'on',
+      serverUrl,
+    })
+  })
+
+  it.each([
+    ['plain http', 'http://github.com'],
+    ['a path', 'https://github.com/org'],
+    ['a query', 'https://github.com?x=1'],
+    ['userinfo', 'https://user:pw@github.com'],
+    ['an upper-case host', 'https://GitHub.com'],
+    ['no scheme', 'github.com'],
+    ['an empty string', ''],
+    ['nothing', undefined],
+  ])('leaves the server out for %s, and tracing stays on', (_name, serverUrl) => {
+    // #given a GITHUB_SERVER_URL the plugin would refuse, or none
+    const link = buildTracingRunLink(ids, 'fro-bot/agent:issue-42', serverUrl)
+    const identity = unwrapOk(buildTracingRunIdentity(FACTS))
+
+    // #then no key for it, and the document is still the "on" one (a refused field must never switch tracing off)
+    expect('serverUrl' in link).toBe(false)
+    expect(JSON.parse(buildTracingLauncherValue(buildActionTracingHost(43_210, identity, link)))).toMatchObject({
+      tracing: 'on',
+      sessionId: 'fro-bot/agent:issue-42',
+    })
+  })
+
+  it('writes the same bytes as before the plugin learned serverUrl: no key for it, so the pinned plugin keeps accepting the document', () => {
+    // #given today's Action inputs: the run identity and the link the harness builds, with no server URL anywhere
+    const identity = unwrapOk(buildTracingRunIdentity(FACTS))
+    const link = buildTracingRunLink(ids, 'fro-bot/agent:issue-42')
+    expect(Object.keys(link)).toEqual(['rootSpan', 'invocationId', 'sessionId'])
+    const {repository, runId, attempt, job, trigger} = identity
+
+    // #when
+    const value = buildTracingLauncherValue(buildActionTracingHost(43_210, identity, link))
+
+    // #then the document is, byte for byte, the one the writer produced before the field existed
+    expect(value).toBe(
+      JSON.stringify({
+        version: 1,
+        host: 'action',
+        tracing: 'on',
+        relay: 'http://127.0.0.1:43210/v1/traces',
+        identity: {repository, runId, attempt, job, trigger},
+        rootSpan: {traceId: ids.traceId, spanId: ids.rootSpanId},
+        sessionId: 'fro-bot/agent:issue-42',
+        invocationId: ids.invocationId,
+      }),
+    )
+    expect(value).not.toContain('serverUrl')
+  })
+
   it('keeps the link through every read of a live source, and drops all of it with the relay', () => {
     // #given
     const identity = unwrapOk(buildTracingRunIdentity(FACTS))
@@ -312,6 +377,20 @@ describe('readLifecycleRunIdentity', () => {
   it('takes the job from the invocation identity', () => {
     expect(readLifecycleRunIdentity({GITHUB_RUN_ATTEMPT: '2'}, 'triage')).toEqual({attempt: '2', job: 'triage'})
   })
+
+  it.each(['https://github.com', 'https://github.com/', 'https://ghe.example.com:8443'])(
+    'reads %s as the server',
+    serverUrl => {
+      expect(readLifecycleRunIdentity({GITHUB_SERVER_URL: serverUrl}, null)).toEqual({serverUrl})
+    },
+  )
+
+  it.each(['http://github.com', 'https://github.com/enterprise', 'https://GitHub.com', 'github.com', '  '])(
+    'leaves out a server the plugin would refuse: %j',
+    serverUrl => {
+      expect(readLifecycleRunIdentity({GITHUB_SERVER_URL: serverUrl}, null)).toEqual({})
+    },
+  )
 })
 
 describe('describeTraceEvent', () => {

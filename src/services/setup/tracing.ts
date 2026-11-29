@@ -1,9 +1,10 @@
 import type {Result} from '@bfra.me/es/result'
 import type {OpenCodeV2ActionTracingHost, TraceRelayHeader, TracingRunIdentity, TracingRunLink} from '@fro-bot/runtime'
 import type {Scrubber} from '@fro-bot/runtime/tracing/scrub'
+import type {LifecycleRunIdentity} from '../../shared/lifecycle-tracer.js'
 import type {TracingInputs} from '../../shared/types.js'
 import {err, ok} from '@bfra.me/es/result'
-import {ACTION_TRACING_OFF, isUsableTracingIdentity} from '@fro-bot/runtime'
+import {ACTION_TRACING_OFF, isUsableTracingIdentity, isUsableTracingServerUrl} from '@fro-bot/runtime'
 import {scrubSafeSessionId} from '@fro-bot/runtime/tracing/session-id'
 
 /**
@@ -107,14 +108,20 @@ export function buildActionTracingHost(
  * What ties the turn traces to the lifecycle trace: the run's root span (each turn root links to it), the one session id and the
  * invocation id. Each is present only when the lifecycle tracer has it; a tracer that is off (no trace ids) gives none of the
  * ids, and a conversation with no usable session id gives no session, so the turn spans keep OpenCode's own.
+ *
+ * `serverUrl` (`GITHUB_SERVER_URL`, from the parsed GitHub context) is sent only when the plugin would accept it, an `https`
+ * origin with nothing else. The launcher writer refuses a whole document over a refused field, so an unusable server is left
+ * out here and the run keeps its trace, only without the run's URL.
  */
 export function buildTracingRunLink(
   ids: {readonly traceId: string; readonly rootSpanId: string; readonly invocationId: string} | null,
   sessionId: string | undefined,
+  serverUrl?: string,
 ): TracingRunLink {
   return {
     ...(ids === null ? {} : {rootSpan: {traceId: ids.traceId, spanId: ids.rootSpanId}, invocationId: ids.invocationId}),
     ...(sessionId === undefined ? {} : {sessionId}),
+    ...(isUsableTracingServerUrl(serverUrl) ? {serverUrl} : {}),
   }
 }
 
@@ -143,7 +150,7 @@ export function buildTraceSessionId(
 export function readLifecycleRunIdentity(
   env: Readonly<Record<string, string | undefined>>,
   job: string | null,
-): Partial<TracingRunIdentity> {
+): LifecycleRunIdentity {
   const present = (value: string | undefined): string | undefined => {
     const trimmed = value?.trim() ?? ''
     return trimmed === '' ? undefined : trimmed
@@ -152,12 +159,15 @@ export function readLifecycleRunIdentity(
   const runId = present(env.GITHUB_RUN_ID)
   const attempt = present(env.GITHUB_RUN_ATTEMPT)
   const trigger = present(env.GITHUB_EVENT_NAME)
+  const serverUrl = present(env.GITHUB_SERVER_URL)
   return {
     ...(repository === undefined ? {} : {repository}),
     ...(runId === undefined ? {} : {runId}),
     ...(attempt === undefined ? {} : {attempt}),
     ...(job === null ? {} : {job}),
     ...(trigger === undefined ? {} : {trigger}),
+    // The run's page is built from it, so only a server the plugin would accept: the same check the launcher's `serverUrl` gets.
+    ...(isUsableTracingServerUrl(serverUrl) ? {serverUrl} : {}),
   }
 }
 

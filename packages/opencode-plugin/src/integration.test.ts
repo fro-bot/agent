@@ -158,56 +158,6 @@ describe.skipIf(!runnable)('built plugin in a real opencode V2', () => {
       expect({name, unavailable: text.includes('session store unavailable')}).toEqual({name, unavailable: false})
     }
   }, 90_000)
-
-  it('with no launcher variable, rejects a subagent resume with the fixed text, then lets a fresh subagent run', async () => {
-    // #given a server with no launcher variable, so no host the plugin admits a resume for, and a parent session
-    const created = await server.api('POST', '/api/session', {body: {location: {directory: sandbox.repo}}})
-    const sessionID = String(Reflect.get(Reflect.get(created.data as object, 'data') as object, 'id'))
-
-    // #when the model tries to resume a session, is refused, and then starts a fresh subagent
-    provider.script([
-      {
-        all: ['GUARD_PROMPT'],
-        none: ['"role":"tool"'],
-        tools: [
-          {
-            name: 'subagent',
-            args: {agent: 'general', description: 'resume', prompt: 'CHILD_PROMPT again', sessionID},
-          },
-        ],
-      },
-      {
-        all: ['GUARD_PROMPT', 'Session reuse is disabled'],
-        none: ['CHILD_DONE'],
-        tools: [{name: 'subagent', args: {agent: 'general', description: 'fresh', prompt: 'CHILD_PROMPT fresh'}}],
-      },
-      {all: ['CHILD_PROMPT'], none: ['GUARD_PROMPT'], text: 'CHILD_DONE'},
-      {all: ['GUARD_PROMPT', 'CHILD_DONE'], text: 'guard flow finished'},
-    ])
-    await prompt(sessionID, 'GUARD_PROMPT exercise the guard', 0)
-
-    // #then the model-visible rejection is the fixed text: no session id, no arguments
-    const afterReject = provider.requests.find(
-      request => request.body.includes('GUARD_PROMPT') && request.body.includes('Session reuse is disabled'),
-    )
-    expect(afterReject).toBeDefined()
-    const rejection = afterReject?.messages.find(
-      message => message.role === 'tool' && JSON.stringify(message.content).includes('Session reuse is disabled'),
-    )
-    const rejectionText = JSON.stringify(rejection?.content)
-    expect(rejectionText).toContain(TASK_REUSE_REJECTION)
-    expect(rejectionText).not.toContain('ses_')
-    expect(rejectionText).not.toContain('CHILD_PROMPT')
-
-    // #and the fresh subagent was allowed through: it ran and the parent saw its result
-    // A subagent is a background job: its report reaches the parent after the fresh dispatch returns, so wait for it.
-    const finalRequest = await waitFor('the parent to see the child result', async () =>
-      provider.requests.find(request => request.body.includes('GUARD_PROMPT') && request.body.includes('CHILD_DONE')),
-    )
-    expect(finalRequest).toBeDefined()
-    const children = await server.api('GET', `/api/session?parentID=${sessionID}`)
-    expect(records(dataOf(children))).toHaveLength(1)
-  }, 90_000)
 })
 
 const IDENTITY = {repository: 'fro-bot/agent', runId: '1', attempt: '1', job: 'it', trigger: 'workflow_dispatch'}
@@ -502,6 +452,45 @@ describe.skipIf(!runnable)('same-run subagent resume in a real opencode V2', () 
     await settle()
     const children = await childrenOf(rig, parentID)
     expect(children.map(child => child.id)).toEqual([childID])
+  }, 120_000)
+
+  it('with no launcher variable, leaves a resume alone: no guard is registered and the child is resumed', async () => {
+    // #given a server no Fro Bot launcher started (a workstation, the TUI, a consumer) and a parent whose child B ran
+    const rig = await launch({})
+    const marker = 'RESUME_NO_LAUNCHER'
+
+    // #and the plugin is loaded and active: a skipped plugin would let a stock resume through for the wrong reason
+    const entry = await waitFor('the fro-bot plugin to be listed', async () => {
+      const response = await rig.server.api('GET', '/api/plugin')
+      return records(dataOf(response)).find(plugin => plugin.id === FRO_BOT_PLUGIN_ID)
+    })
+    expect(entry.state).toEqual({status: 'active'})
+
+    // #when B reports and the parent resumes B by its actual id
+    const {parentID, childID} = await dispatchChild(rig, marker, id => [
+      {
+        all: [marker, 'CHILD_ALPHA_REPLY'],
+        none: ['CHILD_BETA_REPLY'],
+        tools: [
+          {
+            name: 'subagent',
+            args: {agent: 'general', description: 'again', prompt: 'CHILD_BETA second question', sessionID: id},
+          },
+        ],
+      },
+      {all: ['CHILD_BETA'], none: [marker], text: 'CHILD_BETA_REPLY'},
+      {all: [marker, 'CHILD_BETA_REPLY'], text: 'resume flow finished'},
+    ])
+
+    // #then the resume got past the plugin: B answered again and the parent saw the report
+    const finalRequest = await parentRequest(rig, marker, 'CHILD_BETA_REPLY')
+    expect(finalRequest.body).toContain('CHILD_ALPHA_REPLY')
+
+    // #and the refusal text never appeared anywhere, and B itself was prompted
+    expect(requestsToOthers(rig, marker, 'CHILD_BETA').length).toBeGreaterThan(0)
+    expect(rig.provider.requests.filter(request => request.body.includes(REFUSAL_MARKER))).toEqual([])
+    await settle()
+    expect((await childrenOf(rig, parentID)).map(child => child.id)).toEqual([childID])
   }, 120_000)
 
   it('on the Action host, refuses a foreign and an unknown id with the fixed text and prompts no session', async () => {

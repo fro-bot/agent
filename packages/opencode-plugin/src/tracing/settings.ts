@@ -34,20 +34,6 @@ export const TRACING_SETTINGS_VERSION = 1
 /** Variables a headless server (the Action, the workspace, any `opencode serve`) always has and a local session lacks. */
 export const HEADLESS_MARKERS = ['OPENCODE_PASSWORD', 'OPENCODE_CONFIG_CONTENT'] as const
 
-/**
- * True when the command line is `opencode … serve … --stdio`: a server a parent process embeds (an SDK client, a gateway,
- * the Action). `opencode serve --stdio` deletes `OPENCODE_PASSWORD` and `OPENCODE_SERVER_PASSWORD` from the process
- * environment before a plugin loads (measured on 2.3.2), so such a server started with only a password shows none of the
- * markers above. The command line is what still says so. A `serve` started by hand, or the background service
- * (`serve --service`; `--stdio` cannot be combined with it), is not embedded: the user's file is consent for those too.
- * The subcommand is the first non-option word after the program path; `--stdio` must come after it.
- */
-function isEmbeddedServe(argv: readonly string[]): boolean {
-  const rest = argv.slice(2)
-  const serve = rest.indexOf('serve')
-  return serve !== -1 && rest.slice(serve + 1).includes('--stdio')
-}
-
 /** The user file, relative to the user's config directory. Not under `opencode/`: OpenCode reads nothing from here. */
 export const USER_SETTINGS_RELATIVE_PATH = path.join('fro-bot', 'opencode-plugin', 'tracing.json')
 
@@ -85,6 +71,11 @@ export interface ActionRunContext {
   readonly rootSpan?: RootSpanContext | undefined
   readonly sessionId?: string | undefined
   readonly invocationId?: string | undefined
+  /**
+   * The GitHub server the run is on (`GITHUB_SERVER_URL`): an `https` origin with no path, query, fragment or credentials. The
+   * run's URL is built from it. A launcher written before the field existed does not carry it, and reads as it always has.
+   */
+  readonly serverUrl?: string | undefined
 }
 
 /**
@@ -141,8 +132,6 @@ export interface ResolveTracingSettingsInput {
   readonly platform?: NodeJS.Platform
   /** The current user's id. Defaults to `process.getuid()`. */
   readonly uid?: number | undefined
-  /** The command line. Defaults to `process.argv`. A `serve --stdio` command is a server a parent embeds: headless. */
-  readonly argv?: readonly string[] | undefined
   /** The machine's name. Defaults to `os.hostname()`. Read only for a local session with a valid user file. */
   readonly hostname?: (() => string) | undefined
 }
@@ -249,9 +238,28 @@ function parseTextField(value: unknown): string | undefined {
   return hasControlCharacter(value) ? undefined : value
 }
 
+/**
+ * A GitHub server origin: exactly `https://<host>[:<port>]`, optionally with one trailing slash, no more. The text must be
+ * what the URL parser would write back, so nothing is rewritten or discarded on the way (a path, a query, a fragment,
+ * credentials, an upper-case host, a default port, a non-ASCII host all fail). Bounded like an identity field.
+ */
+function parseServerUrl(value: unknown): string | undefined {
+  if (typeof value !== 'string' || value.length === 0 || value.length > MAX_IDENTITY_FIELD_CHARS) return undefined
+  if (hasControlCharacter(value)) return undefined
+  let url: URL
+  try {
+    url = new URL(value)
+  } catch {
+    return undefined
+  }
+  if (url.protocol !== 'https:' || url.username !== '' || url.password !== '') return undefined
+  if (value !== url.origin && value !== `${url.origin}/`) return undefined
+  return url.origin
+}
+
 /** The launcher's optional run link fields. A field that is present and not acceptable refuses them all: `undefined`. */
 function parseRunContext(document: Record<string, unknown>): ActionRunContext | undefined {
-  const context: {rootSpan?: RootSpanContext; sessionId?: string; invocationId?: string} = {}
+  const context: {rootSpan?: RootSpanContext; sessionId?: string; invocationId?: string; serverUrl?: string} = {}
   if (Object.hasOwn(document, 'rootSpan')) {
     const rootSpan = parseRootSpan(document.rootSpan)
     if (rootSpan === undefined) return undefined
@@ -266,6 +274,11 @@ function parseRunContext(document: Record<string, unknown>): ActionRunContext | 
     const invocationId = parseTextField(document.invocationId)
     if (invocationId === undefined) return undefined
     context.invocationId = invocationId
+  }
+  if (Object.hasOwn(document, 'serverUrl')) {
+    const serverUrl = parseServerUrl(document.serverUrl)
+    if (serverUrl === undefined) return undefined
+    context.serverUrl = serverUrl
   }
   return context
 }
@@ -286,7 +299,11 @@ function resolveLauncher(raw: string): TracingSettings {
   if (document.tracing === 'off') return off('action-off')
   if (document.tracing !== 'on') return off('launcher-malformed')
   if (
-    !hasKeys(document, ['version', 'host', 'tracing', 'relay', 'identity'], ['rootSpan', 'sessionId', 'invocationId'])
+    !hasKeys(
+      document,
+      ['version', 'host', 'tracing', 'relay', 'identity'],
+      ['rootSpan', 'sessionId', 'invocationId', 'serverUrl'],
+    )
   ) {
     return off('launcher-malformed')
   }
@@ -319,6 +336,18 @@ export function readLauncherHost(env: Readonly<Record<string, string | undefined
   }
   if (!isRecord(document) || document.version !== TRACING_SETTINGS_VERSION) return undefined
   return document.host === 'action' ? 'action' : undefined
+}
+
+/**
+ * Whether a Fro Bot launcher started this server, for the subagent resume guard: `'none'` when the launcher variable is
+ * absent (a workstation, the TUI, `opencode run`, any consumer), `'action'` when it names the Action (see
+ * `readLauncherHost`), and `'other'` for any variable that is present but does not: the workspace, an unknown host, or a
+ * malformed document. Presence alone means a Fro Bot launcher, so a present but unreadable variable stays fail-closed.
+ * Pure and never throws.
+ */
+export function readLauncherKind(env: Readonly<Record<string, string | undefined>>): 'action' | 'other' | 'none' {
+  if (env[TRACING_LAUNCHER_ENV] === undefined) return 'none'
+  return readLauncherHost(env) === 'action' ? 'action' : 'other'
 }
 
 /** Header names the exporter or the transport owns. A user file cannot set them. */
@@ -511,8 +540,11 @@ export function resolveTracingSettings(input: ResolveTracingSettingsInput): Trac
     // The launcher decides alone: a declared off or a workspace host is never overridden by a user file.
     if (launcher !== undefined) return finish(resolveLauncher(launcher))
 
-    // No launcher: something that is not this repo's Action started the server. A headless server stays off.
-    if (HEADLESS_MARKERS.some(marker => env[marker] !== undefined) || isEmbeddedServe(input.argv ?? process.argv)) {
+    // No launcher: something that is not this repo's Action started the server. A headless server stays off. The command
+    // line says nothing: `serve --stdio` is also how the interactive app's private backend starts (`--standalone`, `run`,
+    // ACP), and every launcher of this repo sets the variable above. Any other stdio server on this machine, an SDK
+    // embedder included, falls under the user file unless it passes `OPENCODE_CONFIG_CONTENT`.
+    if (HEADLESS_MARKERS.some(marker => env[marker] !== undefined)) {
       return finish(off('headless-host'))
     }
 

@@ -61,7 +61,7 @@ export async function configureGhAuth(
 
   if (token.length === 0) {
     logger.warning('No GitHub token available')
-    return {authenticated: false, method: 'none', botLogin: null}
+    return {authenticated: false, method: 'none', botLogin: null, childAuthUnavailable: provisionChildCredential}
   }
 
   // The child (model bash) can read process.env.GH_TOKEN and the hosts.yml
@@ -83,6 +83,7 @@ export async function configureGhAuth(
 
   logger.info('Configured authentication', {method})
 
+  let childAuthUnavailable = false
   if (provisionChildCredential && token.length > 0) {
     // Off-environment gh auth (#1147): the model's bash child has GH_TOKEN/GITHUB_TOKEN
     // scrubbed from its env before spawn, so `gh` can no longer authenticate via env var.
@@ -134,9 +135,11 @@ export async function configureGhAuth(
         // Non-fatal: the harness process still has GH_TOKEN for its own needs. A failed
         // `gh auth login` only degrades the model's own `gh` usage in the child, it does not
         // break setup.
-        logger.warning('gh auth login failed; model gh CLI usage in the child may be unauthenticated', {
+        logger.warning('gh auth login failed; the supplied GitHub token could not be provisioned for the agent', {
           exitCode: loginExit,
         })
+        // Still not fatal here: whether a run can do without it is the caller's call (see `onGhChildAuthUnavailable`).
+        childAuthUnavailable = true
         // A login that fails or times out can already have written hosts.yml, and nothing publishes this directory, so
         // nothing else would ever clean it up.
         await discardUnpublishedGhConfigDir(ghConfigDir, logger, recordGhConfigDir)
@@ -159,6 +162,8 @@ export async function configureGhAuth(
       if (ghConfigDir !== null && process.env.GH_CONFIG_DIR !== ghConfigDir) {
         await discardUnpublishedGhConfigDir(ghConfigDir, logger, recordGhConfigDir)
       }
+      // A throw after a login that took leaves the published directory, and the child's `gh` authenticated.
+      childAuthUnavailable = ghConfigDir === null || process.env.GH_CONFIG_DIR !== ghConfigDir
     }
   }
 
@@ -167,7 +172,7 @@ export async function configureGhAuth(
     botLogin = await getAuthenticatedUser(client, logger)
   }
 
-  return {authenticated: true, method, botLogin}
+  return {authenticated: true, method, botLogin, childAuthUnavailable}
 }
 
 export async function getBotLogin(client: Octokit, logger: Logger): Promise<string | null> {

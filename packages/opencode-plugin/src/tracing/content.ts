@@ -10,6 +10,8 @@
 
 import type {ActionIdentity} from './settings.js'
 
+import {pipelineRunUrl} from '@fro-bot/runtime/tracing/run-url'
+
 export * from '@fro-bot/runtime/tracing/scrub'
 
 /** Per-attribute ceilings for content, in serialized characters. */
@@ -219,6 +221,19 @@ export function extractPromptMessage(prompt: unknown): Json | undefined {
 }
 
 /**
+ * OpenTelemetry's CI/CD attributes for the run (`cicd.pipeline.run.id` and `cicd.pipeline.run.url.full`, in the core
+ * conventions at release-candidate stability; the GenAI revision this plugin pins does not define them). The id is the run id
+ * the other identity attributes carry; the URL needs the launcher's server and is left out without it.
+ */
+function ciPipelineRunAttributes(identity: ActionIdentity, serverUrl: string | undefined): Record<string, string> {
+  const url = serverUrl === undefined ? undefined : pipelineRunUrl(serverUrl, identity)
+  return {
+    'cicd.pipeline.run.id': identity.runId,
+    ...(url === undefined ? {} : {'cicd.pipeline.run.url.full': url}),
+  }
+}
+
+/**
  * Identity the Action supplies, as the attributes every span of its runs carries: the `fro_bot.*` names, and a mirror of each
  * under `langfuse.trace.metadata.<key>`. Langfuse's OTLP ingestion (`extractMetadata` in langfuse/langfuse
  * `OtelIngestionProcessor.ts`) reads every `langfuse.trace.metadata.*` attribute of every span into that span's metadata at the top
@@ -232,6 +247,7 @@ export function extractPromptMessage(prompt: unknown): Json | undefined {
 export const actionIdentityAttributes = (
   identity: ActionIdentity,
   invocationId?: string | undefined,
+  serverUrl?: string | undefined,
 ): Record<string, string> => ({
   'fro_bot.repository': identity.repository,
   'fro_bot.run.id': identity.runId,
@@ -243,6 +259,7 @@ export const actionIdentityAttributes = (
   'langfuse.trace.metadata.run_attempt': identity.attempt,
   'langfuse.trace.metadata.job': identity.job,
   'langfuse.trace.metadata.trigger': identity.trigger,
+  ...ciPipelineRunAttributes(identity, serverUrl),
   ...(invocationId === undefined
     ? {}
     : {'fro_bot.invocation.id': invocationId, 'langfuse.trace.metadata.invocation_id': invocationId}),

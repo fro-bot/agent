@@ -55,6 +55,12 @@ export interface GhAuthResult {
   readonly authenticated: boolean
   readonly method: 'app-token' | 'github-token' | 'none'
   readonly botLogin: string | null
+  /**
+   * `true` when the child credential was to be provisioned and the model's own `gh` still has none: no token, a login that
+   * failed or timed out, or a config directory that could not be set up. Always `false` when the credential is withheld,
+   * since no login is attempted there.
+   */
+  readonly childAuthUnavailable: boolean
 }
 
 /**

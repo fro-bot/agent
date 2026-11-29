@@ -59,6 +59,11 @@ export type Observation = ObservationBase &
         readonly sessionId: string
         readonly parentSessionId?: string | undefined
         readonly agent?: string | undefined
+        /**
+         * `location.directory` of the session. The pipeline takes it off at ingress, for the local repository label: the turn model never
+         * sees it.
+         */
+        readonly directory?: string | undefined
       }
     | {readonly kind: 'execution.started'; readonly sessionId: string}
     | {

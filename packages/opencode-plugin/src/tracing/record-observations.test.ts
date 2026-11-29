@@ -76,6 +76,24 @@ describe('reportStateOf', () => {
 })
 
 describe('observeEvent', () => {
+  it('reads the directory a session was created in, and only a string one', () => {
+    // #given session.created events with a location, without one, and with a malformed one
+    const created = (data: Record<string, unknown>) => observeEvent(event('session.created', {...data}))
+
+    // #then
+    expect(created({location: {directory: '/work/widget'}, parentID: 'ses_0', agent: 'build'})).toEqual({
+      kind: 'session.created',
+      at: 1_000,
+      sessionId: SES,
+      parentSessionId: 'ses_0',
+      agent: 'build',
+      directory: '/work/widget',
+    })
+    expect(created({})).toMatchObject({kind: 'session.created', directory: undefined})
+    expect(created({location: {directory: 42}})).toMatchObject({directory: undefined})
+    expect(created({location: 'nope'})).toMatchObject({directory: undefined})
+  })
+
   it('maps the events the model reads', () => {
     // #given / #when / #then
     expect(observeEvent(event('session.execution.started', {}))).toEqual({
