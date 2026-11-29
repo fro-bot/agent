@@ -73,8 +73,6 @@ export interface TracePipelineOptions extends ActionRunContext {
   readonly identity?: ActionIdentity | undefined
   /** What a trace's root span is named in Langfuse. Absent: the Action's name. */
   readonly traceName?: string | undefined
-  /** Local mode: the directory of the host's own location, for a session whose creation event named none. */
-  readonly directory?: string | undefined
   /**
    * Local mode: directories to the `owner/repo` of their checkouts. Discovery is started when a directory is first seen and never
    * waited for: a span exports with the repository only if discovery had already finished.
@@ -231,7 +229,7 @@ export function createTracePipeline(options: TracePipelineOptions): TracePipelin
   const now = options.now ?? Date.now
   /**
    * The directory each session was created in, from its `session.created` event. Bounded: the oldest is forgotten first, and a
-   * session whose directory is forgotten, or was never seen, takes the host's.
+   * session whose directory is forgotten, or was never seen, has none.
    */
   const sessionDirectories = new Map<string, string>()
   const {repository} = options
@@ -241,10 +239,11 @@ export function createTracePipeline(options: TracePipelineOptions): TracePipelin
     ...(repository === undefined
       ? {}
       : {
-          // Asked once per trace. The trace's ROOT session decides, falling back to the host's directory, whatever its linked
-          // children were created in: one trace, one repository. Never waits: a lookup not finished yet is no repository.
+          // Asked once per trace. The trace's ROOT session decides, whatever its linked children were created in: one trace, one
+          // repository. A root whose creation was not seen has no known directory and so no repository: the host's directory is
+          // not its, and a missing label is safer than a wrong one. Never waits: a lookup not finished yet is no repository.
           repositoryOf: (rootSessionId: string) => {
-            const directory = sessionDirectories.get(rootSessionId) ?? options.directory
+            const directory = sessionDirectories.get(rootSessionId)
             return directory === undefined ? undefined : repository.peek(directory)
           },
         }),

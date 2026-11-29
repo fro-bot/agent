@@ -1658,20 +1658,18 @@ describe('the repository of a trace', () => {
   const REPOSITORIES: Record<string, string> = {
     '/work/widget': 'acme/widget',
     '/work/other': 'acme/other',
-    '/work/host': 'acme/host',
   }
 
   /** The recorded nested-subagent turn (root `ses_1`, children `ses_2` and `ses_3`), with creation events put in front of it. */
   const exportNested = (
     creations: readonly Observation[],
-    options: {readonly host?: string; readonly answers?: (directory: string, call: number) => string | undefined} = {},
+    options: {readonly answers?: (directory: string, call: number) => string | undefined} = {},
   ): {repositories: (string | undefined)[]; asked: string[]; traces: number} => {
     const {sink, spans} = collectingSink()
     const asked: string[] = []
     const pipeline = createTracePipeline({
       sink,
       scrubber,
-      directory: options.host,
       repository: {
         prefetch: () => {},
         peek: directory => {
@@ -1694,14 +1692,11 @@ describe('the repository of a trace', () => {
 
   it('is asked once per trace, for the root session’s directory', () => {
     // #given a root created in one checkout and a linked child created in another
-    const {repositories, asked, traces} = exportNested(
-      [
-        created('ses_1', '/work/widget'),
-        created('ses_2', '/work/other', 'ses_1'),
-        created('ses_3', '/work/other', 'ses_2'),
-      ],
-      {host: '/work/host'},
-    )
+    const {repositories, asked, traces} = exportNested([
+      created('ses_1', '/work/widget'),
+      created('ses_2', '/work/other', 'ses_1'),
+      created('ses_3', '/work/other', 'ses_2'),
+    ])
 
     // #then every span of the trace names the root's repository, and nothing else was looked up
     expect(traces).toBe(1)
@@ -1710,29 +1705,29 @@ describe('the repository of a trace', () => {
     expect(asked).toEqual(['/work/widget'])
   })
 
-  it('uses the host’s directory for a resumed root that has no creation event, whatever its linked children say', () => {
+  it('leaves the repository unset for a root whose creation was not seen, whatever its children say', () => {
     // #given a root the plugin never saw created, and children created in another checkout
-    const {repositories, asked, traces} = exportNested(
-      [created('ses_2', '/work/other', 'ses_1'), created('ses_3', '/work/other', 'ses_2')],
-      {host: '/work/host'},
-    )
+    const {repositories, asked, traces} = exportNested([
+      created('ses_2', '/work/other', 'ses_1'),
+      created('ses_3', '/work/other', 'ses_2'),
+    ])
 
-    // #then one repository across the whole trace: the host's, never the children's
+    // #then one trace, and no span of it names a repository: a missing label beats the wrong one
     expect(traces).toBe(1)
     expect(repositories.length).toBeGreaterThan(2)
-    expect(new Set(repositories)).toEqual(new Set(['acme/host']))
-    expect(asked).toEqual(['/work/host'])
+    expect(repositories.every(repository => repository === undefined)).toBe(true)
+    expect(asked).toEqual([])
   })
 
-  it('does not keep a directory over the bound, and the creation event still reaches the model', () => {
+  it('leaves the repository unset when the root’s directory was not kept, and the creation event still reaches the model', () => {
     // #given a path no filesystem would give
     const long = `/${'d'.repeat(5_000)}`
-    const {repositories, asked} = exportNested([created('ses_1', long)], {host: '/work/host'})
+    const {repositories, asked} = exportNested([created('ses_1', long)])
 
-    // #then the host's directory stands, and spans were exported
+    // #then spans were exported, none names a repository, and nothing was looked up
     expect(repositories.length).toBeGreaterThan(0)
-    expect(new Set(repositories)).toEqual(new Set(['acme/host']))
-    expect(asked).not.toContain(long)
+    expect(repositories.every(repository => repository === undefined)).toBe(true)
+    expect(asked).toEqual([])
   })
 
   it('pins a trace with no repository when discovery had not finished, and never labels part of it', () => {
@@ -1763,7 +1758,7 @@ describe('the repository of a trace', () => {
       read: async () => new Promise<string | undefined>(() => {}),
       budgetMs: 60_000,
     })
-    const pipeline = createTracePipeline({sink, scrubber, directory: '/work/host', repository})
+    const pipeline = createTracePipeline({sink, scrubber, repository})
     pipeline.observe(created('ses_1', '/work/widget'))
     for (const observation of fixture('text-turn')) pipeline.observe(observation)
 
@@ -1780,7 +1775,7 @@ describe('the repository of a trace', () => {
     const {sink, spans} = collectingSink()
     const read = vi.fn(async () => new Promise<string | undefined>(() => {}))
     const repository = createRepositoryResolver({read, budgetMs: 10, limit: 2})
-    const pipeline = createTracePipeline({sink, scrubber, directory: '/work/host', repository})
+    const pipeline = createTracePipeline({sink, scrubber, repository})
     for (const [index, directory] of ['/work/a', '/work/b', '/work/c', '/work/d'].entries()) {
       pipeline.observe(created(`ses_${index + 10}`, directory))
     }
@@ -1799,7 +1794,7 @@ describe('the repository of a trace', () => {
   it('asks nothing when the pipeline has no resolver, as in Action mode', () => {
     // #given a pipeline with no resolver
     const {sink, spans} = collectingSink()
-    const pipeline = createTracePipeline({sink, scrubber, directory: '/work/host'})
+    const pipeline = createTracePipeline({sink, scrubber})
     pipeline.observe(created('ses_1', '/work/widget'))
     for (const observation of fixture('text-turn')) pipeline.observe(observation)
     pipeline.stop()

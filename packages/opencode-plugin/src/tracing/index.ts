@@ -57,7 +57,7 @@ export interface StartTracingOptions {
   readonly drainBoundMs?: number
   /** Replaces the scrubber (tests that force the safety net). Production builds its own from `env`. */
   readonly scrubber?: Scrubber
-  /** The host's own `location.directory`: the local repository of a session whose creation event names no directory. */
+  /** The host's own `location.directory`, looked up early so the common one-project case is known by the first span. It is never a session's repository. */
   readonly directory?: string | undefined
   /** The host's OpenCode version (`Plugin.Context.app.version`). Absent or not a plain version: the resource carries none. */
   readonly opencodeVersion?: string | undefined
@@ -125,7 +125,7 @@ export async function startTracing(
       log('tracing stopped exporting after repeated failures')
     },
   })
-  // Local mode: the repository of the host's own directory is looked up now, in the background, so it is known by the first span.
+  // Local mode: the host's own directory is looked up now, in the background: sessions created there find the answer ready.
   const repository = local ? createRepositoryResolver() : undefined
   if (options.directory !== undefined) repository?.prefetch(options.directory)
   // Snapshots pending export are counted apart from the exporter's queue; the pipeline frees each as its span leaves.
@@ -145,7 +145,6 @@ export async function startTracing(
       : {
           // Local mode names its own traces, and says which repository they ran in (a label read from the checkout, never trusted).
           traceName: LOCAL_TRACE_NAME,
-          directory: options.directory,
           repository,
         }),
     ...(options.now === undefined ? {} : {now: options.now}),

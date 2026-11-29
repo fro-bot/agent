@@ -232,16 +232,16 @@ describe('a local trace', () => {
   it.each([
     ['the event names no location', {}],
     ['no session.created event was seen', 'none' as const],
-  ])('falls back to the host’s directory when %s', async (_label, created) => {
-    // #given
+  ])('sets no repository, not the host’s, when %s', async (_label, created) => {
+    // #given a host directory that is a github checkout, and a root whose directory the plugin never learned
     const host = checkout('host', 'ssh://git@github.com/acme/host.git')
 
     // #when
     const spans = await exportTurn(LOCAL, {session: 'ses_root', created}, {directory: host})
 
-    // #then
+    // #then every span exports, and none names a repository: a missing label beats the wrong one
     expect(spans.length).toBeGreaterThan(1)
-    for (const span of spans) expect(attribute(span, REPOSITORY)).toBe('acme/host')
+    for (const span of spans) expect(attribute(span, REPOSITORY)).toBeUndefined()
   })
 
   it.each([
