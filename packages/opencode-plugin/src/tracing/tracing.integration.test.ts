@@ -900,27 +900,48 @@ describe.skipIf(!runnable)('tracing in a real opencode V2', () => {
         }
       }
       await run(
-        {steps: [{all: ['S-ONE'], text: 'stdio answer'}], localMode: true, env: () => ({}), beforeStart: origin},
+        {
+          steps: [
+            {all: ['S-WARM'], text: 'warm answer'},
+            {all: ['S-ONE'], text: 'stdio answer'},
+          ],
+          localMode: true,
+          env: () => ({}),
+          beforeStart: origin,
+        },
         async h => {
+          // The plugin hears of a session only if it was created after the plugin subscribed to the server's events: a session
+          // created before that (the first request boots the location and loads the plugin, which subscribes a moment later) is
+          // never announced to it, and its trace is left without a repository on purpose. A turn that has already exported a trace
+          // proves the subscription is live, so the session under test is created after one.
+          const warm = await h.session()
+          await prompt(h.api, warm, 'S-WARM hello')
+          await waitUntil('the warm-up trace', () => h.spans().some(isRoot), 60_000)
           const session = await h.session()
 
-          // #when a turn runs
+          // #when a turn runs in the session created after the plugin was listening
           await prompt(h.api, session, 'S-ONE hello')
-          await waitUntil('the root span', () => h.spans().some(isRoot), 60_000)
+          await waitUntil(
+            'the root span of that session',
+            () => h.spans().some(span => isRoot(span) && span.attrs['session.id'] === session),
+            60_000,
+          )
           await h.stop()
 
-          // #then every span carries the slug, the root carries the local trace name, and nothing is an Action run's
+          // #then every span of that trace carries the slug, the root carries the local trace name, and nothing is an Action run's
           const spans = h.spans()
-          expect(spans.some(isRoot)).toBe(true)
-          for (const span of spans) {
+          const trace = spans.find(span => isRoot(span) && span.attrs['session.id'] === session)?.traceId
+          expect(trace).toBeDefined()
+          for (const span of spans.filter(candidate => candidate.traceId === trace)) {
             expect(span.attrs['langfuse.trace.metadata.repository']).toBe('acme/widget')
             expect(span.attrs['fro_bot.repository']).toBeUndefined()
             expect(span.attrs['langfuse.environment']).toBeUndefined()
           }
+          // and no trace, the warm-up's included, is half labelled, and each is named once, by its root
           for (const traceId of new Set(spans.map(span => span.traceId))) {
-            const named = spans.filter(
-              span => span.traceId === traceId && span.attrs['langfuse.trace.name'] !== undefined,
-            )
+            const inTrace = spans.filter(span => span.traceId === traceId)
+            expect(new Set(inTrace.map(span => span.attrs['langfuse.trace.metadata.repository'])).size).toBe(1)
+            const named = inTrace.filter(span => span.attrs['langfuse.trace.name'] !== undefined)
             expect(named).toHaveLength(1)
             expect(named[0] !== undefined && isRoot(named[0])).toBe(true)
             expect(named[0]?.attrs['langfuse.trace.name']).toBe('opencode session')

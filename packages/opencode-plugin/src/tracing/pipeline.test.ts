@@ -1706,6 +1706,72 @@ describe('the repository of a trace', () => {
     expect(asked).toEqual(['/work/widget'])
   })
 
+  it('names the root’s directory when its creation arrives after the trace’s first span was built, before it exports', async () => {
+    // #given a pipeline whose work slice is cut short by a clock the test drives: one slice builds the trace's first spans (the
+    // inbox still has observations in it, so nothing exports yet) and ends
+    let ticks = 0
+    const clock = vi.spyOn(performance, 'now').mockImplementation(() => (ticks += 1))
+    try {
+      const {sink, spans} = collectingSink()
+      const asked: string[] = []
+      const pipeline = createTracePipeline({
+        sink,
+        scrubber,
+        limits: {sliceMs: 25},
+        repository: {
+          prefetch: () => {},
+          peek: directory => {
+            asked.push(directory)
+            return REPOSITORIES[directory]
+          },
+        },
+      })
+      const turn = fixture('subagent-nested').filter(candidate => candidate.kind !== 'session.created')
+      for (const observation of turn) pipeline.observe(observation)
+      await new Promise(resolve => setImmediate(resolve))
+      // the first span (a title request) is built by now, and nothing has been exported
+      expect(spans).toHaveLength(0)
+
+      // #when the root's creation is observed, late, and the work goes on
+      pipeline.observe(created('ses_1', '/work/widget'))
+      pipeline.stop()
+
+      // #then the trace was pinned when it first exported, by which time the root's directory was known: one repository, the root's
+      expect(new Set(spans.map(span => span.traceId)).size).toBe(1)
+      expect(spans.length).toBeGreaterThan(2)
+      expect(new Set(spans.map(span => span.attributes['langfuse.trace.metadata.repository']))).toEqual(
+        new Set(['acme/widget']),
+      )
+      expect(asked).toEqual(['/work/widget'])
+    } finally {
+      clock.mockRestore()
+    }
+  })
+
+  it('exports every span, without a repository, when the lookup throws', () => {
+    // #given
+    const {sink, spans} = collectingSink()
+    const pipeline = createTracePipeline({
+      sink,
+      scrubber,
+      repository: {
+        prefetch: () => {},
+        peek: () => {
+          throw new Error('disk on fire')
+        },
+      },
+    })
+    pipeline.observe(created('ses_1', '/work/widget'))
+    for (const observation of fixture('subagent-nested').filter(candidate => candidate.kind !== 'session.created')) {
+      pipeline.observe(observation)
+    }
+    pipeline.stop()
+
+    // #then
+    expect(spans.length).toBeGreaterThan(2)
+    for (const span of spans) expect(span.attributes['langfuse.trace.metadata.repository']).toBeUndefined()
+  })
+
   it('leaves the repository unset for a root whose creation was not seen, whatever its children say', () => {
     // #given a root the plugin never saw created, and children created in another checkout
     const {repositories, asked, traces} = exportNested([

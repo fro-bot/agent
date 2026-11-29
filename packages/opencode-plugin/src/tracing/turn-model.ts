@@ -51,10 +51,7 @@ interface RecordBase {
   readonly sessionId: string
   /** The session whose turn this trace is: the grouping key for a whole tree. */
   readonly rootSessionId: string
-  /**
-   * The repository the trace was pinned to (local mode): the same on every span of the trace, or on none. Set by the model's
-   * `repositoryOf` lookup, asked once per trace.
-   */
+  /** The repository of the trace (local mode). The model never sets it: the pipeline pins one per trace when the first span exports. */
   readonly repository?: string | undefined
   readonly agent: string | undefined
   /** Fields that were not captured, by name. Absent means not captured, never empty. */
@@ -310,9 +307,6 @@ interface TraceState {
   activeExecutions: number
   openSpans: number
   closed: boolean
-  /** The repository the trace was pinned to, once `repositoryPinned`: asked for once, when its first span is built. */
-  repository: string | undefined
-  repositoryPinned: boolean
 }
 
 interface PendingItem {
@@ -517,12 +511,6 @@ const isSubagentDispatch = (tool: {readonly tool: string}): boolean => tool.tool
 export function createTurnModel(options: {
   readonly ids: IdSource
   readonly limits?: Partial<TurnModelLimits>
-  /**
-   * Local mode: the repository a trace's root session works in, or `undefined` when it is not known (yet). Asked ONCE per trace,
-   * when its first span is built, and the answer (or its absence) is pinned: every span of the trace carries it or none does. It
-   * must not wait for anything. A lookup that throws is no answer.
-   */
-  readonly repositoryOf?: (rootSessionId: string) => string | undefined
 }): TurnModel {
   const limits: TurnModelLimits = {...DEFAULT_LIMITS, ...options.limits}
   const {ids} = options
@@ -565,19 +553,6 @@ export function createTurnModel(options: {
 
   const emit = (record: SpanRecord): void => {
     out.push(record)
-  }
-
-  /** The repository every span of `trace` carries: asked for on the first call, then the same answer for the trace's life. */
-  function repositoryOf(trace: TraceState): string | undefined {
-    if (!trace.repositoryPinned) {
-      trace.repositoryPinned = true
-      try {
-        trace.repository = options.repositoryOf?.(trace.rootSessionId)
-      } catch {
-        trace.repository = undefined
-      }
-    }
-    return trace.repository
   }
 
   // ------------------------------------------------------------------ traces and sessions
@@ -634,8 +609,6 @@ export function createTurnModel(options: {
       activeExecutions: 0,
       openSpans: 0,
       closed: false,
-      repository: undefined,
-      repositoryPinned: false,
     }
     traces.add(trace)
     return trace
@@ -743,7 +716,6 @@ export function createTurnModel(options: {
       error: invoke.error,
       sessionId: invoke.sessionId,
       rootSessionId: trace.rootSessionId,
-      repository: repositoryOf(trace),
       agent: invoke.agent,
       gaps: [...invoke.gaps],
       marks: [...invoke.marks, ...extraMarks],
@@ -789,7 +761,6 @@ export function createTurnModel(options: {
       error: unbound ? undefined : error,
       sessionId: request.sessionId,
       rootSessionId: request.trace.rootSessionId,
-      repository: repositoryOf(request.trace),
       agent: request.agent ?? (unbound ? undefined : request.stepAgent),
       gaps: unbound
         ? ['step-binding-uncertain', ...(request.gaps.has('request') ? ['request'] : [])]
@@ -838,7 +809,6 @@ export function createTurnModel(options: {
       error: failed ? {type: extra.errorType ?? 'tool.execution', message: extra.message} : undefined,
       sessionId: tool.sessionId,
       rootSessionId: tool.trace.rootSessionId,
-      repository: repositoryOf(tool.trace),
       // The asking request's agent is only as good as its binding: one already uncertain names no agent (the hook's or the session's do).
       agent: tool.agent ?? (tool.offerBasis?.certain === false ? undefined : tool.askedAgent) ?? tool.ownerAgent,
       gaps: [...tool.gaps],

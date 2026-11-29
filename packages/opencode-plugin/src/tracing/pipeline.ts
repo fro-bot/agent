@@ -162,6 +162,8 @@ const MAX_IDENTIFIER_CHARS = 512
 const MAX_DIRECTORY_CHARS = 4096
 /** Sessions whose directory is remembered at once. */
 const MAX_SESSION_DIRECTORIES = 1024
+/** Traces whose repository is remembered at once. */
+const MAX_PINNED_TRACES = 1024
 
 interface Measured {
   /** Characters of omittable free text. */
@@ -236,18 +238,39 @@ export function createTracePipeline(options: TracePipelineOptions): TracePipelin
   const model = createTurnModel({
     ids: options.ids ?? randomIds(),
     ...(options.modelLimits === undefined ? {} : {limits: options.modelLimits}),
-    ...(repository === undefined
-      ? {}
-      : {
-          // Asked once per trace. The trace's ROOT session decides, whatever its linked children were created in: one trace, one
-          // repository. A root whose creation was not seen has no known directory and so no repository: the host's directory is
-          // not its, and a missing label is safer than a wrong one. Never waits: a lookup not finished yet is no repository.
-          repositoryOf: (rootSessionId: string) => {
-            const directory = sessionDirectories.get(rootSessionId)
-            return directory === undefined ? undefined : repository.peek(directory)
-          },
-        }),
   })
+  /**
+   * Local mode: the repository each trace was pinned to, by trace id, or `undefined` for a trace pinned with none. Bounded: the
+   * oldest is forgotten first, which only matters to a trace that exports a span after this many others have started.
+   */
+  const pins = new Map<string, string | undefined>()
+  /**
+   * The repository every span of `record`'s trace carries. Asked ONCE per trace, when its first span EXPORTS, and the answer (or
+   * its absence) is pinned: every span of the trace carries it or none does. The trace's ROOT session decides, whatever its
+   * linked children were created in: one trace, one repository. A root whose creation was not seen has no known directory and so
+   * no repository: the host's directory is not its, and a missing label is safer than a wrong one.
+   *
+   * It is asked at export, not when the span is built, because the root's `session.created` can arrive after the first
+   * observation of its trace (the hooks and the event stream are separate channels): the inbox drains before any record exports,
+   * so a creation that has arrived by then is not missed. Never waits: a lookup not finished yet is no repository.
+   */
+  function pinRepository(record: SpanRecord): string | undefined {
+    if (repository === undefined) return undefined
+    if (pins.has(record.traceId)) return pins.get(record.traceId)
+    const directory = sessionDirectories.get(record.rootSessionId)
+    let slug: string | undefined
+    try {
+      slug = directory === undefined ? undefined : repository.peek(directory)
+    } catch {
+      slug = undefined
+    }
+    pins.set(record.traceId, slug)
+    if (pins.size > MAX_PINNED_TRACES) {
+      const oldest = pins.keys().next()
+      if (oldest.done !== true) pins.delete(oldest.value)
+    }
+    return slug
+  }
   const attributeOptions: AttributeOptions = {
     identity: options.identity,
     rootSpan: options.rootSpan,
@@ -454,7 +477,14 @@ export function createTracePipeline(options: TracePipelineOptions): TracePipelin
 
   function exportRecord(record: SpanRecord): void {
     try {
-      options.sink.export(toExportSpan(record, attributeOptions, options.scrubber))
+      const pinned = pinRepository(record)
+      options.sink.export(
+        toExportSpan(
+          pinned === undefined ? record : {...record, repository: pinned},
+          attributeOptions,
+          options.scrubber,
+        ),
+      )
     } catch {
       recordsFailed += 1
       tellSink(1)
