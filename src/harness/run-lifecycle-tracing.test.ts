@@ -130,7 +130,12 @@ vi.mock('../shared/logger.js', () => ({
     return logger
   }),
 }))
-vi.mock('./config/outputs.js', () => ({setActionOutputs: vi.fn(), setInvocationOutcomeOutput: vi.fn()}))
+// Only `setActionOutputs` is replaced: `setInvocationOutcomeOutput` stays real, so the rows below pin the workflow output itself
+// (`core.setOutput('invocation-outcome', ...)`), and a renamed output name or a missing call fails them.
+vi.mock('./config/outputs.js', async importOriginal => ({
+  ...(await importOriginal<typeof import('./config/outputs.js')>()),
+  setActionOutputs: vi.fn(),
+}))
 vi.mock('./phases/log-snapshot.js', () => ({snapshotLogDirectory: vi.fn(async () => '/runner-temp/logs')}))
 vi.mock('./phases/acknowledge.js', () => ({runAcknowledge: vi.fn()}))
 vi.mock('./phases/bootstrap.js', () => ({runBootstrap: vi.fn()}))
@@ -711,6 +716,8 @@ describe('run with lifecycle tracing', () => {
         expect(attr(rootOf(spans), 'fro_bot.outcome')).toBe('failed')
         expect(attr(rootOf(spans), 'fro_bot.reason')).toBe('github-auth-unavailable')
         expect(attr(rootOf(spans), 'fro_bot.exit_code')).toBe(1)
+        const outcomeOutputs = vi.mocked(core.setOutput).mock.calls.filter(([name]) => name === 'invocation-outcome')
+        expect(outcomeOutputs).toEqual([['invocation-outcome', 'failed']])
         await expectNoServerOrModel()
       },
     )
@@ -730,6 +737,8 @@ describe('run with lifecycle tracing', () => {
         expect(vi.mocked(core.setFailed)).not.toHaveBeenCalled()
         expect(attr(rootOf(spans), 'fro_bot.outcome')).toBe('skipped')
         expect(attr(rootOf(spans), 'fro_bot.reason')).toBe('prompt_required')
+        const outcomeOutputs = vi.mocked(core.setOutput).mock.calls.filter(([name]) => name === 'invocation-outcome')
+        expect(outcomeOutputs).toEqual([['invocation-outcome', 'skipped']])
         await expectNoServerOrModel()
       },
     )
@@ -1165,13 +1174,17 @@ describe('run with lifecycle tracing', () => {
     it('ends the root failed, with exit code 1, when a final write throws, and lets the error go on', async () => {
       // #given a run that succeeds all the way to its last writes, one of which (the outputs) throws
       await arrange({cacheSaveOutcome: 'persisted'})
-      const {setInvocationOutcomeOutput} = await import('./config/outputs.js')
-      vi.mocked(setInvocationOutcomeOutput).mockImplementationOnce(() => {
-        throw new Error('outputs file is gone')
+      const core = await import('@actions/core')
+      vi.mocked(core.setOutput).mockImplementation(name => {
+        if (name === 'invocation-outcome') throw new Error('outputs file is gone')
       })
 
       // #when
-      await expect(run()).rejects.toThrow('outputs file is gone')
+      try {
+        await expect(run()).rejects.toThrow('outputs file is gone')
+      } finally {
+        vi.mocked(core.setOutput).mockImplementation(() => {})
+      }
 
       // #then the root does not say succeeded for a run that is about to fail: failed, with the exit code the process ends with
       const root = rootOf(allSpans(target))

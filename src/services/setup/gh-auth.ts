@@ -135,7 +135,7 @@ export async function configureGhAuth(
         // Non-fatal: the harness process still has GH_TOKEN for its own needs. A failed
         // `gh auth login` only degrades the model's own `gh` usage in the child, it does not
         // break setup.
-        logger.warning('gh auth login failed; model gh CLI usage in the child may be unauthenticated', {
+        logger.warning('gh auth login failed; the supplied GitHub token could not be provisioned for the agent', {
           exitCode: loginExit,
         })
         // Still not fatal here: whether a run can do without it is the caller's call (see `onGhChildAuthUnavailable`).

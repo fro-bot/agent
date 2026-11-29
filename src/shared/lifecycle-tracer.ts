@@ -7,9 +7,11 @@ import type {TracingInputs} from './types.js'
 import {Buffer} from 'node:buffer'
 import {randomBytes} from 'node:crypto'
 import process from 'node:process'
-import {parseTraceRelayConfig} from '@fro-bot/runtime'
+import {isUsableTracingServerUrl, parseTraceRelayConfig} from '@fro-bot/runtime'
 import {createSpanExporter} from '@fro-bot/runtime/tracing/exporter'
+import {pipelineRunUrl} from '@fro-bot/runtime/tracing/run-url'
 import {createScrubber, MAX_LITERAL_CHARS, MIN_LITERAL_CHARS, scrubSpan} from '@fro-bot/runtime/tracing/scrub'
+import {parseActionVersion, readActionVersion} from './action-version.js'
 
 /**
  * The Action's own trace of one invocation: a run-wide recorder (held like `metrics`) that keeps spans, events and outcomes
@@ -309,6 +311,12 @@ export function createNoopTracer(): LifecycleTracer {
   }
 }
 
+/**
+ * Whatever of the run identity exists, plus the server the run is on (`GITHUB_SERVER_URL`), which is not part of the turn trace's
+ * identity but is what turns the run id into the run's page.
+ */
+export type LifecycleRunIdentity = Readonly<Partial<TracingRunIdentity & {serverUrl: string}>>
+
 export interface CreateLifecycleTracerOptions {
   /** The parsed trace inputs. Off means the no-op. */
   readonly inputs: TracingInputs
@@ -316,7 +324,13 @@ export interface CreateLifecycleTracerOptions {
   /** The run's secrets. The tracer adds the trace credential to it. */
   readonly registry: SecretRegistry
   /** Whatever of the run identity exists: tracing does not depend on the turn trace's complete identity. */
-  readonly identity?: Readonly<Partial<TracingRunIdentity>>
+  readonly identity?: LifecycleRunIdentity
+  /**
+   * The Action's release version, for the resource's `service.version` and `langfuse.release`. Default: the version read from
+   * the repo-root `package.json` (`readActionVersion`); passing the key, even as `undefined`, skips that read. Anything that is
+   * not a plain `X.Y.Z` release version leaves both unset.
+   */
+  readonly actionVersion?: string | undefined
   /**
    * Adds spans to a trace another process started (the post step, after the main step's root has ended): the ids come from the
    * main step's record, no root span is recorded or exported, and every span with no parent hangs from the main step's root.
@@ -711,6 +725,21 @@ export function createLifecycleTracer(options: CreateLifecycleTracerOptions): Li
     identityAttributes[`fro_bot.${key}`] = value
     identityAttributes[`langfuse.trace.metadata.${key.replace('.', '_')}`] = value
   }
+  // OpenTelemetry's CI/CD names for the run, the same two the plugin's turn spans carry (one URL builder, in the runtime). The id
+  // goes wherever the run id does; the URL needs a server the plugin would accept and parts it can build from, else it is left out.
+  const {repository, runId, attempt, serverUrl} = identity
+  if (runId !== undefined && runId.length <= IDENTITY_MAX_CHARS) identityAttributes['cicd.pipeline.run.id'] = runId
+  if (
+    repository !== undefined &&
+    runId !== undefined &&
+    attempt !== undefined &&
+    serverUrl !== undefined &&
+    isUsableTracingServerUrl(serverUrl)
+  ) {
+    const runUrl = pipelineRunUrl(serverUrl, {repository, runId, attempt})
+    if (runUrl !== undefined) identityAttributes['cicd.pipeline.run.url.full'] = runUrl
+  }
+  const actionVersion = parseActionVersion('actionVersion' in options ? options.actionVersion : readActionVersion())
 
   /**
    * One field of the summary, scrubbed on its own and then cut: before it is part of any JSON, so a redaction can never reach
@@ -989,6 +1018,10 @@ export function createLifecycleTracer(options: CreateLifecycleTracerOptions): Li
       const exporter = (options.createExporter ?? createSpanExporter)({
         url,
         serviceName: LIFECYCLE_SERVICE_NAME,
+        // Resource-level, like the plugin's: Langfuse reads `release` from the span, then the resource, so every span has it.
+        ...(actionVersion === undefined
+          ? {}
+          : {resourceAttributes: {'service.version': actionVersion, 'langfuse.release': actionVersion}}),
         headers: Object.fromEntries(headers.map(({name, value}) => [name, value])),
         reportCounts: false,
         ...(options.exporterLimits === undefined ? {} : {limits: options.exporterLimits}),

@@ -162,6 +162,37 @@ describe('the post step’s span', () => {
       expect(spans.some(item => item.name === 'action.main')).toBe(false)
     })
 
+    it('carries the run’s CI/CD link on the post span, and no URL when the server is not one the plugin would accept', async () => {
+      // #given a run on a usable server
+      setState(traced())
+      vi.stubEnv('GITHUB_SERVER_URL', 'https://github.com')
+
+      // #when
+      await post()
+
+      // #then every post-step span has the run id and the URL
+      const spans = spansOf(target)
+      expect(spans.map(span => span.name).toSorted()).toEqual(['cache save retry', 'post'])
+      for (const span of spans) {
+        expect(attr(span, 'cicd.pipeline.run.id')).toBe('77')
+        expect(attr(span, 'cicd.pipeline.run.url.full')).toBe('https://github.com/fro-bot/agent/actions/runs/77')
+      }
+    })
+
+    it('omits the URL, and keeps the run id, when GITHUB_SERVER_URL is not usable', async () => {
+      // #given an http server
+      setState(traced())
+      vi.stubEnv('GITHUB_SERVER_URL', 'http://github.example.com')
+
+      // #when
+      await post()
+
+      // #then
+      const span = named(spansOf(target), 'post')
+      expect(attr(span, 'cicd.pipeline.run.id')).toBe('77')
+      expect(attr(span, 'cicd.pipeline.run.url.full')).toBeUndefined()
+    })
+
     it.each([
       {state: {shouldSaveCache: 'false'}, action: 'skip', reason: 'event-not-processed'},
       {state: {cacheSaved: 'durable'}, action: 'skip', reason: 'saved-durable'},

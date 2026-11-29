@@ -1,6 +1,7 @@
 import type {Result} from '@bfra.me/es/result'
 import type {OpenCodeV2ActionTracingHost, TraceRelayHeader, TracingRunIdentity, TracingRunLink} from '@fro-bot/runtime'
 import type {Scrubber} from '@fro-bot/runtime/tracing/scrub'
+import type {LifecycleRunIdentity} from '../../shared/lifecycle-tracer.js'
 import type {TracingInputs} from '../../shared/types.js'
 import {err, ok} from '@bfra.me/es/result'
 import {ACTION_TRACING_OFF, isUsableTracingIdentity, isUsableTracingServerUrl} from '@fro-bot/runtime'
@@ -149,7 +150,7 @@ export function buildTraceSessionId(
 export function readLifecycleRunIdentity(
   env: Readonly<Record<string, string | undefined>>,
   job: string | null,
-): Partial<TracingRunIdentity> {
+): LifecycleRunIdentity {
   const present = (value: string | undefined): string | undefined => {
     const trimmed = value?.trim() ?? ''
     return trimmed === '' ? undefined : trimmed
@@ -158,12 +159,15 @@ export function readLifecycleRunIdentity(
   const runId = present(env.GITHUB_RUN_ID)
   const attempt = present(env.GITHUB_RUN_ATTEMPT)
   const trigger = present(env.GITHUB_EVENT_NAME)
+  const serverUrl = present(env.GITHUB_SERVER_URL)
   return {
     ...(repository === undefined ? {} : {repository}),
     ...(runId === undefined ? {} : {runId}),
     ...(attempt === undefined ? {} : {attempt}),
     ...(job === null ? {} : {job}),
     ...(trigger === undefined ? {} : {trigger}),
+    // The run's page is built from it, so only a server the plugin would accept: the same check the launcher's `serverUrl` gets.
+    ...(isUsableTracingServerUrl(serverUrl) ? {serverUrl} : {}),
   }
 }
 
