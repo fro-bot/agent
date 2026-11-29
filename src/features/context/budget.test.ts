@@ -297,6 +297,7 @@ describe('formatContextForPrompt', () => {
           state: 'APPROVED',
           body: 'LGTM!',
           createdAt: '2024-02-01T10:00:00Z',
+          commitId: null,
           comments: [],
         },
       ],

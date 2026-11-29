@@ -82,6 +82,8 @@ export interface TriggerTarget {
   readonly commitId?: string
   /** Head commit SHA from the `pull_request` event payload (pull_request only) */
   readonly headSha?: string
+  /** `before` SHA from the `pull_request.synchronize` event payload (synchronize only) */
+  readonly beforeSha?: string
 }
 
 /**

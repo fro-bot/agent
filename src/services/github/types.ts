@@ -103,6 +103,8 @@ export interface NormalizedPullRequestEvent {
     readonly draft: boolean
     /** `pull_request.head.sha` from the event payload -- immutable for the run. */
     readonly headSha: string
+    /** `before` from a `synchronize` payload (the head before the push); null for other actions. */
+    readonly beforeSha: string | null
     /** `pull_request.head.repo.full_name`; null when the head repository is deleted or the payload omits it. */
     readonly headRepoFullName: string | null
     readonly authorAssociation: string

@@ -82,6 +82,7 @@ export async function hydratePullRequestContext(
     state: r.state,
     body: r.body,
     createdAt: r.createdAt,
+    commitId: r.commit?.oid ?? null,
     comments: r.comments.nodes.map(c => ({
       id: c.id,
       author: c.author?.login ?? null,

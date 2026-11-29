@@ -1006,6 +1006,36 @@ describe('routeEvent', () => {
       expect(result.context.target?.headSha).toBe('event-head-sha')
     })
 
+    it('maps the synchronize before SHA onto target.beforeSha', () => {
+      // #given a synchronize event carrying before/head SHAs
+      const payload = {
+        action: 'synchronize',
+        before: 'old-sha',
+        after: 'event-head-sha',
+        pull_request: {
+          head: {sha: 'event-head-sha'},
+          number: 99,
+          title: 'feat: add new feature',
+          body: 'Description of the feature',
+          state: 'open',
+          user: {login: 'contributor'},
+          draft: false,
+          locked: false,
+          author_association: 'COLLABORATOR',
+        },
+        repository: {owner: {login: 'owner'}, name: 'repo'},
+        sender: {login: 'contributor'},
+      }
+      const ghContext = createMockGitHubContext('pull_request', payload)
+
+      // #when routing the event
+      const result = routeEvent(ghContext, logger, {botLogin: 'fro-bot'})
+
+      // #then both SHAs reach the target
+      expect(result.context.target?.headSha).toBe('event-head-sha')
+      expect(result.context.target?.beforeSha).toBe('old-sha')
+    })
+
     it('maps normalized labels onto target.labels', () => {
       // #given a pull_request event with labels on the payload
       const payload = {
