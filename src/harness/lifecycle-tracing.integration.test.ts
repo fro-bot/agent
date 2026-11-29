@@ -246,7 +246,7 @@ describe('the lifecycle trace at a real OTLP receiver', () => {
         'phase_count',
         'failed_phases',
       ].map(key => metadata(key)),
-    ).toEqual(['issue_comment', 'issue_comment.created', 'fro-bot/agent', 'main', false, 'failed', 'exception', 4, 2])
+    ).toEqual(['issue_comment', 'issue_comment.created', 'fro-bot/agent', 'main', false, 'failed', 'exception', 4, 1])
     expect(metadata('duration_ms')).toEqual(anyNumber)
     expect(attr(root, 'langfuse.observation.level')).toBe('ERROR')
     expect(attr(root, 'langfuse.observation.status_message')).toBe('exception')

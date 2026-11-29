@@ -868,7 +868,7 @@ export function createLifecycleTracer(options: CreateLifecycleTracerOptions): Li
       reason: bounded?.text,
       duration_ms: duration,
       phase_count: phases.length,
-      failed_phases: phases.filter(phase => phase.outcome !== 'succeeded').length,
+      failed_phases: phases.filter(phase => phase.outcome === 'failed').length,
     }
     for (const [key, value] of Object.entries(metadata))
       if (value !== undefined) attributes[`${SUMMARY_METADATA_PREFIX}.${key}`] = value
