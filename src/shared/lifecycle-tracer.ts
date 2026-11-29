@@ -11,7 +11,7 @@ import {isUsableTracingServerUrl, parseTraceRelayConfig} from '@fro-bot/runtime'
 import {createSpanExporter} from '@fro-bot/runtime/tracing/exporter'
 import {pipelineRunUrl} from '@fro-bot/runtime/tracing/run-url'
 import {createScrubber, MAX_LITERAL_CHARS, MIN_LITERAL_CHARS, scrubSpan} from '@fro-bot/runtime/tracing/scrub'
-import {bakedActionVersion, parseActionVersion} from './action-version.js'
+import {parseActionVersion, readActionVersion} from './action-version.js'
 
 /**
  * The Action's own trace of one invocation: a run-wide recorder (held like `metrics`) that keeps spans, events and outcomes
@@ -326,8 +326,9 @@ export interface CreateLifecycleTracerOptions {
   /** Whatever of the run identity exists: tracing does not depend on the turn trace's complete identity. */
   readonly identity?: LifecycleRunIdentity
   /**
-   * The Action's release version, for the resource's `service.version` and `langfuse.release`. Default: the version baked in at
-   * build time. Anything that is not a semantic version leaves both unset.
+   * The Action's release version, for the resource's `service.version` and `langfuse.release`. Default: the version read from
+   * the repo-root `package.json` (`readActionVersion`); passing the key, even as `undefined`, skips that read. Anything that is
+   * not a semantic version leaves both unset.
    */
   readonly actionVersion?: string | undefined
   /**
@@ -738,7 +739,7 @@ export function createLifecycleTracer(options: CreateLifecycleTracerOptions): Li
     const runUrl = pipelineRunUrl(serverUrl, {repository, runId, attempt})
     if (runUrl !== undefined) identityAttributes['cicd.pipeline.run.url.full'] = runUrl
   }
-  const actionVersion = parseActionVersion(options.actionVersion ?? bakedActionVersion())
+  const actionVersion = parseActionVersion('actionVersion' in options ? options.actionVersion : readActionVersion())
 
   /**
    * One field of the summary, scrubbed on its own and then cut: before it is part of any JSON, so a redaction can never reach

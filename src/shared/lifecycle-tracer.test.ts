@@ -300,7 +300,7 @@ describe('createLifecycleTracer', () => {
       }
 
       it('sets service.version and langfuse.release on the resource when the version is a semantic version', async () => {
-        // #given a bundle built with FRO_BOT_ACTION_VERSION=1.2.3
+        // #given a release checkout whose package.json holds 1.2.3
         const target = await sink()
         const {tracer} = harness(target.url, {actionVersion: '1.2.3'})
         tracer.root.end()

@@ -1,12 +1,6 @@
 import {readFile} from 'node:fs/promises'
 import {describe, expect, it} from 'vitest'
-import {
-  actionVersionDefine,
-  assertPinPresent,
-  assertVersionPresent,
-  formatThirdPartyNotices,
-  type LicenseEntry,
-} from './tsdown.config.js'
+import {assertPinPresent, assertVersionPresent, formatThirdPartyNotices, type LicenseEntry} from './tsdown.config.js'
 
 describe('assertPinPresent', () => {
   const pin = {
@@ -159,30 +153,5 @@ describe('formatThirdPartyNotices', () => {
     expect(parts).toHaveLength(2)
     expect(parts[0]).toBe('alpha@1.0.0\nMIT\nAlpha license')
     expect(parts[1]).toBe('beta@2.0.0\nBSD-2-Clause\nBeta license')
-  })
-})
-
-describe('actionVersionDefine', () => {
-  it('bakes the release version in as a string literal', () => {
-    // #given the release job's environment
-    // #when/#then
-    expect(actionVersionDefine({FRO_BOT_ACTION_VERSION: '1.2.3'})).toEqual({FRO_BOT_BAKED_ACTION_VERSION: '"1.2.3"'})
-  })
-
-  it.each([undefined, '', '  '])(
-    'bakes in `undefined` when the variable is %j, so the bundle names no version',
-    value => {
-      // #given a developer's or the pre-push check's environment
-      // #when/#then
-      expect(actionVersionDefine({FRO_BOT_ACTION_VERSION: value})).toEqual({FRO_BOT_BAKED_ACTION_VERSION: 'undefined'})
-    },
-  )
-
-  it('quotes a hostile value as one string literal, never as code', () => {
-    // #given/#when
-    const value = actionVersionDefine({FRO_BOT_ACTION_VERSION: '1.2.3");process.exit(1);("'})
-
-    // #then
-    expect(JSON.parse(value.FRO_BOT_BAKED_ACTION_VERSION as string)).toBe('1.2.3");process.exit(1);("')
   })
 })
