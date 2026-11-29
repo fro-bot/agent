@@ -542,6 +542,32 @@ describe('routeEvent', () => {
     expect(result.context.eventType).toBe('unsupported')
   })
 
+  it('skips a discussion created event (no comment) instead of throwing', () => {
+    // #given a raw `discussion` created payload, which carries no `comment`
+    const payload = {
+      action: 'created',
+      discussion: {
+        number: 7,
+        title: 'New discussion',
+        body: 'Hello @fro-bot',
+        locked: false,
+        user: {login: 'discussant'},
+        author_association: 'MEMBER',
+      },
+      repository: {name: 'repo', owner: {login: 'owner'}},
+      sender: {login: 'discussant'},
+    }
+    const ghContext = createMockGitHubContext('discussion', payload)
+
+    // #when routing the event
+    const result = routeEvent(ghContext, logger)
+
+    // #then it should skip as unsupported
+    expect(result.shouldProcess).toBe(false)
+    expect(result.shouldProcess === false && result.skipReason).toBe('unsupported_event')
+    expect(result.context.eventType).toBe('unsupported')
+  })
+
   it('builds complete TriggerContext for issue_comment', () => {
     // #given an issue_comment on a PR
     const payload = createIssueCommentCreatedEvent({
