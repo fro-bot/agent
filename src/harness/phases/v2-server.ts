@@ -766,7 +766,7 @@ export async function startActionOpenCodeV2(
     }
 
     const spawnConfig = spawnConfigFromConfig(built.content)
-    const modelProvider = modelProviderId(options.model)
+    const modelProvider = modelProviderId(options.model ?? undefined)
 
     // --- 6b. Key proxy probe (isolate-agent) ---------------------------------------------------------------
     //
