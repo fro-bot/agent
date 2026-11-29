@@ -3296,7 +3296,7 @@ describe('startActionOpenCodeV2 with isolate-agent', () => {
       expect(sandbox.registerSignalStop).toHaveBeenCalledTimes(1)
       const [stop, stopOptions] = sandbox.registerSignalStop.mock.calls[0] ?? []
       expect(stopOptions).toEqual({beforeKill: true})
-      await stop()
+      await stop?.()
       expect(server.handle.endStdin).toHaveBeenCalledWith(SIGNAL_BEFORE_KILL_BOUND_MS)
     })
 
