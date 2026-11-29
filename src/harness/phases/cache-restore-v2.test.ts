@@ -121,6 +121,7 @@ function v2Handle(): {handle: OpenCodeV2ServerHandle; shutdown: ReturnType<typeo
       exited: new Promise(() => undefined),
       registerOwnedSession: () => undefined,
       shutdown,
+      endStdin: vi.fn(),
     },
   }
 }
