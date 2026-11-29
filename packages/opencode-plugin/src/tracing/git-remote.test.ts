@@ -734,6 +734,80 @@ describe('createRepositoryResolver', () => {
       })
     })
 
+    it('retries a directory whose read ran out of time, once that read has settled', async () => {
+      // #given a first read that outlives its budget, and later reads that answer at once
+      const open: (() => void)[] = []
+      const read = vi
+        .fn<(directory: string) => Promise<string | undefined>>()
+        .mockImplementationOnce(
+          async () =>
+            new Promise<string | undefined>(resolve => {
+              open.push(() => resolve(REMOTE))
+            }),
+        )
+        .mockResolvedValue(REMOTE)
+      const resolver = createRepositoryResolver({read, budgetMs: 20})
+      resolver.prefetch('/slow')
+      await pause()
+      expect(resolver.peek('/slow')).toBeUndefined()
+
+      // #when the first read settles (its answer is too late to be used), and the directory is looked up again
+      open.forEach(resolve => resolve())
+      await pause(20)
+      resolver.prefetch('/slow')
+
+      // #then the retry reads again and resolves the slug
+      await vi.waitFor(() => {
+        expect(resolver.peek('/slow')).toBe('acme/widget')
+      })
+      expect(read).toHaveBeenCalledTimes(2)
+    })
+
+    it('starts no second read for a directory whose first read is still running, even after its budget ended', async () => {
+      // #given a read that outlives its budget
+      const {read, state, release} = stalled()
+      const resolver = createRepositoryResolver({read, budgetMs: 20})
+      resolver.prefetch('/slow')
+      await pause()
+
+      // #when the same directory is asked for again and again while that read is pending
+      for (let ask = 0; ask < 5; ask += 1) {
+        resolver.prefetch('/slow')
+        expect(resolver.peek('/slow')).toBeUndefined()
+      }
+      await pause(20)
+
+      // #then still one read, never more than one outstanding
+      expect(read).toHaveBeenCalledTimes(1)
+      expect(state.outstanding).toBe(1)
+      release()
+      await vi.waitFor(() => {
+        expect(state.outstanding).toBe(0)
+      })
+    })
+
+    it('keeps a confirmed answer, including a confirmed absence of a github origin, and does not read again', async () => {
+      // #given reads that finish within budget: one with a slug, one with no remote
+      const read = vi.fn(async (directory: string) => (directory === '/has' ? REMOTE : undefined))
+      const resolver = createRepositoryResolver({read, budgetMs: 1_000})
+      resolver.prefetch('/has')
+      await settled(resolver, '/has')
+      resolver.prefetch('/none')
+      await vi.waitFor(() => {
+        expect(read).toHaveBeenCalledTimes(2)
+      })
+      await pause(20)
+
+      // #when both are asked for again
+      resolver.prefetch('/has')
+      resolver.prefetch('/none')
+      resolver.peek('/none')
+
+      // #then nothing is read again
+      expect(read).toHaveBeenCalledTimes(2)
+      expect(resolver.peek('/has')).toBe('acme/widget')
+    })
+
     it('frees the slot when a read fails, so one failure does not end discovery', async () => {
       // #given a first read that rejects and a second that finds a remote
       const read = vi.fn(async (directory: string) => {

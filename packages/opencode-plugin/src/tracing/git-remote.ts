@@ -52,7 +52,7 @@ const MAX_CONFIG_BYTES = 64 * 1024
 const MAX_POINTER_BYTES = 4 * 1024
 /** How many parent directories are tried for a `.git`. A session may start in a subdirectory of its checkout. */
 const MAX_PARENTS = 32
-/** The one budget discovery has for a directory, all of it. Past it the answer is "none". */
+/** The one budget discovery has for a directory, all of it. Past it there is no answer, and a later ask tries again. */
 export const DISCOVERY_BUDGET_MS = 250
 
 // `O_NONBLOCK` and `O_NOFOLLOW` do not exist on every platform; a missing one is no flag.
@@ -297,20 +297,25 @@ const MAX_CACHED_DIRECTORIES = 256
 /**
  * Directories to their repository slugs, discovered in the background and read without waiting.
  *
- * `prefetch` starts discovery for a directory (once: the answer, found or not, is kept) and returns at once. `peek` returns the
- * slug if discovery has already finished with one, and `undefined` otherwise: not started (it starts then), still running, over
- * its budget, failed, or no github.com origin. Nothing on the host's request path or the export path ever waits for either.
+ * `prefetch` starts discovery for a directory (once: a confirmed answer, found or not, is kept; one that ran out of its budget is
+ * not, and a later ask retries it once that read has settled) and returns at once. `peek` returns the slug if discovery has
+ * already finished with one, and `undefined` otherwise: not started (it starts then), still running, over its budget, failed, or
+ * no github.com origin. Nothing on the host's request path or the export path ever waits for either.
  */
 export interface RepositoryResolver {
   readonly prefetch: (directory: string) => void
   readonly peek: (directory: string) => string | undefined
 }
 
-/** `work`'s result, or `undefined` once `ms` have passed or it has failed: a reader that never answers is a reader that found nothing. */
-async function within<T>(work: () => Promise<T>, ms: number): Promise<T | undefined> {
-  return new Promise<T | undefined>(settle => {
+/** How a bounded piece of work ended: with its result, out of time, or by failing. */
+type Outcome<T> =
+  {readonly status: 'done'; readonly value: T} | {readonly status: 'timeout'} | {readonly status: 'failed'}
+
+/** `work`'s outcome: its result, or that `ms` passed first, or that it failed. A reader that never answers is a reader that ran out of time. */
+async function within<T>(work: () => Promise<T>, ms: number): Promise<Outcome<T>> {
+  return new Promise<Outcome<T>>(settle => {
     const timer = setTimeout(() => {
-      settle(undefined)
+      settle({status: 'timeout'})
     }, ms)
     // The timer must never keep a process alive.
     timer.unref()
@@ -319,11 +324,11 @@ async function within<T>(work: () => Promise<T>, ms: number): Promise<T | undefi
       .then(
         value => {
           clearTimeout(timer)
-          settle(value)
+          settle({status: 'done', value})
         },
         () => {
           clearTimeout(timer)
-          settle(undefined)
+          settle({status: 'failed'})
         },
       )
   })
@@ -364,15 +369,27 @@ export function createRepositoryResolver(
     const entry: {slug: string | undefined} = {slug: undefined}
     cache.set(directory, entry)
     running.add(directory)
+    const startedAt = performance.now()
     const started = Promise.resolve().then(async () => read(directory))
     const release = (): void => {
       running.delete(directory)
     }
     started.then(release, release)
     within(async () => started, budgetMs)
-      .then(remote => {
+      .then(outcome => {
+        // A read that ran out of time found nothing, and that is not an answer: forget the directory so a later ask retries it.
+        // The real reader gives up at its own deadline with `undefined`, which can beat the timer here, so an `undefined` that
+        // came in over the budget counts as out of time too. The slot is held until the read settles either way, so a retry never
+        // overlaps the read that ran out of time.
+        const overBudget =
+          outcome.status === 'done' && outcome.value === undefined && performance.now() - startedAt >= budgetMs
+        if (outcome.status === 'timeout' || overBudget) {
+          if (cache.get(directory) === entry) cache.delete(directory)
+          return
+        }
         // Set only while the budget holds: a read that finishes after it never reaches here with a value.
-        entry.slug = remote === undefined ? undefined : slugFromRemote(remote)
+        if (outcome.status === 'done')
+          entry.slug = outcome.value === undefined ? undefined : slugFromRemote(outcome.value)
       })
       .catch(() => {})
   }
