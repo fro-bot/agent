@@ -1203,6 +1203,33 @@ describe('buildAgentPrompt', () => {
     })
   })
 
+  it.each([
+    {name: 'responseDelivery none', extra: {responseDelivery: 'none' as const}},
+    {name: 'responseMode none', extra: {responseMode: 'none' as const}},
+  ])('renders the posting login as not applicable and keeps event SHAs for $name', ({extra}) => {
+    // #given a non-posting pull_request run
+    const options: PromptOptions = {
+      responseSurface: 'pr-review',
+      context: createMockContext({eventName: 'pull_request', issueType: 'pr', issueNumber: 42}),
+      customPrompt: null,
+      cacheStatus: 'hit',
+      triggerContext: createMockTriggerContext({
+        eventType: 'pull_request',
+        action: 'opened',
+        target: {kind: 'pr', number: 42, title: 'PR', body: null, locked: false, headSha: 'h'.repeat(40)},
+      }),
+      botLogin: {login: 'fro-bot', verified: true},
+      ...extra,
+    }
+
+    // #when
+    const prompt = buildAgentPrompt(options, mockLogger).text
+
+    // #then
+    expect(prompt).toContain('- **Posting login:** not applicable\n')
+    expect(prompt).toContain(`- **Event head SHA:** ${'h'.repeat(40)}`)
+  })
+
   it('renders both before and head SHAs for a synchronize event, even without hydrated context', () => {
     // #given
     const options: PromptOptions = {

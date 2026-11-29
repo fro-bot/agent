@@ -107,6 +107,55 @@ describe('hydratePullRequestContext', () => {
     expect(result?.requestedReviewerTeams).toEqual(['team-a'])
   })
 
+  it('keeps a review whose commit is null with commitId null', async () => {
+    // #given a review GitHub reports without a commit
+    const mockResponse = {
+      repository: {
+        pullRequest: {
+          number: 790,
+          title: 'Null commit review',
+          body: 'Body',
+          state: 'OPEN',
+          createdAt: '2024-01-01T00:00:00Z',
+          author: {login: 'author'},
+          baseRefName: 'main',
+          headRefName: 'feature',
+          baseRepository: {owner: {login: 'owner'}},
+          headRepository: {owner: {login: 'owner'}},
+          labels: {nodes: []},
+          assignees: {nodes: []},
+          comments: {totalCount: 0, nodes: []},
+          commits: {totalCount: 0, nodes: []},
+          files: {totalCount: 0, nodes: []},
+          reviews: {
+            totalCount: 1,
+            nodes: [
+              {
+                state: 'COMMENTED',
+                body: 'No commit',
+                createdAt: '2024-01-01T02:00:00Z',
+                author: {login: 'reviewer'},
+                commit: null,
+                comments: {nodes: []},
+              },
+            ],
+          },
+          authorAssociation: 'MEMBER',
+          reviewRequests: {nodes: []},
+        },
+      },
+    }
+    const octokit = createMockOctokit(mockResponse)
+
+    // #when
+    const result = await hydratePullRequestContext(octokit, 'owner', 'repo', 790, DEFAULT_CONTEXT_BUDGET, logger)
+
+    // #then
+    expect(result?.reviews).toHaveLength(1)
+    expect(result?.reviews[0]?.commitId).toBeNull()
+    expect(result?.reviews[0]?.body).toBe('No commit')
+  })
+
   it('detects fork PR correctly', async () => {
     // #given
     const mockResponse = {

@@ -212,10 +212,16 @@ export function buildTaskSection(
 }
 
 /** Event facts for `pull_request` runs, from the event itself so they render even when PR hydration fails. */
-function buildPullRequestEventFacts({botLogin, triggerContext}: PromptOptions): string {
+function buildPullRequestEventFacts({botLogin, triggerContext, responseDelivery, responseMode}: PromptOptions): string {
   if (triggerContext?.eventType !== 'pull_request') return ''
-  const posting =
-    botLogin == null ? 'unavailable' : botLogin.verified ? botLogin.login : `${botLogin.login} (unverified)`
+  const nonPosting = responseMode === 'none' || responseDelivery === 'none'
+  const posting = nonPosting
+    ? 'not applicable'
+    : botLogin == null
+      ? 'unavailable'
+      : botLogin.verified
+        ? botLogin.login
+        : `${botLogin.login} (unverified)`
   const lines = [
     `- **Posting login:** ${posting}`,
     `- **Event head SHA:** ${triggerContext.target?.headSha ?? 'unavailable'}`,

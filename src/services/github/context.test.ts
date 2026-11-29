@@ -239,6 +239,23 @@ describe('normalizeEvent for pull_request before SHA', () => {
     expect(syncEvent.pullRequest.beforeSha).toBe('old-sha')
     expect(openedEvent.pullRequest.beforeSha).toBeNull()
   })
+
+  it('normalizes a missing or non-string `before` on synchronize to null', () => {
+    // #given synchronize payloads with no `before` and a non-string `before`
+    const missing = {action: 'synchronize', pull_request: pullRequest, sender: {login: 'contributor'}}
+    const malformed = {...missing, before: 42}
+
+    // #when normalizing both
+    const missingEvent = normalizeEvent('pull_request', missing)
+    const malformedEvent = normalizeEvent('pull_request', malformed)
+
+    // #then both become null
+    if (missingEvent.type !== 'pull_request' || malformedEvent.type !== 'pull_request') {
+      throw new Error('Expected pull_request events')
+    }
+    expect(missingEvent.pullRequest.beforeSha).toBeNull()
+    expect(malformedEvent.pullRequest.beforeSha).toBeNull()
+  })
 })
 
 describe('normalizeEvent for pull_request labels', () => {
