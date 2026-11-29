@@ -84,7 +84,7 @@ export const TRACE_RELAY_STOP_WAIT_MS = 6000
 /** The root outcome reason, and the first word of the failure message, of a run stopped because the model cannot reach GitHub. */
 const GITHUB_AUTH_UNAVAILABLE = 'github-auth-unavailable'
 
-const GITHUB_AUTH_UNAVAILABLE_MESSAGE = `${GITHUB_AUTH_UNAVAILABLE}: the GitHub CLI could not be authenticated for the agent, and this run must deliver its result through GitHub. The run stopped before the agent started. Check that the \`github-token\` input holds a valid token.`
+const GITHUB_AUTH_UNAVAILABLE_MESSAGE = `${GITHUB_AUTH_UNAVAILABLE}: the Action could not provision the supplied \`github-token\` for this run, and this run must deliver its result through GitHub. An earlier step's \`gh\` login is not used as a fallback. The run stopped before the agent started. Check that the \`github-token\` input holds a valid token.`
 
 const TRACE_IDENTITY_WARNING =
   'Tracing is off: the run identity (repository, run, attempt, job and trigger) is incomplete'

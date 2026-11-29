@@ -711,6 +711,9 @@ describe('run with lifecycle tracing', () => {
         expect(attr(rootOf(spans), 'fro_bot.outcome')).toBe('failed')
         expect(attr(rootOf(spans), 'fro_bot.reason')).toBe('github-auth-unavailable')
         expect(attr(rootOf(spans), 'fro_bot.exit_code')).toBe(1)
+        const {setInvocationOutcomeOutput} = await import('./config/outputs.js')
+        expect(vi.mocked(setInvocationOutcomeOutput)).toHaveBeenCalledTimes(1)
+        expect(vi.mocked(setInvocationOutcomeOutput)).toHaveBeenCalledWith('failed')
         await expectNoServerOrModel()
       },
     )
@@ -730,6 +733,9 @@ describe('run with lifecycle tracing', () => {
         expect(vi.mocked(core.setFailed)).not.toHaveBeenCalled()
         expect(attr(rootOf(spans), 'fro_bot.outcome')).toBe('skipped')
         expect(attr(rootOf(spans), 'fro_bot.reason')).toBe('prompt_required')
+        const {setInvocationOutcomeOutput} = await import('./config/outputs.js')
+        expect(vi.mocked(setInvocationOutcomeOutput)).toHaveBeenCalledTimes(1)
+        expect(vi.mocked(setInvocationOutcomeOutput)).toHaveBeenCalledWith('skipped')
         await expectNoServerOrModel()
       },
     )
