@@ -924,16 +924,21 @@ describe('runBootstrap gh config directory recording (#2156)', () => {
   })
 })
 
-describe('runBootstrap GitHub authentication gate (#2414)', () => {
+describe('runBootstrap GitHub authentication loss (#2414)', () => {
   interface SetupOptions {
     readonly onGhChildAuthUnavailable?: () => void
   }
 
+  /** The options bootstrap handed setup, kept to check who it told about an auth loss. */
+  let setupOptions: SetupOptions | undefined
+
   /** Stands in for setup reporting that the model's own `gh` has no credential, when `unavailable`. */
   function arrangeSetup(unavailable: boolean): void {
+    setupOptions = undefined
     mocks.runSetup.mockImplementation(async (_inputs: unknown, _token: string, options: SetupOptions) => {
+      setupOptions = options
       if (unavailable) options.onGhChildAuthUnavailable?.()
-      return null
+      return {opencodePath: '/opt/opencode', opencodeBinaryPath: OPENCODE_BINARY, opencodeVersion: '2.2.5'}
     })
     mocks.ensureOpenCodeAvailable.mockImplementation(
       async (_options: unknown, adapter: {runSetup: (inputs: unknown, token: string) => Promise<unknown>}) => {
@@ -954,65 +959,74 @@ describe('runBootstrap GitHub authentication gate (#2414)', () => {
   })
 
   it.each(['schedule', 'workflow_dispatch'] as const)(
-    'stops a %s run with response-mode github when the model cannot authenticate to GitHub',
+    'reports a %s run with response-mode github as unable to reach GitHub, and leaves the decision to the run',
     async eventName => {
       // #given a trigger that provisions the credential and must deliver through GitHub, and a `gh` login that failed
       mocks.githubContext.eventName = eventName
       arrangeSetup(true)
-      const onFailureReason = vi.fn()
       const {runBootstrap} = await import('./bootstrap.js')
 
       // #when bootstrap runs
-      const result = await runBootstrap(createMockLogger(), {onFailureReason})
+      const result = await runBootstrap(createMockLogger())
 
-      // #then it stops before execution, naming the cause and no value
-      expect(result).toBeNull()
-      expect(onFailureReason).toHaveBeenCalledWith('github-auth-unavailable')
-      expect(mocks.setFailed).toHaveBeenCalledTimes(1)
-      const message = String(mocks.setFailed.mock.calls[0]?.[0])
-      expect(message).toContain('github-auth-unavailable')
-      expect(message).not.toContain('ghp_test')
+      // #then it does not stop: whether the run is skipped for want of a prompt comes first, and routing decides that
+      expect(result).not.toBeNull()
+      expect(result?.delivery).toBe('model-gh')
+      expect(result?.githubAuthUnavailable).toBe(true)
+      expect(mocks.setFailed).not.toHaveBeenCalled()
     },
   )
+
+  it('hands setup the auth callback only for a delivery that needs the model gh', async () => {
+    // #given a scheduled run with response-mode github
+    mocks.githubContext.eventName = 'schedule'
+    arrangeSetup(false)
+    const {runBootstrap} = await import('./bootstrap.js')
+
+    // #when
+    await runBootstrap(createMockLogger())
+
+    // #then setup is listening: it also tolerates the identity failure that follows an auth loss
+    expect(setupOptions?.onGhChildAuthUnavailable).toBeTypeOf('function')
+  })
 
   it('keeps the warning-and-continue for a scheduled run with response-mode none', async () => {
     // #given a run that delivers nothing through GitHub, and the same failed login
     mocks.githubContext.eventName = 'schedule'
     mocks.parseActionInputs.mockReturnValue({success: true, data: createActionInputs({responseMode: 'none'})})
     arrangeSetup(true)
-    const onFailureReason = vi.fn()
     const {runBootstrap} = await import('./bootstrap.js')
 
     // #when
-    const result = await runBootstrap(createMockLogger(), {onFailureReason})
+    const result = await runBootstrap(createMockLogger())
 
-    // #then the run goes on
+    // #then the run goes on, and setup is not asked to tolerate a later identity failure
     expect(result).not.toBeNull()
     expect(result?.delivery).toBe('none')
-    expect(onFailureReason).not.toHaveBeenCalled()
+    expect(result?.githubAuthUnavailable).toBe(false)
+    expect(setupOptions?.onGhChildAuthUnavailable).toBeUndefined()
     expect(mocks.setFailed).not.toHaveBeenCalled()
   })
 
-  it('does not stop a withheld-credential trigger, which never relies on the model gh', async () => {
+  it('does not flag a withheld-credential trigger, which never relies on the model gh', async () => {
     // #given a mention trigger (file-convention delivery), even if setup were to report an unavailable login
     mocks.githubContext.eventName = 'issues'
     vi.stubEnv('RUNNER_TEMP', os.tmpdir())
     arrangeSetup(true)
-    const onFailureReason = vi.fn()
     const {runBootstrap} = await import('./bootstrap.js')
 
     // #when
-    const result = await runBootstrap(createMockLogger(), {onFailureReason})
+    const result = await runBootstrap(createMockLogger())
     vi.unstubAllEnvs()
 
-    // #then the Action's own response post is the delivery, so the run is not stopped
+    // #then the Action's own response post is the delivery, so nothing stops
     expect(result).not.toBeNull()
     expect(result?.delivery).toBe('file-convention')
-    expect(onFailureReason).not.toHaveBeenCalled()
+    expect(result?.githubAuthUnavailable).toBe(false)
     expect(mocks.setFailed).not.toHaveBeenCalled()
   })
 
-  it('lets a scheduled run with response-mode github continue when the model authenticated', async () => {
+  it('does not flag a scheduled run with response-mode github when the model authenticated', async () => {
     // #given
     mocks.githubContext.eventName = 'schedule'
     arrangeSetup(false)
@@ -1023,6 +1037,7 @@ describe('runBootstrap GitHub authentication gate (#2414)', () => {
 
     // #then
     expect(result).not.toBeNull()
+    expect(result?.githubAuthUnavailable).toBe(false)
     expect(mocks.setFailed).not.toHaveBeenCalled()
   })
 })

@@ -81,6 +81,11 @@ const KEY_PROXY_CRASHED_DECLINE_REASON =
 /** Longest the run waits, at its very end, for the relay's stop to finish. The supervisor's own worst case is about 4.5 s. */
 export const TRACE_RELAY_STOP_WAIT_MS = 6000
 
+/** The root outcome reason, and the first word of the failure message, of a run stopped because the model cannot reach GitHub. */
+const GITHUB_AUTH_UNAVAILABLE = 'github-auth-unavailable'
+
+const GITHUB_AUTH_UNAVAILABLE_MESSAGE = `${GITHUB_AUTH_UNAVAILABLE}: the GitHub CLI could not be authenticated for the agent, and this run must deliver its result through GitHub. The run stopped before the agent started. Check that the \`github-token\` input holds a valid token.`
+
 const TRACE_IDENTITY_WARNING =
   'Tracing is off: the run identity (repository, run, attempt, job and trigger) is incomplete'
 
@@ -449,18 +454,8 @@ async function runWithTrace(trace: RunTrace, startTime: number, bootstrapLogger:
     requestedOutputModeState = resolveRequestedOutputModeState()
     const bootstrap = await phase(
       'bootstrap',
-      async span =>
-        runBootstrap(bootstrapLogger, {
-          registry,
-          tracing: traceInputs,
-          traceSpan: span,
-          signalTrace,
-          onFailureReason: reason => {
-            failureReason = reason
-          },
-        }),
-      started =>
-        started == null ? {outcome: 'failed', reason: failureReason ?? 'bootstrap-failed'} : {outcome: 'succeeded'},
+      async span => runBootstrap(bootstrapLogger, {registry, tracing: traceInputs, traceSpan: span, signalTrace}),
+      started => (started == null ? {outcome: 'failed', reason: 'bootstrap-failed'} : {outcome: 'succeeded'}),
     )
     if (bootstrap == null) {
       deliveryOutcome = 'failed'
@@ -492,6 +487,18 @@ async function runWithTrace(trace: RunTrace, startTime: number, bootstrapLogger:
     }
     githubClient = routing.githubClient
     triggerContext = routing.triggerResult.context
+
+    // A run that delivers through the model's own `gh` (`schedule` or `workflow_dispatch` with a response mode other than
+    // `none`) and whose `gh` has no credential can deliver nothing, so it stops here: after routing, which decides whether
+    // there was anything to do (no effective prompt is a skip with exit 0, not a failure), and before anything that starts a
+    // server or the model. Bootstrap only reports the loss, so setup's own failures cannot hide it.
+    if (bootstrap.githubAuthUnavailable === true) {
+      failureReason = GITHUB_AUTH_UNAVAILABLE
+      deliveryOutcome = 'failed'
+      setUnavailableActionOutputs(Date.now() - startTime)
+      core.setFailed(GITHUB_AUTH_UNAVAILABLE_MESSAGE)
+      return 1
+    }
 
     repo = `${routing.triggerResult.context.repo.owner}/${routing.triggerResult.context.repo.repo}`
     runId = routing.agentContext.runId

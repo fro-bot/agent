@@ -6,11 +6,13 @@ import type {CacheRestorePhaseResult, CacheRestoreTrace} from './phases/cache-re
 import type {RoutingPhaseResult, RoutingPhaseSkip} from './phases/routing.js'
 import type {SandboxLifecycle} from './phases/sandbox-lifecycle.js'
 import {createHash} from 'node:crypto'
+import process from 'node:process'
 import {ACTION_TRACING_OFF, buildTracingLauncherValue, TRACING_IDENTITY_FIELD_MAX_CHARS} from '@fro-bot/runtime'
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest'
 import {opensslAvailable, startOtlpSink, startTlsSink} from '../../packages/runtime/src/tracing/otlp-sink.testing.js'
 import {resolveActionTracing} from '../services/setup/tracing.js'
 import {markRunCancelled, resetRunCancellation} from '../shared/cancellation.js'
+import {DEFAULT_OPENCODE_VERSION} from '../shared/constants.js'
 import {createMockLogger} from '../shared/test-helpers.js'
 import {run} from './run.js'
 
@@ -22,6 +24,35 @@ import {run} from './run.js'
 
 const loggers = vi.hoisted(() => ({all: [] as unknown[]}))
 const inputs = vi.hoisted(() => ({values: new Map<string, string>(), state: new Map<string, string>()}))
+// What the rows that run the real bootstrap, setup and routing need from the outside: the event the runner delivered, the
+// `gh`/`git` commands setup shells out to, and the GitHub API the setup and routing clients talk to.
+const real = vi.hoisted(() => ({
+  context: {
+    eventName: 'schedule',
+    payload: {},
+    repo: {owner: 'fro-bot', repo: 'agent'},
+    ref: 'refs/heads/main',
+    sha: 'sha',
+    runId: 77,
+    serverUrl: 'https://github.com',
+    actor: 'actor',
+  },
+  execAdapter: {
+    exec: vi.fn(async () => 0),
+    // `git config user.name|user.email` finds nothing set.
+    getExecOutput: vi.fn(async (command: string) => ({exitCode: command === 'git' ? 1 : 0, stdout: '', stderr: ''})),
+    // `gh auth login --with-token`: an expired token is refused.
+    execWithTimeout: vi.fn(async () => 1),
+  },
+  octokit: {
+    rest: {
+      users: {
+        getAuthenticated: vi.fn(async () => Promise.reject(new Error('Bad credentials'))),
+        getByUsername: vi.fn(async () => Promise.reject(new Error('Bad credentials'))),
+      },
+    },
+  },
+}))
 
 vi.mock('@actions/core', () => ({
   getInput: vi.fn((name: string) => inputs.values.get(name) ?? ''),
@@ -32,13 +63,62 @@ vi.mock('@actions/core', () => ({
   }),
   setFailed: vi.fn(),
   setSecret: vi.fn(),
+  setOutput: vi.fn(),
+  exportVariable: vi.fn(),
+  addPath: vi.fn(),
   warning: vi.fn(),
   notice: vi.fn(),
   info: vi.fn(),
   debug: vi.fn(),
+  error: vi.fn(),
+}))
+vi.mock('@actions/github', () => ({context: real.context, getOctokit: vi.fn(() => real.octokit)}))
+// Setup's leaves only: the real chain above them (ensureOpenCodeAvailable, the setup adapter, runSetup, gh auth, git identity)
+// is what the real-setup rows exercise.
+vi.mock('../services/setup/adapters.js', () => ({
+  createExecAdapter: vi.fn(() => real.execAdapter),
+  createToolCacheAdapter: vi.fn(() => ({})),
+}))
+vi.mock('../services/setup/opencode.js', async importOriginal => ({
+  ...(await importOriginal<typeof import('../services/setup/opencode.js')>()),
+  installOpenCode: vi.fn(async () => ({
+    path: '/runner/toolcache/opencode/2.2.6/x64',
+    version: DEFAULT_OPENCODE_VERSION,
+    cached: true,
+  })),
+}))
+vi.mock('../services/setup/tools-cache.js', () => ({
+  restoreToolsCache: vi.fn(async () => ({hit: true})),
+  saveToolsCache: vi.fn(async () => undefined),
+}))
+vi.mock('../services/setup/plugin-install-v2.js', async importOriginal => ({
+  ...(await importOriginal<typeof import('../services/setup/plugin-install-v2.js')>()),
+  arePluginsCachedV2: vi.fn(async () => true),
+  installPluginsV2: vi.fn(),
 }))
 
-vi.mock('../features/agent/index.js', () => ({applyTerminalReaction: vi.fn()}))
+vi.mock('../features/agent/index.js', () => ({
+  applyTerminalReaction: vi.fn(),
+  // What real routing collects for a manual run, which has no issue or pull request to read.
+  collectAgentContext: vi.fn(async () => ({
+    eventName: real.context.eventName,
+    repo: 'fro-bot/agent',
+    ref: 'refs/heads/main',
+    actor: 'actor',
+    runId: '77',
+    issueNumber: null,
+    issueTitle: null,
+    issueType: null,
+    commentBody: null,
+    commentAuthor: null,
+    commentId: null,
+    defaultBranch: 'main',
+    diffContext: null,
+    hydratedContext: null,
+    authorAssociation: null,
+    isRequestedReviewer: false,
+  })),
+}))
 vi.mock('../features/observability/index.js', () => ({
   createMetricsCollector: vi.fn(() => ({start: vi.fn(), end: vi.fn(), recordError: vi.fn()})),
   writeInvocationOutcomeSummary: vi.fn(),
@@ -59,7 +139,10 @@ vi.mock('./phases/repo-skills.js', () => ({
   runRepoSkills: vi.fn(async () => null),
   removeRepoSkillsStaging: vi.fn(async () => undefined),
 }))
-vi.mock('./phases/gh-config.js', () => ({releaseRunGhConfig: vi.fn(async () => undefined)}))
+vi.mock('./phases/gh-config.js', () => ({
+  releaseRunGhConfig: vi.fn(async () => undefined),
+  recordRunGhConfigDir: vi.fn(),
+}))
 vi.mock('./phases/cleanup.js', () => ({runCleanup: vi.fn()}))
 vi.mock('./phases/coordination-decline.js', () => ({runCoordinationDecline: vi.fn().mockResolvedValue(undefined)}))
 vi.mock('./phases/coordination-clear.js', () => ({runBlockedLabelClear: vi.fn().mockResolvedValue(undefined)}))
@@ -95,10 +178,11 @@ const RELAY_CREDENTIAL = 'Basic cmVsYXktY2FuYXJ5OnJlbGF5LXNlY3JldA=='
 
 interface RunPlan {
   /** `forward-trace-inputs`: the fixture takes the trace inputs `run` hands bootstrap, as the real bootstrap does. */
-  readonly bootstrap?: 'null' | 'real-parser' | 'forward-trace-inputs'
-  /** With `bootstrap: 'null'`: bootstrap says why it stopped, as it does when the model cannot reach GitHub. */
-  readonly bootstrapFailure?: 'github-auth-unavailable'
-  readonly routing?: 'skip'
+  readonly bootstrap?: 'null' | 'real-parser' | 'real-setup' | 'forward-trace-inputs'
+  /** Bootstrap hands back a run whose model `gh` has no credential, as it does when the login failed on a `model-gh` run. */
+  readonly githubAuthUnavailable?: true
+  /** `real`: the real router decides, from the event `real.context` holds. */
+  readonly routing?: 'skip' | 'real'
   readonly repo?: {readonly owner: string; readonly repo: string}
   readonly dedup?: 'duplicate'
   readonly lock?: 'held-by-other' | 'error'
@@ -138,6 +222,7 @@ function triggerContext(repo: {owner: string; repo: string}, dispatch = false): 
 function createBootstrap(
   sandbox?: SandboxLifecycle,
   tracing?: BootstrapPhaseResult['inputs']['tracing'],
+  githubAuthUnavailable = false,
 ): BootstrapPhaseResult {
   return {
     inputs: {
@@ -170,6 +255,7 @@ function createBootstrap(
     opencodeResult: {path: 'opencode', version: '2.2.5'},
     delivery: 'model-gh',
     credential: 'provision',
+    githubAuthUnavailable,
     responseFilePath: null,
     responseFilePathCandidates: null,
     trustedHeadSha: '',
@@ -244,13 +330,8 @@ async function arrange(plan: RunPlan): Promise<void> {
   const repo = plan.repo ?? DEFAULT_REPO
   const sandbox = plan.sandboxRestore === undefined ? undefined : fakeSandbox(plan.sandboxRestore)
 
-  if (plan.bootstrap === 'null') {
-    const failure = plan.bootstrapFailure
-    vi.mocked(runBootstrap).mockImplementation(async (_logger, options) => {
-      if (failure !== undefined) options?.onFailureReason?.(failure)
-      return null
-    })
-  } else if (plan.bootstrap === 'real-parser') {
+  if (plan.bootstrap === 'null') vi.mocked(runBootstrap).mockResolvedValue(null)
+  else if (plan.bootstrap === 'real-parser' || plan.bootstrap === 'real-setup') {
     const actual = await vi.importActual<typeof import('./phases/bootstrap.js')>('./phases/bootstrap.js')
     vi.mocked(runBootstrap).mockImplementation(actual.runBootstrap)
   } else if (plan.bootstrap === 'forward-trace-inputs') {
@@ -262,6 +343,7 @@ async function arrange(plan: RunPlan): Promise<void> {
         plan.relay === 'live'
           ? {enabled: true, url: target.url, headers: [{name: 'Authorization', value: RELAY_CREDENTIAL}]}
           : undefined,
+        plan.githubAuthUnavailable === true,
       ),
     )
   }
@@ -292,6 +374,9 @@ async function arrange(plan: RunPlan): Promise<void> {
       context: triggerContext(repo),
     }
     vi.mocked(runRouting).mockResolvedValue(skipped)
+  } else if (plan.routing === 'real') {
+    const actual = await vi.importActual<typeof import('./phases/routing.js')>('./phases/routing.js')
+    vi.mocked(runRouting).mockImplementation(actual.runRouting)
   } else vi.mocked(runRouting).mockResolvedValue(createRouting(repo, plan.dispatch === true))
 
   vi.mocked(runDedup).mockResolvedValue(
@@ -464,6 +549,29 @@ const FULL_RUN = [
   'report',
 ]
 
+/** Nothing past routing ran: no dedup, no lock, no server, no session, no model. */
+async function expectNoServerOrModel(): Promise<void> {
+  const {runDedup} = await import('./phases/dedup.js')
+  const {runAcquireLock} = await import('./phases/acquire-lock.js')
+  const {runCacheRestore} = await import('./phases/cache-restore.js')
+  const {runSessionPrep} = await import('./phases/session-prep.js')
+  const {runExecute} = await import('./phases/execute.js')
+  expect(runDedup).not.toHaveBeenCalled()
+  expect(runAcquireLock).not.toHaveBeenCalled()
+  expect(runCacheRestore).not.toHaveBeenCalled()
+  expect(runSessionPrep).not.toHaveBeenCalled()
+  expect(runExecute).not.toHaveBeenCalled()
+}
+
+function arrangeRunner(eventName: 'schedule' | 'workflow_dispatch', payload: Record<string, unknown>, prompt: string) {
+  real.context.eventName = eventName
+  real.context.payload = payload
+  inputs.values.set('github-token', 'ghs_expired')
+  inputs.values.set('auth-json', '{"anthropic":{"type":"api","key":"sk-ant-test"}}')
+  inputs.values.set('response-mode', 'github')
+  inputs.values.set('prompt', prompt)
+}
+
 describe('run with lifecycle tracing', () => {
   beforeEach(async () => {
     vi.clearAllMocks()
@@ -541,6 +649,92 @@ describe('run with lifecycle tracing', () => {
     })
   })
 
+  describe('an expired token on a scheduled or dispatched run, through the real bootstrap, setup and router', () => {
+    // `gh auth login` is refused, no Git identity is set, and the GitHub lookup that would derive one is rejected: setup's own
+    // Git identity step then fails, which used to hide the reason behind a bare setup failure.
+    const saved = {
+      ghToken: process.env.GH_TOKEN,
+      ghConfigDir: process.env.GH_CONFIG_DIR,
+      opencode: process.env.OPENCODE_PATH,
+    }
+
+    beforeEach(() => {
+      real.execAdapter.execWithTimeout.mockResolvedValue(1)
+      real.execAdapter.getExecOutput.mockImplementation(async (command: string) => ({
+        exitCode: command === 'git' ? 1 : 0,
+        stdout: '',
+        stderr: '',
+      }))
+    })
+
+    afterEach(() => {
+      for (const [key, value] of [
+        ['GH_TOKEN', saved.ghToken],
+        ['GH_CONFIG_DIR', saved.ghConfigDir],
+        ['OPENCODE_PATH', saved.opencode],
+      ] as const) {
+        if (value === undefined) delete process.env[key]
+        else process.env[key] = value
+      }
+    })
+
+    it.each([
+      ['a schedule with a prompt input', 'schedule', {}, 'triage the backlog'],
+      ['a dispatch with a prompt input', 'workflow_dispatch', {}, 'triage the backlog'],
+      [
+        'a dispatch whose prompt comes only from the event payload',
+        'workflow_dispatch',
+        {inputs: {prompt: 'triage'}},
+        '',
+      ],
+    ] as const)(
+      '%s: exit 1 before any server or model, with github-auth-unavailable on the annotation and the trace root',
+      async (_label, eventName, payload, prompt) => {
+        // #given
+        arrangeRunner(eventName, payload, prompt)
+
+        // #when
+        const {exitCode, spans} = await execute({bootstrap: 'real-setup', routing: 'real'})
+
+        // #then setup ran its real login and identity steps, and neither hid the reason
+        const core = await import('@actions/core')
+        expect(real.execAdapter.execWithTimeout).toHaveBeenCalledWith(
+          'gh',
+          expect.arrayContaining(['auth', 'login']),
+          expect.anything(),
+          expect.anything(),
+        )
+        expect(real.octokit.rest.users.getByUsername).toHaveBeenCalled()
+        expect(exitCode).toBe(1)
+        expect(vi.mocked(core.setFailed)).toHaveBeenCalledTimes(1)
+        expect(vi.mocked(core.setFailed)).toHaveBeenCalledWith(expect.stringContaining('github-auth-unavailable'))
+        expect(attr(rootOf(spans), 'fro_bot.outcome')).toBe('failed')
+        expect(attr(rootOf(spans), 'fro_bot.reason')).toBe('github-auth-unavailable')
+        expect(attr(rootOf(spans), 'fro_bot.exit_code')).toBe(1)
+        await expectNoServerOrModel()
+      },
+    )
+
+    it.each(['schedule', 'workflow_dispatch'] as const)(
+      'a %s with no effective prompt still skips with prompt_required: exit 0, no failure',
+      async eventName => {
+        // #given no prompt input, and for a dispatch no prompt in the event payload either
+        arrangeRunner(eventName, {}, '')
+
+        // #when
+        const {exitCode, spans} = await execute({bootstrap: 'real-setup', routing: 'real'})
+
+        // #then
+        const core = await import('@actions/core')
+        expect(exitCode).toBe(0)
+        expect(vi.mocked(core.setFailed)).not.toHaveBeenCalled()
+        expect(attr(rootOf(spans), 'fro_bot.outcome')).toBe('skipped')
+        expect(attr(rootOf(spans), 'fro_bot.reason')).toBe('prompt_required')
+        await expectNoServerOrModel()
+      },
+    )
+  })
+
   describe('the early-exit matrix', () => {
     const upTo = (last: string): string[] => FULL_RUN.slice(0, FULL_RUN.indexOf(last) + 1)
 
@@ -555,15 +749,28 @@ describe('run with lifecycle tracing', () => {
       expect(attr(rootOf(spans), 'fro_bot.reason')).toBeUndefined()
     })
 
-    it('bootstrap stops because the model cannot reach GitHub: the root and the bootstrap span both say github-auth-unavailable; exit 1', async () => {
-      const {exitCode, spans} = await execute({bootstrap: 'null', bootstrapFailure: 'github-auth-unavailable'})
+    it('a run whose model cannot reach GitHub stops after routing, before dedup: the root says github-auth-unavailable; exit 1', async () => {
+      const {exitCode, spans} = await execute({githubAuthUnavailable: true})
+      const core = await import('@actions/core')
       expect(exitCode).toBe(1)
-      expect(phaseNames(spans)).toEqual(['bootstrap', 'cleanup', 'report'])
-      expect(attr(byName(spans, 'bootstrap'), 'fro_bot.outcome')).toBe('failed')
-      expect(attr(byName(spans, 'bootstrap'), 'fro_bot.reason')).toBe('github-auth-unavailable')
+      expect(phaseNames(spans)).toEqual(['bootstrap', 'routing', 'cleanup', 'report'])
+      expect(attr(byName(spans, 'routing'), 'fro_bot.outcome')).toBe('succeeded')
       expect(attr(rootOf(spans), 'fro_bot.outcome')).toBe('failed')
       expect(attr(rootOf(spans), 'fro_bot.reason')).toBe('github-auth-unavailable')
       expect(attr(rootOf(spans), 'fro_bot.exit_code')).toBe(1)
+      expect(vi.mocked(core.setFailed)).toHaveBeenCalledTimes(1)
+      expect(vi.mocked(core.setFailed)).toHaveBeenCalledWith(expect.stringContaining('github-auth-unavailable'))
+      await expectNoServerOrModel()
+    })
+
+    it('a routing skip wins over a model that cannot reach GitHub: exit 0, the skip reason on the root', async () => {
+      const {exitCode, spans} = await execute({githubAuthUnavailable: true, routing: 'skip'})
+      const core = await import('@actions/core')
+      expect(exitCode).toBe(0)
+      expect(phaseNames(spans)).toEqual(['bootstrap', 'routing', 'cleanup', 'report'])
+      expect(attr(rootOf(spans), 'fro_bot.outcome')).toBe('skipped')
+      expect(attr(rootOf(spans), 'fro_bot.reason')).toBe('no_mention')
+      expect(vi.mocked(core.setFailed)).not.toHaveBeenCalled()
     })
 
     it('a routing skip: bootstrap, routing, cleanup, report; exit 0, outcome skipped with the reason on routing and the root', async () => {
