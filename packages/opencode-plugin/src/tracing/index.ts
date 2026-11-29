@@ -12,7 +12,7 @@ import type {TracingSettings} from './settings.js'
 import {createSpanExporter} from '@fro-bot/runtime/tracing/exporter'
 import {readPackageVersion} from '../package-version.js'
 import {createScrubber, type Scrubber} from './content.js'
-import {createRepositoryResolver} from './git-remote.js'
+import {createRepositoryDiscovery} from './git-remote.js'
 import {createTracePipeline} from './pipeline.js'
 import {registerObservers, type ObserverHost} from './record-observations.js'
 import {createSnapshotLedger, type PendingLimits} from './snapshot.js'
@@ -57,8 +57,6 @@ export interface StartTracingOptions {
   readonly drainBoundMs?: number
   /** Replaces the scrubber (tests that force the safety net). Production builds its own from `env`. */
   readonly scrubber?: Scrubber
-  /** The host's own `location.directory`: the local repository of a session whose creation event names no directory. */
-  readonly directory?: string | undefined
   /** The host's OpenCode version (`Plugin.Context.app.version`). Absent or not a plain version: the resource carries none. */
   readonly opencodeVersion?: string | undefined
   /** Reads this plugin's own version. Tests replace it; production reads the `package.json` beside the built files. */
@@ -125,9 +123,6 @@ export async function startTracing(
       log('tracing stopped exporting after repeated failures')
     },
   })
-  // Local mode: the repository of the host's own directory is looked up now, in the background, so it is known by the first span.
-  const repository = local ? createRepositoryResolver() : undefined
-  if (options.directory !== undefined) repository?.prefetch(options.directory)
   // Snapshots pending export are counted apart from the exporter's queue; the pipeline frees each as its span leaves.
   const ledger = createSnapshotLedger(options.pending)
   const pipeline = createTracePipeline({
@@ -143,10 +138,10 @@ export async function startTracing(
           serverUrl: settings.serverUrl,
         }
       : {
-          // Local mode names its own traces, and says which repository they ran in (a label read from the checkout, never trusted).
+          // Local mode names its own traces, and labels a root span with the repository of its session's checkout (read from the
+          // checkout, never trusted).
           traceName: LOCAL_TRACE_NAME,
-          directory: options.directory,
-          repository,
+          repository: createRepositoryDiscovery(),
         }),
     ...(options.now === undefined ? {} : {now: options.now}),
   })

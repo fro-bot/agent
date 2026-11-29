@@ -63,7 +63,6 @@ async function startTracing(
       {
         env,
         log,
-        directory: host.location.directory,
         ...(typeof host.app?.version === 'string' ? {opencodeVersion: host.app.version} : {}),
       },
     )

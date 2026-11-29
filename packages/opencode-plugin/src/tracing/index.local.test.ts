@@ -82,34 +82,25 @@ function fakeHost() {
   }
 }
 
-const event = (type: string, data: Record<string, unknown>, created: number): unknown => ({type, created, data})
+const event = (type: string, data: Record<string, unknown>, created: number, location?: unknown): unknown => ({
+  type,
+  created,
+  data,
+  ...(location === undefined ? {} : {location}),
+})
 const settle = async (): Promise<void> => new Promise(resolve => setTimeout(resolve, 60))
 
 interface Turn {
   /** The root session. */
   readonly session: string
-  /** `location.directory` of its `session.created` event. Absent: the event names none, or there is none. */
-  readonly created?: {readonly directory?: string} | 'none'
+  /** `location.directory` on its step's envelope: where the server ran the turn. Absent: the envelope names none. */
+  readonly ran?: string
 }
 
 /** One text turn of `session`. */
 async function playTurn(fake: ReturnType<typeof fakeHost>, turn: Turn): Promise<void> {
   const {session} = turn
   const t = 1_700_000_000_000
-  if (turn.created !== 'none') {
-    fake.emit(
-      event(
-        'session.created',
-        {
-          sessionID: session,
-          ...(turn.created?.directory === undefined ? {} : {location: {directory: turn.created.directory}}),
-        },
-        t - 1,
-      ),
-    )
-    // Discovery runs in the background and is never waited for: a real prompt comes long after the session is created.
-    await settle()
-  }
   fake.call('session.prompt', {sessionID: session, messageID: 'msg_1', delivery: 'steer', prompt: {text: 'hello'}})
   fake.emit(event('session.inbox.enqueued', {sessionID: session, inboxID: 'msg_1', item: {type: 'user'}}, t))
   fake.emit(event('session.execution.started', {sessionID: session}, t + 1))
@@ -127,8 +118,11 @@ async function playTurn(fake: ReturnType<typeof fakeHost>, turn: Turn): Promise<
       'session.step.started',
       {sessionID: session, assistantMessageID: 'msg_2', agent: 'build', model: {id: 'm', providerID: 'p'}},
       t + 3,
+      turn.ran === undefined ? undefined : {directory: turn.ran},
     ),
   )
+  // Discovery runs in the background and is never waited for: a real step takes far longer than a read of a checkout.
+  await settle()
   fake.emit(event('session.text.ended', {sessionID: session, assistantMessageID: 'msg_2', text: 'answer'}, t + 4))
   fake.emit(
     event(
@@ -177,21 +171,11 @@ const ACTION: OnSettings = {
   identity: {repository: 'fro-bot/agent', runId: '9', attempt: '1', job: 'j', trigger: 'push'},
 }
 
-async function exportTurn(
-  settings: OnSettings,
-  turn: Turn,
-  options: {readonly directory?: string} = {},
-): Promise<WireSpan[]> {
+async function exportTurn(settings: OnSettings, turn: Turn): Promise<WireSpan[]> {
   const target = await startOtlpSink()
   sinks.push(target)
   const fake = fakeHost()
-  const handle = await startTracing(
-    fake.host,
-    {...settings, endpoint: target.url},
-    {env: {}, log: () => {}, ...(options.directory === undefined ? {} : {directory: options.directory})},
-  )
-  // The host's own directory is looked up when tracing starts.
-  await settle()
+  const handle = await startTracing(fake.host, {...settings, endpoint: target.url}, {env: {}, log: () => {}})
   await playTurn(fake, turn)
   await new Promise(resolve => setTimeout(resolve, 50))
   await handle.stop()
@@ -200,48 +184,30 @@ async function exportTurn(
 }
 
 describe('a local trace', () => {
-  it('names its root "opencode session" and carries the repository of its session’s directory on every span', async () => {
-    // #given a session created in a checkout whose origin is on github.com
+  it('names its root "opencode session" and puts the repository of its session’s checkout on the root span alone', async () => {
+    // #given a session whose step ran in a checkout whose origin is on github.com
     const directory = checkout('widget', 'https://github.com/acme/widget.git')
 
     // #when
-    const spans = await exportTurn(LOCAL, {session: 'ses_root', created: {directory}})
+    const spans = await exportTurn(LOCAL, {session: 'ses_root', ran: directory})
 
-    // #then
-    expect(spans.length).toBeGreaterThan(1)
-    for (const span of spans) expect(attribute(span, REPOSITORY)).toBe('acme/widget')
+    // #then the root has the label and the name, and nothing else has either
     const roots = spans.filter(span => span.parentSpanId === undefined)
+    const rest = spans.filter(span => span.parentSpanId !== undefined)
+    expect(rest.length).toBeGreaterThan(0)
+    expect(roots.map(span => attribute(span, REPOSITORY))).toEqual(['acme/widget'])
     expect(roots.map(span => attribute(span, TRACE_NAME))).toEqual(['opencode session'])
-    expect(spans.filter(span => span.parentSpanId !== undefined).map(span => attribute(span, TRACE_NAME))).toEqual([
-      undefined,
-    ])
+    for (const span of rest) expect(attribute(span, REPOSITORY)).toBeUndefined()
+    expect(rest.map(span => attribute(span, TRACE_NAME))).toEqual([undefined])
   })
 
-  it('prefers the directory the session was created in over the host’s', async () => {
-    // #given two checkouts
-    const created = checkout('widget', 'git@github.com:acme/widget.git')
-    const host = checkout('host', 'https://github.com/acme/host.git')
-
-    // #when
-    const spans = await exportTurn(LOCAL, {session: 'ses_root', created: {directory: created}}, {directory: host})
-
-    // #then
-    for (const span of spans) expect(attribute(span, REPOSITORY)).toBe('acme/widget')
-  })
-
-  it.each([
-    ['the event names no location', {}],
-    ['no session.created event was seen', 'none' as const],
-  ])('falls back to the host’s directory when %s', async (_label, created) => {
-    // #given
-    const host = checkout('host', 'ssh://git@github.com/acme/host.git')
-
-    // #when
-    const spans = await exportTurn(LOCAL, {session: 'ses_root', created}, {directory: host})
+  it('sets no repository when the step’s envelope names no location, and never uses another directory', async () => {
+    // #when a turn runs with no location on its step
+    const spans = await exportTurn(LOCAL, {session: 'ses_root'})
 
     // #then
     expect(spans.length).toBeGreaterThan(1)
-    for (const span of spans) expect(attribute(span, REPOSITORY)).toBe('acme/host')
+    for (const span of spans) expect(attribute(span, REPOSITORY)).toBeUndefined()
   })
 
   it.each([
@@ -254,7 +220,7 @@ describe('a local trace', () => {
     const directory = checkout('widget', origin)
 
     // #when
-    const spans = await exportTurn(LOCAL, {session: 'ses_root', created: {directory}})
+    const spans = await exportTurn(LOCAL, {session: 'ses_root', ran: directory})
 
     // #then
     expect(spans.length).toBeGreaterThan(1)
@@ -268,7 +234,7 @@ describe('a local trace', () => {
 
     // #then
     for (const directory of [plain, join(root, 'missing')]) {
-      const spans = await exportTurn(LOCAL, {session: 'ses_root', created: {directory}})
+      const spans = await exportTurn(LOCAL, {session: 'ses_root', ran: directory})
       expect(spans.length).toBeGreaterThan(1)
       for (const span of spans) expect(attribute(span, REPOSITORY)).toBeUndefined()
     }
@@ -282,7 +248,7 @@ describe('a local trace', () => {
       execFileSync('mkfifo', [join(directory, '.git', 'config')])
 
       // #when a turn runs and the server stops, within the test's own time limit
-      const spans = await exportTurn(LOCAL, {session: 'ses_root', created: {directory}}, {directory})
+      const spans = await exportTurn(LOCAL, {session: 'ses_root', ran: directory})
 
       // #then the host was not held up, and nothing carries a repository
       expect(spans.length).toBeGreaterThan(1)
@@ -300,11 +266,7 @@ describe('a local trace', () => {
       writeFileSync(join(worktree, '.git'), `gitdir: ${gitdir}\n`)
 
       // #when
-      const spans = await exportTurn(
-        LOCAL,
-        {session: 'ses_root', created: {directory: worktree}},
-        {directory: worktree},
-      )
+      const spans = await exportTurn(LOCAL, {session: 'ses_root', ran: worktree})
 
       // #then
       expect(spans.length).toBeGreaterThan(1)
@@ -314,8 +276,8 @@ describe('a local trace', () => {
 
   it('labels an automation root’s spans, and no other trace’s', async () => {
     // #given an automation session and an ordinary one
-    const automation = await exportTurn(LOCAL, {session: 'ses_aut_33136e51', created: 'none'})
-    const ordinary = await exportTurn(LOCAL, {session: 'ses_root', created: 'none'})
+    const automation = await exportTurn(LOCAL, {session: 'ses_aut_33136e51'})
+    const ordinary = await exportTurn(LOCAL, {session: 'ses_root'})
 
     // #then
     expect(automation.length).toBeGreaterThan(1)
@@ -325,12 +287,12 @@ describe('a local trace', () => {
 })
 
 describe('an Action trace', () => {
-  it('keeps its own name and repository whatever the directory says', async () => {
+  it('keeps its own name and repository on every span whatever the directory says', async () => {
     // #given a host directory whose origin is another repository
     const directory = checkout('widget', 'https://github.com/acme/widget.git')
 
     // #when
-    const spans = await exportTurn(ACTION, {session: 'ses_root', created: {directory}}, {directory})
+    const spans = await exportTurn(ACTION, {session: 'ses_root', ran: directory})
 
     // #then the run's identity stands, and the root keeps the Action's name
     expect(spans.length).toBeGreaterThan(1)
@@ -342,7 +304,7 @@ describe('an Action trace', () => {
 
   it('labels an automation root too', async () => {
     // #when
-    const spans = await exportTurn(ACTION, {session: 'ses_aut_33136e51', created: 'none'})
+    const spans = await exportTurn(ACTION, {session: 'ses_aut_33136e51'})
 
     // #then
     for (const span of spans) expect(attribute(span, ENVIRONMENT)).toBe('automation')
