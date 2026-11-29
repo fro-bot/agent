@@ -19,9 +19,10 @@ import {formatErrorComment, postComment, withBotMarker} from '../../features/com
 import {createBrokeredPushAllowlist} from '../../features/delegated/brokered-push-validation.js'
 import {runBrokeredPush} from '../../features/delegated/brokered-push.js'
 import {writeJobSummary} from '../../features/observability/index.js'
+import {BOT_LOGIN_FALLBACK} from '../../services/github/client.js'
 import {createExecAdapter} from '../../services/setup/adapters.js'
 import {toErrorMessage} from '../../shared/errors.js'
-import {LIFECYCLE_ATTRIBUTE, NOOP_SPAN, withSpan} from '../../shared/lifecycle-tracer.js'
+import {NOOP_SPAN, withSpan} from '../../shared/lifecycle-tracer.js'
 import {createLogger} from '../../shared/logger.js'
 import {htmlParagraph, htmlText} from '../../shared/summary-html.js'
 import {setActionOutputs, setDeliveryKindOutput} from '../config/outputs.js'
@@ -48,8 +49,8 @@ const MAX_BROKERED_PUSH_ERROR_PATHS = 10
 export const BROKERED_PUSH_TIMEOUT_MS = 120_000
 const BROKERED_PUSH_TIMEOUT_REASON = 'brokered push exceeded time budget'
 
-/** How long the delivery read-back waits before its one retry: the events API can lag a write by seconds. */
-export const DELIVERY_READBACK_RETRY_MS = 20_000
+const ACTIVITY_SEEN_ATTRIBUTE = 'fro_bot.delivery.activity_seen'
+const ACTIVITY_REQUEST_TIMEOUT_MS = 5_000
 const SELF_WRITE_EVENT_TYPES: ReadonlySet<string> = new Set([
   'IssueCommentEvent',
   'IssuesEvent',
@@ -58,38 +59,36 @@ const SELF_WRITE_EVENT_TYPES: ReadonlySet<string> = new Set([
   'PullRequestReviewCommentEvent',
   'PushEvent',
 ])
-const DELIVERY_NOT_OBSERVED_WARNING =
-  'No GitHub write by the run login was seen for this run; the response may not have been delivered'
 
 /**
- * Report-only: did the run's own login write to GitHub since the run started? Asks the repo events feed once, and once more after
- * `delayMs` if nothing matched. Never throws; an error, a missing login or a missing start time is `unknown`.
+ * Report-only: did the run's login show up in the repo's recent events since the run started? One bounded call. Never throws;
+ * an error, a timeout, an unresolved login (the routing fallback) or a missing start time is `unknown`.
  */
-async function readBackDelivery(
+async function readRepositoryActivity(
   octokit: Octokit,
   repo: string,
   login: string | null,
   startTime: number,
-  delay: (ms: number) => Promise<void>,
 ): Promise<'true' | 'false' | 'unknown'> {
   const [owner, name] = repo.split('/')
-  if (login == null || login.length === 0 || !Number.isFinite(startTime) || owner == null || name == null) {
+  if (login == null || login.length === 0 || login === BOT_LOGIN_FALLBACK || !Number.isFinite(startTime))
     return 'unknown'
-  }
+  if (owner == null || name == null) return 'unknown'
   try {
-    for (let attempt = 0; attempt < 2; attempt += 1) {
-      if (attempt > 0) await delay(DELIVERY_READBACK_RETRY_MS)
-      const {data} = await octokit.rest.activity.listRepoEvents({owner, repo: name, per_page: 100})
-      const seen = data.some(
-        event =>
-          event.actor.login === login &&
-          SELF_WRITE_EVENT_TYPES.has(event.type ?? '') &&
-          event.created_at != null &&
-          Date.parse(event.created_at) >= startTime,
-      )
-      if (seen) return 'true'
-    }
-    return 'false'
+    const {data} = await octokit.rest.activity.listRepoEvents({
+      owner,
+      repo: name,
+      per_page: 100,
+      request: {signal: AbortSignal.timeout(ACTIVITY_REQUEST_TIMEOUT_MS)},
+    })
+    const seen = data.some(
+      event =>
+        event.actor.login === login &&
+        SELF_WRITE_EVENT_TYPES.has(event.type ?? '') &&
+        event.created_at != null &&
+        Date.parse(event.created_at) >= startTime,
+    )
+    return seen ? 'true' : 'false'
   } catch {
     return 'unknown'
   }
@@ -256,10 +255,8 @@ export interface FinalizePhaseOptions {
   readonly reviewDeliveryReceiptOps?: ReviewDeliveryReceiptOperations
   /** The finalize span of the lifecycle trace: posting the response is its child. */
   readonly traceSpan?: LifecycleSpan
-  /** The lifecycle trace root, which carries `fro_bot.delivery.observed` for a `model-gh` run. */
+  /** The lifecycle trace root, which carries `fro_bot.delivery.activity_seen` for a traced `model-gh` run. */
   readonly traceRoot?: LifecycleSpan
-  /** The wait before the delivery read-back's retry. Injected so tests do not sleep. */
-  readonly readBackDelay?: (ms: number) => Promise<void>
 }
 
 export async function runFinalizeWithResult(
@@ -272,13 +269,7 @@ export async function runFinalizeWithResult(
   logger: Logger,
   options: FinalizePhaseOptions = {},
 ): Promise<FinalizeResult> {
-  const {
-    knownExecutionVeto = false,
-    reviewDeliveryReceiptOps,
-    traceSpan,
-    traceRoot,
-    readBackDelay = async ms => new Promise<void>(resolve => setTimeout(resolve, ms)),
-  } = options
+  const {knownExecutionVeto = false, reviewDeliveryReceiptOps, traceSpan, traceRoot} = options
   const duration = Date.now() - startTime
 
   setActionOutputs({
@@ -309,17 +300,12 @@ export async function runFinalizeWithResult(
       )
     }
     await writeJobSummary({...baseSummaryOptions, deliveryKind}, logger, execution.ownershipLedger)
-    if (bootstrap.delivery === 'model-gh') {
+    if (bootstrap.delivery === 'model-gh' && traceRoot != null && traceRoot !== NOOP_SPAN) {
       // Report-only: whatever this finds, the exit code and the outcome are the caller's.
-      const observed = await readBackDelivery(
-        routing.githubClient,
-        routing.agentContext.repo,
-        routing.botLogin,
-        startTime,
-        readBackDelay,
+      traceRoot.setAttribute(
+        ACTIVITY_SEEN_ATTRIBUTE,
+        await readRepositoryActivity(routing.githubClient, routing.agentContext.repo, routing.botLogin, startTime),
       )
-      traceRoot?.setAttribute(LIFECYCLE_ATTRIBUTE.deliveryObserved, observed)
-      if (observed === 'false') logger.warning(DELIVERY_NOT_OBSERVED_WARNING)
     }
     return {exitCode, deliveryKind}
   }

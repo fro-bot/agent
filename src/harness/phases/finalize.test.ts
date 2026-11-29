@@ -15,6 +15,8 @@ import * as path from 'node:path'
 import {classifyProviderFailure, createProviderAuthError} from '@fro-bot/runtime'
 import {beforeEach, describe, expect, it, vi} from 'vitest'
 import {BOT_COMMENT_MARKER, formatErrorComment} from '../../features/comments/index.js'
+import {BOT_LOGIN_FALLBACK} from '../../services/github/client.js'
+import {NOOP_SPAN} from '../../shared/lifecycle-tracer.js'
 import {createMockLogger} from '../../shared/test-helpers.js'
 
 type RunBrokeredPushMock = (params: BrokeredPushParams) => Promise<BrokeredPushOutcome>
@@ -2348,7 +2350,7 @@ describe('runFinalize on a discussion_comment run', () => {
   })
 })
 
-describe('runFinalize delivery read-back', () => {
+describe('runFinalize repository activity read-back', () => {
   const startTime = Date.parse('2026-01-01T00:00:00Z')
   const during = '2026-01-01T00:01:00Z'
   const before = '2025-12-31T23:59:00Z'
@@ -2359,15 +2361,20 @@ describe('runFinalize delivery read-back', () => {
     created_at: createdAt,
   })
 
-  function setup(pages: unknown[], overrides: {delivery?: BootstrapPhaseResult['delivery']; exit?: number} = {}) {
-    const listRepoEvents = vi.fn()
-    for (const page of pages) {
-      if (page instanceof Error) listRepoEvents.mockRejectedValueOnce(page)
-      else listRepoEvents.mockResolvedValueOnce({data: page})
-    }
-    const routing = createRouting({githubClient: {rest: {activity: {listRepoEvents}}} as unknown as Octokit})
+  function setup(
+    listRepoEvents: ReturnType<typeof vi.fn>,
+    overrides: {
+      delivery?: BootstrapPhaseResult['delivery']
+      exit?: number
+      traced?: boolean
+      botLogin?: string
+    } = {},
+  ) {
+    const routing = createRouting({
+      githubClient: {rest: {activity: {listRepoEvents}}} as unknown as Octokit,
+      botLogin: overrides.botLogin ?? 'fro-bot-run',
+    })
     const traceRoot = {setAttribute: vi.fn()} as unknown as LifecycleSpan
-    const readBackDelay = vi.fn().mockResolvedValue(undefined)
     const logger = createMockLogger()
     const run = async () =>
       runFinalizeWithResult(
@@ -2378,98 +2385,124 @@ describe('runFinalize delivery read-back', () => {
         createMetrics(),
         startTime,
         logger,
-        {traceRoot, readBackDelay},
+        {traceRoot: overrides.traced === false ? NOOP_SPAN : traceRoot},
       )
-    return {listRepoEvents, traceRoot, readBackDelay, logger, run}
+    return {traceRoot, logger, run}
   }
+
+  const feed = (...events: unknown[]) => vi.fn().mockResolvedValue({data: events})
 
   beforeEach(() => {
     vi.clearAllMocks()
   })
 
-  it('reports true on the first call without retrying', async () => {
-    // #given the run's own write is already in the feed
-    const t = setup([[event('fro-bot[bot]', during)]])
+  it('reports true when the run login wrote since the start, in one bounded call', async () => {
+    // #given the run's own write is in the feed
+    const listRepoEvents = feed(event('fro-bot-run', during))
+    const t = setup(listRepoEvents)
 
     // #when finalize runs
     const result = await t.run()
 
-    // #then one call, no wait, observed true
+    // #then one call with a timeout signal, true on the root
     expect(result.exitCode).toBe(0)
-    expect(t.listRepoEvents).toHaveBeenCalledTimes(1)
-    expect(t.listRepoEvents).toHaveBeenCalledWith({owner: 'owner', repo: 'repo', per_page: 100})
-    expect(t.readBackDelay).not.toHaveBeenCalled()
-    expect(t.traceRoot.setAttribute).toHaveBeenCalledWith('fro_bot.delivery.observed', 'true')
+    expect(listRepoEvents).toHaveBeenCalledTimes(1)
+    expect(listRepoEvents).toHaveBeenCalledWith(expect.objectContaining({owner: 'owner', repo: 'repo', per_page: 100}))
+    expect(listRepoEvents.mock.calls[0]?.[0]).toHaveProperty('request.signal')
+    expect(t.traceRoot.setAttribute).toHaveBeenCalledWith('fro_bot.delivery.activity_seen', 'true')
   })
 
-  it('reports true when the write only shows up on the retry', async () => {
-    // #given an empty first page and a match on the second
-    const t = setup([[], [event('fro-bot[bot]', during, 'PushEvent')]])
-
-    // #when finalize runs
-    await t.run()
-
-    // #then it waited once and found it
-    expect(t.listRepoEvents).toHaveBeenCalledTimes(2)
-    expect(t.readBackDelay).toHaveBeenCalledWith(20_000)
-    expect(t.traceRoot.setAttribute).toHaveBeenCalledWith('fro_bot.delivery.observed', 'true')
-  })
-
-  it('reports false, warns and leaves the exit code alone when nothing matches twice', async () => {
-    // #given other actors, earlier events and uncounted types only, and a run that failed with exit code 7
-    const feed = [
+  it('reports false, without a warning or exit-code change, for other actors, earlier events and uncounted types', async () => {
+    // #given nothing that counts, and a run that failed with exit code 7
+    const listRepoEvents = feed(
       event('someone-else', during),
-      event('fro-bot[bot]', before),
-      event('fro-bot[bot]', during, 'WatchEvent'),
-    ]
-    const t = setup([feed, feed], {exit: 7})
-
-    // #when finalize runs
-    const result = await t.run()
-
-    // #then false is reported, the warning is value-free, and the exit code is the run's own
-    expect(t.listRepoEvents).toHaveBeenCalledTimes(2)
-    expect(t.traceRoot.setAttribute).toHaveBeenCalledWith('fro_bot.delivery.observed', 'false')
-    expect(t.logger.warning).toHaveBeenCalledWith(
-      'No GitHub write by the run login was seen for this run; the response may not have been delivered',
+      event('fro-bot-run', before),
+      event('fro-bot-run', during, 'WatchEvent'),
     )
-    expect(result.exitCode).toBe(7)
-  })
-
-  it('does not change a successful exit code when the result is false', async () => {
-    // #given a successful run with no write in the feed
-    const t = setup([[], []])
+    const t = setup(listRepoEvents, {exit: 7})
 
     // #when finalize runs
     const result = await t.run()
 
-    // #then the run still succeeds
-    expect(result.exitCode).toBe(0)
-    expect(mocks.setFailed).not.toHaveBeenCalled()
+    // #then false, no warning, and the run's own exit code
+    expect(listRepoEvents).toHaveBeenCalledTimes(1)
+    expect(t.traceRoot.setAttribute).toHaveBeenCalledWith('fro_bot.delivery.activity_seen', 'false')
+    expect(t.logger.warning).not.toHaveBeenCalled()
+    expect(result.exitCode).toBe(7)
   })
 
   it('reports unknown on an API error without changing the exit code', async () => {
     // #given the events API fails
-    const t = setup([new Error('boom')])
+    const t = setup(vi.fn().mockRejectedValue(new Error('boom')))
 
     // #when finalize runs
     const result = await t.run()
 
-    // #then unknown, no warning, exit code unchanged
+    // #then unknown, exit code unchanged
     expect(result.exitCode).toBe(0)
-    expect(t.traceRoot.setAttribute).toHaveBeenCalledWith('fro_bot.delivery.observed', 'unknown')
-    expect(t.logger.warning).not.toHaveBeenCalled()
+    expect(t.traceRoot.setAttribute).toHaveBeenCalledWith('fro_bot.delivery.activity_seen', 'unknown')
+  })
+
+  it('reports unknown once the timeout fires on a stalled request, leaving the exit code alone', async () => {
+    // #given a request that only ends when its signal aborts, and a timeout signal the test controls
+    const timeout = new AbortController()
+    const timeoutSpy = vi.spyOn(AbortSignal, 'timeout').mockReturnValue(timeout.signal)
+    const stalled = vi.fn(
+      async (params: {request: {signal: AbortSignal}}) =>
+        new Promise<never>((_resolve, reject) => {
+          params.request.signal.addEventListener('abort', () => reject(new Error('aborted')))
+        }),
+    )
+    const t = setup(stalled)
+
+    // #when finalize runs and the timeout fires
+    const pending = t.run()
+    await vi.waitFor(() => expect(stalled).toHaveBeenCalledTimes(1))
+    timeout.abort()
+    const result = await pending
+
+    // #then it asked for 5 s, reports unknown, and the exit code is unchanged
+    expect(timeoutSpy).toHaveBeenCalledWith(5_000)
+    expect(result.exitCode).toBe(0)
+    expect(t.traceRoot.setAttribute).toHaveBeenCalledWith('fro_bot.delivery.activity_seen', 'unknown')
+    timeoutSpy.mockRestore()
+  })
+
+  it('reports unknown without a call when the login is the routing fallback', async () => {
+    // #given getBotLogin fell back (App token)
+    const listRepoEvents = feed(event('fro-bot[bot]', during))
+    const t = setup(listRepoEvents, {botLogin: BOT_LOGIN_FALLBACK})
+
+    // #when finalize runs
+    await t.run()
+
+    // #then unknown and no call
+    expect(listRepoEvents).not.toHaveBeenCalled()
+    expect(t.traceRoot.setAttribute).toHaveBeenCalledWith('fro_bot.delivery.activity_seen', 'unknown')
+  })
+
+  it('makes no call when tracing is off', async () => {
+    // #given a no-op trace root
+    const listRepoEvents = feed(event('fro-bot-run', during))
+    const t = setup(listRepoEvents, {traced: false})
+
+    // #when finalize runs
+    await t.run()
+
+    // #then the feed is never read
+    expect(listRepoEvents).not.toHaveBeenCalled()
   })
 
   it('makes no call for delivery other than model-gh', async () => {
-    // #given file-convention-free delivery of none
-    const t = setup([], {delivery: 'none'})
+    // #given delivery none
+    const listRepoEvents = feed()
+    const t = setup(listRepoEvents, {delivery: 'none'})
 
     // #when finalize runs
     await t.run()
 
     // #then the feed is never read and nothing is set
-    expect(t.listRepoEvents).not.toHaveBeenCalled()
+    expect(listRepoEvents).not.toHaveBeenCalled()
     expect(t.traceRoot.setAttribute).not.toHaveBeenCalled()
   })
 })

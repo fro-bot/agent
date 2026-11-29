@@ -38,6 +38,9 @@ export function createClient(options: ClientOptions): Octokit {
   })
 }
 
+/** What `getBotLogin` returns when `GET /user` fails (as with App installation tokens): not a resolved login. */
+export const BOT_LOGIN_FALLBACK = 'fro-bot[bot]'
+
 /**
  * Get the bot's login name for self-detection.
  * Handles both regular users and GitHub Apps (with [bot] suffix).
@@ -50,7 +53,7 @@ export async function getBotLogin(client: Octokit, logger: Logger): Promise<stri
   } catch {
     // For GitHub App tokens, the above may fail
     logger.debug('Failed to get authenticated user, may be app token')
-    return 'fro-bot[bot]'
+    return BOT_LOGIN_FALLBACK
   }
 }
 
