@@ -328,7 +328,7 @@ export interface CreateLifecycleTracerOptions {
   /**
    * The Action's release version, for the resource's `service.version` and `langfuse.release`. Default: the version read from
    * the repo-root `package.json` (`readActionVersion`); passing the key, even as `undefined`, skips that read. Anything that is
-   * not a semantic version leaves both unset.
+   * not a plain `X.Y.Z` release version leaves both unset.
    */
   readonly actionVersion?: string | undefined
   /**
