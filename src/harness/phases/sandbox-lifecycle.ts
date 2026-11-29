@@ -182,9 +182,11 @@ export interface SandboxLifecycle {
    * outlasts the budget is cut off with the rest. A normal `release` does not call it (the run stops the process itself), and
    * it takes no part in the key proxy's slot. Registered after a signal began, it runs at once. Registering installs the signal
    * handlers (like `startKeyProxy`) unless the teardown has begun, so a stop can be registered before the process it owns is
-   * spawned and still be reached by a signal.
+   * spawned and still be reached by a signal. With `beforeKill`, the stop instead runs first and alone, capped at
+   * {@link SIGNAL_BEFORE_KILL_BOUND_MS}: the teardown starts the other stops and the sandbox's own only once it has settled
+   * (a throw or a stall changes nothing), for a process that needs to exit by itself before the namespace kill.
    */
-  readonly registerSignalStop: (stop: () => Promise<unknown>) => void
+  readonly registerSignalStop: (stop: () => Promise<unknown>, options?: {readonly beforeKill: true}) => void
 }
 
 /** Longest `release` waits for an in-flight launch to settle after aborting it, before it fails closed as unconfirmed. */
@@ -218,6 +220,9 @@ export const SIGNAL_TRACE_FLUSH_BOUND_MS = 5_000
  * cut off. If the take-back does not finish in time the post hook still declines to read or save anything.
  */
 export const SIGNAL_TEARDOWN_BUDGET_MS = 10_000
+
+/** Longest a `beforeKill` stop is waited for (the server flushing its open turn) before the other stops and the release start. */
+export const SIGNAL_BEFORE_KILL_BOUND_MS = 3_000
 
 /**
  * What the lifecycle tells the rest of the run about the sandbox, for the process and for the post hook:
@@ -606,6 +611,11 @@ export function createSandboxLifecycle(options: SandboxLifecycleOptions): Sandbo
   let releaseRef: () => Promise<SandboxReleaseResult> = async () => ({stop: 'never-started', restore: 'not-needed'})
   // Extra stops the signal teardown runs beside the sandbox's (the trace relay's). Not part of the teardown's outcome.
   const signalStops: (() => Promise<unknown>)[] = []
+  // Stops that must settle (or hit their cap) before the others and the namespace kill start.
+  const beforeKillStops: (() => Promise<unknown>)[] = []
+  // The signal teardown's running before-kill wait (capped, never rejects). A regular `release` joins it, so an unwinding run
+  // cannot kill the namespace under a server that is still flushing.
+  let beforeKillRun: Promise<void> | undefined
   // The running extra stops of an active signal teardown, those started late included. Never rejects.
   const signalStopRuns: Promise<void>[] = []
   /** Resolves once every stop run so far has settled, including any added while it waits. */
@@ -659,8 +669,21 @@ export function createSandboxLifecycle(options: SandboxLifecycleOptions): Sandbo
     })
     // The extra stops start now, beside the sandbox teardown, so both fit the one budget. What the run holds that a pending read
     // could otherwise strand (a review receipt) is given back with them.
-    signalStopRuns.push(...signalStops.map(runSignalStop), ...startCancellationCleanups())
-    const releasing = releaseRef().catch(() => 'failed' as const)
+    signalStopRuns.push(...startCancellationCleanups())
+    if (beforeKillStops.length > 0) {
+      let capTimer: ReturnType<typeof setTimeout> | undefined
+      const capped = new Promise<void>(resolve => {
+        capTimer = setTimeout(resolve, SIGNAL_BEFORE_KILL_BOUND_MS)
+      })
+      beforeKillRun = Promise.race([Promise.all(beforeKillStops.map(runSignalStop)), capped]).then(() => {
+        clearTimeout(capTimer)
+      })
+    }
+    const releasing = (async () => {
+      if (beforeKillRun !== undefined) await beforeKillRun
+      signalStopRuns.push(...signalStops.map(runSignalStop))
+      return releaseRef().catch(() => 'failed' as const)
+    })()
     // The export starts beside the teardown and is never waited for: the process is re-raised when the teardown settles, exactly
     // when it always was, and what has not reached the collector by then is lost.
     if (options.signalTrace !== undefined) startTraceExport(options.signalTrace).catch(() => undefined)
@@ -923,6 +946,7 @@ export function createSandboxLifecycle(options: SandboxLifecycleOptions): Sandbo
   const release = async (): Promise<SandboxReleaseResult> => {
     closeAdmission()
     return (async () => {
+      if (beforeKillRun !== undefined) await beforeKillRun
       if (preparing !== undefined) await preparing.catch(() => undefined)
       if (pendingLaunches.size > 0) {
         const settled = await settlesWithin(
@@ -1496,7 +1520,7 @@ export function createSandboxLifecycle(options: SandboxLifecycleOptions): Sandbo
   }
 
   // False from the moment a signal begins the teardown (not when it ends), so a caller about to spawn the server sees it.
-  const registerSignalStop = (stop: () => Promise<unknown>): void => {
+  const registerSignalStop = (stop: () => Promise<unknown>, stopOptions?: {readonly beforeKill: true}): void => {
     if (signalled) {
       // The teardown is running or over: start it now, and let a teardown still waiting count it against its budget.
       signalStopRuns.push(runSignalStop(stop))
@@ -1506,7 +1530,8 @@ export function createSandboxLifecycle(options: SandboxLifecycleOptions): Sandbo
     // the server, the key proxy and the account, so without this a signal in that window reaches no handler of ours and the
     // process ends with a child still starting. Not once the teardown has begun or finished: nothing would remove them.
     if (!admissionClosed && !cancelled && released === undefined) installSignalHandlers()
-    signalStops.push(stop)
+    const stops = stopOptions?.beforeKill === true ? beforeKillStops : signalStops
+    stops.push(stop)
   }
 
   return {prepare, launch, release, startKeyProxy, registerSignalStop}

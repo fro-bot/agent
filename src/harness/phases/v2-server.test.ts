@@ -8,7 +8,6 @@ import type {
 import type {ActionTracingSource} from '../../services/setup/tracing.js'
 import type {KeyProxyProbeResult} from './key-proxy-probe.js'
 import type {KeyProxyProcess} from './key-proxy-process.js'
-import type {SandboxLifecycle} from './sandbox-lifecycle.js'
 import type {StartActionOpenCodeV2Deps, StartActionOpenCodeV2Options} from './v2-server.js'
 import {execFileSync} from 'node:child_process'
 import * as fs from 'node:fs'
@@ -26,6 +25,7 @@ import {createRecordingTracer, spanNamed} from '../../shared/lifecycle-tracer.te
 import {createMockLogger, serializeLoggerCalls, unwrapErr, unwrapOk} from '../../shared/test-helpers.js'
 import {ok} from '../../shared/types.js'
 import {startKeyProxyProcess} from './key-proxy-process.js'
+import {SIGNAL_BEFORE_KILL_BOUND_MS, type SandboxLifecycle} from './sandbox-lifecycle.js'
 import {startActionOpenCodeV2} from './v2-server.js'
 
 // Passes straight through to the real scan; the spy lets one test read what the start hands it (both config variants).
@@ -78,6 +78,7 @@ function fakeServer(
     exited: new Promise(() => undefined),
     registerOwnedSession: () => undefined,
     shutdown,
+    endStdin: vi.fn(async () => undefined),
   }
   return {
     handle,
@@ -1709,6 +1710,7 @@ describe('startActionOpenCodeV2 with isolate-agent', () => {
     readonly release: ReturnType<typeof vi.fn>
     readonly launch: ReturnType<typeof vi.fn>
     readonly startKeyProxy: ReturnType<typeof vi.fn>
+    readonly registerSignalStop: Mock<SandboxLifecycle['registerSignalStop']>
     readonly log: LaunchLog
     readonly abort: () => void
   } {
@@ -1739,12 +1741,20 @@ describe('startActionOpenCodeV2 with isolate-agent', () => {
       log.reports.push(report)
       return ok(report.value)
     })
+    const registerSignalStop = vi.fn<SandboxLifecycle['registerSignalStop']>()
     return {
-      sandbox: {prepare: prepareMock, release, launch, startKeyProxy} as unknown as SandboxLifecycle,
+      sandbox: {
+        prepare: prepareMock,
+        release,
+        launch,
+        startKeyProxy,
+        registerSignalStop,
+      } as unknown as SandboxLifecycle,
       prepare: prepareMock,
       release,
       launch,
       startKeyProxy,
+      registerSignalStop,
       log,
       abort: () => controller.abort(),
     }
@@ -1755,6 +1765,7 @@ describe('startActionOpenCodeV2 with isolate-agent', () => {
     deps: Partial<StartActionOpenCodeV2Deps>,
     env: NodeJS.ProcessEnv = {RUNNER_TEMP: runnerTemp, PATH: '/usr/bin', XDG_CACHE_HOME: cacheHome},
     traceSpan?: StartActionOpenCodeV2Options['traceSpan'],
+    tracing: OpenCodeV2ActionTracingHost = ACTION_TRACING_OFF,
   ) {
     return startActionOpenCodeV2({
       ...(traceSpan === undefined ? {} : {traceSpan}),
@@ -1770,7 +1781,7 @@ describe('startActionOpenCodeV2 with isolate-agent', () => {
       env,
       runId: 42,
       runAttempt: 1,
-      tracing: ACTION_TRACING_OFF,
+      tracing,
       logger: createMockLogger(),
       sandbox,
       deps,
@@ -1798,6 +1809,17 @@ describe('startActionOpenCodeV2 with isolate-agent', () => {
       installPlugins: vi.fn<InstallPlugins>(async () => ok(undefined)),
       ...overrides,
     } satisfies Partial<StartActionOpenCodeV2Deps>
+  }
+
+  // The runtime start asks for the tracing decision when it spawns; the fake does the same.
+  function decidingDeps(server: FakeServer) {
+    return depsFor(server, {
+      startServer: vi.fn<StartServer>(async spawnOptions => {
+        const decision = typeof spawnOptions.tracingHost === 'function' ? spawnOptions.tracingHost() : undefined
+        server.loadConfig(decision?.config ?? spawnOptions.config)
+        return {success: true, data: server.handle}
+      }),
+    })
   }
 
   it('prepares the sandbox after the claim clear and before the spawn, and launches through it', async () => {
@@ -3271,6 +3293,42 @@ describe('startActionOpenCodeV2 with isolate-agent', () => {
       sandbox.abort()
       expect(startOptions?.signal?.aborted).toBe(true)
       expect(sandbox.log.reports.map(report => report.unconfirmed)).toEqual([false])
+    })
+
+    describe('the stdin close before a cancelled run is killed', () => {
+      const tracingOn: OpenCodeV2ActionTracingHost = {
+        host: 'action',
+        tracing: 'on',
+        relayPort: 43_210,
+        identity: {repository: 'owner/repo', runId: '42', attempt: '1', job: 'review', trigger: 'workflow_dispatch'},
+      }
+
+      it('is registered as a before-kill stop, bounded by the pre-kill cap, when the spawn turned tracing on', async () => {
+        // #given a prepared sandbox and a traced run
+        const server = fakeServer()
+        const sandbox = fakeSandbox()
+
+        // #when the start runs
+        const result = await run(sandbox.sandbox, decidingDeps(server), undefined, undefined, tracingOn)
+
+        // #then a before-kill stop was registered, and running it ends the server's stdin with the cap
+        expect(result.success).toBe(true)
+        expect(sandbox.registerSignalStop).toHaveBeenCalledTimes(1)
+        const [stop, stopOptions] = sandbox.registerSignalStop.mock.calls[0] ?? []
+        expect(stopOptions).toEqual({beforeKill: true})
+        await stop?.()
+        expect(server.handle.endStdin).toHaveBeenCalledWith(SIGNAL_BEFORE_KILL_BOUND_MS)
+      })
+
+      it('is not registered when tracing is off: there is no turn to flush', async () => {
+        const server = fakeServer()
+        const sandbox = fakeSandbox()
+
+        const result = await run(sandbox.sandbox, decidingDeps(server))
+
+        expect(result.success).toBe(true)
+        expect(sandbox.registerSignalStop).not.toHaveBeenCalled()
+      })
     })
 
     it('never spawns when the lifecycle refuses the launch (the teardown has begun), and releases', async () => {

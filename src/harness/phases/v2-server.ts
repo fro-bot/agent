@@ -17,7 +17,6 @@ import type {ActionTracingSource} from '../../services/setup/tracing.js'
 import type {LifecycleSpan} from '../../shared/lifecycle-tracer.js'
 import type {Logger} from '../../shared/logger.js'
 import type {KeyProxyProcess, KeyProxyStartError, StartKeyProxyProcessOptions} from './key-proxy-process.js'
-import type {SandboxLifecycle} from './sandbox-lifecycle.js'
 import type {V1DatabaseFacts, V1ImportWaitError, WaitForV1ImportOptions} from './v1-import-wait.js'
 import * as path from 'node:path'
 import {setTimeout as delay} from 'node:timers/promises'
@@ -66,6 +65,7 @@ import {NOOP_SPAN, withSpan} from '../../shared/lifecycle-tracer.js'
 import {logDefaultModelNotice, suppliedProviderIds, verifyDefaultModelProvider} from './default-model.js'
 import {probeKeyProxy} from './key-proxy-probe.js'
 import {startKeyProxyProcess} from './key-proxy-process.js'
+import {SIGNAL_BEFORE_KILL_BOUND_MS, type SandboxLifecycle} from './sandbox-lifecycle.js'
 import {readV1DatabaseFacts, waitForV1Import} from './v1-import-wait.js'
 
 /**
@@ -707,6 +707,11 @@ export async function startActionOpenCodeV2(
     )
   }
   const handle = started.data
+  // A cancelled isolated run kills the server's namespace: let it flush its open turn first (fro-bot/agent#2348). Only a spawn
+  // that turned tracing on has a turn to flush; otherwise the wait would only spend the teardown budget.
+  if (built !== builtUntraced) {
+    options.sandbox?.registerSignalStop(async () => handle.endStdin(SIGNAL_BEFORE_KILL_BOUND_MS), {beforeKill: true})
+  }
 
   // The handle and the sandbox are owned here until every gate below has passed. Any failure, returned or thrown, stops
   // the server first (so nothing writes while files are taken back) and then releases the sandbox.

@@ -119,6 +119,7 @@ function createHandle(options: {
     exited,
     registerOwnedSession: () => undefined,
     shutdown,
+    endStdin: async () => undefined,
   }
   return {
     handle,
