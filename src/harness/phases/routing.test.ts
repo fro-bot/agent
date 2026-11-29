@@ -62,6 +62,7 @@ describe('runRouting', () => {
       ref: 'refs/heads/main',
       sha: 'abc123',
       runId: 123,
+      serverUrl: 'https://github.com',
       actor: 'mrbrown',
       payload: {},
       event: {type: 'unsupported'},
@@ -135,6 +136,7 @@ describe('runRouting', () => {
       ref: 'refs/heads/main',
       sha: 'abc123',
       runId: 123,
+      serverUrl: 'https://github.com',
       actor: 'mrbrown',
       payload: {},
       event: {type: 'pull_request', action: 'synchronize'} as never,
@@ -208,6 +210,7 @@ describe('runRouting', () => {
       ref: 'refs/heads/main',
       sha: 'abc123',
       runId: 123,
+      serverUrl: 'https://github.com',
       actor: 'contrib',
       payload: {},
       event: {type: 'pull_request', action: 'opened'} as never,
@@ -249,6 +252,7 @@ describe('runRouting', () => {
       ref: 'refs/heads/main',
       sha: 'abc123',
       runId: 123,
+      serverUrl: 'https://github.com',
       actor: 'mrbrown',
       payload: {},
       event: {type: 'unsupported'},
@@ -275,5 +279,36 @@ describe('runRouting', () => {
       skipMessage: 'Unsupported event type: push',
       context: {},
     })
+  })
+
+  it('hands back the GitHub server of the run, as the parsed context read it', async () => {
+    // #given a processed event on a GitHub Enterprise server
+    const bootstrap = {
+      inputs: {githubToken: 'ghp_test123', prompt: 'test prompt'},
+      logger: createMockLogger(),
+      opencodeResult: {path: '/tmp/opencode', version: '1.0.0'},
+    } as BootstrapPhaseResult
+    vi.mocked(parseGitHubContext).mockReturnValue({
+      eventName: 'workflow_dispatch',
+      eventType: 'workflow_dispatch',
+      repo: {owner: 'fro-bot', repo: 'agent'},
+      ref: 'refs/heads/main',
+      sha: 'abc123',
+      runId: 123,
+      serverUrl: 'https://ghe.example.com',
+      actor: 'mrbrown',
+      payload: {},
+      event: {type: 'unsupported'},
+    })
+    vi.mocked(createClient).mockReturnValue({} as never)
+    vi.mocked(getBotLogin).mockResolvedValue('fro-bot[bot]')
+    vi.mocked(routeEvent).mockReturnValue({shouldProcess: true, context: {eventType: 'workflow_dispatch'}} as never)
+    vi.mocked(collectAgentContext).mockResolvedValue({runId: '123'} as never)
+
+    // #when routing runs
+    const result = await runRouting(bootstrap, 100)
+
+    // #then the run's server is on the result, for the tracing link
+    expect(result).toMatchObject({serverUrl: 'https://ghe.example.com'})
   })
 })

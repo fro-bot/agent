@@ -5,6 +5,7 @@ import type {SpanSink} from './pipeline.js'
 import {describe, expect, it, vi} from 'vitest'
 
 import {createScrubber} from './content.js'
+import {createRepositoryResolver} from './git-remote.js'
 import {createTracePipeline, randomIds} from './pipeline.js'
 import {
   createSnapshotLedger,
@@ -1643,5 +1644,168 @@ describe('a sink that throws while the pipeline reports a drop', () => {
     expect(pipeline.stats().observationsDropped).toBe(0)
     expect(calls).toBeGreaterThan(0)
     expect(JSON.stringify(spans)).toContain('first answer')
+  })
+})
+
+describe('the repository of a trace', () => {
+  const created = (sessionId: string, directory: string | undefined, parentSessionId?: string): Observation => ({
+    kind: 'session.created',
+    at: 0,
+    sessionId,
+    directory,
+    parentSessionId,
+  })
+  const REPOSITORIES: Record<string, string> = {
+    '/work/widget': 'acme/widget',
+    '/work/other': 'acme/other',
+    '/work/host': 'acme/host',
+  }
+
+  /** The recorded nested-subagent turn (root `ses_1`, children `ses_2` and `ses_3`), with creation events put in front of it. */
+  const exportNested = (
+    creations: readonly Observation[],
+    options: {readonly host?: string; readonly answers?: (directory: string, call: number) => string | undefined} = {},
+  ): {repositories: (string | undefined)[]; asked: string[]; traces: number} => {
+    const {sink, spans} = collectingSink()
+    const asked: string[] = []
+    const pipeline = createTracePipeline({
+      sink,
+      scrubber,
+      directory: options.host,
+      repository: {
+        prefetch: () => {},
+        peek: directory => {
+          asked.push(directory)
+          return options.answers === undefined ? REPOSITORIES[directory] : options.answers(directory, asked.length)
+        },
+      },
+    })
+    for (const observation of creations) pipeline.observe(observation)
+    for (const observation of fixture('subagent-nested').filter(candidate => candidate.kind !== 'session.created')) {
+      pipeline.observe(observation)
+    }
+    pipeline.stop()
+    return {
+      repositories: spans.map(span => span.attributes['langfuse.trace.metadata.repository'] as string | undefined),
+      asked,
+      traces: new Set(spans.map(span => span.traceId)).size,
+    }
+  }
+
+  it('is asked once per trace, for the root session’s directory', () => {
+    // #given a root created in one checkout and a linked child created in another
+    const {repositories, asked, traces} = exportNested(
+      [
+        created('ses_1', '/work/widget'),
+        created('ses_2', '/work/other', 'ses_1'),
+        created('ses_3', '/work/other', 'ses_2'),
+      ],
+      {host: '/work/host'},
+    )
+
+    // #then every span of the trace names the root's repository, and nothing else was looked up
+    expect(traces).toBe(1)
+    expect(repositories.length).toBeGreaterThan(2)
+    expect(new Set(repositories)).toEqual(new Set(['acme/widget']))
+    expect(asked).toEqual(['/work/widget'])
+  })
+
+  it('uses the host’s directory for a resumed root that has no creation event, whatever its linked children say', () => {
+    // #given a root the plugin never saw created, and children created in another checkout
+    const {repositories, asked, traces} = exportNested(
+      [created('ses_2', '/work/other', 'ses_1'), created('ses_3', '/work/other', 'ses_2')],
+      {host: '/work/host'},
+    )
+
+    // #then one repository across the whole trace: the host's, never the children's
+    expect(traces).toBe(1)
+    expect(repositories.length).toBeGreaterThan(2)
+    expect(new Set(repositories)).toEqual(new Set(['acme/host']))
+    expect(asked).toEqual(['/work/host'])
+  })
+
+  it('does not keep a directory over the bound, and the creation event still reaches the model', () => {
+    // #given a path no filesystem would give
+    const long = `/${'d'.repeat(5_000)}`
+    const {repositories, asked} = exportNested([created('ses_1', long)], {host: '/work/host'})
+
+    // #then the host's directory stands, and spans were exported
+    expect(repositories.length).toBeGreaterThan(0)
+    expect(new Set(repositories)).toEqual(new Set(['acme/host']))
+    expect(asked).not.toContain(long)
+  })
+
+  it('pins a trace with no repository when discovery had not finished, and never labels part of it', () => {
+    // #given a lookup with no answer the first time and an answer after
+    const {repositories} = exportNested([created('ses_1', '/work/widget')], {
+      answers: (_directory, call) => (call === 1 ? undefined : 'acme/late'),
+    })
+
+    // #then the trace exports whole and has none
+    expect(repositories.length).toBeGreaterThan(2)
+    expect(repositories.every(repository => repository === undefined)).toBe(true)
+  })
+
+  it('keeps the pinned value when the lookup would now say something else', () => {
+    // #given a lookup that changes its mind after the first answer (a cache that evicted and read again)
+    const {repositories} = exportNested([created('ses_1', '/work/widget')], {
+      answers: (_directory, call) => (call === 1 ? 'acme/widget' : 'acme/changed'),
+    })
+
+    // #then
+    expect(new Set(repositories)).toEqual(new Set(['acme/widget']))
+  })
+
+  it('exports every span at once, without a repository, when discovery never finishes', () => {
+    // #given a resolver whose reader never answers, and a pipeline that is stopped as soon as the turn is observed
+    const {sink, spans} = collectingSink()
+    const repository = createRepositoryResolver({
+      read: async () => new Promise<string | undefined>(() => {}),
+      budgetMs: 60_000,
+    })
+    const pipeline = createTracePipeline({sink, scrubber, directory: '/work/host', repository})
+    pipeline.observe(created('ses_1', '/work/widget'))
+    for (const observation of fixture('text-turn')) pipeline.observe(observation)
+
+    // #when
+    pipeline.stop()
+
+    // #then the export did not wait for discovery: every span is out, none has a repository
+    expect(spans.length).toBeGreaterThan(0)
+    for (const span of spans) expect(span.attributes['langfuse.trace.metadata.repository']).toBeUndefined()
+  })
+
+  it('exports every trace, unlabelled, while a stalled lookup holds the only slot, and starts no second lookup', async () => {
+    // #given a reader that never settles, and sessions created in several directories (each one asks for a lookup)
+    const {sink, spans} = collectingSink()
+    const read = vi.fn(async () => new Promise<string | undefined>(() => {}))
+    const repository = createRepositoryResolver({read, budgetMs: 10, limit: 2})
+    const pipeline = createTracePipeline({sink, scrubber, directory: '/work/host', repository})
+    for (const [index, directory] of ['/work/a', '/work/b', '/work/c', '/work/d'].entries()) {
+      pipeline.observe(created(`ses_${index + 10}`, directory))
+    }
+    for (const observation of fixture('text-turn')) pipeline.observe(observation)
+    await flush()
+
+    // #when
+    pipeline.stop()
+
+    // #then spans were exported without a label, and only the first lookup ever ran
+    expect(spans.length).toBeGreaterThan(0)
+    for (const span of spans) expect(span.attributes['langfuse.trace.metadata.repository']).toBeUndefined()
+    expect(read).toHaveBeenCalledTimes(1)
+  })
+
+  it('asks nothing when the pipeline has no resolver, as in Action mode', () => {
+    // #given a pipeline with no resolver
+    const {sink, spans} = collectingSink()
+    const pipeline = createTracePipeline({sink, scrubber, directory: '/work/host'})
+    pipeline.observe(created('ses_1', '/work/widget'))
+    for (const observation of fixture('text-turn')) pipeline.observe(observation)
+    pipeline.stop()
+
+    // #then
+    expect(spans.length).toBeGreaterThan(0)
+    for (const span of spans) expect(span.attributes['langfuse.trace.metadata.repository']).toBeUndefined()
   })
 })

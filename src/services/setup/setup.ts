@@ -39,6 +39,14 @@ export interface RunSetupOptions {
    * the post hook a path to remove.
    */
   readonly recordGhConfigDir?: (dir: string | null) => void
+  /**
+   * Told when the model's own `gh` is left without a credential although the run was to provision one (the login failed,
+   * timed out or could not be set up). Setup keeps going either way, as it always did: whether a run can do without
+   * GitHub access is the caller's decision, because only the caller knows how the run delivers its result. Supplying it
+   * takes that decision, so setup also continues past a Git identity failure that follows the auth loss, which would
+   * otherwise fail setup and hide the cause.
+   */
+  readonly onGhChildAuthUnavailable?: () => void
   /** The bootstrap span: the tools cache, the OpenCode install and the plugin install each get a child of it. */
   readonly traceSpan?: LifecycleSpan
 }
@@ -225,6 +233,7 @@ export async function runSetup(
       provisionChildCredential,
       options.recordGhConfigDir,
     )
+    if (ghResult.childAuthUnavailable) options.onGhChildAuthUnavailable?.()
     if (provisionChildCredential) {
       // `configureGhAuth` already set process.env.GH_TOKEN and GH_CONFIG_DIR for this process, which is all the
       // Action and the server it spawns need. Do NOT `core.exportVariable` them: that writes $GITHUB_ENV and hands
@@ -236,7 +245,15 @@ export async function runSetup(
       )
     }
 
-    await configureGitIdentity(octokit, ghResult.botLogin, logger, execAdapter)
+    try {
+      await configureGitIdentity(octokit, ghResult.botLogin, logger, execAdapter)
+    } catch (error) {
+      // A token the GitHub API refuses cannot derive an identity either. A caller that listens for the auth loss owns what
+      // it costs, so the failure that follows from it must not replace it: setup goes on, and the caller stops the run with
+      // the cause. With the login working, or nobody listening, this stays the setup failure it always was.
+      if (!ghResult.childAuthUnavailable || options.onGhChildAuthUnavailable === undefined) throw error
+      logger.warning('Git identity not configured after the GitHub CLI login failed', {error: toErrorMessage(error)})
+    }
 
     // auth.json is never written: provider keys become 0600 files referenced from the config at spawn time, so the
     // V2 migration that imports auth.json (m39) has nothing to import and the saved database holds no key.

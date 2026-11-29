@@ -81,6 +81,11 @@ const KEY_PROXY_CRASHED_DECLINE_REASON =
 /** Longest the run waits, at its very end, for the relay's stop to finish. The supervisor's own worst case is about 4.5 s. */
 export const TRACE_RELAY_STOP_WAIT_MS = 6000
 
+/** The root outcome reason, and the first word of the failure message, of a run stopped because the model cannot reach GitHub. */
+const GITHUB_AUTH_UNAVAILABLE = 'github-auth-unavailable'
+
+const GITHUB_AUTH_UNAVAILABLE_MESSAGE = `${GITHUB_AUTH_UNAVAILABLE}: the Action could not provision the supplied \`github-token\` for this run, and this run must deliver its result through GitHub. An earlier step's \`gh\` login is not used as a fallback. The run stopped before the agent started. Check that the \`github-token\` input holds a valid token.`
+
 const TRACE_IDENTITY_WARNING =
   'Tracing is off: the run identity (repository, run, attempt, job and trigger) is incomplete'
 
@@ -361,6 +366,9 @@ async function runWithTrace(trace: RunTrace, startTime: number, bootstrapLogger:
   let skipDetail: InvocationSkipDetail | null = null
   // The same fact for the lifecycle trace, which also covers the dedup and lock skips: a stable code, never free text.
   let traceSkipReason: string | null = null
+  // A stable code for a failure the root should name: set by the phase that learned it (bootstrap, finalize), read only for a
+  // run that ends `failed`. Never free text.
+  let failureReason: string | null = null
 
   const createUnavailableOutputModeMigration = (): OutputModeMigrationState => ({
     requested: requestedOutputModeState,
@@ -479,6 +487,18 @@ async function runWithTrace(trace: RunTrace, startTime: number, bootstrapLogger:
     }
     githubClient = routing.githubClient
     triggerContext = routing.triggerResult.context
+
+    // A run that delivers through the model's own `gh` (`schedule` or `workflow_dispatch` with a response mode other than
+    // `none`) and whose `gh` has no credential can deliver nothing, so it stops here: after routing, which decides whether
+    // there was anything to do (no effective prompt is a skip with exit 0, not a failure), and before anything that starts a
+    // server or the model. Bootstrap only reports the loss, so setup's own failures cannot hide it.
+    if (bootstrap.githubAuthUnavailable === true) {
+      failureReason = GITHUB_AUTH_UNAVAILABLE
+      deliveryOutcome = 'failed'
+      setUnavailableActionOutputs(Date.now() - startTime)
+      core.setFailed(GITHUB_AUTH_UNAVAILABLE_MESSAGE)
+      return 1
+    }
 
     repo = `${routing.triggerResult.context.repo.owner}/${routing.triggerResult.context.repo.repo}`
     runId = routing.agentContext.runId
@@ -626,7 +646,7 @@ async function runWithTrace(trace: RunTrace, startTime: number, bootstrapLogger:
             tracingHost = liveActionTracingHost(
               started.data,
               identity.data,
-              buildTracingRunLink(tracer.ids, traceSessionId),
+              buildTracingRunLink(tracer.ids, traceSessionId, routing.serverUrl),
             )
             if (sandboxLifecycle === null && !isolationRequested) bootstrapLogger.warning(TRACE_EXPOSURE_WARNING)
             return {outcome: 'succeeded', reason: 'started'}
@@ -1087,7 +1107,9 @@ async function runWithTrace(trace: RunTrace, startTime: number, bootstrapLogger:
         ? {outcome: 'skipped', reason: traceSkipReason ?? 'skipped'}
         : finalIncompleteReasons.length > 0
           ? {outcome: finalOutcome, reason: finalIncompleteReasons.join(',')}
-          : {outcome: finalOutcome}
+          : finalOutcome === 'failed' && failureReason !== null
+            ? {outcome: finalOutcome, reason: failureReason}
+            : {outcome: finalOutcome}
 
     // The final writes (the dedup marker, the terminal reaction, outputs, the job summary, the blocked-label clear) run after
     // cleanup, so they are their own span after it rather than part of finalize.

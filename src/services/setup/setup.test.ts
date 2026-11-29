@@ -113,6 +113,40 @@ vi.mock('./plugin-install-v2.js', async importOriginal => {
   return {...actual, installPluginsV2: vi.fn(), arePluginsCachedV2: vi.fn()}
 })
 
+/** Stands in for a cached install and a `gh auth login` that exits `ghLoginExitCode`. */
+function arrangeGhLogin(ghLoginExitCode: number): void {
+  vi.mocked(tc.find).mockReturnValue('/cached/opencode/1.0.300')
+  vi.mocked(exec.getExecOutput).mockImplementation(async (command, args) =>
+    command === 'gh' && args?.[0] === 'auth'
+      ? {exitCode: ghLoginExitCode, stdout: '', stderr: ''}
+      : {exitCode: 0, stdout: '{"tag_name": "v1.0.300"}', stderr: ''},
+  )
+  vi.mocked(exec.exec).mockResolvedValue(0)
+  vi.mocked(fs.writeFile).mockResolvedValue()
+  vi.mocked(fs.mkdir).mockResolvedValue(undefined)
+  vi.mocked(fs.access).mockRejectedValue(new Error('not found'))
+  vi.mocked(fs.mkdtemp).mockResolvedValue('/tmp/gh-config-mock')
+  vi.mocked(fs.chmod).mockResolvedValue(undefined)
+}
+
+/** An expired token: the login fails, no Git identity is set, and the lookup that would derive one is rejected. */
+function arrangeExpiredToken(): void {
+  arrangeGhLogin(1)
+  vi.mocked(exec.getExecOutput).mockImplementation(async (command, args) => ({
+    exitCode: command === 'git' || (command === 'gh' && args?.[0] === 'auth') ? 1 : 0,
+    stdout: '',
+    stderr: '',
+  }))
+  vi.mocked(github.getOctokit).mockReturnValue({
+    rest: {
+      users: {
+        getAuthenticated: vi.fn().mockRejectedValue(new Error('Bad credentials')),
+        getByUsername: vi.fn().mockRejectedValue(new Error('Bad credentials')),
+      },
+    },
+  } as never)
+}
+
 describe('setup', () => {
   const originalEnv = process.env
 
@@ -266,6 +300,96 @@ describe('setup', () => {
 
       // #then the directory is recorded where setup creates it, not only when setup returns
       expect(recordGhConfigDir).toHaveBeenCalledWith('/tmp/gh-config-mock')
+    })
+
+    describe('child gh authentication (#2414)', () => {
+      it('tells the caller when the provisioned child cannot authenticate, and still returns the result', async () => {
+        // #given a provisioned run whose `gh auth login` exits 1
+        arrangeGhLogin(1)
+        const onGhChildAuthUnavailable = vi.fn()
+
+        // #when
+        const result = await runSetup(createSetupInputs({credential: 'provision'}), 'ghs_test_token', {
+          onGhChildAuthUnavailable,
+        })
+
+        // #then setup itself neither fails nor decides: the caller owns the policy
+        expect(onGhChildAuthUnavailable).toHaveBeenCalledTimes(1)
+        expect(core.setFailed).not.toHaveBeenCalled()
+        expect(result).not.toBeNull()
+      })
+
+      it('stays silent when the provisioned child authenticates', async () => {
+        // #given
+        arrangeGhLogin(0)
+        const onGhChildAuthUnavailable = vi.fn()
+
+        // #when
+        await runSetup(createSetupInputs({credential: 'provision'}), 'ghs_test_token', {onGhChildAuthUnavailable})
+
+        // #then
+        expect(onGhChildAuthUnavailable).not.toHaveBeenCalled()
+      })
+
+      it('still returns the result when the login fails and Git identity setup fails after it, for a caller that owns the decision', async () => {
+        // #given an expired token, and a caller that took the auth decision by listening
+        arrangeExpiredToken()
+        const onGhChildAuthUnavailable = vi.fn()
+
+        // #when
+        const result = await runSetup(createSetupInputs({credential: 'provision'}), 'ghs_expired', {
+          onGhChildAuthUnavailable,
+        })
+
+        // #then the auth loss is reported, and the identity failure does not hide it by failing setup first
+        expect(onGhChildAuthUnavailable).toHaveBeenCalledTimes(1)
+        expect(core.setFailed).not.toHaveBeenCalled()
+        expect(result).not.toBeNull()
+      })
+
+      it('keeps failing setup on a Git identity failure when no caller owns the auth decision', async () => {
+        // #given the same expired token and nobody listening
+        arrangeExpiredToken()
+
+        // #when
+        const result = await runSetup(createSetupInputs({credential: 'provision'}), 'ghs_expired')
+
+        // #then
+        expect(result).toBeNull()
+        expect(core.setFailed).toHaveBeenCalledWith(expect.stringContaining('Cannot configure Git identity'))
+      })
+
+      it('keeps failing setup on a Git identity failure while the login worked', async () => {
+        // #given a login that succeeds, an identity that cannot be derived, and a caller listening
+        arrangeExpiredToken()
+        vi.mocked(exec.getExecOutput).mockImplementation(async command => ({
+          exitCode: command === 'git' ? 1 : 0,
+          stdout: '',
+          stderr: '',
+        }))
+        const onGhChildAuthUnavailable = vi.fn()
+
+        // #when
+        const result = await runSetup(createSetupInputs({credential: 'provision'}), 'ghs_test_token', {
+          onGhChildAuthUnavailable,
+        })
+
+        // #then an identity failure with a working login is a real setup failure, not an auth loss
+        expect(onGhChildAuthUnavailable).not.toHaveBeenCalled()
+        expect(result).toBeNull()
+      })
+
+      it('stays silent when the credential is withheld, since no login is attempted', async () => {
+        // #given
+        arrangeGhLogin(1)
+        const onGhChildAuthUnavailable = vi.fn()
+
+        // #when
+        await runSetup(createSetupInputs({credential: 'withhold'}), 'ghs_test_token', {onGhChildAuthUnavailable})
+
+        // #then
+        expect(onGhChildAuthUnavailable).not.toHaveBeenCalled()
+      })
     })
 
     it('withholds the credential everywhere the child can read it when credential is "withhold"', async () => {

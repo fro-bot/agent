@@ -36,7 +36,7 @@
   },
   "devDependencies": {
     "@fro-bot/runtime": "workspace:*",
-    "@opencode/plugin": "2.4.1",
+    "@opencode/plugin": "2.4.2",
     "effect": "4.1.0"
   },
   "peerDependencies": {

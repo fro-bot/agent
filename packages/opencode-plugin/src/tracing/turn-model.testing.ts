@@ -30,6 +30,8 @@ export function replay(
   options: {
     readonly limits?: Partial<TurnModelLimits>
     readonly flush?: boolean
+    /** Local mode's repository lookup, asked once per trace. */
+    readonly repositoryOf?: (rootSessionId: string) => string | undefined
     /** Called after each observation with the records it finished. */
     readonly afterEach?: (model: TurnModel, finished: readonly SpanRecord[], observation: Observation) => void
   } = {},
@@ -37,6 +39,7 @@ export function replay(
   const model = createTurnModel({
     ids: sequentialIds(),
     ...(options.limits === undefined ? {} : {limits: options.limits}),
+    ...(options.repositoryOf === undefined ? {} : {repositoryOf: options.repositoryOf}),
   })
   const records: SpanRecord[] = []
   let last = 0

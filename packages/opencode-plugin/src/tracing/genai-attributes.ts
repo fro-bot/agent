@@ -43,12 +43,15 @@ import {
   type Scrubber,
 } from './content.js'
 import {omittedReason} from './snapshot.js'
+import {toolDefinitionStats} from './tool-definitions.js'
 
 export const GENAI_SEMCONV_REVISION = 'open-telemetry/semantic-conventions-genai@76e0c19'
 
 export interface AttributeOptions extends ActionRunContext {
   /** Set in Action mode: repository and run identity go on every span. Absent in local mode: none do. */
   readonly identity?: ActionIdentity | undefined
+  /** What a trace's root span is named in Langfuse. Absent: `fro-bot run`, the Action's name. Local mode names its traces itself. */
+  readonly traceName?: string | undefined
 }
 
 type Attributes = Record<string, PendingAttributeValue>
@@ -57,6 +60,9 @@ type Attributes = Record<string, PendingAttributeValue>
 function set(attributes: Attributes, name: string, value: PendingAttributeValue | undefined): void {
   if (value !== undefined) attributes[name] = value
 }
+
+/** The Langfuse trace metadata key the Action's run identity also sets; the identity wins wherever both exist (local mode only sets it from the trace's pinned `repository`). */
+const REPOSITORY_ATTRIBUTE = 'langfuse.trace.metadata.repository'
 
 function identityAttributes(record: SpanRecord, options: AttributeOptions): Attributes {
   const attributes: Attributes = {
@@ -74,10 +80,28 @@ function identityAttributes(record: SpanRecord, options: AttributeOptions): Attr
     'langfuse.session.id': options.sessionId ?? record.rootSessionId,
   }
   set(attributes, 'gen_ai.agent.name', record.agent)
-  if (options.identity !== undefined) {
-    Object.assign(attributes, actionIdentityAttributes(options.identity, options.invocationId))
+  if (options.identity === undefined) {
+    // A declared label, never an input to anything: it goes through the scrub with every other value of the span.
+    set(attributes, REPOSITORY_ATTRIBUTE, record.repository)
+  } else {
+    Object.assign(attributes, actionIdentityAttributes(options.identity, options.invocationId, options.serverUrl))
   }
   return attributes
+}
+
+/**
+ * Langfuse's observation type, said outright. Its ingestion maps `gen_ai.operation.name` to a type only after
+ * `langfuse.observation.type`, and a type named here is not at the mercy of that mapping (which has changed between releases).
+ */
+const OBSERVATION_TYPE = {chat: 'generation', invoke_agent: 'agent', execute_tool: 'tool'} as const
+
+/**
+ * Langfuse's `cost_details`, as the JSON object it reads. Set only for a cost that is a positive, finite number: a supplied cost
+ * replaces the cost Langfuse works out from the usage and its price list, and OpenCode reports 0 for a model it has no price for,
+ * so a zero is "unknown" as often as "free" and would zero the cost Langfuse could have worked out.
+ */
+function costDetails(cost: number | undefined): string | undefined {
+  return cost !== undefined && Number.isFinite(cost) && cost > 0 ? JSON.stringify({total: cost}) : undefined
 }
 
 function outcomeAttributes(record: SpanRecord): Attributes {
@@ -139,6 +163,7 @@ function chatSpan(record: ChatRecord, options: AttributeOptions): PendingSpan {
   const preDropped: Record<string, number> = {}
   const attributes: Attributes = {
     'gen_ai.operation.name': 'chat',
+    'langfuse.observation.type': OBSERVATION_TYPE.chat,
     ...identityAttributes(record, options),
     ...outcomeAttributes(record),
     'fro_bot.request.kind': record.requestKind,
@@ -153,6 +178,7 @@ function chatSpan(record: ChatRecord, options: AttributeOptions): PendingSpan {
   set(attributes, 'gen_ai.response.finish_reasons', finishReasons(record))
   Object.assign(attributes, usageAttributes(record.usage))
   if (record.cost !== undefined) attributes['fro_bot.usage.cost_usd'] = record.cost
+  set(attributes, 'langfuse.observation.cost_details', costDetails(record.cost))
   if (record.followOnOf.length > 0) attributes['fro_bot.turn.follow_on_of'] = record.followOnOf
 
   // Content, in the order the span's budget is spent: the small values first, the long history last. The request is the
@@ -166,7 +192,14 @@ function chatSpan(record: ChatRecord, options: AttributeOptions): PendingSpan {
   const system = extractSystemInstructions(noting(request.system, 'gen_ai.system_instructions', omitted))
   if (system !== undefined)
     attributes['gen_ai.system_instructions'] = contentAttribute(system, CONTENT_MAX_CHARS.systemInstructions)
-  const definitions = extractToolDefinitions(noting(request.tools, 'gen_ai.tool.definitions', omitted))
+  const tools = noting(request.tools, 'gen_ai.tool.definitions', omitted)
+  const definitions = extractToolDefinitions(tools)
+  // How much of the request the tools are, when their list is known: the stats are worked out once per snapshot.
+  const sizes = toolDefinitionStats(tools)
+  if (sizes !== undefined) {
+    attributes['fro_bot.tool_definitions.count'] = sizes.count
+    attributes['fro_bot.tool_definitions.chars'] = sizes.chars
+  }
   if (definitions !== undefined)
     attributes['gen_ai.tool.definitions'] = contentAttribute(definitions, CONTENT_MAX_CHARS.toolDefinitions)
   const output = extractOutputMessages({texts: record.texts, reasoning: record.reasoning, toolCalls: record.toolCalls})
@@ -200,6 +233,7 @@ function chatSpan(record: ChatRecord, options: AttributeOptions): PendingSpan {
 function toolSpan(record: ToolRecord, options: AttributeOptions): PendingSpan {
   const attributes: Attributes = {
     'gen_ai.operation.name': 'execute_tool',
+    'langfuse.observation.type': OBSERVATION_TYPE.execute_tool,
     ...identityAttributes(record, options),
     ...outcomeAttributes(record),
     'gen_ai.tool.name': record.tool,
@@ -208,6 +242,8 @@ function toolSpan(record: ToolRecord, options: AttributeOptions): PendingSpan {
     'fro_bot.tool.outcome': record.outcome,
   }
   set(attributes, 'fro_bot.tool.error_type', record.errorType)
+  // Whether the called name was in the asking request's tool list: absent when that list is not known, never false by default.
+  set(attributes, 'fro_bot.tool.offered', record.offered)
   set(attributes, 'fro_bot.subagent.session_id', record.childSessionId)
   if (record.providerExecuted) attributes['fro_bot.tool.provider_executed'] = true
 
@@ -251,6 +287,7 @@ function invokeSpan(record: InvokeRecord, options: AttributeOptions): PendingSpa
   const omitted: string[] = []
   const attributes: Attributes = {
     'gen_ai.operation.name': 'invoke_agent',
+    'langfuse.observation.type': OBSERVATION_TYPE.invoke_agent,
     ...identityAttributes(record, options),
     ...outcomeAttributes(record),
     'fro_bot.agent.role': record.role,
@@ -276,7 +313,8 @@ function invokeSpan(record: InvokeRecord, options: AttributeOptions): PendingSpa
     traceId: record.traceId,
     spanId: record.spanId,
     parentSpanId: record.parentSpanId,
-    name: `invoke_agent ${record.agent ?? 'unknown'}`,
+    // The convention names the span `invoke_agent {agent}` when the name is readily available and plain `invoke_agent` when not.
+    name: record.agent === undefined || record.agent === '' ? 'invoke_agent' : `invoke_agent ${record.agent}`,
     kind: 'internal',
     startMs: record.start,
     endMs: record.end,
@@ -304,21 +342,36 @@ const SESSION_ATTRIBUTE = 'langfuse.session.id'
 
 /**
  * The trace's name in Langfuse, whose OTLP ingestion reads it from this attribute on the trace's root span (the span names
- * `invoke_agent <agent>` name observations, not the trace). One fixed string for every trace, so it holds no content.
+ * `invoke_agent <agent>` name observations, not the trace). One fixed string per mode (`traceName` replaces it in local mode), so it holds no content.
  */
 export const TRACE_NAME_ATTRIBUTE = 'langfuse.trace.name'
 export const TRACE_NAME = 'fro-bot run'
 
 /**
- * Names the trace on a span that is its root, and on nothing else. A span with no parent is the root: the turn model opens
- * every trace with a parentless `invoke_agent` (a continuation of a closed trace included) and gives every other span a parent.
- *
- * Added after the scrub, never through it: the string is fixed text, and a scrubber that rewrote it (a registered value that
- * happens to match a word of it) would split one name into several in Langfuse. A span that is not a root is returned as is.
+ * OpenCode's own prefix for an automation session (`isRunSession` in core: such a session is an automation child that finishes
+ * quietly). It is a naming convention, not proof of where a session came from: any caller may pick a session id.
  */
-function withTraceName(span: ScrubbedSpan): ScrubbedSpan {
-  if (span.parentSpanId !== undefined) return span
-  return {...span, attributes: {...span.attributes, [TRACE_NAME_ATTRIBUTE]: TRACE_NAME}}
+const AUTOMATION_SESSION_PREFIX = 'ses_aut_'
+export const ENVIRONMENT_ATTRIBUTE = 'langfuse.environment'
+export const AUTOMATION_ENVIRONMENT = 'automation'
+
+/**
+ * What the trace says about itself, added to a span after its scrub: its name, on the span that is its root, and its environment,
+ * on every span of an automation trace.
+ *
+ * A span with no parent is the root: the turn model opens every trace with a parentless `invoke_agent` (a continuation of a closed
+ * trace included) and gives every other span a parent. The environment follows the trace's ROOT session, not the span's own, so a
+ * subagent of an automation session is labelled with it; any other trace sets none, which Langfuse reads as `default`.
+ *
+ * Both values are fixed text, never passed through the scrub: a scrubber that rewrote one (a registered value that happens to
+ * match a word of it) would split one name or environment into several in Langfuse. The one value that is not fixed, the local
+ * repository, is set before the scrub. A span with nothing to add is returned as is.
+ */
+function withTraceIdentity(span: ScrubbedSpan, record: SpanRecord, options: AttributeOptions): ScrubbedSpan {
+  const added: Record<string, string> = {}
+  if (record.rootSessionId.startsWith(AUTOMATION_SESSION_PREFIX)) added[ENVIRONMENT_ATTRIBUTE] = AUTOMATION_ENVIRONMENT
+  if (span.parentSpanId === undefined) added[TRACE_NAME_ATTRIBUTE] = options.traceName ?? TRACE_NAME
+  return Object.keys(added).length === 0 ? span : {...span, attributes: {...span.attributes, ...added}}
 }
 
 /**
@@ -350,6 +403,12 @@ export function toExportSpan(
   limits?: ContentLimits,
 ): ScrubbedSpan {
   const span = scrubSpan(toPendingSpan(record, options), scrubber, limits)
-  if (options.sessionId === undefined || sessionIdExportedAsGiven(span, options.sessionId)) return withTraceName(span)
-  return withTraceName(scrubSpan(toPendingSpan(record, {...options, sessionId: undefined}), scrubber, limits))
+  if (options.sessionId === undefined || sessionIdExportedAsGiven(span, options.sessionId)) {
+    return withTraceIdentity(span, record, options)
+  }
+  return withTraceIdentity(
+    scrubSpan(toPendingSpan(record, {...options, sessionId: undefined}), scrubber, limits),
+    record,
+    options,
+  )
 }

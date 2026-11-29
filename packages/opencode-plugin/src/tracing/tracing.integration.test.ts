@@ -8,7 +8,8 @@
 import type {FakeStep, OtlpSink, OtlpSinkOptions, RunningServer, SandboxPaths} from '../integration.fixture.js'
 import type {DecodedSpan} from './tracing.integration.fixture.js'
 
-import {existsSync, mkdirSync, writeFileSync} from 'node:fs'
+import {execFileSync} from 'node:child_process'
+import {existsSync, mkdirSync, readFileSync, writeFileSync} from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import process from 'node:process'
@@ -44,6 +45,9 @@ const binary = process.env.FRO_BOT_OPENCODE_V2_BIN
 const runnable =
   binary != null && binary.length > 0 && existsSync(binary) && existsSync(path.join(packageDir, 'dist/index.mjs'))
 const OUTLINE_DIR = process.env.FRO_BOT_TRACE_OUTLINE_DIR
+/** The version the plugin must report: what its own package.json says, read the way the plugin reads it. */
+const PACKAGE_VERSION = (JSON.parse(readFileSync(path.join(packageDir, 'package.json'), 'utf8')) as {version: string})
+  .version
 
 const NOT_TOOL = '"role":"tool"'
 const IDENTITY = {repository: 'fro-bot/agent', runId: '77', attempt: '1', job: 'it', trigger: 'workflow_dispatch'}
@@ -235,6 +239,24 @@ describe.skipIf(!runnable)('tracing in a real opencode V2', () => {
       expect(first.attrs['gen_ai.provider.name']).toBe('fake')
       expect(first.attrs['gen_ai.request.model']).toBe('fixture-model')
       expect(first.attrs['gen_ai.agent.name']).toBe('build')
+
+      // #and the conventions of #2403 hold on the real wire: the tool list's size, the versions, the observation types
+      expect(first.attrs['fro_bot.tool_definitions.count']).toBeGreaterThan(0)
+      expect(first.attrs['fro_bot.tool_definitions.chars']).toBeGreaterThan(0)
+      expect(first.resource['service.name']).toBe('fro-bot-opencode-plugin')
+      expect(first.resource['service.version']).toBe(PACKAGE_VERSION)
+      expect(first.resource['fro_bot.opencode.version']).toMatch(/^\d+\.\d+\.\d+/)
+      expect(first.resource['langfuse.release']).toBe(PACKAGE_VERSION)
+      expect(spans.filter(span => span.attrs['langfuse.release'] !== undefined)).toEqual([])
+      expect(first.attrs['langfuse.observation.type']).toBe('generation')
+      expect(root?.attrs['langfuse.observation.type']).toBe('agent')
+      expect(readSpan?.attrs['langfuse.observation.type']).toBe('tool')
+      expect(readSpan?.attrs['fro_bot.tool.offered']).toBe(true)
+      expect(readSpan?.attrs['gen_ai.agent.name']).toBe('build')
+      expect(root?.attrs['cicd.pipeline.run.id']).toBe(IDENTITY.runId)
+      expect(root?.attrs['cicd.pipeline.run.url.full']).toBeUndefined()
+      const title = chats.find(span => span.attrs['fro_bot.request.kind'] === 'title')
+      expect(title?.attrs['gen_ai.agent.name']).toBeUndefined()
       for (const name of [
         'gen_ai.system_instructions',
         'gen_ai.tool.definitions',
@@ -631,6 +653,31 @@ describe.skipIf(!runnable)('tracing in a real opencode V2', () => {
       expect(calls[0]?.attrs['fro_bot.tool.outcome']).toBe('rejected')
       expect(calls[0]?.attrs['fro_bot.tool.error_type']).toBe('plugin.reuse-guard')
       expect(h.spans().filter(span => span.name === 'invoke_agent general')).toHaveLength(0)
+      // #and the tool was in the request's list: refused by the guard, not for being unavailable
+      expect(calls[0]?.attrs['fro_bot.tool.offered']).toBe(true)
+    })
+  }, 90_000)
+
+  it('exports a call to a tool the request never offered with offered=false and the session’s agent', async () => {
+    // #given a model that calls a tool that does not exist, which OpenCode refuses before any hook can name the agent
+    const steps: FakeStep[] = [
+      {all: ['N-ONE'], none: [NOT_TOOL], tools: [{name: 'ghost_tool', args: {path: 'x'}}]},
+      {all: ['N-ONE', NOT_TOOL], text: 'refusal handled'},
+    ]
+    await run({steps}, async h => {
+      const session = await h.session()
+
+      // #when the turn runs and the server stops
+      await prompt(h.api, session, 'N-ONE call something that is not there')
+      await waitUntil('the root span', () => h.spans().some(isRoot), 30_000)
+      await h.stop()
+
+      // #then the span says the tool was not offered, is an error, and still names the agent
+      const calls = h.spans().filter(span => span.name === 'execute_tool ghost_tool')
+      expect(calls).toHaveLength(1)
+      expect(calls[0]?.attrs['fro_bot.tool.offered']).toBe(false)
+      expect(calls[0]?.attrs['fro_bot.tool.outcome']).toBe('error')
+      expect(calls[0]?.attrs['gen_ai.agent.name']).toBe('build')
     })
   }, 90_000)
 
@@ -708,7 +755,6 @@ describe.skipIf(!runnable)('tracing in a real opencode V2', () => {
         await run(
           {
             steps: [{all: ['V-ONE'], text: 'tls answer'}],
-            // Plain serve: `serve --stdio` is treated as embedded, so a local file would not apply there.
             plain: true,
             env: () => ({NODE_TLS_REJECT_UNAUTHORIZED: '0'}),
             beforeStart: sandbox => {
@@ -813,21 +859,80 @@ describe.skipIf(!runnable)('tracing in a real opencode V2', () => {
     }, 120_000)
   })
 
-  it('stays off in a server started with `serve` that shows no headless marker, whatever a user file says', async () => {
-    // #given a server whose plugin sees neither OPENCODE_PASSWORD nor OPENCODE_CONFIG_CONTENT (the stdio server deletes
-    // the password before plugins load), no launcher variable, and a valid user file naming this machine
-    await run(
-      {
-        steps: simpleSteps,
-        localMode: true,
-        env: () => ({}),
-        beforeStart: (sandbox, sink) => {
-          const file = userSettingsFilePath({XDG_CONFIG_HOME: path.join(sandbox.home, 'config')})
-          mkdirSync(path.dirname(file), {recursive: true})
-          writeFileSync(file, JSON.stringify({version: 1, endpoint: sink.url, hosts: [os.hostname()]}), {mode: 0o600})
+  describe("the user file in a `serve --stdio` server (the interactive app's standalone backend)", () => {
+    const writeFile = (sandbox: SandboxPaths, sink: OtlpSink) => {
+      const file = userSettingsFilePath({XDG_CONFIG_HOME: path.join(sandbox.home, 'config')})
+      mkdirSync(path.dirname(file), {recursive: true})
+      writeFileSync(file, JSON.stringify({version: 1, endpoint: sink.url, hosts: [os.hostname()]}), {mode: 0o600})
+    }
+
+    it('exports a traced turn with no launcher variable and no headless marker, as `opencode --standalone` runs it', async () => {
+      // #given a `serve --stdio` server whose plugin sees neither OPENCODE_PASSWORD nor OPENCODE_CONFIG_CONTENT (the stdio
+      // server deletes the password before plugins load), no launcher variable, and a valid user file naming this machine
+      await run(
+        {steps: [{all: ['S-ONE'], text: 'stdio answer'}], localMode: true, env: () => ({}), beforeStart: writeFile},
+        async h => {
+          const session = await h.session()
+
+          // #when a turn runs
+          await prompt(h.api, session, 'S-ONE hello')
+          await waitUntil('the root span', () => h.spans().some(isRoot), 60_000)
+          await h.stop()
+
+          // #then the trace reached the sink: the command line decides nothing, the user file is consent for this machine
+          const spans = h.spans()
+          expect(spans.some(isRoot)).toBe(true)
+          expect(spans.some(span => span.attrs['gen_ai.operation.name'] === 'chat')).toBe(true)
+          expect(spans.every(span => span.attrs['fro_bot.repository'] === undefined)).toBe(true)
         },
-      },
-      async h => {
+      )
+    }, 120_000)
+
+    it('names a local trace "opencode session" and labels it with the repository of its directory’s origin', async () => {
+      // #given a local session in a real git checkout whose origin is a github.com remote
+      const origin = (sandbox: SandboxPaths, sink: OtlpSink): void => {
+        writeFile(sandbox, sink)
+        for (const args of [
+          ['init', '-q'],
+          ['remote', 'add', 'origin', 'https://github.com/acme/widget.git'],
+        ]) {
+          execFileSync('git', args, {cwd: sandbox.repo, stdio: 'ignore'})
+        }
+      }
+      await run(
+        {steps: [{all: ['S-ONE'], text: 'stdio answer'}], localMode: true, env: () => ({}), beforeStart: origin},
+        async h => {
+          const session = await h.session()
+
+          // #when a turn runs
+          await prompt(h.api, session, 'S-ONE hello')
+          await waitUntil('the root span', () => h.spans().some(isRoot), 60_000)
+          await h.stop()
+
+          // #then every span carries the slug, the root carries the local trace name, and nothing is an Action run's
+          const spans = h.spans()
+          expect(spans.some(isRoot)).toBe(true)
+          for (const span of spans) {
+            expect(span.attrs['langfuse.trace.metadata.repository']).toBe('acme/widget')
+            expect(span.attrs['fro_bot.repository']).toBeUndefined()
+            expect(span.attrs['langfuse.environment']).toBeUndefined()
+          }
+          for (const traceId of new Set(spans.map(span => span.traceId))) {
+            const named = spans.filter(
+              span => span.traceId === traceId && span.attrs['langfuse.trace.name'] !== undefined,
+            )
+            expect(named).toHaveLength(1)
+            expect(named[0] !== undefined && isRoot(named[0])).toBe(true)
+            expect(named[0]?.attrs['langfuse.trace.name']).toBe('opencode session')
+          }
+        },
+      )
+    }, 120_000)
+
+    it('sends nothing when OPENCODE_CONFIG_CONTENT is set, whatever the user file says', async () => {
+      // #given the same server and file, but started as an SDK embedder that passes its config inline would: both headless
+      // markers set (not local mode), no launcher variable
+      await run({steps: simpleSteps, env: () => ({}), beforeStart: writeFile}, async h => {
         const session = await h.session()
 
         // #when a turn runs and the server stops
@@ -838,7 +943,7 @@ describe.skipIf(!runnable)('tracing in a real opencode V2', () => {
         // #then nothing was sent, and the plugin said why with a fixed reason
         expect(h.sink.requests).toHaveLength(0)
         expect(h.server.stderr()).toContain('[fro-bot/opencode-plugin] tracing off (headless-host)')
-      },
-    )
-  }, 90_000)
+      })
+    }, 90_000)
+  })
 })
