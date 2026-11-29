@@ -3445,6 +3445,76 @@ describe('createSandboxLifecycle', () => {
         }
       })
 
+      it('is joined by a regular release that arrives meanwhile: the namespace stop waits for it, then runs', async () => {
+        // #given a signal teardown waiting on a pending before-kill stop
+        const {harness, host, lifecycle} = await preparedWith()
+        const endStdin = deferred<void>()
+        lifecycle.registerSignalStop(async () => endStdin.promise, {beforeKill: true})
+        host.emitter.emit('SIGTERM')
+
+        // #when the run's own finally calls release() while it is pending
+        const releasing = lifecycle.release()
+        await new Promise(resolve => setTimeout(resolve, 30))
+
+        // #then nothing has stopped the namespace yet
+        expect(harness.mocks.stop).not.toHaveBeenCalled()
+
+        // #when it settles
+        endStdin.resolve()
+        await releasing
+
+        // #then the namespace stop ran once, after it
+        expect(harness.mocks.stop).toHaveBeenCalledTimes(1)
+      })
+
+      it('is joined by a regular release only up to its cap when it stalls', async () => {
+        // #given a signal teardown waiting on a before-kill stop that never settles
+        const {harness, host, lifecycle} = await preparedWith()
+        lifecycle.registerSignalStop(async () => new Promise<never>(() => undefined), {beforeKill: true})
+        vi.useFakeTimers()
+        try {
+          host.emitter.emit('SIGTERM')
+          const releasing = lifecycle.release()
+
+          // #then the namespace stop waits right up to the cap and then runs
+          await vi.advanceTimersByTimeAsync(SIGNAL_BEFORE_KILL_BOUND_MS - 1)
+          expect(harness.mocks.stop).not.toHaveBeenCalled()
+          await vi.advanceTimersByTimeAsync(1)
+          await releasing
+          expect(harness.mocks.stop).toHaveBeenCalledTimes(1)
+        } finally {
+          vi.useRealTimers()
+        }
+      })
+
+      it('counts the teardown deadline from the signal, not from the end of the wait, when take-back also stalls', async () => {
+        // #given a before-kill stop that never settles and a take-back that never finishes
+        const {harness, host, states, lifecycle} = await preparedWith()
+        lifecycle.registerSignalStop(async () => new Promise<never>(() => undefined), {beforeKill: true})
+        harness.mocks.takeBack.mockImplementation(async () => new Promise<never>(() => undefined))
+        vi.useFakeTimers()
+        try {
+          host.emitter.emit('SIGTERM')
+
+          // #then the release starts at the cap, not before
+          await vi.advanceTimersByTimeAsync(SIGNAL_BEFORE_KILL_BOUND_MS - 1)
+          expect(harness.mocks.stop).not.toHaveBeenCalled()
+          await vi.advanceTimersByTimeAsync(1)
+          expect(harness.mocks.stop).toHaveBeenCalledTimes(1)
+
+          // #and the run is still waiting just short of the original deadline
+          await vi.advanceTimersByTimeAsync(SIGNAL_TEARDOWN_BUDGET_MS - SIGNAL_BEFORE_KILL_BOUND_MS - 1)
+          expect(host.killed).toEqual([])
+
+          // #and at 10 s from the signal it records unsafe and re-raises
+          await vi.advanceTimersByTimeAsync(1)
+          expect(host.killed).toEqual(['4242:SIGTERM'])
+          expect(states.at(-1)).toBe('unsafe')
+        } finally {
+          vi.useRealTimers()
+        }
+      })
+
       it('does not stop the release or the re-raise when it throws', async () => {
         const {harness, host, lifecycle} = await preparedWith()
         lifecycle.registerSignalStop(

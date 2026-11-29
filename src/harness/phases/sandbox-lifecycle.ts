@@ -613,6 +613,9 @@ export function createSandboxLifecycle(options: SandboxLifecycleOptions): Sandbo
   const signalStops: (() => Promise<unknown>)[] = []
   // Stops that must settle (or hit their cap) before the others and the namespace kill start.
   const beforeKillStops: (() => Promise<unknown>)[] = []
+  // The signal teardown's running before-kill wait (capped, never rejects). A regular `release` joins it, so an unwinding run
+  // cannot kill the namespace under a server that is still flushing.
+  let beforeKillRun: Promise<void> | undefined
   // The running extra stops of an active signal teardown, those started late included. Never rejects.
   const signalStopRuns: Promise<void>[] = []
   /** Resolves once every stop run so far has settled, including any added while it waits. */
@@ -667,15 +670,17 @@ export function createSandboxLifecycle(options: SandboxLifecycleOptions): Sandbo
     // The extra stops start now, beside the sandbox teardown, so both fit the one budget. What the run holds that a pending read
     // could otherwise strand (a review receipt) is given back with them.
     signalStopRuns.push(...startCancellationCleanups())
-    const releasing = (async () => {
-      if (beforeKillStops.length > 0) {
-        let capTimer: ReturnType<typeof setTimeout> | undefined
-        const capped = new Promise<void>(resolve => {
-          capTimer = setTimeout(resolve, SIGNAL_BEFORE_KILL_BOUND_MS)
-        })
-        await Promise.race([Promise.all(beforeKillStops.map(runSignalStop)), capped])
+    if (beforeKillStops.length > 0) {
+      let capTimer: ReturnType<typeof setTimeout> | undefined
+      const capped = new Promise<void>(resolve => {
+        capTimer = setTimeout(resolve, SIGNAL_BEFORE_KILL_BOUND_MS)
+      })
+      beforeKillRun = Promise.race([Promise.all(beforeKillStops.map(runSignalStop)), capped]).then(() => {
         clearTimeout(capTimer)
-      }
+      })
+    }
+    const releasing = (async () => {
+      if (beforeKillRun !== undefined) await beforeKillRun
       signalStopRuns.push(...signalStops.map(runSignalStop))
       return releaseRef().catch(() => 'failed' as const)
     })()
@@ -941,6 +946,7 @@ export function createSandboxLifecycle(options: SandboxLifecycleOptions): Sandbo
   const release = async (): Promise<SandboxReleaseResult> => {
     closeAdmission()
     return (async () => {
+      if (beforeKillRun !== undefined) await beforeKillRun
       if (preparing !== undefined) await preparing.catch(() => undefined)
       if (pendingLaunches.size > 0) {
         const settled = await settlesWithin(

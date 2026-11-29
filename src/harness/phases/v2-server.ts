@@ -707,8 +707,11 @@ export async function startActionOpenCodeV2(
     )
   }
   const handle = started.data
-  // A cancelled isolated run kills the server's namespace: let it flush its open turn first (fro-bot/agent#2348).
-  options.sandbox?.registerSignalStop(async () => handle.endStdin(SIGNAL_BEFORE_KILL_BOUND_MS), {beforeKill: true})
+  // A cancelled isolated run kills the server's namespace: let it flush its open turn first (fro-bot/agent#2348). Only a spawn
+  // that turned tracing on has a turn to flush; otherwise the wait would only spend the teardown budget.
+  if (built !== builtUntraced) {
+    options.sandbox?.registerSignalStop(async () => handle.endStdin(SIGNAL_BEFORE_KILL_BOUND_MS), {beforeKill: true})
+  }
 
   // The handle and the sandbox are owned here until every gate below has passed. Any failure, returned or thrown, stops
   // the server first (so nothing writes while files are taken back) and then releases the sandbox.
