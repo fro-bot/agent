@@ -211,6 +211,53 @@ describe('normalizeEvent for pull_request reviewer fields', () => {
   })
 })
 
+describe('normalizeEvent for pull_request before SHA', () => {
+  const pullRequest = {
+    head: {sha: 'event-head-sha'},
+    number: 125,
+    title: 'feat: push',
+    body: 'body',
+    locked: false,
+    draft: false,
+    author_association: 'MEMBER',
+    requested_reviewers: [],
+  }
+
+  it('carries `before` for synchronize and null for other actions', () => {
+    // #given a synchronize payload with `before` and an opened payload without it
+    const synchronize = {action: 'synchronize', before: 'old-sha', after: 'event-head-sha', pull_request: pullRequest}
+    const opened = {action: 'opened', pull_request: pullRequest, sender: {login: 'contributor'}}
+
+    // #when normalizing both
+    const syncEvent = normalizeEvent('pull_request', {...synchronize, sender: {login: 'contributor'}})
+    const openedEvent = normalizeEvent('pull_request', opened)
+
+    // #then only synchronize has a before SHA
+    if (syncEvent.type !== 'pull_request' || openedEvent.type !== 'pull_request') {
+      throw new Error('Expected pull_request events')
+    }
+    expect(syncEvent.pullRequest.beforeSha).toBe('old-sha')
+    expect(openedEvent.pullRequest.beforeSha).toBeNull()
+  })
+
+  it('normalizes a missing or non-string `before` on synchronize to null', () => {
+    // #given synchronize payloads with no `before` and a non-string `before`
+    const missing = {action: 'synchronize', pull_request: pullRequest, sender: {login: 'contributor'}}
+    const malformed = {...missing, before: 42}
+
+    // #when normalizing both
+    const missingEvent = normalizeEvent('pull_request', missing)
+    const malformedEvent = normalizeEvent('pull_request', malformed)
+
+    // #then both become null
+    if (missingEvent.type !== 'pull_request' || malformedEvent.type !== 'pull_request') {
+      throw new Error('Expected pull_request events')
+    }
+    expect(missingEvent.pullRequest.beforeSha).toBeNull()
+    expect(malformedEvent.pullRequest.beforeSha).toBeNull()
+  })
+})
+
 describe('normalizeEvent for pull_request labels', () => {
   it('normalizes two labels to names in order', () => {
     // #given a pull_request payload with two labels

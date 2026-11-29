@@ -35,6 +35,7 @@ function pullRequest(overrides: {association?: string; headRepoFullName?: string
       locked: false,
       draft: false,
       headSha: 'abc',
+      beforeSha: null,
       headRepoFullName: 'headRepoFullName' in overrides ? (overrides.headRepoFullName ?? null) : REPOSITORY,
       authorAssociation: overrides.association ?? 'MEMBER',
       requestedReviewers: [],

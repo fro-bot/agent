@@ -866,6 +866,7 @@ function pullRequestFrom(headRepoFullName: string): NormalizedEvent {
       locked: false,
       draft: false,
       headSha: 'h',
+      beforeSha: null,
       headRepoFullName,
       authorAssociation: 'MEMBER',
       requestedReviewers: [],

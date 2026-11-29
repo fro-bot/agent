@@ -67,6 +67,7 @@ describe('PULL_REQUEST_QUERY', () => {
     expect(PULL_REQUEST_QUERY).toContain('comments(last: $maxComments)')
     expect(PULL_REQUEST_QUERY).toContain('commits(last: $maxCommits)')
     expect(PULL_REQUEST_QUERY).toContain('reviews(last: $maxReviews)')
+    expect(PULL_REQUEST_QUERY).toMatch(/reviews\(last: \$maxReviews\)[\s\S]*?commit \{ oid \}[\s\S]*?authorAssociation/)
     expect(PULL_REQUEST_QUERY).not.toContain('comments(first: $maxComments)')
     expect(PULL_REQUEST_QUERY).not.toContain('commits(first: $maxCommits)')
     expect(PULL_REQUEST_QUERY).not.toContain('reviews(first: $maxReviews)')

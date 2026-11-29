@@ -462,6 +462,7 @@ describe('fallbackPullRequestContext', () => {
       body: `Review ${index + 1}`,
       submitted_at: `2024-01-01T01:${String(index + 1).padStart(3, '0')}:00Z`,
       user: {login: `reviewer${index + 1}`},
+      commit_id: index % 2 === 0 ? `review-sha-${index + 1}` : null,
     }))
     const page = <T>(items: readonly T[], pageNumber: number): readonly T[] =>
       items.slice((pageNumber - 1) * 100, pageNumber * 100)
@@ -516,6 +517,7 @@ describe('fallbackPullRequestContext', () => {
     expect(result?.comments.map(comment => comment.id)).toEqual(['c101', 'c102', 'c103'])
     expect(result?.commits.map(commit => commit.oid)).toEqual(['commit-101', 'commit-102', 'commit-103'])
     expect(result?.reviews.map(review => review.body)).toEqual(['Review 101', 'Review 102', 'Review 103'])
+    expect(result?.reviews.map(review => review.commitId)).toEqual(['review-sha-101', null, 'review-sha-103'])
     expect(result?.totalComments).toBe(103)
     expect(result?.totalCommits).toBe(103)
     expect(result?.totalReviews).toBe(103)
