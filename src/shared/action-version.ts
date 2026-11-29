@@ -10,8 +10,17 @@
 
 declare const FRO_BOT_BAKED_ACTION_VERSION: string | undefined
 
-/** A semantic version, prerelease and build metadata allowed, and nothing else: it ends up as an attribute value. */
-const VERSION = /^\d+\.\d+\.\d+(?:-[\da-z.-]+)?(?:\+[\da-z.-]+)?$/i
+const NUMERIC = String.raw`0|[1-9]\d*`
+const PRERELEASE_IDENTIFIER = String.raw`${NUMERIC}|\d*[a-z-][\da-z-]*`
+const BUILD_IDENTIFIER = String.raw`[\da-z-]+`
+
+/** Semantic Versioning 2.0.0 in full (no leading zeros in a number, no empty identifier), and nothing else: it ends up as an attribute value. */
+const VERSION = new RegExp(
+  String.raw`^(?:${NUMERIC})\.(?:${NUMERIC})\.(?:${NUMERIC})` +
+    String.raw`(?:-(?:${PRERELEASE_IDENTIFIER})(?:\.(?:${PRERELEASE_IDENTIFIER}))*)?` +
+    String.raw`(?:\+${BUILD_IDENTIFIER}(?:\.${BUILD_IDENTIFIER})*)?$`,
+  'i',
+)
 const MAX_VERSION_CHARS = 64
 
 /** `value` when it is a bounded semantic version, else `undefined`. */

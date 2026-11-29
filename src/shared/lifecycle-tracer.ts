@@ -735,8 +735,7 @@ export function createLifecycleTracer(options: CreateLifecycleTracerOptions): Li
     serverUrl !== undefined &&
     isUsableTracingServerUrl(serverUrl)
   ) {
-    // The server may carry one trailing slash; the URL gets exactly one separator.
-    const runUrl = pipelineRunUrl(serverUrl.replace(/\/$/, ''), {repository, runId, attempt})
+    const runUrl = pipelineRunUrl(serverUrl, {repository, runId, attempt})
     if (runUrl !== undefined) identityAttributes['cicd.pipeline.run.url.full'] = runUrl
   }
   const actionVersion = parseActionVersion(options.actionVersion ?? bakedActionVersion())

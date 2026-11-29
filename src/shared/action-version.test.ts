@@ -6,12 +6,18 @@ afterEach(() => {
 })
 
 describe('parseActionVersion', () => {
-  it.each(['1.2.3', '0.154.0', '1.2.3-rc.1', '1.2.3+build.5', '10.20.30-alpha.1+exp.sha.5114f85'])(
-    'accepts %s',
-    version => {
-      expect(parseActionVersion(version)).toBe(version)
-    },
-  )
+  it.each([
+    '1.2.3',
+    '0.154.0',
+    '1.2.3-rc.1',
+    '1.2.3+build.5',
+    '10.20.30-alpha.1+exp.sha.5114f85',
+    '1.0.0-0.3.7',
+    '1.0.0+001',
+    '1.0.0-x-y-z.--',
+  ])('accepts %s', version => {
+    expect(parseActionVersion(version)).toBe(version)
+  })
 
   it.each([
     undefined,
@@ -26,6 +32,14 @@ describe('parseActionVersion', () => {
     ' 1.2.3',
     '1.2.3\n',
     '1.2.3 x',
+    '01.2.3',
+    '1.02.3',
+    '1.2.03',
+    '1.2.3-01',
+    '1.2.3-rc..1',
+    '1.2.3-',
+    '1.2.3+a..b',
+    '1.2.3+',
     `1.2.3-${'a'.repeat(64)}`,
   ])('rejects %j', value => {
     expect(parseActionVersion(value)).toBeUndefined()

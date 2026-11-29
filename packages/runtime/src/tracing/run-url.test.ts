@@ -18,6 +18,15 @@ describe('pipelineRunUrl', () => {
     )
   })
 
+  it('does not double the slash when the server URL ends in one', () => {
+    expect(pipelineRunUrl('https://github.com/', IDENTITY)).toBe(
+      'https://github.com/fro-bot/agent/actions/runs/4242/attempts/2',
+    )
+    expect(pipelineRunUrl('https://ghe.example.com:8443/', {...IDENTITY, attempt: '1'})).toBe(
+      'https://ghe.example.com:8443/fro-bot/agent/actions/runs/4242',
+    )
+  })
+
   it.each([
     ['a repository with no owner', {repository: 'agent'}],
     ['a repository with a path', {repository: 'fro-bot/agent/extra'}],
