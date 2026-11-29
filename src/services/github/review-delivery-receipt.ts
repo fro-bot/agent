@@ -90,6 +90,8 @@ interface ReviewDeliveryReceiptRecordBase {
 /** Reservation is in flight or may already have produced a POST -- never proof of delivery. */
 interface ReviewDeliveryReceiptReservedRecord extends ReviewDeliveryReceiptRecordBase {
   readonly status: 'reserved'
+  /** Written by code that stamps its reviews with the attempt marker; absent on older records, which are never taken over. */
+  readonly marked?: true
 }
 
 /**
@@ -197,7 +199,12 @@ function parseReceiptRecord(data: string): ReviewDeliveryReceiptRecord | null {
     // and must fall through to `null` (fail-closed: the caller blocks submission on a
     // malformed record exactly as it does on any other unparseable one).
     if (candidate.status === 'reserved') {
-      return {status: 'reserved', attempt: candidate.attempt, reservedAt: candidate.reservedAt}
+      return {
+        status: 'reserved',
+        attempt: candidate.attempt,
+        reservedAt: candidate.reservedAt,
+        ...(candidate.marked === true ? {marked: true} : {}),
+      }
     }
     if (candidate.status === 'delivered') {
       if (typeof candidate.deliveredAt !== 'string' || typeof candidate.reviewId !== 'number') {
@@ -319,6 +326,7 @@ export function createReviewDeliveryReceiptOperations(
         // (a cancelled run reserved, never POSTed); a failed lookup counts as "posted". Guarded by the etag below.
         const neverPosted =
           record.status === 'reserved' &&
+          record.marked === true &&
           record.attempt < attempt &&
           priorAttemptPosted != null &&
           (await priorAttemptPosted(record.attempt).catch(() => true)) === false
@@ -350,6 +358,7 @@ export function createReviewDeliveryReceiptOperations(
         status: 'reserved',
         attempt,
         reservedAt: new Date().toISOString(),
+        marked: true,
       }
       // The read above may have been in flight when a signal arrived: a cancelled run takes no reservation for a review it will
       // not send, so nothing is created that would then need releasing.

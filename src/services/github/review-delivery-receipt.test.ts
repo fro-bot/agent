@@ -138,6 +138,41 @@ describe('createReviewDeliveryReceiptOperations', () => {
       expect(JSON.parse([...store.values()][0]?.data ?? '{}')).toMatchObject({status: 'reserved', attempt: 2})
     })
 
+    it('writes marked: true into every reserved record, including the takeover write', async () => {
+      // #given a fresh reservation, then a takeover of it
+      const {adapter, store} = createInMemoryAdapter()
+      const ops = createReviewDeliveryReceiptOperations(createStoreConfig(), logger, adapter)
+      await ops.reserve(IDENTITY, 1)
+      const written = (): unknown => JSON.parse([...store.values()][0]?.data ?? '{}')
+
+      // #then the normal reserve marked it
+      expect(written()).toMatchObject({status: 'reserved', attempt: 1, marked: true})
+
+      // #when attempt 2 takes it over
+      await ops.reserve(IDENTITY, 2, async () => false)
+
+      // #then the takeover record is marked too
+      expect(written()).toMatchObject({status: 'reserved', attempt: 2, marked: true})
+    })
+
+    it('blocks a legacy reserved record without marked, without any review lookup', async () => {
+      // #given a record written by older code, whose reviews may carry no marker
+      const {adapter, store} = createInMemoryAdapter()
+      const ops = createReviewDeliveryReceiptOperations(createStoreConfig(), logger, adapter)
+      await ops.reserve(IDENTITY, 1)
+      const [key = ''] = [...store.keys()]
+      store.set(key, {data: JSON.stringify({status: 'reserved', attempt: 1, reservedAt: 'then'}), etag: 'legacy'})
+      const priorAttemptPosted = vi.fn(async () => false)
+
+      // #when attempt 2 reserves
+      const outcome = await ops.reserve(IDENTITY, 2, priorAttemptPosted)
+
+      // #then blocked and never taken over
+      expect(outcome).toMatchObject({kind: 'blocked', reason: 'already-reserved'})
+      expect(priorAttemptPosted).not.toHaveBeenCalled()
+      expect(adapter.conditionalPut).toHaveBeenCalledTimes(1)
+    })
+
     it('still blocks when a review already carries the earlier attempt marker', async () => {
       // #given attempt 1 reserved and its review exists
       const {adapter} = createInMemoryAdapter()
