@@ -254,41 +254,64 @@ function originUrlOf(config: Bounded): string | undefined {
   return found
 }
 
+/** What a read of a checkout's `origin` came to: a url, a confirmed absence, or no answer because the deadline passed first. */
+export type OriginLookup =
+  {readonly status: 'found'; readonly remote: string} | {readonly status: 'absent'} | {readonly status: 'timeout'}
+
+const ABSENT: OriginLookup = {status: 'absent'}
+const TIMEOUT: OriginLookup = {status: 'timeout'}
+
 /**
  * The `origin` url of the checkout that holds `directory`: `.git` as a directory, or as a file naming a `gitdir` (a linked
- * worktree's `commondir` is followed for the config), found in `directory` or one of its parents. `undefined` for anything else,
- * and for any failure: this never throws. Every path is opened once and read through that handle only if it is a regular file (see
- * `probe`); a `.git` that is a symlink is not followed. It stops, with no answer, once `performance.now()` passes
- * `deadline`.
+ * worktree's `commondir` is followed for the config), found in `directory` or one of its parents. Every path is opened once and
+ * read through that handle only if it is a regular file (see `probe`); a `.git` that is a symlink is not followed.
+ *
+ * It says how it ended, so the caller never has to guess from the clock: `found` with the url, `absent` when the files were
+ * read and hold no origin (or could not be read at all), and `timeout` once `performance.now()` passes `deadline` before it
+ * could tell. Never throws: a failure is `absent`.
  */
-export async function readOriginRemote(
+export async function lookupOriginRemote(
   directory: string,
   deadline: number = Number.POSITIVE_INFINITY,
-): Promise<string | undefined> {
+): Promise<OriginLookup> {
   const expired = (): boolean => performance.now() > deadline
   try {
     let current = resolve(directory)
     for (let depth = 0; depth <= MAX_PARENTS; depth += 1) {
-      if (expired()) return undefined
+      if (expired()) return TIMEOUT
       const dotGit = await probe(join(current, '.git'), MAX_POINTER_BYTES)
-      if (dotGit.kind === 'unreadable') return undefined
+      if (dotGit.kind === 'unreadable') return ABSENT
       if (dotGit.kind !== 'missing') {
         const gitDirectory =
           dotGit.kind === 'directory' ? join(current, '.git') : gitdirPointer(current, dotGit.content)
-        if (gitDirectory === undefined || expired()) return undefined
+        if (gitDirectory === undefined) return ABSENT
+        if (expired()) return TIMEOUT
         const configPath = await configPathOf(gitDirectory)
-        if (configPath === undefined || expired()) return undefined
+        if (configPath === undefined) return ABSENT
+        if (expired()) return TIMEOUT
         const config = await readRegularFile(configPath, MAX_CONFIG_BYTES)
-        return config === undefined || expired() ? undefined : originUrlOf(config)
+        if (config === undefined) return ABSENT
+        if (expired()) return TIMEOUT
+        const remote = originUrlOf(config)
+        return remote === undefined ? ABSENT : {status: 'found', remote}
       }
       const parent = dirname(current)
-      if (parent === current) return undefined
+      if (parent === current) return ABSENT
       current = parent
     }
-    return undefined
+    return ABSENT
   } catch {
-    return undefined
+    return ABSENT
   }
+}
+
+/** The url `lookupOriginRemote` found, or `undefined` for a confirmed absence and for running out of time alike. Never throws. */
+export async function readOriginRemote(
+  directory: string,
+  deadline: number = Number.POSITIVE_INFINITY,
+): Promise<string | undefined> {
+  const lookup = await lookupOriginRemote(directory, deadline)
+  return lookup.status === 'found' ? lookup.remote : undefined
 }
 
 /** How many directories a resolver remembers. A server sees a handful of projects; this only bounds a pathological run. */
@@ -298,7 +321,7 @@ const MAX_CACHED_DIRECTORIES = 256
  * Directories to their repository slugs, discovered in the background and read without waiting.
  *
  * `prefetch` starts discovery for a directory (once: a confirmed answer, found or not, is kept; one that ran out of its budget is
- * not, and a later ask retries it once that read has settled) and returns at once. `peek` returns the slug if discovery has
+ * not, and a later ask retries it once that read has settled and a short cooldown has passed) and returns at once. `peek` returns the slug if discovery has
  * already finished with one, and `undefined` otherwise: not started (it starts then), still running, over its budget, failed, or
  * no github.com origin. Nothing on the host's request path or the export path ever waits for either.
  */
@@ -307,7 +330,7 @@ export interface RepositoryResolver {
   readonly peek: (directory: string) => string | undefined
 }
 
-/** How a bounded piece of work ended: with its result, out of time, or by failing. */
+/** How a bounded piece of work ended: with its result (which may itself say it ran out of time), the timer first, or by failing. */
 type Outcome<T> =
   {readonly status: 'done'; readonly value: T} | {readonly status: 'timeout'} | {readonly status: 'failed'}
 
@@ -341,27 +364,63 @@ async function within<T>(work: () => Promise<T>, ms: number): Promise<Outcome<T>
  */
 const MAX_LOOKUPS_IN_FLIGHT = 1
 
+/**
+ * How long a directory whose read ran out of time is left alone. Without it, a checkout that keeps stalling would take the one
+ * slot again the moment its last read settled, and other uncached checkouts would never get a turn.
+ */
+export const TIMEOUT_COOLDOWN_MS = 30_000
+
 export function createRepositoryResolver(
   options: {
-    /** The origin url of a directory's checkout. Tests replace it; production reads the checkout's git files. */
-    readonly read?: (directory: string) => Promise<string | undefined>
+    /**
+     * Reads the origin of a directory's checkout and says how it ended. `deadline` is on `now`'s clock and is the one deadline the
+     * resolver also holds the read to: a reader should answer `timeout` once it passes. Tests replace it; production reads the
+     * checkout's git files.
+     */
+    readonly read?: (directory: string, deadline: number) => Promise<OriginLookup>
     readonly limit?: number
     /** The one overall budget for a directory. */
     readonly budgetMs?: number
+    /** How long a directory whose read ran out of time is not asked again. */
+    readonly cooldownMs?: number
+    /** The clock deadlines and cooldowns are measured on, in milliseconds. Tests drive it; production uses `performance.now`. */
+    readonly now?: () => number
   } = {},
 ): RepositoryResolver {
   const budgetMs = options.budgetMs ?? DISCOVERY_BUDGET_MS
+  const cooldownMs = options.cooldownMs ?? TIMEOUT_COOLDOWN_MS
   const limit = options.limit ?? MAX_CACHED_DIRECTORIES
-  const read = options.read ?? (async directory => readOriginRemote(directory, performance.now() + budgetMs))
+  const now = options.now ?? (() => performance.now())
+  const read = options.read ?? (async (directory, deadline) => lookupOriginRemote(directory, deadline))
   const cache = new Map<string, {slug: string | undefined}>()
   /**
    * The directories whose read has not returned, whatever the cache says: an entry the cache forgot, or whose budget ran out,
    * still has a read on a thread. A slot is held until that read settles, never until its budget ends.
    */
   const running = new Set<string>()
+  /** Directories whose read ran out of time, to when they may be tried again. Bounded like the cache; the oldest goes first. */
+  const cooldowns = new Map<string, number>()
+
+  const cooling = (directory: string): boolean => {
+    const until = cooldowns.get(directory)
+    if (until === undefined) return false
+    if (now() < until) return true
+    cooldowns.delete(directory)
+    return false
+  }
+
+  const startCooldown = (directory: string): void => {
+    cooldowns.delete(directory)
+    if (cooldowns.size >= limit) {
+      const oldest = cooldowns.keys().next()
+      if (oldest.done !== true) cooldowns.delete(oldest.value)
+    }
+    cooldowns.set(directory, now() + cooldownMs)
+  }
 
   const prefetch = (directory: string): void => {
-    if (cache.has(directory) || running.has(directory) || running.size >= MAX_LOOKUPS_IN_FLIGHT) return
+    if (cache.has(directory) || running.has(directory) || running.size >= MAX_LOOKUPS_IN_FLIGHT || cooling(directory))
+      return
     if (cache.size >= limit) {
       const oldest = cache.keys().next()
       if (oldest.done !== true) cache.delete(oldest.value)
@@ -369,27 +428,27 @@ export function createRepositoryResolver(
     const entry: {slug: string | undefined} = {slug: undefined}
     cache.set(directory, entry)
     running.add(directory)
-    const startedAt = performance.now()
-    const started = Promise.resolve().then(async () => read(directory))
+    const deadline = now() + budgetMs
+    const started = Promise.resolve().then(async () => read(directory, deadline))
     const release = (): void => {
       running.delete(directory)
     }
     started.then(release, release)
     within(async () => started, budgetMs)
       .then(outcome => {
-        // A read that ran out of time found nothing, and that is not an answer: forget the directory so a later ask retries it.
-        // The real reader gives up at its own deadline with `undefined`, which can beat the timer here, so an `undefined` that
-        // came in over the budget counts as out of time too. The slot is held until the read settles either way, so a retry never
-        // overlaps the read that ran out of time.
-        const overBudget =
-          outcome.status === 'done' && outcome.value === undefined && performance.now() - startedAt >= budgetMs
-        if (outcome.status === 'timeout' || overBudget) {
+        // A reader that failed found nothing, and that is an answer: the directory stays unlabelled and is not read again.
+        if (outcome.status === 'failed') return
+        // The reader said, in so many words, that it ran out of time; or it never said, and the timer did. Either way there is
+        // no answer: forget the directory so a later ask retries it, after the cooldown. The slot is held until the read settles,
+        // so the retry never overlaps the read that ran out of time.
+        if (outcome.status === 'timeout' || outcome.value.status === 'timeout') {
           if (cache.get(directory) === entry) cache.delete(directory)
+          startCooldown(directory)
           return
         }
-        // Set only while the budget holds: a read that finishes after it never reaches here with a value.
-        if (outcome.status === 'done')
-          entry.slug = outcome.value === undefined ? undefined : slugFromRemote(outcome.value)
+        // Found or confirmed absent: the answer is kept. The reader's result is trusted because it arrived before the timer: a
+        // reader that is late reports `timeout` itself, and one that is later still loses to the timer above.
+        if (outcome.value.status === 'found') entry.slug = slugFromRemote(outcome.value.remote)
       })
       .catch(() => {})
   }

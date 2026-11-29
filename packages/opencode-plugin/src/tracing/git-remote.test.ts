@@ -18,7 +18,15 @@ import process from 'node:process'
 
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest'
 
-import {createRepositoryResolver, readOriginRemote, readRegularFile, slugFromRemote} from './git-remote.js'
+import {
+  createRepositoryResolver,
+  lookupOriginRemote,
+  readOriginRemote,
+  readRegularFile,
+  slugFromRemote,
+  TIMEOUT_COOLDOWN_MS,
+  type OriginLookup,
+} from './git-remote.js'
 
 describe('slugFromRemote', () => {
   it.each([
@@ -136,6 +144,20 @@ describe('readOriginRemote', () => {
     await expect(readOriginRemote(checkout('repo', 'https://github.com/acme/widget.git'))).resolves.toBe(
       'https://github.com/acme/widget.git',
     )
+  })
+
+  it('says how a lookup ended: found with the url, absent for a checkout with no origin, timeout past its deadline', async () => {
+    // #given a checkout with an origin and one without
+    const withOrigin = checkout('with', 'https://github.com/acme/widget.git')
+    const withoutOrigin = checkout('without', undefined)
+
+    // #then the url, a confirmed absence, and (for a deadline already behind us) no answer at all
+    await expect(lookupOriginRemote(withOrigin)).resolves.toEqual({
+      status: 'found',
+      remote: 'https://github.com/acme/widget.git',
+    })
+    await expect(lookupOriginRemote(withoutOrigin)).resolves.toEqual({status: 'absent'})
+    await expect(lookupOriginRemote(withOrigin, performance.now() - 1)).resolves.toEqual({status: 'timeout'})
   })
 
   it('reads origin and not another remote', async () => {
@@ -559,15 +581,22 @@ describe('readOriginRemote', () => {
 
 describe('createRepositoryResolver', () => {
   const REMOTE = 'https://github.com/acme/widget.git'
+  const found = (remote: string = REMOTE): OriginLookup => ({status: 'found', remote})
+  const absent: OriginLookup = {status: 'absent'}
+  const timeout: OriginLookup = {status: 'timeout'}
   const settled = async (resolver: ReturnType<typeof createRepositoryResolver>, directory: string): Promise<void> => {
     await vi.waitFor(() => {
       expect(resolver.peek(directory)).toBeDefined()
     })
   }
+  /** Lets every queued microtask run, so a read a call has queued has started before the test counts reads. */
+  const microtasks = async (): Promise<void> => {
+    for (let turn = 0; turn < 20; turn += 1) await Promise.resolve()
+  }
 
   it('never answers on the spot: a first look starts discovery and finds nothing yet', async () => {
     // #given
-    const read = vi.fn(async () => REMOTE)
+    const read = vi.fn(async () => found())
     const resolver = createRepositoryResolver({read})
 
     // #then the caller is not made to wait, and a later look has the slug
@@ -577,9 +606,22 @@ describe('createRepositoryResolver', () => {
     expect(read).toHaveBeenCalledTimes(1)
   })
 
+  it('hands the reader one deadline, the same one its own timer is set to', async () => {
+    // #given a clock the test drives
+    const read = vi.fn(async () => found())
+    const resolver = createRepositoryResolver({read, budgetMs: 250, now: () => 1_000})
+
+    // #when
+    resolver.prefetch('/work/widget')
+    await microtasks()
+
+    // #then the reader was told the deadline: now plus the budget
+    expect(read).toHaveBeenCalledWith('/work/widget', 1_250)
+  })
+
   it('starts discovery early with prefetch, and once per directory, whatever the answer', async () => {
     // #given a reader that finds a slug for one directory and none for the other
-    const read = vi.fn(async (directory: string) => (directory === '/a' ? REMOTE : undefined))
+    const read = vi.fn(async (directory: string) => (directory === '/a' ? found() : absent))
     const resolver = createRepositoryResolver({read})
 
     // #when each is prefetched (one lookup runs at a time, so the second starts once the first has returned) and looked at twice
@@ -601,7 +643,7 @@ describe('createRepositoryResolver', () => {
   })
 
   it('is undefined for a remote that is not a github.com slug', async () => {
-    const resolver = createRepositoryResolver({read: async () => 'https://gitlab.com/acme/widget.git'})
+    const resolver = createRepositoryResolver({read: async () => found('https://gitlab.com/acme/widget.git')})
     resolver.prefetch('/x')
     await new Promise(resolve => setTimeout(resolve, 20))
     expect(resolver.peek('/x')).toBeUndefined()
@@ -609,10 +651,10 @@ describe('createRepositoryResolver', () => {
 
   it('leaves the value unset when the reader rejects or throws, and does not read again', async () => {
     // #given readers that fail both ways
-    const rejecting = vi.fn(async () => {
+    const rejecting = vi.fn(async (): Promise<OriginLookup> => {
       throw new Error('EACCES')
     })
-    const throwing = vi.fn(() => {
+    const throwing = vi.fn(async (): Promise<OriginLookup> => {
       throw new Error('EACCES')
     })
     const a = createRepositoryResolver({read: rejecting})
@@ -630,7 +672,7 @@ describe('createRepositoryResolver', () => {
 
   it('gives up on a reader that never answers, once its budget is spent, and leaves the value unset', async () => {
     // #given a reader whose promise never settles
-    const read = vi.fn(async () => new Promise<string | undefined>(() => {}))
+    const read = vi.fn(async () => new Promise<OriginLookup>(() => {}))
     const resolver = createRepositoryResolver({read, budgetMs: 20})
 
     // #when
@@ -638,7 +680,7 @@ describe('createRepositoryResolver', () => {
     expect(resolver.peek('/hung')).toBeUndefined()
     await new Promise(resolve => setTimeout(resolve, 80))
 
-    // #then the answer is "none", and it is not asked again
+    // #then there is no label, and the read is not started again while it is still running
     expect(resolver.peek('/hung')).toBeUndefined()
     expect(read).toHaveBeenCalledTimes(1)
   })
@@ -647,8 +689,8 @@ describe('createRepositoryResolver', () => {
     // #given a reader slower than its budget
     const read = vi.fn(
       async () =>
-        new Promise<string | undefined>(resolve => {
-          setTimeout(() => resolve(REMOTE), 60)
+        new Promise<OriginLookup>(resolve => {
+          setTimeout(() => resolve(found()), 60)
         }),
     )
     const resolver = createRepositoryResolver({read, budgetMs: 10})
@@ -661,19 +703,171 @@ describe('createRepositoryResolver', () => {
     expect(resolver.peek('/slow')).toBeUndefined()
   })
 
+  describe('an answer that settles right at the deadline, before the timer callback runs', () => {
+    // A clock the test drives, and fake timers: the reader's promise settles while the resolver's own timer has not fired yet,
+    // which is the order a busy event loop can produce.
+    beforeEach(() => {
+      vi.useFakeTimers()
+    })
+    afterEach(() => {
+      vi.useRealTimers()
+    })
+
+    const clocked = (read: (directory: string, deadline: number) => Promise<OriginLookup>) => {
+      const clock = {at: 0}
+      const resolver = createRepositoryResolver({read, budgetMs: 250, cooldownMs: 1_000, now: () => clock.at})
+      return {resolver, clock}
+    }
+
+    it('retries a reader that reports it ran out of time, and caches the slug the retry finds', async () => {
+      // #given a reader that reports a timeout past its deadline, and then answers
+      const read = vi.fn<(directory: string, deadline: number) => Promise<OriginLookup>>()
+      let release: (() => void) | undefined
+      read.mockImplementationOnce(
+        async () =>
+          new Promise<OriginLookup>(resolve => {
+            release = () => resolve(timeout)
+          }),
+      )
+      read.mockResolvedValue(found())
+      const {resolver, clock} = clocked(read)
+
+      // #when the deadline passes and the reader answers `timeout` before the timer callback has run
+      resolver.prefetch('/slow')
+      await microtasks()
+      clock.at = 251
+      release?.()
+      await microtasks()
+      // and the directory is asked for again once its cooldown is over
+      clock.at = 1_300
+      resolver.prefetch('/slow')
+      await microtasks()
+      await vi.advanceTimersByTimeAsync(0)
+
+      // #then it was read again, and the slug is kept
+      expect(read).toHaveBeenCalledTimes(2)
+      expect(resolver.peek('/slow')).toBe('acme/widget')
+      expect(read).toHaveBeenCalledTimes(2)
+    })
+
+    it('keeps a confirmed absence that settles after the deadline: it is an answer, not a timeout', async () => {
+      // #given a reader that confirms there is no origin, only after the deadline
+      let release: (() => void) | undefined
+      const read = vi.fn(
+        async () =>
+          new Promise<OriginLookup>(resolve => {
+            release = () => resolve(absent)
+          }),
+      )
+      const {resolver, clock} = clocked(read)
+      resolver.prefetch('/none')
+      await microtasks()
+
+      // #when the answer comes in after the deadline but before the timer callback, and the directory is asked for again later
+      clock.at = 251
+      release?.()
+      await microtasks()
+      clock.at = 5_000
+      resolver.prefetch('/none')
+      resolver.peek('/none')
+      await microtasks()
+
+      // #then no second read: the absence was kept
+      expect(read).toHaveBeenCalledTimes(1)
+      expect(resolver.peek('/none')).toBeUndefined()
+    })
+
+    it('keeps a url that settles after the deadline but before the timer callback', async () => {
+      // #given a reader that finds the url only after the deadline
+      let release: (() => void) | undefined
+      const read = vi.fn(
+        async () =>
+          new Promise<OriginLookup>(resolve => {
+            release = () => resolve(found())
+          }),
+      )
+      const {resolver, clock} = clocked(read)
+      resolver.prefetch('/late')
+      await microtasks()
+
+      // #when
+      clock.at = 251
+      release?.()
+      await microtasks()
+
+      // #then the resolved answer is kept, and never read for again
+      expect(resolver.peek('/late')).toBe('acme/widget')
+      expect(read).toHaveBeenCalledTimes(1)
+    })
+  })
+
+  describe('a directory whose read ran out of time', () => {
+    const clocked = (read: (directory: string, deadline: number) => Promise<OriginLookup>) => {
+      const clock = {at: 0}
+      const resolver = createRepositoryResolver({read, budgetMs: 250, now: () => clock.at})
+      return {resolver, clock}
+    }
+
+    it('is left alone for the cooldown, lets another directory have the slot, and is read again after it', async () => {
+      // #given a reader that times out for /stalls (at once, so the slot is free) and answers for everything else
+      const read = vi.fn(async (directory: string) => (directory === '/stalls' ? timeout : found()))
+      const {resolver, clock} = clocked(read)
+
+      // #when /stalls times out, and is asked for again at once and another directory is asked for meanwhile
+      resolver.prefetch('/stalls')
+      await microtasks()
+      resolver.prefetch('/stalls')
+      resolver.peek('/stalls')
+      await microtasks()
+
+      // #then /stalls was not read again, and the other directory got the slot
+      expect(read).toHaveBeenCalledTimes(1)
+      resolver.prefetch('/other')
+      await microtasks()
+      expect(read).toHaveBeenCalledTimes(2)
+      expect(resolver.peek('/other')).toBe('acme/widget')
+
+      // #and once the cooldown is over, /stalls is read again
+      clock.at = TIMEOUT_COOLDOWN_MS - 1
+      resolver.prefetch('/stalls')
+      await microtasks()
+      expect(read).toHaveBeenCalledTimes(2)
+      clock.at = TIMEOUT_COOLDOWN_MS + 1
+      resolver.prefetch('/stalls')
+      await microtasks()
+      expect(read).toHaveBeenCalledTimes(3)
+      expect(read).toHaveBeenLastCalledWith('/stalls', TIMEOUT_COOLDOWN_MS + 1 + 250)
+    })
+
+    it('does not start a cooldown for a confirmed answer', async () => {
+      // #given a reader that confirms an absence
+      const read = vi.fn(async () => absent)
+      const {resolver} = clocked(read)
+
+      // #when the directory is asked for again
+      resolver.prefetch('/none')
+      await microtasks()
+      resolver.prefetch('/none')
+      await microtasks()
+
+      // #then it is cached as absent, not retried
+      expect(read).toHaveBeenCalledTimes(1)
+    })
+  })
+
   describe('the cap on discovery that is actually running', () => {
     /** A reader whose reads stay open until the test lets each one go, and which counts what is outstanding. */
     const stalled = () => {
       const open: (() => void)[] = []
       const state = {started: 0, outstanding: 0}
-      const read = vi.fn(async () => {
+      const read = vi.fn(async (): Promise<OriginLookup> => {
         state.started += 1
         state.outstanding += 1
         await new Promise<void>(resolve => {
           open.push(resolve)
         })
         state.outstanding -= 1
-        return REMOTE
+        return found()
       })
       return {read, state, release: () => open.splice(0).forEach(resolve => resolve())}
     }
@@ -734,26 +928,28 @@ describe('createRepositoryResolver', () => {
       })
     })
 
-    it('retries a directory whose read ran out of time, once that read has settled', async () => {
+    it('retries a directory whose read ran out of time, once that read has settled and its cooldown is over', async () => {
       // #given a first read that outlives its budget, and later reads that answer at once
       const open: (() => void)[] = []
       const read = vi
-        .fn<(directory: string) => Promise<string | undefined>>()
+        .fn<(directory: string, deadline: number) => Promise<OriginLookup>>()
         .mockImplementationOnce(
           async () =>
-            new Promise<string | undefined>(resolve => {
-              open.push(() => resolve(REMOTE))
+            new Promise<OriginLookup>(resolve => {
+              open.push(() => resolve(found()))
             }),
         )
-        .mockResolvedValue(REMOTE)
-      const resolver = createRepositoryResolver({read, budgetMs: 20})
+        .mockResolvedValue(found())
+      const clock = {at: 0}
+      const resolver = createRepositoryResolver({read, budgetMs: 20, now: () => clock.at})
       resolver.prefetch('/slow')
       await pause()
       expect(resolver.peek('/slow')).toBeUndefined()
 
-      // #when the first read settles (its answer is too late to be used), and the directory is looked up again
+      // #when the first read settles (its answer is too late to be used), and the directory is looked up again after the cooldown
       open.forEach(resolve => resolve())
       await pause(20)
+      clock.at = TIMEOUT_COOLDOWN_MS + 1
       resolver.prefetch('/slow')
 
       // #then the retry reads again and resolves the slug
@@ -788,7 +984,7 @@ describe('createRepositoryResolver', () => {
 
     it('keeps a confirmed answer, including a confirmed absence of a github origin, and does not read again', async () => {
       // #given reads that finish within budget: one with a slug, one with no remote
-      const read = vi.fn(async (directory: string) => (directory === '/has' ? REMOTE : undefined))
+      const read = vi.fn(async (directory: string) => (directory === '/has' ? found() : absent))
       const resolver = createRepositoryResolver({read, budgetMs: 1_000})
       resolver.prefetch('/has')
       await settled(resolver, '/has')
@@ -802,6 +998,8 @@ describe('createRepositoryResolver', () => {
       resolver.prefetch('/has')
       resolver.prefetch('/none')
       resolver.peek('/none')
+      // the reads a call queues start on a microtask: let them, so a second read would be counted
+      await microtasks()
 
       // #then nothing is read again
       expect(read).toHaveBeenCalledTimes(2)
@@ -810,9 +1008,9 @@ describe('createRepositoryResolver', () => {
 
     it('frees the slot when a read fails, so one failure does not end discovery', async () => {
       // #given a first read that rejects and a second that finds a remote
-      const read = vi.fn(async (directory: string) => {
+      const read = vi.fn(async (directory: string): Promise<OriginLookup> => {
         if (directory === '/bad') throw new Error('EIO')
-        return REMOTE
+        return found()
       })
       const resolver = createRepositoryResolver({read})
       resolver.prefetch('/bad')
@@ -830,7 +1028,7 @@ describe('createRepositoryResolver', () => {
 
   it('keeps a bounded number of directories', async () => {
     // #given a resolver that holds two
-    const read = vi.fn(async () => REMOTE)
+    const read = vi.fn(async () => found())
     const resolver = createRepositoryResolver({read, limit: 2})
 
     // #when three directories are read, then the first again

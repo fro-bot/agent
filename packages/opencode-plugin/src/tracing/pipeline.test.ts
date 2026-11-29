@@ -1,4 +1,5 @@
 import type {ScrubbedSpan} from './content.js'
+import type {OriginLookup} from './git-remote.js'
 import type {Observation} from './observation.js'
 import type {SpanSink} from './pipeline.js'
 
@@ -1755,7 +1756,7 @@ describe('the repository of a trace', () => {
     // #given a resolver whose reader never answers, and a pipeline that is stopped as soon as the turn is observed
     const {sink, spans} = collectingSink()
     const repository = createRepositoryResolver({
-      read: async () => new Promise<string | undefined>(() => {}),
+      read: async () => new Promise<OriginLookup>(() => {}),
       budgetMs: 60_000,
     })
     const pipeline = createTracePipeline({sink, scrubber, repository})
@@ -1773,7 +1774,7 @@ describe('the repository of a trace', () => {
   it('exports every trace, unlabelled, while a stalled lookup holds the only slot, and starts no second lookup', async () => {
     // #given a reader that never settles, and sessions created in several directories (each one asks for a lookup)
     const {sink, spans} = collectingSink()
-    const read = vi.fn(async () => new Promise<string | undefined>(() => {}))
+    const read = vi.fn(async () => new Promise<OriginLookup>(() => {}))
     const repository = createRepositoryResolver({read, budgetMs: 10, limit: 2})
     const pipeline = createTracePipeline({sink, scrubber, repository})
     for (const [index, directory] of ['/work/a', '/work/b', '/work/c', '/work/d'].entries()) {
