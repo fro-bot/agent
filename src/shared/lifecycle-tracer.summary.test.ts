@@ -246,7 +246,7 @@ describe('the root span’s Langfuse summary', () => {
         reason: 'completed',
         duration_ms: 108_000,
         phase_count: 3,
-        failed_phases: 2,
+        failed_phases: 1,
       })
       // #and no other span has any, so the identity mirror is the only metadata the phases carry
       for (const span of spans.filter(item => item.name !== 'action.main')) expect(metadataKeys(span)).toEqual([])
@@ -318,11 +318,11 @@ describe('the root span’s Langfuse summary', () => {
         outcome: 'skipped',
         reason: 'no_mention',
         phase_count: 1,
-        failed_phases: 1,
+        failed_phases: 0,
       })
     })
 
-    it('says failed at the error level, and counts the phases that did not succeed', async () => {
+    it('says failed at the error level, and counts only the phases that failed', async () => {
       // #given a failed phase and the two that always follow
       const {target, tracer} = await setup()
       tracer.startSpan('bootstrap').end({outcome: 'failed', reason: 'exception'})
@@ -384,7 +384,7 @@ describe('the root span’s Langfuse summary', () => {
         isolate_agent: true,
         duration_ms: 2_000,
         phase_count: 2,
-        failed_phases: 1,
+        failed_phases: 0,
       })
     })
 
@@ -403,7 +403,7 @@ describe('the root span’s Langfuse summary', () => {
       expect(firstLine(markdown(root, OUTPUT))).toMatch(/^\*\*succeeded\*\* in \S+, 1 phase$/)
       expect(tableOf(markdown(root, OUTPUT))[2]).toMatch(/^\| execution \| unfinished \| \S+ \|$/)
       expect(metadataOf(root)).not.toHaveProperty('reason')
-      expect(metadataOf(root)).toMatchObject({failed_phases: 1})
+      expect(metadataOf(root)).toMatchObject({failed_phases: 0})
     })
 
     it('has no table for a run with no phases, and says 0 phases', async () => {
