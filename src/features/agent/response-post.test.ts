@@ -2304,7 +2304,11 @@ describe('runResponsePost review delivery receipt threading', () => {
     // #then reserve was called with the exact identity built from routing + env, and
     // recordDelivered was called after the successful POST with the returned review id
     expect(result).toEqual({delivered: true, kind: 'review'})
-    expect(reserve).toHaveBeenCalledExactlyOnceWith({repo: 'owner/repo', runId: 'run-42', prNumber: 7}, 3)
+    expect(reserve).toHaveBeenCalledExactlyOnceWith(
+      {repo: 'owner/repo', runId: 'run-42', prNumber: 7},
+      3,
+      expect.any(Function),
+    )
     expect(recordDelivered).toHaveBeenCalledExactlyOnceWith(
       {repo: 'owner/repo', runId: 'run-42', prNumber: 7},
       'reservation-etag',

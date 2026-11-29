@@ -90,6 +90,8 @@ interface ReviewDeliveryReceiptRecordBase {
 /** Reservation is in flight or may already have produced a POST -- never proof of delivery. */
 interface ReviewDeliveryReceiptReservedRecord extends ReviewDeliveryReceiptRecordBase {
   readonly status: 'reserved'
+  /** Written by code that stamps its reviews with the attempt marker; absent on older records, which are never taken over. */
+  readonly marked?: true
 }
 
 /**
@@ -131,6 +133,11 @@ export interface ReviewDeliveryReceiptOperations {
   readonly reserve: (
     identity: ReviewDeliveryReceiptIdentity,
     attempt: number,
+    /**
+     * Whether a review carrying `oldAttempt`'s marker already exists. Lets a rerun take over a `reserved`
+     * receipt an earlier attempt never used; absent or throwing keeps the receipt blocking.
+     */
+    priorAttemptPosted?: (oldAttempt: number) => Promise<boolean>,
   ) => Promise<ReviewDeliveryReservationOutcome>
   /**
    * Best-effort transition from `reserved` to `delivered`, called only after the review POST
@@ -192,7 +199,12 @@ function parseReceiptRecord(data: string): ReviewDeliveryReceiptRecord | null {
     // and must fall through to `null` (fail-closed: the caller blocks submission on a
     // malformed record exactly as it does on any other unparseable one).
     if (candidate.status === 'reserved') {
-      return {status: 'reserved', attempt: candidate.attempt, reservedAt: candidate.reservedAt}
+      return {
+        status: 'reserved',
+        attempt: candidate.attempt,
+        reservedAt: candidate.reservedAt,
+        ...(candidate.marked === true ? {marked: true} : {}),
+      }
     }
     if (candidate.status === 'delivered') {
       if (typeof candidate.deliveredAt !== 'string' || typeof candidate.reviewId !== 'number') {
@@ -276,7 +288,7 @@ export function createReviewDeliveryReceiptOperations(
   const adapter = adapterOverride ?? createS3Adapter(storeConfig, logger)
 
   return {
-    async reserve(identity, attempt) {
+    async reserve(identity, attempt, priorAttemptPosted) {
       if (adapter.getObject == null || adapter.conditionalPut == null) {
         return blockedUnavailable('object store adapter does not support conditional operations')
       }
@@ -292,6 +304,7 @@ export function createReviewDeliveryReceiptOperations(
       // failure that is not "genuinely absent" also blocks -- an ambiguous read is never
       // treated as evidence of safety.
       const existing = await adapter.getObject(key.data)
+      let takeoverEtag: string | undefined
       if (existing.success === false) {
         if (isNotFound(existing.error) === false) {
           logger.warning('Review delivery receipt: read failed, blocking submission', {
@@ -309,17 +322,33 @@ export function createReviewDeliveryReceiptOperations(
           return {kind: 'blocked', reason: 'read-failed', detail: 'malformed receipt record'}
         }
 
-        logger.info('Review delivery receipt: existing reservation found, blocking submission', {
+        // An earlier attempt's unresolved reservation is taken over only when no review carries its marker
+        // (a cancelled run reserved, never POSTed); a failed lookup counts as "posted". Guarded by the etag below.
+        const neverPosted =
+          record.status === 'reserved' &&
+          record.marked === true &&
+          record.attempt < attempt &&
+          priorAttemptPosted != null &&
+          (await priorAttemptPosted(record.attempt).catch(() => true)) === false
+        if (neverPosted === false) {
+          logger.info('Review delivery receipt: existing reservation found, blocking submission', {
+            key: key.data,
+            existingStatus: record.status,
+            existingAttempt: record.attempt,
+            attempt,
+          })
+          return {
+            kind: 'blocked',
+            reason: 'already-reserved',
+            detail: `existing receipt status=${record.status} attempt=${record.attempt}`,
+          }
+        }
+        logger.info('Review delivery receipt: taking over a reservation its earlier attempt never used', {
           key: key.data,
-          existingStatus: record.status,
           existingAttempt: record.attempt,
           attempt,
         })
-        return {
-          kind: 'blocked',
-          reason: 'already-reserved',
-          detail: `existing receipt status=${record.status} attempt=${record.attempt}`,
-        }
+        takeoverEtag = existing.data.etag
       }
 
       // Step 2: immediately before the POST, conditionally create the reservation. Atomic
@@ -329,11 +358,16 @@ export function createReviewDeliveryReceiptOperations(
         status: 'reserved',
         attempt,
         reservedAt: new Date().toISOString(),
+        marked: true,
       }
       // The read above may have been in flight when a signal arrived: a cancelled run takes no reservation for a review it will
       // not send, so nothing is created that would then need releasing.
       assertRunNotCancelled('the review receipt')
-      const put = await adapter.conditionalPut(key.data, JSON.stringify(record), {ifNoneMatch: '*'})
+      const put = await adapter.conditionalPut(
+        key.data,
+        JSON.stringify(record),
+        takeoverEtag == null ? {ifNoneMatch: '*'} : {ifMatch: takeoverEtag},
+      )
       if (put.success === false) {
         logger.warning('Review delivery receipt: reservation conflict, blocking submission', {
           key: key.data,

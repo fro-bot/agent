@@ -16,6 +16,7 @@ import type {Octokit} from '../../services/github/types.js'
 import type {Logger} from '../../shared/logger.js'
 import type {ReviewEvent, ReviewResult} from './types.js'
 import {assertRunNotCancelled, isRunCancelled, registerCancellationCleanup} from '../../shared/cancellation.js'
+import {buildRunMarker} from '../comments/writer.js'
 import {submitReview} from './reviewer.js'
 
 export interface ForkOrSelfGuardParams {
@@ -203,7 +204,16 @@ export async function submitReviewWithHeadGuard(
   // Only the caller that acquires this reservation may proceed to submit.
   let reservationEtag: string | null = null
   if (receipt != null) {
-    const reservation = await receipt.ops.reserve(receipt.identity, receipt.attempt)
+    const reservation = await receipt.ops.reserve(receipt.identity, receipt.attempt, async oldAttempt => {
+      const marker = buildRunMarker(receipt.identity.runId, oldAttempt)
+      const reviews = await octokit.paginate(octokit.rest.pulls.listReviews, {
+        owner,
+        repo,
+        pull_number: prNumber,
+        per_page: 100,
+      })
+      return reviews.some(review => review.body?.includes(marker) === true)
+    })
     if (reservation.kind === 'blocked') {
       logger.warning('Review guard: publication receipt blocked submission', {
         prNumber,
@@ -296,7 +306,8 @@ export async function submitReviewWithHeadGuard(
       owner,
       repo,
       event,
-      body,
+      // The attempt marker is what lets a later attempt tell "reserved but never posted" from "posted".
+      body: receipt == null ? body : `${body}\n${buildRunMarker(receipt.identity.runId, receipt.attempt)}`,
       comments: [],
       commitSha: reviewedHeadSha,
     },

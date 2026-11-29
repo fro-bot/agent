@@ -25,6 +25,11 @@ export function withBotMarker(body: string): string {
   return body.includes(BOT_COMMENT_MARKER) ? body : `${body}\n\n${BOT_COMMENT_MARKER}`
 }
 
+/** Marker identifying one attempt of one workflow run's response (comment or review body). */
+export function buildRunMarker(runId: string, runAttempt: number | string): string {
+  return `<!-- fro-bot-response:${runId}-${runAttempt} -->`
+}
+
 /**
  * Create new comment on issue or PR.
  * Uses REST API (issues.createComment works for both).
