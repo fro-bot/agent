@@ -122,6 +122,7 @@ export const PULL_REQUEST_QUERY = `
             body
             createdAt
             author { login }
+            commit { oid }
             comments(first: 10) {
               nodes {
                 id

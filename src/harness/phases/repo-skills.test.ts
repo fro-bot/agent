@@ -59,6 +59,7 @@ function pullRequest(headRepoFullName: string | null, association = 'MEMBER'): N
       locked: false,
       draft: false,
       headSha: 'h',
+      beforeSha: null,
       headRepoFullName,
       authorAssociation: association,
       requestedReviewers: [],

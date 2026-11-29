@@ -211,6 +211,21 @@ export function buildTaskSection(
   return lines.join('\n')
 }
 
+/** Event facts for `pull_request` runs, from the event itself so they render even when PR hydration fails. */
+function buildPullRequestEventFacts({botLogin, triggerContext}: PromptOptions): string {
+  if (triggerContext?.eventType !== 'pull_request') return ''
+  const posting =
+    botLogin == null ? 'unavailable' : botLogin.verified ? botLogin.login : `${botLogin.login} (unverified)`
+  const lines = [
+    `- **Posting login:** ${posting}`,
+    `- **Event head SHA:** ${triggerContext.target?.headSha ?? 'unavailable'}`,
+  ]
+  if (triggerContext.action === 'synchronize') {
+    lines.push(`- **Event before SHA:** ${triggerContext.target?.beforeSha ?? 'unavailable'}`)
+  }
+  return `${lines.join('\n')}\n`
+}
+
 function buildAgentContextSection(
   context: AgentContext,
   cacheStatus: string,
@@ -375,7 +390,7 @@ export function buildAgentPrompt(options: PromptOptions, logger: Logger): Prompt
 - **Actor:** ${context.actor}
 - **Run ID:** ${context.runId}
 - **Cache Status:** ${cacheStatus}
-`,
+${buildPullRequestEventFacts(options)}`,
     ),
   )
 
@@ -676,6 +691,7 @@ function buildHydratedContextSection(
 
         lines.push(`- **Author:** ${review.author ?? 'unknown'}`)
         lines.push(`- **Status:** ${review.state}`)
+        lines.push(`- **Commit:** ${review.commitId ?? 'unavailable'}`)
 
         const reviewFilename = buildAttachmentFilename('pr-review', index + 1, review.author)
         if (fileMap.has(reviewFilename)) {

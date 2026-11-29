@@ -219,6 +219,7 @@ export async function fallbackPullRequestContext(
       state: r.state,
       body: r.body ?? '',
       createdAt: r.submitted_at ?? '',
+      commitId: r.commit_id ?? null,
       comments: [],
     }))
 

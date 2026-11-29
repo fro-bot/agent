@@ -2,6 +2,8 @@ import type {Logger} from '../shared/logger.js'
 import type {ResponseDelivery} from './response-delivery.js'
 import type {
   AgentContext,
+  ContextReview,
+  HydratedContext,
   LogicalSessionKey,
   PromptOptions,
   SessionContext,
@@ -1053,6 +1055,7 @@ describe('buildAgentPrompt', () => {
               state: 'DISMISSED',
               body: 'I am dismissing this stale review.',
               createdAt: '2026-04-05T09:00:00Z',
+              commitId: 'c'.repeat(40),
               comments: [],
             },
             {
@@ -1060,6 +1063,7 @@ describe('buildAgentPrompt', () => {
               state: 'APPROVED',
               body: '',
               createdAt: '2026-04-05T09:30:00Z',
+              commitId: null,
               comments: [],
             },
           ],
@@ -1114,6 +1118,163 @@ describe('buildAgentPrompt', () => {
       ]),
     )
     expect(result.referenceFiles.map(file => file.filename)).not.toContain('pr-review-002-marcusrbrown.txt')
+  })
+
+  it('renders each review commit, DISMISSED state and a missing commit as unavailable', () => {
+    // #given
+    const sha = 'a'.repeat(40)
+    const dismissedSha = 'b'.repeat(40)
+    const options: PromptOptions = {
+      responseSurface: 'pr-review',
+      context: createMockContext({
+        eventName: 'pull_request',
+        issueType: 'pr',
+        issueNumber: 42,
+        hydratedContext: createMockPullRequestContext([
+          {
+            author: 'fro-bot[bot]',
+            state: 'COMMENTED',
+            body: '',
+            createdAt: '2026-04-05T09:00:00Z',
+            commitId: sha,
+            comments: [],
+          },
+          {
+            author: 'fro-bot[bot]',
+            state: 'DISMISSED',
+            body: '',
+            createdAt: '2026-04-05T09:10:00Z',
+            commitId: dismissedSha,
+            comments: [],
+          },
+          {
+            author: 'alice',
+            state: 'APPROVED',
+            body: '',
+            createdAt: '2026-04-05T09:20:00Z',
+            commitId: null,
+            comments: [],
+          },
+        ]),
+      }),
+      customPrompt: null,
+      cacheStatus: 'hit',
+    }
+
+    // #when
+    const prompt = buildAgentPrompt(options, mockLogger).text
+
+    // #then
+    expect(prompt).toContain(`- **Status:** COMMENTED\n- **Commit:** ${sha}`)
+    expect(prompt).toContain(`- **Status:** DISMISSED\n- **Commit:** ${dismissedSha}`)
+    expect(prompt).toContain('- **Status:** APPROVED\n- **Commit:** unavailable')
+  })
+
+  describe.each([
+    {name: 'resolved', botLogin: {login: 'fro-bot', verified: true}, expected: '- **Posting login:** fro-bot'},
+    {
+      name: 'fallback',
+      botLogin: {login: 'fro-bot[bot]', verified: false},
+      expected: '- **Posting login:** fro-bot[bot] (unverified)',
+    },
+    {name: 'missing', botLogin: null, expected: '- **Posting login:** unavailable'},
+  ])('posting login ($name)', ({botLogin, expected}) => {
+    it('renders the posting login line for a pull_request run', () => {
+      // #given
+      const options: PromptOptions = {
+        responseSurface: 'pr-review',
+        context: createMockContext({eventName: 'pull_request', issueType: 'pr', issueNumber: 42}),
+        customPrompt: null,
+        cacheStatus: 'hit',
+        triggerContext: createMockTriggerContext({
+          eventType: 'pull_request',
+          action: 'opened',
+          target: {kind: 'pr', number: 42, title: 'PR', body: null, locked: false, headSha: 'h'.repeat(40)},
+        }),
+        botLogin,
+      }
+
+      // #when
+      const prompt = buildAgentPrompt(options, mockLogger).text
+
+      // #then
+      expect(prompt).toContain(`${expected}\n`)
+      expect(prompt).not.toContain('(unverified)\n(unverified)')
+    })
+  })
+
+  it('renders both before and head SHAs for a synchronize event, even without hydrated context', () => {
+    // #given
+    const options: PromptOptions = {
+      responseSurface: 'pr-review',
+      context: createMockContext({eventName: 'pull_request', issueType: 'pr', issueNumber: 42}),
+      customPrompt: null,
+      cacheStatus: 'hit',
+      triggerContext: createMockTriggerContext({
+        eventType: 'pull_request',
+        action: 'synchronize',
+        target: {
+          kind: 'pr',
+          number: 42,
+          title: 'PR',
+          body: null,
+          locked: false,
+          headSha: 'h'.repeat(40),
+          beforeSha: 'b'.repeat(40),
+        },
+      }),
+    }
+
+    // #when
+    const prompt = buildAgentPrompt(options, mockLogger).text
+
+    // #then
+    expect(prompt).toContain(`- **Event head SHA:** ${'h'.repeat(40)}`)
+    expect(prompt).toContain(`- **Event before SHA:** ${'b'.repeat(40)}`)
+  })
+
+  it('renders before as unavailable for a synchronize event that lacks it', () => {
+    // #given
+    const options: PromptOptions = {
+      responseSurface: 'pr-review',
+      context: createMockContext({eventName: 'pull_request', issueType: 'pr', issueNumber: 42}),
+      customPrompt: null,
+      cacheStatus: 'hit',
+      triggerContext: createMockTriggerContext({
+        eventType: 'pull_request',
+        action: 'synchronize',
+        target: {kind: 'pr', number: 42, title: 'PR', body: null, locked: false},
+      }),
+    }
+
+    // #when
+    const prompt = buildAgentPrompt(options, mockLogger).text
+
+    // #then
+    expect(prompt).toContain('- **Event head SHA:** unavailable')
+    expect(prompt).toContain('- **Event before SHA:** unavailable')
+  })
+
+  it('shows the head SHA but omits before for a non-synchronize pull_request event', () => {
+    // #given
+    const options: PromptOptions = {
+      responseSurface: 'pr-review',
+      context: createMockContext({eventName: 'pull_request', issueType: 'pr', issueNumber: 42}),
+      customPrompt: null,
+      cacheStatus: 'hit',
+      triggerContext: createMockTriggerContext({
+        eventType: 'pull_request',
+        action: 'opened',
+        target: {kind: 'pr', number: 42, title: 'PR', body: null, locked: false, headSha: 'h'.repeat(40)},
+      }),
+    }
+
+    // #when
+    const prompt = buildAgentPrompt(options, mockLogger).text
+
+    // #then
+    expect(prompt).toContain(`- **Event head SHA:** ${'h'.repeat(40)}`)
+    expect(prompt).not.toContain('Event before SHA')
   })
 
   it('renders issue comments as per-item metadata with file attachments', () => {
@@ -1691,6 +1852,40 @@ describe('buildAgentPrompt', () => {
     })
   })
 })
+
+function createMockPullRequestContext(reviews: readonly ContextReview[]): HydratedContext {
+  return {
+    type: 'pull_request',
+    number: 42,
+    title: 'PR',
+    body: '',
+    bodyTruncated: false,
+    state: 'OPEN',
+    author: 'author',
+    createdAt: '2024-01-01T00:00:00Z',
+    baseBranch: 'main',
+    headBranch: 'feat/x',
+    headSha: 'abc123def456',
+    isFork: false,
+    labels: [],
+    assignees: [],
+    comments: [],
+    commentsTruncated: false,
+    totalComments: 0,
+    commits: [],
+    commitsTruncated: false,
+    totalCommits: 0,
+    files: [],
+    filesTruncated: false,
+    totalFiles: 0,
+    reviews,
+    reviewsTruncated: false,
+    totalReviews: reviews.length,
+    authorAssociation: 'MEMBER',
+    requestedReviewers: [],
+    requestedReviewerTeams: [],
+  }
+}
 
 function createMockTriggerContext(overrides: Partial<TriggerContext> = {}): TriggerContext {
   return {

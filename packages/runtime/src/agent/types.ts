@@ -105,6 +105,8 @@ export interface ContextReview {
   readonly state: string
   readonly body: string
   readonly createdAt: string
+  /** SHA of the commit the review was submitted against; null when GitHub reports none. */
+  readonly commitId: string | null
   readonly comments: readonly ContextReviewComment[]
 }
 
@@ -189,6 +191,8 @@ export interface TriggerTarget {
   readonly commitId?: string
   /** Head commit SHA from the `pull_request` event payload (pull_request only). */
   readonly headSha?: string
+  /** `before` SHA from a `pull_request.synchronize` payload (synchronize only). */
+  readonly beforeSha?: string
 }
 
 export interface ParsedCommand {
@@ -291,6 +295,8 @@ export interface PromptOptions {
   readonly currentThreadSessionId?: string | null
   readonly sessionId?: string
   readonly triggerContext?: TriggerContext
+  /** Login this run's review is submitted as; `verified` is false when it is the lookup-failure fallback. */
+  readonly botLogin?: {readonly login: string; readonly verified: boolean} | null
   readonly resolvedOutputMode?: ResolvedOutputMode | null
   readonly fileParts?: readonly FilePartInput[]
   readonly responseMode?: ResponseMode

@@ -65,6 +65,7 @@ describe('hydratePullRequestContext', () => {
                 body: 'LGTM!',
                 createdAt: '2024-01-01T02:00:00Z',
                 author: {login: 'reviewer'},
+                commit: {oid: 'fedcba9876543210fedcba9876543210fedcba98'},
                 comments: {nodes: []},
               },
             ],
@@ -100,6 +101,7 @@ describe('hydratePullRequestContext', () => {
     expect(result?.commits).toHaveLength(2)
     expect(result?.files).toHaveLength(2)
     expect(result?.reviews).toHaveLength(1)
+    expect(result?.reviews[0]?.commitId).toBe('fedcba9876543210fedcba9876543210fedcba98')
     expect(result?.authorAssociation).toBe('MEMBER')
     expect(result?.requestedReviewers).toEqual(['reviewer1', 'reviewer2'])
     expect(result?.requestedReviewerTeams).toEqual(['team-a'])
