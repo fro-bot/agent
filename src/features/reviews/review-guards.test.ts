@@ -353,12 +353,90 @@ describe('submitReviewWithHeadGuard publication receipt', () => {
     // afterward with the review id the POST returned -- and the head not having moved since
     // reservation means release is never consulted
     expect(outcome.submitted).toBe(true)
-    expect(reserve).toHaveBeenCalledExactlyOnceWith(IDENTITY, 1)
+    expect(reserve).toHaveBeenCalledExactlyOnceWith(IDENTITY, 1, expect.any(Function))
     expect((octokit as unknown as MockOctokit).rest.pulls.createReview).toHaveBeenCalledExactlyOnceWith(
       expect.objectContaining({event: 'APPROVE'}),
     )
     expect(recordDelivered).toHaveBeenCalledExactlyOnceWith(IDENTITY, 'reservation-etag', 1, 999)
     expect(release).not.toHaveBeenCalled()
+  })
+
+  describe('earlier-attempt lookup handed to reserve', () => {
+    const submitWithLookup = async (paginate: ReturnType<typeof vi.fn>) => {
+      const octokit = makeOctokit() as unknown as Octokit
+      Object.assign(octokit, {paginate})
+      let lookup: ((attempt: number) => Promise<boolean>) | undefined
+      const reserve = vi.fn(
+        async (_identity: ReviewDeliveryReceiptIdentity, _attempt: number, posted?: typeof lookup) => {
+          lookup = posted
+          return {kind: 'reserved-configured' as const, etag: 'reservation-etag'}
+        },
+      )
+      await submitReviewWithHeadGuard(
+        {
+          octokit,
+          owner: 'owner',
+          repo: 'repo',
+          prNumber: 1,
+          event: 'COMMENT',
+          body: 'lgtm',
+          reviewedHeadSha: 'head-sha-abc',
+          receipt: {ops: makeReservationOps({reserve}), identity: IDENTITY, attempt: 2},
+        },
+        logger,
+      )
+      if (lookup == null) throw new Error('reserve was not given a lookup')
+      return {lookup, octokit: octokit as unknown as MockOctokit}
+    }
+
+    it('reports a review carrying the earlier attempt marker', async () => {
+      // #given a review whose body carries attempt 1 of this run
+      const paginate = vi.fn(async () => [{body: 'x\n<!-- fro-bot-response:run-1-1 -->'}])
+
+      // #when the lookup asks about attempt 1
+      const {lookup} = await submitWithLookup(paginate)
+
+      // #then it is found
+      await expect(lookup(1)).resolves.toBe(true)
+    })
+
+    it('reports no review when none carries the earlier attempt marker', async () => {
+      // #given reviews of another attempt and of another run
+      const paginate = vi.fn(async () => [
+        {body: '<!-- fro-bot-response:run-1-2 -->'},
+        {body: '<!-- fro-bot-response:run-9-1 -->'},
+        {body: null},
+      ])
+
+      // #when the lookup asks about attempt 1
+      const {lookup} = await submitWithLookup(paginate)
+
+      // #then it is not found
+      await expect(lookup(1)).resolves.toBe(false)
+    })
+
+    it('rejects when the reviews cannot be listed', async () => {
+      // #given a failing list call
+      const paginate = vi.fn(async () => {
+        throw new Error('rate limited')
+      })
+
+      // #when the lookup runs
+      const {lookup} = await submitWithLookup(paginate)
+
+      // #then the failure surfaces so reserve can block
+      await expect(lookup(1)).rejects.toThrow('rate limited')
+    })
+
+    it('stamps the submitted review with this attempt marker so a later attempt can find it', async () => {
+      // #given a reserved attempt 2
+      const {octokit} = await submitWithLookup(vi.fn(async () => []))
+
+      // #then the POSTed body carries attempt 2's marker
+      expect(octokit.rest.pulls.createReview).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({body: 'lgtm\n<!-- fro-bot-response:run-1-2 -->'}),
+      )
+    })
   })
 
   it('head guard rejects before reservation is ever attempted -- no receipt consumed', async () => {
@@ -498,7 +576,7 @@ describe('submitReviewWithHeadGuard publication receipt', () => {
     // is released (a stale-head abort is not a delivery -- it must not permanently suppress a
     // later legitimate review for this run), and delivery is never recorded
     expect(outcome).toEqual({submitted: false, reason: 'head-moved-before-submit'})
-    expect(reserve).toHaveBeenCalledExactlyOnceWith(IDENTITY, 1)
+    expect(reserve).toHaveBeenCalledExactlyOnceWith(IDENTITY, 1, expect.any(Function))
     expect(release).toHaveBeenCalledExactlyOnceWith(IDENTITY, 'reservation-etag')
     expect((octokit as unknown as MockOctokit).rest.pulls.createReview).not.toHaveBeenCalled()
     expect(recordDelivered).not.toHaveBeenCalled()
@@ -556,7 +634,7 @@ describe('submitReviewWithHeadGuard publication receipt', () => {
     // of what its etag spells -- the move is caught, submission is refused, and the
     // reservation is released
     expect(outcome).toEqual({submitted: false, reason: 'head-moved-before-submit'})
-    expect(reserve).toHaveBeenCalledExactlyOnceWith(IDENTITY, 1)
+    expect(reserve).toHaveBeenCalledExactlyOnceWith(IDENTITY, 1, expect.any(Function))
     expect(release).toHaveBeenCalledExactlyOnceWith(IDENTITY, 'unconfigured')
     expect((octokit as unknown as MockOctokit).rest.pulls.createReview).not.toHaveBeenCalled()
     expect(recordDelivered).not.toHaveBeenCalled()

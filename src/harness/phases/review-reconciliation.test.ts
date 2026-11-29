@@ -914,7 +914,11 @@ describe('runReviewReconciliation receipt', () => {
 
     // #then reserve is called with the reconciliation identity, and it still approves
     expect(result.reconciled).toBe(true)
-    expect(reserve).toHaveBeenCalledExactlyOnceWith({repo: 'owner/repo', runId: 'run-9', prNumber: 42}, 2)
+    expect(reserve).toHaveBeenCalledExactlyOnceWith(
+      {repo: 'owner/repo', runId: 'run-9', prNumber: 42},
+      2,
+      expect.any(Function),
+    )
     expect(recordDelivered).toHaveBeenCalledOnce()
   })
 

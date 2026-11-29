@@ -28,7 +28,7 @@ import {
 } from '@fro-bot/runtime'
 import {toErrorMessage} from '../../shared/errors.js'
 import {readThread} from '../comments/reader.js'
-import {postComment, withBotMarker} from '../comments/writer.js'
+import {buildRunMarker, postComment, withBotMarker} from '../comments/writer.js'
 import {checkForkOrSelfGuard, submitReviewWithHeadGuard} from '../reviews/review-guards.js'
 import {resolveReviewedHeadSha} from '../reviews/reviewed-head.js'
 import {resolveResponseSurface} from './response-file.js'
@@ -385,7 +385,7 @@ function qualifyForKnownExecutionVeto(body: string): string {
 function runMarker(): string {
   const runId = process.env.GITHUB_RUN_ID ?? 'local'
   const runAttempt = process.env.GITHUB_RUN_ATTEMPT ?? '1'
-  return `<!-- fro-bot-response:${runId}-${runAttempt} -->`
+  return buildRunMarker(runId, runAttempt)
 }
 
 function withRunMarker(body: string): string {

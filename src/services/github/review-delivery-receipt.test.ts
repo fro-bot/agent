@@ -121,6 +121,101 @@ describe('createReviewDeliveryReceiptOperations', () => {
     expect(outcome.kind).toBe('blocked')
   })
 
+  describe('rerun takeover of a reservation the earlier attempt never used', () => {
+    it('takes over a reserved receipt from an earlier attempt when no review carries its marker', async () => {
+      // #given attempt 1 reserved but never posted
+      const {adapter, store} = createInMemoryAdapter()
+      const ops = createReviewDeliveryReceiptOperations(createStoreConfig(), logger, adapter)
+      await ops.reserve(IDENTITY, 1)
+      const priorAttemptPosted = vi.fn(async () => false)
+
+      // #when attempt 2 reserves
+      const outcome = await ops.reserve(IDENTITY, 2, priorAttemptPosted)
+
+      // #then the lookup was asked about attempt 1, and the rerun holds a reservation recorded for attempt 2
+      expect(priorAttemptPosted).toHaveBeenCalledExactlyOnceWith(1)
+      expect(outcome.kind).toBe('reserved-configured')
+      expect(JSON.parse([...store.values()][0]?.data ?? '{}')).toMatchObject({status: 'reserved', attempt: 2})
+    })
+
+    it('still blocks when a review already carries the earlier attempt marker', async () => {
+      // #given attempt 1 reserved and its review exists
+      const {adapter} = createInMemoryAdapter()
+      const ops = createReviewDeliveryReceiptOperations(createStoreConfig(), logger, adapter)
+      await ops.reserve(IDENTITY, 1)
+
+      // #when attempt 2 reserves
+      const outcome = await ops.reserve(IDENTITY, 2, async () => true)
+
+      // #then blocked
+      expect(outcome).toMatchObject({kind: 'blocked', reason: 'already-reserved'})
+    })
+
+    it('blocks when the review lookup errors', async () => {
+      // #given attempt 1 reserved and the lookup fails
+      const {adapter} = createInMemoryAdapter()
+      const ops = createReviewDeliveryReceiptOperations(createStoreConfig(), logger, adapter)
+      await ops.reserve(IDENTITY, 1)
+
+      // #when attempt 2 reserves
+      const outcome = await ops.reserve(IDENTITY, 2, async () => {
+        throw new Error('rate limited')
+      })
+
+      // #then blocked, never taken over on an unknown
+      expect(outcome).toMatchObject({kind: 'blocked', reason: 'already-reserved'})
+    })
+
+    it('blocks when the takeover write loses an ETag race', async () => {
+      // #given attempt 1 reserved, and another writer replaces the record while the lookup runs
+      const {adapter, store} = createInMemoryAdapter()
+      const ops = createReviewDeliveryReceiptOperations(createStoreConfig(), logger, adapter)
+      await ops.reserve(IDENTITY, 1)
+      const [key = ''] = [...store.keys()]
+
+      // #when attempt 2 reserves
+      const outcome = await ops.reserve(IDENTITY, 2, async () => {
+        store.set(key, {data: store.get(key)?.data ?? '', etag: 'moved'})
+        return false
+      })
+
+      // #then the conditional PUT fails and the rerun is blocked
+      expect(outcome).toMatchObject({kind: 'blocked', reason: 'conflict'})
+    })
+
+    it('still blocks on a delivered receipt without consulting the lookup', async () => {
+      // #given attempt 1 delivered
+      const {adapter} = createInMemoryAdapter()
+      const ops = createReviewDeliveryReceiptOperations(createStoreConfig(), logger, adapter)
+      const first = await ops.reserve(IDENTITY, 1)
+      if (first.kind !== 'reserved-configured') throw new Error('expected reserved-configured')
+      await ops.recordDelivered(IDENTITY, first.etag, 1, 999)
+      const priorAttemptPosted = vi.fn(async () => false)
+
+      // #when attempt 2 reserves
+      const outcome = await ops.reserve(IDENTITY, 2, priorAttemptPosted)
+
+      // #then blocked
+      expect(outcome).toMatchObject({kind: 'blocked', reason: 'already-reserved'})
+      expect(priorAttemptPosted).not.toHaveBeenCalled()
+    })
+
+    it('still blocks a record from the same attempt without consulting the lookup', async () => {
+      // #given attempt 2 already reserved
+      const {adapter} = createInMemoryAdapter()
+      const ops = createReviewDeliveryReceiptOperations(createStoreConfig(), logger, adapter)
+      await ops.reserve(IDENTITY, 2)
+      const priorAttemptPosted = vi.fn(async () => false)
+
+      // #when attempt 2 reserves again
+      const outcome = await ops.reserve(IDENTITY, 2, priorAttemptPosted)
+
+      // #then blocked
+      expect(outcome).toMatchObject({kind: 'blocked', reason: 'already-reserved'})
+      expect(priorAttemptPosted).not.toHaveBeenCalled()
+    })
+  })
+
   it('a conflicting concurrent reservation (conditional put returns a conflict) results in zero POSTs for the loser', async () => {
     // #given the read races a concurrent reserver: the read sees nothing, but the write loses
     const {adapter} = createInMemoryAdapter()
