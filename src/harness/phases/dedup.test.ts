@@ -88,8 +88,9 @@ function createTriggerContext(options?: {
   }
 }
 
-function createMarker(runId: number, timestamp: string): DeduplicationMarker {
+function createMarker(runId: number, timestamp: string, headSha?: string): DeduplicationMarker {
   return {
+    ...(headSha == null ? {} : {headSha}),
     timestamp,
     runId,
     action: 'opened',
@@ -196,36 +197,110 @@ describe('runDedup', () => {
     expect(vi.mocked(restoreDeduplicationMarker)).not.toHaveBeenCalled()
   })
 
-  it('bypasses dedup for synchronize action', async () => {
-    // #given synchronize action on a PR (fires first, needed for required status checks)
-    const context = createTriggerContext({
-      eventType: 'pull_request',
-      action: 'synchronize',
-      target: createTarget('pr', 42),
+  describe('pull_request head SHA', () => {
+    const entity = {entityType: 'pr' as const, entityNumber: 42}
+    const prTarget = (headSha: string): TriggerTarget => ({...createTarget('pr', 42), headSha})
+
+    beforeEach(() => {
+      vi.spyOn(Date, 'now').mockReturnValue(30_000)
     })
 
-    // #when running dedup phase
-    const result = await runDedup(600_000, context, 'fro-bot/agent', 1, createMockLogger())
+    it('skips a second synchronize on the same head', async () => {
+      // #given a fresh marker for the same head
+      vi.mocked(restoreDeduplicationMarker).mockResolvedValueOnce(
+        createMarker(999, new Date(25_000).toISOString(), 'head-a'),
+      )
+      const context = createTriggerContext({action: 'synchronize', target: prTarget('head-a')})
 
-    // #then dedup is bypassed — no cache lookup occurs
-    expect(result).toEqual({shouldProceed: true, entity: {entityType: 'pr', entityNumber: 42}})
-    expect(vi.mocked(restoreDeduplicationMarker)).not.toHaveBeenCalled()
-  })
+      // #when running dedup phase
+      const result = await runDedup(600_000, context, 'fro-bot/agent', 1, createMockLogger())
 
-  it('bypasses dedup for reopened action', async () => {
-    // #given reopened PR (meaningful state change, breaks dedup lock)
-    const context = createTriggerContext({
-      eventType: 'pull_request',
-      action: 'reopened',
-      target: createTarget('pr', 42),
+      // #then the run is skipped
+      expect(result).toEqual({shouldProceed: false, entity})
     })
 
-    // #when running dedup phase
-    const result = await runDedup(600_000, context, 'fro-bot/agent', 1, createMockLogger())
+    it('runs synchronize on a new head', async () => {
+      // #given a fresh marker for a different head
+      vi.mocked(restoreDeduplicationMarker).mockResolvedValueOnce(
+        createMarker(999, new Date(25_000).toISOString(), 'head-a'),
+      )
+      const context = createTriggerContext({action: 'synchronize', target: prTarget('head-b')})
 
-    // #then dedup is bypassed
-    expect(result).toEqual({shouldProceed: true, entity: {entityType: 'pr', entityNumber: 42}})
-    expect(vi.mocked(restoreDeduplicationMarker)).not.toHaveBeenCalled()
+      // #when running dedup phase
+      const result = await runDedup(600_000, context, 'fro-bot/agent', 1, createMockLogger())
+
+      // #then the run proceeds
+      expect(result).toEqual({shouldProceed: true, entity})
+    })
+
+    it('skips reopened on the same head', async () => {
+      // #given a fresh marker for the same head
+      vi.mocked(restoreDeduplicationMarker).mockResolvedValueOnce(
+        createMarker(999, new Date(25_000).toISOString(), 'head-a'),
+      )
+      const context = createTriggerContext({action: 'reopened', target: prTarget('head-a')})
+
+      // #when running dedup phase
+      const result = await runDedup(600_000, context, 'fro-bot/agent', 1, createMockLogger())
+
+      // #then the run is skipped
+      expect(result).toEqual({shouldProceed: false, entity})
+    })
+
+    it('runs reopened on a new head', async () => {
+      // #given a fresh marker for a different head
+      vi.mocked(restoreDeduplicationMarker).mockResolvedValueOnce(
+        createMarker(999, new Date(25_000).toISOString(), 'head-a'),
+      )
+      const context = createTriggerContext({action: 'reopened', target: prTarget('head-b')})
+
+      // #when running dedup phase
+      const result = await runDedup(600_000, context, 'fro-bot/agent', 1, createMockLogger())
+
+      // #then the run proceeds
+      expect(result).toEqual({shouldProceed: true, entity})
+    })
+
+    it('runs synchronize when the marker has no head SHA', async () => {
+      // #given a legacy marker without headSha
+      vi.mocked(restoreDeduplicationMarker).mockResolvedValueOnce(createMarker(999, new Date(25_000).toISOString()))
+      const context = createTriggerContext({action: 'synchronize', target: prTarget('head-a')})
+
+      // #when running dedup phase
+      const result = await runDedup(600_000, context, 'fro-bot/agent', 1, createMockLogger())
+
+      // #then the run proceeds as before
+      expect(result).toEqual({shouldProceed: true, entity})
+    })
+
+    it('still skips review_requested within the window', async () => {
+      // #given a fresh legacy marker
+      vi.mocked(restoreDeduplicationMarker).mockResolvedValueOnce(createMarker(999, new Date(25_000).toISOString()))
+      const context = createTriggerContext({action: 'review_requested', target: prTarget('head-a')})
+
+      // #when running dedup phase
+      const result = await runDedup(600_000, context, 'fro-bot/agent', 1, createMockLogger())
+
+      // #then the run is skipped
+      expect(result).toEqual({shouldProceed: false, entity})
+    })
+
+    it('logs the triggering action once at info level', async () => {
+      // #given a cache miss
+      vi.mocked(restoreDeduplicationMarker).mockResolvedValueOnce(null)
+      const logger = createMockLogger()
+      const context = createTriggerContext({action: 'synchronize', target: prTarget('head-a')})
+
+      // #when running dedup phase
+      await runDedup(600_000, context, 'fro-bot/agent', 1, logger)
+
+      // #then the action is logged
+      expect(logger.info).toHaveBeenCalledTimes(1)
+      expect(logger.info).toHaveBeenCalledWith(
+        'Dedup check',
+        expect.objectContaining({action: 'synchronize', headSha: 'head-a'}),
+      )
+    })
   })
 
   it('returns shouldProceed true when no sentinel is found', async () => {
@@ -373,7 +448,7 @@ describe('saveDedupMarker', () => {
       eventType: 'pull_request',
       runId: 1234,
       action: 'synchronize',
-      target: createTarget('pr', 42),
+      target: {...createTarget('pr', 42), headSha: 'head-a'},
     })
     const entity = {entityType: 'pr' as const, entityNumber: 42}
 
@@ -391,6 +466,7 @@ describe('saveDedupMarker', () => {
         eventType: 'pull_request',
         entityType: 'pr',
         entityNumber: 42,
+        headSha: 'head-a',
       },
       expect.anything(),
       undefined,
