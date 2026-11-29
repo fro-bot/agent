@@ -159,7 +159,7 @@ const saveOutline = (name: string, spans: readonly DecodedSpan[]): void => {
 const isRoot = (span: DecodedSpan): boolean => span.name.startsWith('invoke_agent') && span.parentSpanId === undefined
 
 /** Langfuse names a trace from `langfuse.trace.name` on its root span: each exported trace has exactly one such span, the root. */
-const expectOneNamedRoot = (spans: readonly DecodedSpan[]): void => {
+const expectOneNamedRoot = (spans: readonly DecodedSpan[], name = 'fro-bot run'): void => {
   const traces = new Set(spans.map(span => span.traceId))
   expect(traces.size).toBeGreaterThan(0)
   for (const traceId of traces) {
@@ -167,7 +167,7 @@ const expectOneNamedRoot = (spans: readonly DecodedSpan[]): void => {
     expect(named).toHaveLength(1)
     expect(named[0]?.parentSpanId).toBeUndefined()
     expect(named[0] !== undefined && isRoot(named[0])).toBe(true)
-    expect(named[0]?.attrs['langfuse.trace.name']).toBe('fro-bot run')
+    expect(named[0]?.attrs['langfuse.trace.name']).toBe(name)
   }
 }
 
@@ -888,8 +888,7 @@ describe.skipIf(!runnable)('tracing in a real opencode V2', () => {
       )
     }, 120_000)
 
-    it('names a local trace "opencode session" and labels it with the repository of its directory’s origin', async () => {
-      // #given a local session in a real git checkout whose origin is a github.com remote
+    describe('names a local trace "opencode session" and labels its root span with the repository of the session’s checkout', () => {
       const origin = (sandbox: SandboxPaths, sink: OtlpSink): void => {
         writeFile(sandbox, sink)
         for (const args of [
@@ -899,35 +898,48 @@ describe.skipIf(!runnable)('tracing in a real opencode V2', () => {
           execFileSync('git', args, {cwd: sandbox.repo, stdio: 'ignore'})
         }
       }
-      await run(
-        {steps: [{all: ['S-ONE'], text: 'stdio answer'}], localMode: true, env: () => ({}), beforeStart: origin},
-        async h => {
-          const session = await h.session()
+      const steps: FakeStep[] = [
+        {all: ['L-ONE'], none: [NOT_TOOL], tools: [readTool('README.md')]},
+        {all: ['L-ONE', NOT_TOOL], text: 'local answer'},
+      ]
 
-          // #when a turn runs
-          await prompt(h.api, session, 'S-ONE hello')
-          await waitUntil('the root span', () => h.spans().some(isRoot), 60_000)
-          await h.stop()
+      // #given a local session in a real git checkout whose origin is a github.com remote, and a turn that runs a tool
+      it.each([
+        // The plugin loads on the server's first request and subscribes after the first session exists, so with
+        // `POST /api/session` as that request it never hears the session created: the label comes from the step's envelope.
+        ['cold: POST /api/session is the first request', true],
+        ['warm: the plugin was loaded first', false],
+      ])(
+        '%s',
+        async (_name, cold) => {
+          await run({steps, localMode: true, env: () => ({}), beforeStart: origin}, async h => {
+            const session = cold ? await createSession(h.api, h.sandbox.repo) : await h.session()
 
-          // #then every span carries the slug, the root carries the local trace name, and nothing is an Action run's
-          const spans = h.spans()
-          expect(spans.some(isRoot)).toBe(true)
-          for (const span of spans) {
-            expect(span.attrs['langfuse.trace.metadata.repository']).toBe('acme/widget')
-            expect(span.attrs['fro_bot.repository']).toBeUndefined()
-            expect(span.attrs['langfuse.environment']).toBeUndefined()
-          }
-          for (const traceId of new Set(spans.map(span => span.traceId))) {
-            const named = spans.filter(
-              span => span.traceId === traceId && span.attrs['langfuse.trace.name'] !== undefined,
-            )
-            expect(named).toHaveLength(1)
-            expect(named[0] !== undefined && isRoot(named[0])).toBe(true)
-            expect(named[0]?.attrs['langfuse.trace.name']).toBe('opencode session')
-          }
+            // #when a turn runs
+            await prompt(h.api, session, 'L-ONE hello')
+            await waitUntil('the root span', () => h.spans().some(isRoot), 60_000)
+            await h.stop()
+
+            // #then the root alone carries the slug and the trace name, and the tool span has neither
+            const spans = h.spans()
+            const repository = (span: DecodedSpan): unknown => span.attrs['langfuse.trace.metadata.repository']
+            expect(
+              spans.filter(span => repository(span) !== undefined).map(span => [span.name, repository(span)]),
+            ).toEqual(spans.filter(isRoot).map(span => [span.name, 'acme/widget']))
+            expect(spans.filter(isRoot)).toHaveLength(1)
+            const tools = spans.filter(span => span.attrs['gen_ai.operation.name'] === 'execute_tool')
+            expect(tools.length).toBeGreaterThan(0)
+            for (const span of tools) expect(repository(span)).toBeUndefined()
+            for (const span of spans) {
+              expect(span.attrs['fro_bot.repository']).toBeUndefined()
+              expect(span.attrs['langfuse.environment']).toBeUndefined()
+            }
+            expectOneNamedRoot(spans, 'opencode session')
+          })
         },
+        120_000,
       )
-    }, 120_000)
+    })
 
     it('sends nothing when OPENCODE_CONFIG_CONTENT is set, whatever the user file says', async () => {
       // #given the same server and file, but started as an SDK embedder that passes its config inline would: both headless

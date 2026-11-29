@@ -15,7 +15,7 @@
 
 import type {ScrubbedSpan, Scrubber} from './content.js'
 import type {AttributeOptions} from './genai-attributes.js'
-import type {RepositoryResolver} from './git-remote.js'
+import type {RepositoryDiscovery, RepositoryLookup} from './git-remote.js'
 import type {Observation} from './observation.js'
 import type {ActionIdentity, ActionRunContext} from './settings.js'
 import type {SnapshotLedger} from './snapshot.js'
@@ -73,13 +73,11 @@ export interface TracePipelineOptions extends ActionRunContext {
   readonly identity?: ActionIdentity | undefined
   /** What a trace's root span is named in Langfuse. Absent: the Action's name. */
   readonly traceName?: string | undefined
-  /** Local mode: the directory of the host's own location, for a session whose creation event named none. */
-  readonly directory?: string | undefined
   /**
-   * Local mode: directories to the `owner/repo` of their checkouts. Discovery is started when a directory is first seen and never
-   * waited for: a span exports with the repository only if discovery had already finished.
+   * Local mode: reads the `owner/repo` of a checkout in the background. Started once per session, from its first step's execution
+   * directory, and never waited for: the trace's root span carries the repository only if the read had finished by its export.
    */
-  readonly repository?: RepositoryResolver | undefined
+  readonly repository?: RepositoryDiscovery | undefined
   /** Frees each snapshot as its span leaves the pipeline. Absent: nothing is counted. */
   readonly ledger?: SnapshotLedger | undefined
   readonly now?: () => number
@@ -160,10 +158,8 @@ const FREE_TEXT_KEYS: ReadonlySet<string> = new Set([
   'result',
 ])
 const MAX_IDENTIFIER_CHARS = 512
-/** A directory longer than this is not kept: it names no repository. */
-const MAX_DIRECTORY_CHARS = 4096
-/** Sessions whose directory is remembered at once. */
-const MAX_SESSION_DIRECTORIES = 1024
+/** Sessions whose repository lookup is remembered at once. */
+const MAX_SESSION_LOOKUPS = 1024
 
 interface Measured {
   /** Characters of omittable free text. */
@@ -229,26 +225,13 @@ function withoutText(observation: Observation): Observation {
 export function createTracePipeline(options: TracePipelineOptions): TracePipeline {
   const limits: PipelineLimits = {...DEFAULT_PIPELINE_LIMITS, ...options.limits}
   const now = options.now ?? Date.now
-  /**
-   * The directory each session was created in, from its `session.created` event. Bounded: the oldest is forgotten first, and a
-   * session whose directory is forgotten, or was never seen, takes the host's.
-   */
-  const sessionDirectories = new Map<string, string>()
-  const {repository} = options
   const model = createTurnModel({
     ids: options.ids ?? randomIds(),
     ...(options.modelLimits === undefined ? {} : {limits: options.modelLimits}),
-    ...(repository === undefined
-      ? {}
-      : {
-          // Asked once per trace. The trace's ROOT session decides, falling back to the host's directory, whatever its linked
-          // children were created in: one trace, one repository. Never waits: a lookup not finished yet is no repository.
-          repositoryOf: (rootSessionId: string) => {
-            const directory = sessionDirectories.get(rootSessionId) ?? options.directory
-            return directory === undefined ? undefined : repository.peek(directory)
-          },
-        }),
   })
+  /** Each session's repository lookup, started by its first step. Bounded: the oldest is forgotten first. */
+  const lookups = new Map<string, RepositoryLookup>()
+  const {repository} = options
   const attributeOptions: AttributeOptions = {
     identity: options.identity,
     rootSpan: options.rootSpan,
@@ -257,26 +240,21 @@ export function createTracePipeline(options: TracePipelineOptions): TracePipelin
     serverUrl: options.serverUrl,
     traceName: options.traceName,
   }
-  /** Keeps a session's directory, and hands the observation on without it: the model has no use for a path. */
+  /** Starts a session's one repository lookup from its first step's directory, and hands the step on without it: the model has no use for a path. */
   function takeDirectory(observation: Observation): Observation {
     try {
-      if (!isPlainRecord(observation) || observation.kind !== 'session.created') return observation
+      if (!isPlainRecord(observation) || observation.kind !== 'step.started' || observation.directory === undefined) {
+        return observation
+      }
       const {directory, sessionId} = observation
-      if (directory === undefined) return observation
-      if (
-        repository !== undefined &&
-        typeof directory === 'string' &&
-        typeof sessionId === 'string' &&
-        directory.length <= MAX_DIRECTORY_CHARS &&
-        sessionId.length <= MAX_IDENTIFIER_CHARS
-      ) {
-        sessionDirectories.delete(sessionId)
-        sessionDirectories.set(sessionId, directory)
-        // Early: by the time a span exports, the answer is usually there.
-        repository.prefetch(directory)
-        if (sessionDirectories.size > MAX_SESSION_DIRECTORIES) {
-          const oldest = sessionDirectories.keys().next()
-          if (oldest.done !== true) sessionDirectories.delete(oldest.value)
+      if (repository !== undefined && typeof sessionId === 'string' && !lookups.has(sessionId)) {
+        const lookup = repository.discover(directory)
+        if (lookup !== undefined) {
+          lookups.set(sessionId, lookup)
+          if (lookups.size > MAX_SESSION_LOOKUPS) {
+            const oldest = lookups.keys().next()
+            if (oldest.done !== true) lookups.delete(oldest.value)
+          }
         }
       }
       return {...observation, directory: undefined}
@@ -455,7 +433,15 @@ export function createTracePipeline(options: TracePipelineOptions): TracePipelin
 
   function exportRecord(record: SpanRecord): void {
     try {
-      options.sink.export(toExportSpan(record, attributeOptions, options.scrubber))
+      // From the root session's own first step alone (a child's directory is never the trace's); only a root span uses it.
+      const slug = lookups.get(record.rootSessionId)?.()
+      options.sink.export(
+        toExportSpan(
+          record,
+          slug === undefined ? attributeOptions : {...attributeOptions, repository: slug},
+          options.scrubber,
+        ),
+      )
     } catch {
       recordsFailed += 1
       tellSink(1)
