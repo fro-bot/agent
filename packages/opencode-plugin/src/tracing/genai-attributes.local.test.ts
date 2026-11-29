@@ -1,11 +1,12 @@
 /** What a local trace says about itself: the automation label, the repository and the trace name (fro-bot/agent#2420). */
 
+import type {Scrubber} from './content.js'
 import type {ActionIdentity} from './settings.js'
 import type {SpanRecord} from './turn-model.js'
 
 import {describe, expect, it} from 'vitest'
 
-import {chat, exported, invoke, rewritingScrubber, tool} from './genai-attributes.testing.js'
+import {chat, exported, invoke, rewritingScrubber, scrubber, tool} from './genai-attributes.testing.js'
 
 const ENVIRONMENT = 'langfuse.environment'
 const REPOSITORY = 'langfuse.trace.metadata.repository'
@@ -85,42 +86,90 @@ describe('the automation label', () => {
 })
 
 describe('the local repository', () => {
-  const pinned = (overrides: {sessionId?: string; rootSessionId?: string} = {}): SpanRecord[] =>
-    kinds(overrides).map(record => ({...record, repository: 'acme/widget'}))
+  const REPO = {repository: 'acme/widget'}
 
-  it('sets the repository the trace pinned as Langfuse trace metadata on every span, and nothing else of the run identity', () => {
-    for (const record of pinned()) {
-      const {attributes} = exported(record)
+  it('is set on a root span as Langfuse trace metadata, and nothing else of the run identity', () => {
+    // #given a root span with the repository its pipeline resolved
+    const {attributes} = exported(invoke(), REPO)
 
-      // #then only the one Langfuse key is set
-      expect(attributes[REPOSITORY]).toBe('acme/widget')
-      expect(attributes['fro_bot.repository']).toBeUndefined()
-      expect(Object.keys(attributes).filter(name => name.startsWith('langfuse.trace.metadata'))).toEqual([REPOSITORY])
+    // #then only the one Langfuse key is set
+    expect(attributes[REPOSITORY]).toBe('acme/widget')
+    expect(attributes['fro_bot.repository']).toBeUndefined()
+    expect(Object.keys(attributes).filter(name => name.startsWith('langfuse.trace.metadata'))).toEqual([REPOSITORY])
+  })
+
+  it('is never set on a span that has a parent', () => {
+    // #given each kind of span under a parent, with the repository on offer
+    for (const record of kinds({parentSpanId: 'span-parent'})) {
+      // #then none carries it
+      expect(exported(record, REPO).attributes[REPOSITORY]).toBeUndefined()
     }
   })
 
-  it('sets nothing for a trace that pinned none', () => {
-    for (const record of kinds()) expect(exported(record).attributes[REPOSITORY]).toBeUndefined()
+  it('is set on a continuation root, which is parentless too', () => {
+    expect(exported(chat({parentSpanId: undefined}), REPO).attributes[REPOSITORY]).toBe('acme/widget')
+  })
+
+  it('sets nothing when no repository was resolved', () => {
+    expect(exported(invoke()).attributes[REPOSITORY]).toBeUndefined()
   })
 
   it('never overwrites the Action run’s repository', () => {
-    // #given records that carry a pinned repository, in a run whose launcher declared another
-    for (const record of pinned()) {
-      const {attributes} = exported(record, {identity: IDENTITY})
+    // #given a root span in a run whose launcher declared another repository
+    const {attributes} = exported(invoke(), {...REPO, identity: IDENTITY})
 
-      // #then the run's identity stands
-      expect(attributes[REPOSITORY]).toBe('fro-bot/agent')
-      expect(attributes['fro_bot.repository']).toBe('fro-bot/agent')
-    }
+    // #then the run's identity stands
+    expect(attributes[REPOSITORY]).toBe('fro-bot/agent')
+    expect(attributes['fro_bot.repository']).toBe('fro-bot/agent')
   })
 
-  it('goes through the scrub like every other attribute', () => {
+  it('is attached only after the scrub, and only when the scrub leaves it exactly as it was', () => {
     // #given a scrubber that rewrites every string it sees
-    const [record] = pinned()
-    const span = exported(record as SpanRecord, {}, rewritingScrubber)
+    const span = exported(invoke(), REPO, rewritingScrubber)
 
-    // #then the value is what the scrubber made it
-    expect(span.attributes[REPOSITORY]).toBe('[REDACTED:11]')
+    // #then the label is left off: a rewritten slug would group a repository's traces under a name it does not have
+    expect(span.attributes[REPOSITORY]).toBeUndefined()
+    expect(Object.values(span.attributes).flat()).not.toContain('[REDACTED:11]')
+  })
+
+  it.each([
+    ['a redaction marker', {ok: true, text: '[REDACTED:11]', redactions: 1} as const],
+    ['an omission marker', {ok: true, text: '[omitted]', redactions: 0} as const],
+    ['a changed slug', {ok: true, text: 'acme/other', redactions: 0} as const],
+    ['a refusal', {ok: false, reason: 'too-long'} as never],
+  ])('never exports %s as the repository', (_name, outcome) => {
+    // #given a scrubber that answers for the slug with this
+    const scrubbing: Scrubber = {...scrubber, scrub: text => (text === 'acme/widget' ? outcome : scrubber.scrub(text))}
+
+    // #then the root goes without the label
+    const {attributes} = exported(invoke(), REPO, scrubbing)
+    expect(attributes[REPOSITORY]).toBeUndefined()
+    expect(Object.values(attributes).flat()).not.toContain('[REDACTED:11]')
+  })
+
+  it('leaves the label off when the safety net says a literal of it survived, or the scrubber throws', () => {
+    const surviving: Scrubber = {...scrubber, survived: text => text === 'acme/widget'}
+    const throwing: Scrubber = {
+      ...scrubber,
+      scrub: text => {
+        if (text === 'acme/widget') throw new Error('boom')
+        return scrubber.scrub(text)
+      },
+    }
+
+    expect(exported(invoke(), REPO, surviving).attributes[REPOSITORY]).toBeUndefined()
+    expect(exported(invoke(), REPO, throwing).attributes[REPOSITORY]).toBeUndefined()
+  })
+
+  it('scrubs the slug apart from the span, so a scrub of everything else does not decide it', () => {
+    // #given a scrubber that rewrites everything except the slug itself
+    const selective: Scrubber = {
+      ...scrubber,
+      scrub: text =>
+        text === 'acme/widget' ? scrubber.scrub(text) : {ok: true, text: `[REDACTED:${text.length}]`, redactions: 1},
+    }
+
+    expect(exported(invoke(), REPO, selective).attributes[REPOSITORY]).toBe('acme/widget')
   })
 })
 

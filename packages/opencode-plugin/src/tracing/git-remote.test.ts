@@ -7,6 +7,7 @@ import {
   mkdirSync,
   mkdtempSync,
   openSync,
+  realpathSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -18,7 +19,15 @@ import process from 'node:process'
 
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest'
 
-import {createRepositoryResolver, readOriginRemote, readRegularFile, slugFromRemote} from './git-remote.js'
+import {
+  createDiscoveryState,
+  createRepositoryDiscovery,
+  MAX_COOLDOWN_DIRECTORIES,
+  readOriginRemote,
+  readRegularFile,
+  slugFromRemote,
+  type ReadResult,
+} from './git-remote.js'
 
 describe('slugFromRemote', () => {
   it.each([
@@ -105,6 +114,12 @@ describe('slugFromRemote', () => {
   })
 })
 
+/** The url a read found, or `undefined` for every other ending: most of these cases are about what is, and is not, found. */
+const urlOf = async (directory: string, deadline?: number): Promise<string | undefined> => {
+  const result = await readOriginRemote(directory, deadline)
+  return result.kind === 'found' ? result.url : undefined
+}
+
 describe('readOriginRemote', () => {
   let root: string
 
@@ -133,7 +148,7 @@ describe('readOriginRemote', () => {
   }
 
   it('reads origin from a .git directory', async () => {
-    await expect(readOriginRemote(checkout('repo', 'https://github.com/acme/widget.git'))).resolves.toBe(
+    await expect(urlOf(checkout('repo', 'https://github.com/acme/widget.git'))).resolves.toBe(
       'https://github.com/acme/widget.git',
     )
   })
@@ -154,7 +169,7 @@ describe('readOriginRemote', () => {
     )
 
     // #then
-    await expect(readOriginRemote(directory)).resolves.toBe('https://github.com/acme/widget.git')
+    await expect(urlOf(directory)).resolves.toBe('https://github.com/acme/widget.git')
   })
 
   it('reads the first url of origin, ignoring comments and a url outside the section', async () => {
@@ -176,7 +191,7 @@ describe('readOriginRemote', () => {
     )
 
     // #then
-    await expect(readOriginRemote(directory)).resolves.toBe('https://github.com/acme/widget.git')
+    await expect(urlOf(directory)).resolves.toBe('https://github.com/acme/widget.git')
   })
 
   describe('the config syntax', () => {
@@ -193,11 +208,11 @@ describe('readOriginRemote', () => {
       const directory = withConfig(`[remote "Origin"]\n\turl = ${ORIGIN}\n`)
 
       // #then
-      await expect(readOriginRemote(directory)).resolves.toBeUndefined()
+      await expect(urlOf(directory)).resolves.toBeUndefined()
     })
 
     it('keeps section names case-insensitive, as git does', async () => {
-      await expect(readOriginRemote(withConfig(`[REMOTE "origin"]\n\tURL = ${ORIGIN}\n`))).resolves.toBe(ORIGIN)
+      await expect(urlOf(withConfig(`[REMOTE "origin"]\n\tURL = ${ORIGIN}\n`))).resolves.toBe(ORIGIN)
     })
 
     it.each([
@@ -208,7 +223,7 @@ describe('readOriginRemote', () => {
       ['an unterminated subsection', `[remote "origin]\n\turl = ${ORIGIN}\n`],
       ['a header that is never closed', `[remote "origin"\n\turl = ${ORIGIN}\n`],
     ])('does not take %s for origin', async (_label, text) => {
-      await expect(readOriginRemote(withConfig(text))).resolves.toBeUndefined()
+      await expect(urlOf(withConfig(text))).resolves.toBeUndefined()
     })
 
     it.each([
@@ -217,7 +232,7 @@ describe('readOriginRemote', () => {
       ['a hash with no space', '[remote "origin"]#main'],
       ['spaces inside the header', '[remote   "origin"]'],
     ])('reads a section header with %s after it', async (_label, header) => {
-      await expect(readOriginRemote(withConfig(`${header}\n\turl = ${ORIGIN}\n`))).resolves.toBe(ORIGIN)
+      await expect(urlOf(withConfig(`${header}\n\turl = ${ORIGIN}\n`))).resolves.toBe(ORIGIN)
     })
 
     it.each([
@@ -253,7 +268,7 @@ describe('readOriginRemote', () => {
       ],
       ['spaces around the equals sign', `url   =   ${ORIGIN}   `, ORIGIN],
     ])('reads %s', async (_label, line, expected) => {
-      await expect(readOriginRemote(withConfig(`[remote "origin"]\n\t${line}\n`))).resolves.toBe(expected)
+      await expect(urlOf(withConfig(`[remote "origin"]\n\t${line}\n`))).resolves.toBe(expected)
     })
 
     it.each([
@@ -263,7 +278,7 @@ describe('readOriginRemote', () => {
       ['a value that is only a comment', 'url = # nothing'],
       ['a value that ends in a backslash', 'url = https://github.com/acme/widget.git\\'],
     ])('finds no url for %s', async (_label, line) => {
-      await expect(readOriginRemote(withConfig(`[remote "origin"]\n\t${line}\n`))).resolves.toBeUndefined()
+      await expect(urlOf(withConfig(`[remote "origin"]\n\t${line}\n`))).resolves.toBeUndefined()
     })
 
     describe('a remote named origin that appears more than once, merged the way git merges sections', () => {
@@ -275,7 +290,7 @@ describe('readOriginRemote', () => {
         const text = `[remote "origin"]\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n[remote "origin"]\n\turl = ${ORIGIN}\n`
 
         // #then
-        await expect(readOriginRemote(withConfig(text))).resolves.toBe(ORIGIN)
+        await expect(urlOf(withConfig(text))).resolves.toBe(ORIGIN)
       })
 
       it('goes past another remote to the origin section that has the url', async () => {
@@ -290,7 +305,7 @@ describe('readOriginRemote', () => {
         ].join('\n')
 
         // #then the other remote's url is never taken for origin's
-        await expect(readOriginRemote(withConfig(text))).resolves.toBe(ORIGIN)
+        await expect(urlOf(withConfig(text))).resolves.toBe(ORIGIN)
       })
 
       it('takes the first url when several origin sections have one', async () => {
@@ -298,7 +313,7 @@ describe('readOriginRemote', () => {
         const text = `[remote "origin"]\n\turl = ${FIRST}\n[remote "origin"]\n\turl = ${ORIGIN}\n`
 
         // #then
-        await expect(readOriginRemote(withConfig(text))).resolves.toBe(FIRST)
+        await expect(urlOf(withConfig(text))).resolves.toBe(FIRST)
       })
 
       it('finds no url when a continuation sits in an origin section reached before the url', async () => {
@@ -306,7 +321,7 @@ describe('readOriginRemote', () => {
         const text = `[remote "origin"]\n\tfetch = +refs/heads/*:\\\nrefs/remotes/origin/*\n[remote "origin"]\n\turl = ${ORIGIN}\n`
 
         // #then the first section may hide a header, so nothing after it is trusted
-        await expect(readOriginRemote(withConfig(text))).resolves.toBeUndefined()
+        await expect(urlOf(withConfig(text))).resolves.toBeUndefined()
       })
 
       it('is not troubled by a later origin section once the url is found', async () => {
@@ -314,7 +329,7 @@ describe('readOriginRemote', () => {
         const text = `[remote "origin"]\n\turl = ${ORIGIN}\n[remote "origin"]\n\tfetch = a\\\nb\n`
 
         // #then
-        await expect(readOriginRemote(withConfig(text))).resolves.toBe(ORIGIN)
+        await expect(urlOf(withConfig(text))).resolves.toBe(ORIGIN)
       })
     })
 
@@ -324,7 +339,7 @@ describe('readOriginRemote', () => {
         const text = `[remote "origin"]\n\turl = https://github.com/acme/\\\nwidget.git\n`
 
         // #then
-        await expect(readOriginRemote(withConfig(text))).resolves.toBeUndefined()
+        await expect(urlOf(withConfig(text))).resolves.toBeUndefined()
       })
 
       it.each([
@@ -337,7 +352,7 @@ describe('readOriginRemote', () => {
           : `[remote "origin"]\n${shape}${ORIGIN}\n`
 
         // #then the section is not trusted
-        await expect(readOriginRemote(withConfig(text))).resolves.toBeUndefined()
+        await expect(urlOf(withConfig(text))).resolves.toBeUndefined()
       })
 
       it('does not let a continued value fake a section header', async () => {
@@ -345,7 +360,7 @@ describe('readOriginRemote', () => {
         const text = `[core]\n\tnote = look \\\n[remote "origin"]\n\turl = ${ORIGIN}\n`
 
         // #then the header is part of the value, so there is no origin
-        await expect(readOriginRemote(withConfig(text))).resolves.toBeUndefined()
+        await expect(urlOf(withConfig(text))).resolves.toBeUndefined()
       })
 
       it('gives up on any continued line before the origin header, comments included', async () => {
@@ -353,7 +368,7 @@ describe('readOriginRemote', () => {
         const text = `# a note \\\n[remote "origin"]\n\turl = ${ORIGIN}\n`
 
         // #then
-        await expect(readOriginRemote(withConfig(text))).resolves.toBeUndefined()
+        await expect(urlOf(withConfig(text))).resolves.toBeUndefined()
       })
 
       it('is not troubled by a continued value in a section after origin has ended', async () => {
@@ -361,7 +376,7 @@ describe('readOriginRemote', () => {
         const text = `[remote "origin"]\n\turl = ${ORIGIN}\n[core]\n\tnote = a \\\nb\n`
 
         // #then
-        await expect(readOriginRemote(withConfig(text))).resolves.toBe(ORIGIN)
+        await expect(urlOf(withConfig(text))).resolves.toBe(ORIGIN)
       })
     })
 
@@ -370,21 +385,21 @@ describe('readOriginRemote', () => {
       const text = `[remote "origin"]\n\tprune\n\t# url = https://github.com/other/thing.git\n\turl = ${ORIGIN}\n`
 
       // #then
-      await expect(readOriginRemote(withConfig(text))).resolves.toBe(ORIGIN)
+      await expect(urlOf(withConfig(text))).resolves.toBe(ORIGIN)
     })
   })
 
   it('is undefined when there is no origin, or origin has no url', async () => {
-    await expect(readOriginRemote(checkout('none', undefined))).resolves.toBeUndefined()
+    await expect(urlOf(checkout('none', undefined))).resolves.toBeUndefined()
     const bare = checkout('bare', undefined, '[remote "origin"]\n\tfetch = +refs/heads/*:refs/remotes/origin/*')
-    await expect(readOriginRemote(bare)).resolves.toBeUndefined()
+    await expect(urlOf(bare)).resolves.toBeUndefined()
   })
 
   it('is undefined for a directory that is not in a checkout, or does not exist', async () => {
     const plain = join(root, 'plain')
     mkdirSync(plain)
-    await expect(readOriginRemote(plain)).resolves.toBeUndefined()
-    await expect(readOriginRemote(join(root, 'missing'))).resolves.toBeUndefined()
+    await expect(urlOf(plain)).resolves.toBeUndefined()
+    await expect(urlOf(join(root, 'missing'))).resolves.toBeUndefined()
   })
 
   it('finds the checkout from a directory inside it', async () => {
@@ -394,7 +409,7 @@ describe('readOriginRemote', () => {
     mkdirSync(inside, {recursive: true})
 
     // #then
-    await expect(readOriginRemote(inside)).resolves.toBe('https://github.com/acme/widget.git')
+    await expect(urlOf(inside)).resolves.toBe('https://github.com/acme/widget.git')
   })
 
   it('follows a .git file that names a gitdir, relative to the file', async () => {
@@ -406,7 +421,7 @@ describe('readOriginRemote', () => {
     writeFileSync(join(directory, '.git'), 'gitdir: ../store\n')
 
     // #then
-    await expect(readOriginRemote(directory)).resolves.toBe('git@github.com:acme/widget.git')
+    await expect(urlOf(directory)).resolves.toBe('git@github.com:acme/widget.git')
   })
 
   it('follows a worktree to the common directory for the config', async () => {
@@ -421,7 +436,7 @@ describe('readOriginRemote', () => {
     writeFileSync(join(worktree, '.git'), `gitdir: ${gitdir}\n`)
 
     // #then the origin is the main checkout's
-    await expect(readOriginRemote(worktree)).resolves.toBe('https://github.com/acme/widget.git')
+    await expect(urlOf(worktree)).resolves.toBe('https://github.com/acme/widget.git')
   })
 
   it('is undefined for a .git file that is not a gitdir pointer, or points nowhere', async () => {
@@ -432,8 +447,8 @@ describe('readOriginRemote', () => {
     mkdirSync(b)
     writeFileSync(join(b, '.git'), 'gitdir: /no/such/place\n')
 
-    await expect(readOriginRemote(a)).resolves.toBeUndefined()
-    await expect(readOriginRemote(b)).resolves.toBeUndefined()
+    await expect(urlOf(a)).resolves.toBeUndefined()
+    await expect(urlOf(b)).resolves.toBeUndefined()
   })
 
   it('reads at most a bounded amount of a config, and is undefined rather than wrong when the url is past it', async () => {
@@ -445,7 +460,7 @@ describe('readOriginRemote', () => {
     )
 
     // #then
-    await expect(readOriginRemote(directory)).resolves.toBeUndefined()
+    await expect(urlOf(directory)).resolves.toBeUndefined()
   })
 
   it('does not throw on a symlink loop, and does not follow a symlinked .git or config', async () => {
@@ -461,8 +476,8 @@ describe('readOriginRemote', () => {
     symlinkSync(join(root, 'real-config'), join(linked, '.git', 'config'))
 
     // #then neither is read
-    await expect(readOriginRemote(directory)).resolves.toBeUndefined()
-    await expect(readOriginRemote(linked)).resolves.toBeUndefined()
+    await expect(urlOf(directory)).resolves.toBeUndefined()
+    await expect(urlOf(linked)).resolves.toBeUndefined()
   })
 
   it('gives up once its deadline has passed, without reading anything', async () => {
@@ -470,7 +485,125 @@ describe('readOriginRemote', () => {
     const directory = checkout('repo', 'https://github.com/acme/widget.git')
 
     // #then
-    await expect(readOriginRemote(directory, performance.now() - 1)).resolves.toBeUndefined()
+    await expect(urlOf(directory, performance.now() - 1)).resolves.toBeUndefined()
+  })
+
+  describe('a config or pointer file that cannot be trusted whole leaves the label unset', () => {
+    const ORIGIN = 'https://github.com/acme/widget.git'
+    const withConfig = (text: string): string => {
+      const directory = checkout(`cfg-${Math.random().toString(36).slice(2)}`, undefined)
+      writeFileSync(join(directory, '.git', 'config'), text)
+      return directory
+    }
+    const origin = `[remote "origin"]\n\turl = ${ORIGIN}\n`
+
+    it('is undefined for a config cut at its bound, even when the url sits before the cut', async () => {
+      // #given an origin url first, then padding past the bound
+      const directory = withConfig(`${origin}${'# padding\n'.repeat(20_000)}`)
+
+      // #then the cut config is not a config this can vouch for: the line it ends mid-way could be anything
+      await expect(urlOf(directory)).resolves.toBeUndefined()
+    })
+
+    it.each([
+      ['an include section', `${origin}[include]\n\tpath = ../other\n`],
+      ['an include section before the origin', `[include]\n\tpath = ../other\n${origin}`],
+      ['a conditional include', `${origin}[includeIf "gitdir:/work/"]\n\tpath = ../other\n`],
+      ['a mixed-case include', `${origin}[INCLUDE]\n\tpath = ../other\n`],
+      ['a url rewrite', `${origin}[url "git@github.com:other/"]\n\tinsteadOf = https://github.com/acme/\n`],
+      ['a push-only url rewrite', `${origin}[url "ssh://x/"]\n\tpushInsteadOf = https://github.com/\n`],
+      ['a per-worktree config', `${origin}[extensions]\n\tworktreeConfig = true\n`],
+      ['a malformed header after the url', `${origin}[core\n\tbare = false\n`],
+      ['a malformed header before the url', `[remote origin]\n\turl = x\n${origin}`],
+    ])('is undefined with %s: syntax that can change the url git uses is not resolved', async (_name, text) => {
+      await expect(urlOf(withConfig(text))).resolves.toBeUndefined()
+    })
+
+    it('still reads a config with ordinary sections around origin', async () => {
+      // #given sections that do not touch the url
+      const directory = withConfig(
+        `[core]\n\tbare = false\n${origin}[branch "main"]\n\tremote = origin\n[url "x"]\n\tfoo = bar\n`,
+      )
+
+      // #then
+      await expect(urlOf(directory)).resolves.toBe(ORIGIN)
+    })
+
+    it.each([
+      ['two gitdir lines', 'gitdir: /a\ngitdir: /b\n'],
+      ['a gitdir line and another line', 'gitdir: /a\nsomething else\n'],
+      ['no gitdir line', 'worktree: /a\n'],
+      ['an empty file', ''],
+    ])('is undefined for a .git file with %s', async (_name, text) => {
+      // #given a worktree-style checkout whose pointer is not one clear line
+      const store = join(root, `store-${Math.random().toString(36).slice(2)}`)
+      mkdirSync(store)
+      writeFileSync(join(store, 'config'), config(ORIGIN))
+      const directory = join(root, `wt-${Math.random().toString(36).slice(2)}`)
+      mkdirSync(directory)
+      writeFileSync(join(directory, '.git'), text.replaceAll('/a', store))
+
+      // #then only the single-line form is followed (the one that names the store is the control below)
+      await expect(urlOf(directory)).resolves.toBeUndefined()
+    })
+
+    it('follows a .git file that is exactly one gitdir line', async () => {
+      const store = join(root, 'store-ok')
+      mkdirSync(store)
+      writeFileSync(join(store, 'config'), config(ORIGIN))
+      const directory = join(root, 'wt-ok')
+      mkdirSync(directory)
+      writeFileSync(join(directory, '.git'), `gitdir: ${store}\n\n`)
+
+      await expect(urlOf(directory)).resolves.toBe(ORIGIN)
+    })
+
+    it('is undefined for a pointer file cut at its bound', async () => {
+      // #given a .git file whose gitdir line is followed by padding past 4 KiB
+      const store = join(root, 'store-cut')
+      mkdirSync(store)
+      writeFileSync(join(store, 'config'), config(ORIGIN))
+      const directory = join(root, 'wt-cut')
+      mkdirSync(directory)
+      writeFileSync(join(directory, '.git'), `gitdir: ${store}\n${' '.repeat(5_000)}\n`)
+
+      await expect(urlOf(directory)).resolves.toBeUndefined()
+    })
+
+    it('is undefined for a commondir with two lines, or cut at its bound', async () => {
+      const store = join(root, 'store-common')
+      mkdirSync(store)
+      writeFileSync(join(store, 'config'), config(ORIGIN))
+      writeFileSync(join(store, 'commondir'), '.\n..\n')
+      const directory = join(root, 'wt-common')
+      mkdirSync(directory)
+      writeFileSync(join(directory, '.git'), `gitdir: ${store}\n`)
+      await expect(urlOf(directory)).resolves.toBeUndefined()
+
+      writeFileSync(join(store, 'commondir'), `.\n${'x'.repeat(5_000)}`)
+      await expect(urlOf(directory)).resolves.toBeUndefined()
+    })
+  })
+
+  it('resolves the starting directory to its physical path before ascending, so a link cannot borrow its own parent’s checkout', async () => {
+    // #given a checkout A holding a link to a directory inside a different checkout B
+    const a = checkout('a', 'https://github.com/acme/from-a.git')
+    const b = checkout('b', 'https://github.com/acme/from-b.git')
+    mkdirSync(join(b, 'deep'))
+    symlinkSync(join(b, 'deep'), join(a, 'link'))
+
+    // #then the lexical parent of `a/link` is A, the physical parent of what it points at is B: git, and this, say B
+    await expect(urlOf(join(a, 'link'))).resolves.toBe('https://github.com/acme/from-b.git')
+    expect(realpathSync(join(a, 'link'))).toBe(realpathSync(join(b, 'deep')))
+  })
+
+  it('is absent, not an error, for a starting directory that does not exist', async () => {
+    await expect(readOriginRemote(join(root, 'nowhere'))).resolves.toEqual({kind: 'absent'})
+  })
+
+  it('says timeout, not absent, for a deadline that has passed', async () => {
+    const directory = checkout('late', undefined)
+    await expect(readOriginRemote(directory, performance.now() - 1)).resolves.toEqual({kind: 'timeout'})
   })
 
   describe.skipIf(process.platform === 'win32')('a named pipe where a file is expected', () => {
@@ -500,7 +633,7 @@ describe('readOriginRemote', () => {
       fifo(join(directory, '.git', 'config'))
 
       // #then discovery answers at once with nothing, and does not hang
-      await expect(settles(readOriginRemote(directory))).resolves.toBeUndefined()
+      await expect(settles(urlOf(directory))).resolves.toBeUndefined()
     })
 
     it('does not wait on a FIFO commondir', async () => {
@@ -515,7 +648,7 @@ describe('readOriginRemote', () => {
 
       // #then
       // #then the config's place is unknown, so nothing is read: not the git directory's own config either
-      await expect(settles(readOriginRemote(worktree))).resolves.toBeUndefined()
+      await expect(settles(urlOf(worktree))).resolves.toBeUndefined()
     })
 
     it('does not wait on a FIFO .git', async () => {
@@ -525,7 +658,7 @@ describe('readOriginRemote', () => {
       fifo(join(directory, '.git'))
 
       // #then
-      await expect(settles(readOriginRemote(directory))).resolves.toBeUndefined()
+      await expect(settles(urlOf(directory))).resolves.toBeUndefined()
     })
 
     it('refuses a pipe at once, whatever the path is read as', async () => {
@@ -548,7 +681,7 @@ describe('readOriginRemote', () => {
         writeSync(writer, config('https://github.com/acme/widget.git'))
 
         // #then the data is there to be read and is not: a pipe is not a config
-        await expect(settles(readOriginRemote(directory))).resolves.toBeUndefined()
+        await expect(settles(urlOf(directory))).resolves.toBeUndefined()
         await expect(settles(readRegularFile(path, 1_024))).resolves.toBeUndefined()
       } finally {
         closeSync(writer)
@@ -557,218 +690,275 @@ describe('readOriginRemote', () => {
   })
 })
 
-describe('createRepositoryResolver', () => {
+describe('createRepositoryDiscovery', () => {
   const REMOTE = 'https://github.com/acme/widget.git'
-  const settled = async (resolver: ReturnType<typeof createRepositoryResolver>, directory: string): Promise<void> => {
-    await vi.waitFor(() => {
-      expect(resolver.peek(directory)).toBeDefined()
-    })
+  const found = (url = REMOTE): ReadResult => ({kind: 'found', url})
+
+  interface Deferred {
+    readonly directory: string
+    readonly deadline: number
+    readonly resolve: (result: ReadResult) => void
+    readonly reject: (error: unknown) => void
   }
 
-  it('never answers on the spot: a first look starts discovery and finds nothing yet', async () => {
-    // #given
-    const read = vi.fn(async () => REMOTE)
-    const resolver = createRepositoryResolver({read})
-
-    // #then the caller is not made to wait, and a later look has the slug
-    expect(resolver.peek('/work/widget')).toBeUndefined()
-    await settled(resolver, '/work/widget')
-    expect(resolver.peek('/work/widget')).toBe('acme/widget')
-    expect(read).toHaveBeenCalledTimes(1)
-  })
-
-  it('starts discovery early with prefetch, and once per directory, whatever the answer', async () => {
-    // #given a reader that finds a slug for one directory and none for the other
-    const read = vi.fn(async (directory: string) => (directory === '/a' ? REMOTE : undefined))
-    const resolver = createRepositoryResolver({read})
-
-    // #when each is prefetched (one lookup runs at a time, so the second starts once the first has returned) and looked at twice
-    resolver.prefetch('/a')
-    await vi.waitFor(() => {
-      expect(resolver.peek('/a')).toBe('acme/widget')
-    })
-    resolver.prefetch('/b')
-    await vi.waitFor(() => {
-      expect(read).toHaveBeenCalledTimes(2)
-    })
-    resolver.peek('/a')
-    resolver.peek('/b')
-    resolver.prefetch('/b')
-
-    // #then
-    expect(resolver.peek('/b')).toBeUndefined()
-    expect(read).toHaveBeenCalledTimes(2)
-  })
-
-  it('is undefined for a remote that is not a github.com slug', async () => {
-    const resolver = createRepositoryResolver({read: async () => 'https://gitlab.com/acme/widget.git'})
-    resolver.prefetch('/x')
-    await new Promise(resolve => setTimeout(resolve, 20))
-    expect(resolver.peek('/x')).toBeUndefined()
-  })
-
-  it('leaves the value unset when the reader rejects or throws, and does not read again', async () => {
-    // #given readers that fail both ways
-    const rejecting = vi.fn(async () => {
-      throw new Error('EACCES')
-    })
-    const throwing = vi.fn(() => {
-      throw new Error('EACCES')
-    })
-    const a = createRepositoryResolver({read: rejecting})
-    const b = createRepositoryResolver({read: throwing})
-
-    // #then
-    for (const resolver of [a, b]) {
-      resolver.prefetch('/a')
-      await new Promise(resolve => setTimeout(resolve, 20))
-      expect(resolver.peek('/a')).toBeUndefined()
-    }
-    expect(rejecting).toHaveBeenCalledTimes(1)
-    expect(throwing).toHaveBeenCalledTimes(1)
-  })
-
-  it('gives up on a reader that never answers, once its budget is spent, and leaves the value unset', async () => {
-    // #given a reader whose promise never settles
-    const read = vi.fn(async () => new Promise<string | undefined>(() => {}))
-    const resolver = createRepositoryResolver({read, budgetMs: 20})
-
-    // #when
-    resolver.prefetch('/hung')
-    expect(resolver.peek('/hung')).toBeUndefined()
-    await new Promise(resolve => setTimeout(resolve, 80))
-
-    // #then the answer is "none", and it is not asked again
-    expect(resolver.peek('/hung')).toBeUndefined()
-    expect(read).toHaveBeenCalledTimes(1)
-  })
-
-  it('does not use an answer that arrives after the budget', async () => {
-    // #given a reader slower than its budget
-    const read = vi.fn(
-      async () =>
-        new Promise<string | undefined>(resolve => {
-          setTimeout(() => resolve(REMOTE), 60)
+  /** A discovery with its own slot, a clock the test moves, and a reader the test answers by hand. */
+  const rig = (options: {budgetMs?: number; cooldownMs?: number} = {}) => {
+    const clock = {now: 0}
+    const state = createDiscoveryState()
+    const reads: Deferred[] = []
+    const discovery = createRepositoryDiscovery({
+      state,
+      now: () => clock.now,
+      budgetMs: options.budgetMs ?? 250,
+      cooldownMs: options.cooldownMs ?? 30_000,
+      read: async (directory, deadline) =>
+        new Promise<ReadResult>((resolve, reject) => {
+          reads.push({directory, deadline, resolve, reject})
         }),
-    )
-    const resolver = createRepositoryResolver({read, budgetMs: 10})
+    })
+    return {clock, state, reads, discovery}
+  }
+  const tick = async (): Promise<void> => {
+    for (let index = 0; index < 5; index += 1) await Promise.resolve()
+  }
 
-    // #when
-    resolver.prefetch('/slow')
-    await new Promise(resolve => setTimeout(resolve, 120))
+  it('answers nothing on the spot, and the slug once the read has finished with one inside its budget', async () => {
+    const {reads, discovery} = rig()
+    const lookup = discovery.discover('/work/a')
+    await tick()
 
-    // #then the late answer is not taken: the budget decided
-    expect(resolver.peek('/slow')).toBeUndefined()
+    expect(lookup?.()).toBeUndefined()
+    expect(reads).toHaveLength(1)
+    reads[0]?.resolve(found())
+    await tick()
+    expect(lookup?.()).toBe('acme/widget')
   })
 
-  describe('the cap on discovery that is actually running', () => {
-    /** A reader whose reads stay open until the test lets each one go, and which counts what is outstanding. */
-    const stalled = () => {
-      const open: (() => void)[] = []
-      const state = {started: 0, outstanding: 0}
-      const read = vi.fn(async () => {
-        state.started += 1
-        state.outstanding += 1
-        await new Promise<void>(resolve => {
-          open.push(resolve)
+  it('reads a directory again every time it is asked for: nothing is cached, so a changed origin is seen by the next trace', async () => {
+    const {reads, discovery} = rig()
+    const first = discovery.discover('/work/a')
+    await tick()
+    reads[0]?.resolve(found('https://github.com/acme/one.git'))
+    await tick()
+    const second = discovery.discover('/work/a')
+    await tick()
+    reads[1]?.resolve(found('https://github.com/acme/two.git'))
+    await tick()
+
+    expect(reads).toHaveLength(2)
+    expect([first?.(), second?.()]).toEqual(['acme/one', 'acme/two'])
+  })
+
+  it('has one read in flight, holds the slot until it settles, and starts no second one (no queue, no waiting)', async () => {
+    const {reads, discovery} = rig()
+    const first = discovery.discover('/work/a')
+    // #when others ask while it is pending, for the same and for other directories
+    const others = [discovery.discover('/work/a'), discovery.discover('/work/b'), discovery.discover('/work/c')]
+    await tick()
+
+    // #then they get nothing, and nothing was started for them, now or later
+    expect(first).toBeDefined()
+    expect(others).toEqual([undefined, undefined, undefined])
+    reads[0]?.resolve(found())
+    await tick()
+    expect(reads).toHaveLength(1)
+    // #and the slot is free again
+    expect(discovery.discover('/work/b')).toBeDefined()
+  })
+
+  it('holds the slot past the budget until the read really settles, then discards its result and starts the cooldown', async () => {
+    const {clock, reads, discovery} = rig({budgetMs: 250, cooldownMs: 30_000})
+    const lookup = discovery.discover('/work/slow')
+    await tick()
+
+    // #when the budget runs out with the read still pending
+    clock.now = 400
+    // #then the slot is still taken: the read is still on a thread
+    expect(discovery.discover('/work/other')).toBeUndefined()
+
+    // #when it finally returns a url
+    reads[0]?.resolve(found())
+    await tick()
+
+    // #then the late url is discarded, even though the read said "found"
+    expect(lookup?.()).toBeUndefined()
+    // #and the slot is open, and the cooldown ran from settlement (t=400), not from the start
+    expect(discovery.discover('/work/other')).toBeDefined()
+    clock.now = 400 + 29_999
+    await tick()
+    reads[1]?.resolve({kind: 'absent'})
+    await tick()
+    expect(discovery.discover('/work/slow')).toBeUndefined()
+    clock.now = 400 + 30_000
+    expect(discovery.discover('/work/slow')).toBeDefined()
+  })
+
+  it('treats an explicit timeout from the reader like a late result', async () => {
+    const {reads, discovery} = rig()
+    const lookup = discovery.discover('/work/a')
+    await tick()
+    reads[0]?.resolve({kind: 'timeout'})
+    await tick()
+
+    expect(lookup?.()).toBeUndefined()
+    expect(discovery.discover('/work/a')).toBeUndefined()
+    expect(discovery.discover('/work/b')).toBeDefined()
+  })
+
+  it('cools the directory down after a late failure too, but not after a prompt one', async () => {
+    const {clock, reads, discovery} = rig()
+    discovery.discover('/work/late')
+    await tick()
+    clock.now = 500
+    reads[0]?.reject(new Error('late'))
+    await tick()
+    expect(discovery.discover('/work/late')).toBeUndefined()
+
+    // #and a failure inside the budget leaves the directory free for a later trace
+    clock.now = 600
+    discovery.discover('/work/prompt')
+    await tick()
+    reads[1]?.reject(new Error('fast'))
+    await tick()
+    expect(discovery.discover('/work/prompt')).toBeDefined()
+  })
+
+  it('discards a "found" that arrives at the deadline plus one, and keeps one at the deadline', async () => {
+    const {clock, reads, discovery} = rig({budgetMs: 250})
+    const inTime = discovery.discover('/work/a')
+    await tick()
+    clock.now = 250
+    reads[0]?.resolve(found())
+    await tick()
+    expect(inTime?.()).toBe('acme/widget')
+
+    clock.now = 1_000
+    const tooLate = discovery.discover('/work/b')
+    await tick()
+    clock.now = 1_251
+    reads[1]?.resolve(found())
+    await tick()
+    expect(tooLate?.()).toBeUndefined()
+  })
+
+  it('does not cool down an absence or a non-GitHub origin, and never labels the latter', async () => {
+    const {reads, discovery} = rig()
+    const gitlab = discovery.discover('/work/a')
+    await tick()
+    reads[0]?.resolve(found('https://gitlab.com/acme/widget.git'))
+    await tick()
+    const none = discovery.discover('/work/a')
+    await tick()
+    reads[1]?.resolve({kind: 'absent'})
+    await tick()
+
+    expect([gitlab?.(), none?.()]).toEqual([undefined, undefined])
+    expect(discovery.discover('/work/a')).toBeDefined()
+  })
+
+  it('frees the slot when the reader throws before returning a promise', async () => {
+    const state = createDiscoveryState()
+    const discovery = createRepositoryDiscovery({
+      state,
+      read: () => {
+        throw new Error('sync')
+      },
+    })
+    discovery.discover('/work/a')
+    await tick()
+
+    expect(state.busy).toBe(false)
+  })
+
+  it('remembers at most 256 timed-out directories, forgetting the oldest first', async () => {
+    const {reads, discovery, state} = rig()
+    for (let index = 0; index < MAX_COOLDOWN_DIRECTORIES + 20; index += 1) {
+      discovery.discover(`/work/${index}`)
+      await tick()
+      reads[index]?.resolve({kind: 'timeout'})
+      await tick()
+    }
+
+    expect(state.cooldown.size).toBe(MAX_COOLDOWN_DIRECTORIES)
+    // #then the oldest were evicted (and can be retried); the newest are still cooling
+    expect(discovery.discover('/work/0')).toBeDefined()
+  })
+
+  it('shares one slot and one cooldown between instances, as a plugin reload evaluates the module again', async () => {
+    // #given two copies of the module, as a reload would make
+    vi.resetModules()
+    const key = Symbol.for('fro-bot.opencode-plugin.repository-discovery')
+    Reflect.deleteProperty(globalThis, key)
+    const first = await import('./git-remote.js')
+    vi.resetModules()
+    const second = await import('./git-remote.js')
+    expect(second).not.toBe(first)
+
+    try {
+      const pending: ((result: ReadResult) => void)[] = []
+      const read = async (): Promise<ReadResult> =>
+        new Promise<ReadResult>(resolve => {
+          pending.push(resolve)
         })
-        state.outstanding -= 1
-        return REMOTE
-      })
-      return {read, state, release: () => open.splice(0).forEach(resolve => resolve())}
+      const one = first.createRepositoryDiscovery({read})
+      const two = second.createRepositoryDiscovery({read})
+
+      // #when both ask
+      expect(one.discover('/work/a')).toBeDefined()
+      await tick()
+
+      // #then the second finds the slot taken, and exactly one read is outstanding
+      expect(two.discover('/work/b')).toBeUndefined()
+      expect(pending).toHaveLength(1)
+      pending[0]?.({kind: 'absent'})
+      await tick()
+      expect(two.discover('/work/b')).toBeDefined()
+      pending[1]?.({kind: 'timeout'})
+      await tick()
+      // #and a timeout recorded by one cools the directory for the other
+      expect(one.discover('/work/b')).toBeUndefined()
+    } finally {
+      Reflect.deleteProperty(globalThis, key)
     }
-    const pause = async (ms = 60): Promise<void> => new Promise(resolve => setTimeout(resolve, ms))
+  })
+})
 
-    it('runs one lookup at a time, and holds the slot until the read really settles, not until the budget ends', async () => {
-      // #given reads that outlive their budget
-      const {read, state, release} = stalled()
-      const resolver = createRepositoryResolver({read, budgetMs: 20, limit: 2})
-
-      // #when the first is started, its budget passes, and many more directories are asked for, with the cache churning
-      resolver.prefetch('/a')
-      await pause()
-      for (const directory of ['/b', '/c', '/d', '/e', '/f']) {
-        resolver.prefetch(directory)
-        resolver.peek(directory)
-      }
-      // and the evicted first directory is asked for again while its read is still running
-      resolver.prefetch('/a')
-      resolver.peek('/a')
-      await pause()
-
-      // #then only the one read was ever started, and it is still outstanding
-      expect(read).toHaveBeenCalledTimes(1)
-      expect(state.outstanding).toBe(1)
-      for (const directory of ['/a', '/b', '/c', '/d', '/e', '/f']) expect(resolver.peek(directory)).toBeUndefined()
-
-      // #and once it settles, nothing is left outstanding
-      release()
-      await vi.waitFor(() => {
-        expect(state.outstanding).toBe(0)
-      })
-    })
-
-    it('lets a later lookup proceed once the slow read has settled, and does not remember the skipped directory as "none"', async () => {
-      // #given a slow read holding the only slot, and a second directory asked for meanwhile (so skipped)
-      const {read, state, release} = stalled()
-      const resolver = createRepositoryResolver({read, budgetMs: 150})
-      resolver.prefetch('/slow')
-      await pause(200)
-      expect(resolver.peek('/later')).toBeUndefined()
-      expect(read).toHaveBeenCalledTimes(1)
-
-      // #when the slow read settles
-      release()
-      await vi.waitFor(() => {
-        expect(state.outstanding).toBe(0)
-      })
-
-      // #then the skipped directory is looked up on a later ask, and finds its repository
-      resolver.prefetch('/later')
-      await vi.waitFor(() => {
-        expect(read).toHaveBeenCalledTimes(2)
-      })
-      release()
-      await vi.waitFor(() => {
-        expect(resolver.peek('/later')).toBe('acme/widget')
-      })
-    })
-
-    it('frees the slot when a read fails, so one failure does not end discovery', async () => {
-      // #given a first read that rejects and a second that finds a remote
-      const read = vi.fn(async (directory: string) => {
-        if (directory === '/bad') throw new Error('EIO')
-        return REMOTE
-      })
-      const resolver = createRepositoryResolver({read})
-      resolver.prefetch('/bad')
-      await vi.waitFor(() => {
-        expect(read).toHaveBeenCalledTimes(1)
-      })
-      await pause(20)
-
-      // #then
-      resolver.prefetch('/good')
-      await settled(resolver, '/good')
-      expect(resolver.peek('/good')).toBe('acme/widget')
-    })
+describe('discovery against real files', () => {
+  let root: string
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), 'git-remote-real-'))
+  })
+  afterEach(() => {
+    rmSync(root, {recursive: true, force: true})
   })
 
-  it('keeps a bounded number of directories', async () => {
-    // #given a resolver that holds two
-    const read = vi.fn(async () => REMOTE)
-    const resolver = createRepositoryResolver({read, limit: 2})
+  const settled = async (state: ReturnType<typeof createDiscoveryState>): Promise<void> => {
+    for (let waited = 0; state.busy && waited < 2_000; waited += 5) await new Promise(resolve => setTimeout(resolve, 5))
+  }
 
-    // #when three directories are read, then the first again
-    for (const directory of ['/a', '/b', '/c']) {
-      resolver.prefetch(directory)
-      await settled(resolver, directory)
-    }
-    resolver.prefetch('/a')
+  it('reads a checkout, then sees a changed origin on the next ask', async () => {
+    const state = createDiscoveryState()
+    const discovery = createRepositoryDiscovery({state})
+    mkdirSync(join(root, '.git'))
+    writeFileSync(join(root, '.git', 'config'), '[remote "origin"]\n\turl = https://github.com/acme/one.git\n')
+    const first = discovery.discover(root)
+    await settled(state)
+    writeFileSync(join(root, '.git', 'config'), '[remote "origin"]\n\turl = https://github.com/acme/two.git\n')
+    const second = discovery.discover(root)
+    await settled(state)
 
-    // #then the oldest was forgotten and is read again
-    await vi.waitFor(() => {
-      expect(read).toHaveBeenCalledTimes(4)
-    })
+    expect([first?.(), second?.()]).toEqual(['acme/one', 'acme/two'])
+  })
+
+  it.skipIf(process.platform === 'win32')('finishes, with no label and a free slot, on a FIFO config', async () => {
+    const state = createDiscoveryState()
+    const discovery = createRepositoryDiscovery({state})
+    mkdirSync(join(root, '.git'))
+    execFileSync('mkfifo', [join(root, '.git', 'config')])
+    const lookup = discovery.discover(root)
+    await settled(state)
+
+    expect(lookup?.()).toBeUndefined()
+    expect(state.busy).toBe(false)
   })
 })

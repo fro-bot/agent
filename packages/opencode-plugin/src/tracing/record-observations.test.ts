@@ -76,22 +76,71 @@ describe('reportStateOf', () => {
 })
 
 describe('observeEvent', () => {
-  it('reads the directory a session was created in, and only a string one', () => {
+  it('reads a session creation for attribution only: it carries no directory, whatever its location says', () => {
     // #given session.created events with a location, without one, and with a malformed one
     const created = (data: Record<string, unknown>) => observeEvent(event('session.created', {...data}))
 
-    // #then
+    // #then the observation holds who and what, never where
     expect(created({location: {directory: '/work/widget'}, parentID: 'ses_0', agent: 'build'})).toEqual({
       kind: 'session.created',
       at: 1_000,
       sessionId: SES,
       parentSessionId: 'ses_0',
       agent: 'build',
-      directory: '/work/widget',
     })
-    expect(created({})).toMatchObject({kind: 'session.created', directory: undefined})
-    expect(created({location: {directory: 42}})).toMatchObject({directory: undefined})
-    expect(created({location: 'nope'})).toMatchObject({directory: undefined})
+    expect(created({})).toEqual({kind: 'session.created', at: 1_000, sessionId: SES})
+    expect(created({location: 'nope'})).toEqual({kind: 'session.created', at: 1_000, sessionId: SES})
+  })
+
+  describe('the directory a step ran in', () => {
+    /** A `session.step.started` with the server's envelope: `location` sits beside `data`, not inside it. */
+    const step = (location: unknown): unknown => ({
+      ...(event('session.step.started', {assistantMessageID: 'msg_1', started: 5, agent: 'build'}) as object),
+      ...(location === undefined ? {} : {location}),
+    })
+
+    it('reads it from the envelope’s location, not from the event’s data', () => {
+      // #given a step whose envelope says where it ran, and whose data names another directory
+      const withData = {
+        ...(step({directory: '/work/widget'}) as object),
+        data: {sessionID: SES, assistantMessageID: 'msg_1', started: 5, location: {directory: '/elsewhere'}},
+      }
+
+      // #then
+      expect(observeEvent(withData)).toMatchObject({kind: 'step.started', directory: '/work/widget'})
+    })
+
+    it('is absent when the envelope has no location', () => {
+      expect(observeEvent(step(undefined))).toMatchObject({kind: 'step.started', directory: undefined})
+    })
+
+    it.each([
+      ['a relative path', {directory: 'work/widget'}],
+      ['a dot path', {directory: '.'}],
+      ['an empty path', {directory: ''}],
+      ['a path with a NUL', {directory: '/work/wid\0get'}],
+      ['a path past the bound', {directory: `/${'a'.repeat(512)}`}],
+      ['a number', {directory: 42}],
+      ['a non-object location', 'nope'],
+      ['a workspace-backed location', {directory: '/work/widget', workspaceID: 'wrk_1'}],
+    ])('is absent for %s, and the step is still observed', (_name, location) => {
+      expect(observeEvent(step(location))).toMatchObject({kind: 'step.started', sessionId: SES, directory: undefined})
+    })
+
+    it('keeps a path at the bound, and a location whose workspace is null or undefined', () => {
+      const edge = `/${'a'.repeat(511)}`
+      expect(observeEvent(step({directory: edge}))).toMatchObject({directory: edge})
+      expect(observeEvent(step({directory: '/w', workspaceID: null}))).toMatchObject({directory: '/w'})
+      expect(observeEvent(step({directory: '/w', workspaceID: undefined}))).toMatchObject({directory: '/w'})
+    })
+
+    it('is read from no other event: a location on any other kind yields no directory field', () => {
+      const ended = {
+        ...(event('session.step.ended', {assistantMessageID: 'msg_1', finish: 'stop'}) as object),
+        location: {directory: '/work/widget'},
+      }
+      expect(observeEvent(ended)).not.toHaveProperty('directory')
+    })
   })
 
   it('maps the events the model reads', () => {

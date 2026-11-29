@@ -1537,9 +1537,36 @@ describe('runFinalize non-file-convention delivery', () => {
     )
   })
 
-  it('posts a recoverable llm error comment and returns 0 when a delivery surface is resolvable', async () => {
-    // #given none delivery, a recoverable llmError, and a resolvable issue target
+  it('posts nothing and returns 0 for a recoverable llm error when delivery is none, even with a resolvable target', async () => {
+    // #given none delivery (response-mode: none), a recoverable llmError, and a resolvable issue target
     const bootstrap = createBootstrap({delivery: 'none', responseFilePath: null})
+    const routing = createRouting()
+    const execution = createExecution({
+      success: false,
+      exitCode: 0,
+      llmError: {type: 'api_error', message: 'APIError; status=400', retryable: true},
+    })
+
+    // #when runFinalize runs
+    const exitCode = await runFinalize(
+      bootstrap,
+      routing,
+      cacheRestore,
+      execution,
+      createMetrics(),
+      Date.now(),
+      createMockLogger(),
+    )
+
+    // #then no error comment is posted and the exit status is unchanged
+    expect(exitCode).toBe(0)
+    expect(mocks.postComment).not.toHaveBeenCalled()
+    expect(mocks.setFailed).not.toHaveBeenCalled()
+  })
+
+  it('posts a recoverable llm error comment and returns 0 when a delivery surface is resolvable', async () => {
+    // #given a comment-capable delivery, a recoverable llmError, and a resolvable issue target
+    const bootstrap = createBootstrap({delivery: 'model-gh', responseFilePath: null})
     const routing = createRouting()
     const llmError = {
       type: 'api_error' as const,

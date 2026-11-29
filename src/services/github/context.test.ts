@@ -43,13 +43,13 @@ describe('classifyEventType', () => {
     expect(result).toBe('issue_comment')
   })
 
-  it('classifies discussion as discussion_comment', () => {
-    // #given a discussion event
+  it('classifies discussion as unsupported', () => {
+    // #given a discussion event (its payload has no comment to read)
     // #when classifying the event type
     const result = classifyEventType('discussion')
 
-    // #then it should return discussion_comment
-    expect(result).toBe('discussion_comment')
+    // #then it should return unsupported
+    expect(result).toBe('unsupported')
   })
 
   it('classifies discussion_comment as discussion_comment', () => {
