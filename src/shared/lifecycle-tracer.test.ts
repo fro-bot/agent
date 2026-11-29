@@ -212,6 +212,129 @@ describe('createLifecycleTracer', () => {
       }
     })
 
+    describe('the run link', () => {
+      const RUN = {repository: 'fro-bot/agent', runId: '77', attempt: '2'}
+
+      it('puts cicd.pipeline.run.id and cicd.pipeline.run.url.full on every span, in the plugin’s form', async () => {
+        // #given a run on a usable server, on its second attempt
+        const target = await sink()
+        const {tracer} = harness(target.url, {identity: {...RUN, serverUrl: 'https://github.com'}})
+        tracer.startSpan('routing').end()
+        tracer.root.end()
+
+        // #when
+        await tracer.flush()
+
+        // #then
+        const spans = allSpans(target)
+        expect(spans.length).toBeGreaterThan(1)
+        for (const span of spans) {
+          expect(attr(span, 'cicd.pipeline.run.id')).toBe('77')
+          expect(attr(span, 'cicd.pipeline.run.url.full')).toBe(
+            'https://github.com/fro-bot/agent/actions/runs/77/attempts/2',
+          )
+        }
+      })
+
+      it('leaves attempts/ out of the first attempt’s URL, and takes a server with one trailing slash', async () => {
+        // #given
+        const target = await sink()
+        const {tracer} = harness(target.url, {
+          identity: {...RUN, attempt: '1', serverUrl: 'https://ghe.example.com:8443/'},
+        })
+        tracer.root.end()
+
+        // #when
+        await tracer.flush()
+
+        // #then
+        expect(attr(allSpans(target)[0] as Decoded, 'cicd.pipeline.run.url.full')).toBe(
+          'https://ghe.example.com:8443/fro-bot/agent/actions/runs/77',
+        )
+      })
+
+      it.each([
+        ['an http server', 'http://github.com'],
+        ['a server with a path', 'https://github.com/enterprise'],
+        ['a server with credentials', 'https://user:pw@github.com'],
+        ['not a URL', 'github.com'],
+      ])('sends the run id but no URL for %s', async (_name, serverUrl) => {
+        // #given
+        const target = await sink()
+        const {tracer} = harness(target.url, {identity: {...RUN, serverUrl}})
+        tracer.root.end()
+
+        // #when
+        await tracer.flush()
+
+        // #then
+        const span = allSpans(target)[0] as Decoded
+        expect(attr(span, 'cicd.pipeline.run.id')).toBe('77')
+        expect(attr(span, 'cicd.pipeline.run.url.full')).toBeUndefined()
+      })
+
+      it('sends no URL when the run id or attempt is missing, and none at all without a run id', async () => {
+        // #given
+        const target = await sink()
+        const {tracer} = harness(target.url, {identity: {repository: 'fro-bot/agent', serverUrl: 'https://github.com'}})
+        tracer.root.end()
+
+        // #when
+        await tracer.flush()
+
+        // #then
+        const span = allSpans(target)[0] as Decoded
+        expect(attr(span, 'cicd.pipeline.run.id')).toBeUndefined()
+        expect(attr(span, 'cicd.pipeline.run.url.full')).toBeUndefined()
+      })
+    })
+
+    describe('the Action’s version', () => {
+      const resourceAttributes = async (target: OtlpSink): Promise<Record<string, string | undefined>> => {
+        const resource = (
+          target.accepted()[0]?.body as {
+            resourceSpans: {resource: {attributes: {key: string; value: {stringValue: string}}[]}}[]
+          }
+        ).resourceSpans[0]?.resource
+        return Object.fromEntries((resource?.attributes ?? []).map(item => [item.key, item.value.stringValue]))
+      }
+
+      it('sets service.version and langfuse.release on the resource when the version is a semantic version', async () => {
+        // #given a bundle built with FRO_BOT_ACTION_VERSION=1.2.3
+        const target = await sink()
+        const {tracer} = harness(target.url, {actionVersion: '1.2.3'})
+        tracer.root.end()
+
+        // #when
+        await tracer.flush()
+
+        // #then the resource carries both, beside the service name
+        const resource = await resourceAttributes(target)
+        expect(resource['service.version']).toBe('1.2.3')
+        expect(resource['langfuse.release']).toBe('1.2.3')
+        expect(resource['service.name']).toBe(LIFECYCLE_SERVICE_NAME)
+      })
+
+      it.each([undefined, '', 'v1.2.3', '1.2', 'latest', '0.0.0-development\n', `1.2.3-${'a'.repeat(80)}`, '1.2.3 '])(
+        'sets neither for %j',
+        async version => {
+          // #given
+          const target = await sink()
+          const {tracer, createExporter} = harness(target.url, {actionVersion: version})
+          tracer.root.end()
+
+          // #when
+          await tracer.flush()
+
+          // #then
+          const resource = await resourceAttributes(target)
+          expect('service.version' in resource).toBe(false)
+          expect('langfuse.release' in resource).toBe(false)
+          expect(createExporter.mock.calls[0]?.[0].resourceAttributes).toBeUndefined()
+        },
+      )
+    })
+
     it('mints a fresh trace id, root span id and invocation id per tracer', () => {
       // #given / #when
       const first = harness('http://127.0.0.1:9/v1/traces').tracer.ids

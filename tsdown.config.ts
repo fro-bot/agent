@@ -1,6 +1,7 @@
 import type {Plugin} from 'rolldown'
 import {readdir, readFile} from 'node:fs/promises'
 import {join} from 'node:path'
+import process from 'node:process'
 import {defineConfig} from 'tsdown'
 
 export type {LicenseEntry} from './scripts/third-party-notices.ts'
@@ -55,6 +56,16 @@ function defaultVersionInvariantPlugin(): Plugin {
   }
 }
 
+/**
+ * The build-time definition of the Action's release version (`src/shared/action-version.ts`). The release job sets
+ * `FRO_BOT_ACTION_VERSION` for its dist build; without it (a developer's build, the pre-push check) the constant is `undefined`,
+ * so such a bundle names no version. Whether the value is a semantic version is decided where it is used, not here.
+ */
+export function actionVersionDefine(env: Readonly<Record<string, string | undefined>>): Record<string, string> {
+  const version = env.FRO_BOT_ACTION_VERSION?.trim() ?? ''
+  return {FRO_BOT_BAKED_ACTION_VERSION: version === '' ? 'undefined' : JSON.stringify(version)}
+}
+
 const sharedNoExternal = (id: string): boolean => {
   if (id.startsWith('@bfra.me/es')) return true
   if (id.startsWith('@actions/')) return true
@@ -85,5 +96,6 @@ export default defineConfig([
     // at the root build tail (pnpm run dist:escape-hidden-unicode, full dist).
     plugins: [defaultVersionInvariantPlugin()],
     noExternal: sharedNoExternal,
+    define: actionVersionDefine(process.env),
   },
 ])

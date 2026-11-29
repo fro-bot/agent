@@ -377,6 +377,20 @@ describe('readLifecycleRunIdentity', () => {
   it('takes the job from the invocation identity', () => {
     expect(readLifecycleRunIdentity({GITHUB_RUN_ATTEMPT: '2'}, 'triage')).toEqual({attempt: '2', job: 'triage'})
   })
+
+  it.each(['https://github.com', 'https://github.com/', 'https://ghe.example.com:8443'])(
+    'reads %s as the server',
+    serverUrl => {
+      expect(readLifecycleRunIdentity({GITHUB_SERVER_URL: serverUrl}, null)).toEqual({serverUrl})
+    },
+  )
+
+  it.each(['http://github.com', 'https://github.com/enterprise', 'https://GitHub.com', 'github.com', '  '])(
+    'leaves out a server the plugin would refuse: %j',
+    serverUrl => {
+      expect(readLifecycleRunIdentity({GITHUB_SERVER_URL: serverUrl}, null)).toEqual({})
+    },
+  )
 })
 
 describe('describeTraceEvent', () => {

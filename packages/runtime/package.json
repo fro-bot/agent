@@ -34,6 +34,11 @@
       "import": "./src/tracing/scrub.ts",
       "default": "./src/tracing/scrub.ts"
     },
+    "./tracing/run-url": {
+      "types": "./src/tracing/run-url.ts",
+      "import": "./src/tracing/run-url.ts",
+      "default": "./src/tracing/run-url.ts"
+    },
     "./tracing/session-id": {
       "types": "./src/tracing/session-id.ts",
       "import": "./src/tracing/session-id.ts",

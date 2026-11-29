@@ -10,6 +10,8 @@
 
 import type {ActionIdentity} from './settings.js'
 
+import {pipelineRunUrl} from '@fro-bot/runtime/tracing/run-url'
+
 export * from '@fro-bot/runtime/tracing/scrub'
 
 /** Per-attribute ceilings for content, in serialized characters. */
@@ -216,25 +218,6 @@ export function extractOutputMessages(output: OutputInput): Json[] | undefined {
 export function extractPromptMessage(prompt: unknown): Json | undefined {
   const text = isRecord(prompt) ? asString(prompt.text) : undefined
   return text === undefined ? undefined : {role: 'user', parts: [{type: 'text', content: text}]}
-}
-
-const REPOSITORY_SLUG = /^[\w.-]+\/[\w.-]+$/
-const RUN_NUMBER = /^\d{1,20}$/
-const ONLY_DOTS = /^\.+$/
-
-/**
- * The run's page on its GitHub server, in the form GitHub itself gives: `<server>/<owner>/<repo>/actions/runs/<run id>` for the
- * first attempt (the API's `html_url` for attempt 1 has no `/attempts/` part, though GitHub serves it) and
- * `<server>/<owner>/<repo>/actions/runs/<run id>/attempts/<attempt>` for a re-run. Built only from parts that cannot change its
- * shape (an `owner/repo` slug that is not a dot path, and run and attempt numbers that are digits); anything else gives no URL,
- * never a guessed one.
- */
-export function pipelineRunUrl(serverUrl: string, identity: ActionIdentity): string | undefined {
-  const {repository, runId, attempt} = identity
-  if (!REPOSITORY_SLUG.test(repository) || repository.split('/').some(part => ONLY_DOTS.test(part))) return undefined
-  if (!RUN_NUMBER.test(runId) || !RUN_NUMBER.test(attempt)) return undefined
-  const run = `${serverUrl}/${repository}/actions/runs/${runId}`
-  return attempt === '1' ? run : `${run}/attempts/${attempt}`
 }
 
 /**

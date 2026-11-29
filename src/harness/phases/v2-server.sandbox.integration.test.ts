@@ -3292,12 +3292,20 @@ function exportedSpanNames(requests: readonly RecordedRequest[]): string[] {
   return exportedSpans(requests.map(request => request.body)).map(span => span.name)
 }
 
-/** The turn root spans (`invoke_agent` with no parent) in the collector's requests, with their string attributes and links. */
+/**
+ * The turn root spans (`invoke_agent` with no parent) in the collector's requests, with their string attributes and links, and the
+ * string attributes of the resource each one was sent under.
+ */
 function turnRootSpans(requests: readonly RecordedRequest[]): {
   readonly attributes: Record<string, string>
+  readonly resource: Record<string, string>
   readonly links: readonly {readonly traceId: string; readonly spanId: string}[]
 }[] {
-  const roots: {attributes: Record<string, string>; links: {traceId: string; spanId: string}[]}[] = []
+  const roots: {
+    attributes: Record<string, string>
+    resource: Record<string, string>
+    links: {traceId: string; spanId: string}[]
+  }[] = []
   for (const request of requests) {
     let parsed: unknown
     try {
@@ -3305,9 +3313,21 @@ function turnRootSpans(requests: readonly RecordedRequest[]): {
     } catch {
       continue
     }
-    const resources = (parsed as {resourceSpans?: {scopeSpans?: {spans?: Record<string, unknown>[]}[]}[]} | null)
-      ?.resourceSpans
+    const resources = (
+      parsed as {
+        resourceSpans?: {
+          resource?: {attributes?: {key?: unknown; value?: {stringValue?: unknown}}[]}
+          scopeSpans?: {spans?: Record<string, unknown>[]}[]
+        }[]
+      } | null
+    )?.resourceSpans
     for (const resource of resources ?? []) {
+      const resourceAttributes: Record<string, string> = {}
+      for (const item of resource.resource?.attributes ?? []) {
+        if (typeof item.key === 'string' && typeof item.value?.stringValue === 'string') {
+          resourceAttributes[item.key] = item.value.stringValue
+        }
+      }
       for (const scope of resource.scopeSpans ?? []) {
         for (const span of scope.spans ?? []) {
           const parent = span.parentSpanId
@@ -3322,7 +3342,7 @@ function turnRootSpans(requests: readonly RecordedRequest[]): {
           const links = ((span.links ?? []) as {traceId?: unknown; spanId?: unknown}[])
             .filter(link => typeof link.traceId === 'string' && typeof link.spanId === 'string')
             .map(link => ({traceId: link.traceId as string, spanId: link.spanId as string}))
-          roots.push({attributes, links})
+          roots.push({attributes, resource: resourceAttributes, links})
         }
       }
     }
@@ -3732,6 +3752,10 @@ describe.skipIf(!tracingGated)('run tracing through the relay: isolated, not iso
       expect(roots[0]?.attributes['fro_bot.run.attempt']).toBe(String(runAttempt))
       expect(roots[0]?.attributes['cicd.pipeline.run.id']).toBe('4242')
       expect(roots[0]?.attributes['cicd.pipeline.run.url.full']).toBe(expectedRunUrl)
+
+      // #and the plugin's resource names the plugin's own version, which the Action pinned, not the Action's
+      expect(roots[0]?.resource['service.version']).toBe(FRO_BOT_PLUGIN_VERSION)
+      expect(roots[0]?.resource['langfuse.release']).toBe(FRO_BOT_PLUGIN_VERSION)
     }
   })
 
