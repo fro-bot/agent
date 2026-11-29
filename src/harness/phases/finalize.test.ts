@@ -4,6 +4,7 @@ import type {BrokeredPushOutcome, BrokeredPushParams} from '../../features/deleg
 import type {MetricsCollector} from '../../features/observability/index.js'
 import type {TriggerResultProcess} from '../../features/triggers/types.js'
 import type {CommentTarget, Octokit} from '../../services/github/types.js'
+import type {LifecycleSpan} from '../../shared/lifecycle-tracer.js'
 import type {BootstrapPhaseResult} from './bootstrap.js'
 import type {CacheRestorePhaseResult} from './cache-restore.js'
 import type {ExecutePhaseResult} from './execute.js'
@@ -2344,5 +2345,131 @@ describe('runFinalize on a discussion_comment run', () => {
     } finally {
       await fs.rm(dir, {recursive: true, force: true})
     }
+  })
+})
+
+describe('runFinalize delivery read-back', () => {
+  const startTime = Date.parse('2026-01-01T00:00:00Z')
+  const during = '2026-01-01T00:01:00Z'
+  const before = '2025-12-31T23:59:00Z'
+
+  const event = (login: string, createdAt: string, type = 'IssueCommentEvent') => ({
+    type,
+    actor: {login},
+    created_at: createdAt,
+  })
+
+  function setup(pages: unknown[], overrides: {delivery?: BootstrapPhaseResult['delivery']; exit?: number} = {}) {
+    const listRepoEvents = vi.fn()
+    for (const page of pages) {
+      if (page instanceof Error) listRepoEvents.mockRejectedValueOnce(page)
+      else listRepoEvents.mockResolvedValueOnce({data: page})
+    }
+    const routing = createRouting({githubClient: {rest: {activity: {listRepoEvents}}} as unknown as Octokit})
+    const traceRoot = {setAttribute: vi.fn()} as unknown as LifecycleSpan
+    const readBackDelay = vi.fn().mockResolvedValue(undefined)
+    const logger = createMockLogger()
+    const run = async () =>
+      runFinalizeWithResult(
+        createBootstrap({delivery: overrides.delivery ?? 'model-gh', responseFilePath: null}),
+        routing,
+        cacheRestore,
+        createExecution({success: overrides.exit == null, exitCode: overrides.exit ?? 0}),
+        createMetrics(),
+        startTime,
+        logger,
+        {traceRoot, readBackDelay},
+      )
+    return {listRepoEvents, traceRoot, readBackDelay, logger, run}
+  }
+
+  beforeEach(() => {
+    vi.clearAllMocks()
+  })
+
+  it('reports true on the first call without retrying', async () => {
+    // #given the run's own write is already in the feed
+    const t = setup([[event('fro-bot[bot]', during)]])
+
+    // #when finalize runs
+    const result = await t.run()
+
+    // #then one call, no wait, observed true
+    expect(result.exitCode).toBe(0)
+    expect(t.listRepoEvents).toHaveBeenCalledTimes(1)
+    expect(t.listRepoEvents).toHaveBeenCalledWith({owner: 'owner', repo: 'repo', per_page: 100})
+    expect(t.readBackDelay).not.toHaveBeenCalled()
+    expect(t.traceRoot.setAttribute).toHaveBeenCalledWith('fro_bot.delivery.observed', 'true')
+  })
+
+  it('reports true when the write only shows up on the retry', async () => {
+    // #given an empty first page and a match on the second
+    const t = setup([[], [event('fro-bot[bot]', during, 'PushEvent')]])
+
+    // #when finalize runs
+    await t.run()
+
+    // #then it waited once and found it
+    expect(t.listRepoEvents).toHaveBeenCalledTimes(2)
+    expect(t.readBackDelay).toHaveBeenCalledWith(20_000)
+    expect(t.traceRoot.setAttribute).toHaveBeenCalledWith('fro_bot.delivery.observed', 'true')
+  })
+
+  it('reports false, warns and leaves the exit code alone when nothing matches twice', async () => {
+    // #given other actors, earlier events and uncounted types only, and a run that failed with exit code 7
+    const feed = [
+      event('someone-else', during),
+      event('fro-bot[bot]', before),
+      event('fro-bot[bot]', during, 'WatchEvent'),
+    ]
+    const t = setup([feed, feed], {exit: 7})
+
+    // #when finalize runs
+    const result = await t.run()
+
+    // #then false is reported, the warning is value-free, and the exit code is the run's own
+    expect(t.listRepoEvents).toHaveBeenCalledTimes(2)
+    expect(t.traceRoot.setAttribute).toHaveBeenCalledWith('fro_bot.delivery.observed', 'false')
+    expect(t.logger.warning).toHaveBeenCalledWith(
+      'No GitHub write by the run login was seen for this run; the response may not have been delivered',
+    )
+    expect(result.exitCode).toBe(7)
+  })
+
+  it('does not change a successful exit code when the result is false', async () => {
+    // #given a successful run with no write in the feed
+    const t = setup([[], []])
+
+    // #when finalize runs
+    const result = await t.run()
+
+    // #then the run still succeeds
+    expect(result.exitCode).toBe(0)
+    expect(mocks.setFailed).not.toHaveBeenCalled()
+  })
+
+  it('reports unknown on an API error without changing the exit code', async () => {
+    // #given the events API fails
+    const t = setup([new Error('boom')])
+
+    // #when finalize runs
+    const result = await t.run()
+
+    // #then unknown, no warning, exit code unchanged
+    expect(result.exitCode).toBe(0)
+    expect(t.traceRoot.setAttribute).toHaveBeenCalledWith('fro_bot.delivery.observed', 'unknown')
+    expect(t.logger.warning).not.toHaveBeenCalled()
+  })
+
+  it('makes no call for delivery other than model-gh', async () => {
+    // #given file-convention-free delivery of none
+    const t = setup([], {delivery: 'none'})
+
+    // #when finalize runs
+    await t.run()
+
+    // #then the feed is never read and nothing is set
+    expect(t.listRepoEvents).not.toHaveBeenCalled()
+    expect(t.traceRoot.setAttribute).not.toHaveBeenCalled()
   })
 })

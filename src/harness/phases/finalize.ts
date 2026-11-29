@@ -3,7 +3,7 @@ import type {BrokeredPushFailureClass, BrokeredPushOutcome} from '../../features
 import type {MetricsCollector} from '../../features/observability/index.js'
 import type {CommentSummaryOptions} from '../../features/observability/types.js'
 import type {ReviewDeliveryReceiptOperations} from '../../services/github/review-delivery-receipt.js'
-import type {CommentTarget} from '../../services/github/types.js'
+import type {CommentTarget, Octokit} from '../../services/github/types.js'
 import type {LifecycleSpan} from '../../shared/lifecycle-tracer.js'
 import type {Logger} from '../../shared/logger.js'
 import type {BootstrapPhaseResult} from './bootstrap.js'
@@ -21,7 +21,7 @@ import {runBrokeredPush} from '../../features/delegated/brokered-push.js'
 import {writeJobSummary} from '../../features/observability/index.js'
 import {createExecAdapter} from '../../services/setup/adapters.js'
 import {toErrorMessage} from '../../shared/errors.js'
-import {NOOP_SPAN, withSpan} from '../../shared/lifecycle-tracer.js'
+import {LIFECYCLE_ATTRIBUTE, NOOP_SPAN, withSpan} from '../../shared/lifecycle-tracer.js'
 import {createLogger} from '../../shared/logger.js'
 import {htmlParagraph, htmlText} from '../../shared/summary-html.js'
 import {setActionOutputs, setDeliveryKindOutput} from '../config/outputs.js'
@@ -47,6 +47,53 @@ const MAX_BROKERED_PUSH_ERROR_PATHS = 10
 /** Keep brokered delivery below the job ceiling and bound reconstruction even when Git cannot observe AbortSignal. */
 export const BROKERED_PUSH_TIMEOUT_MS = 120_000
 const BROKERED_PUSH_TIMEOUT_REASON = 'brokered push exceeded time budget'
+
+/** How long the delivery read-back waits before its one retry: the events API can lag a write by seconds. */
+export const DELIVERY_READBACK_RETRY_MS = 20_000
+const SELF_WRITE_EVENT_TYPES: ReadonlySet<string> = new Set([
+  'IssueCommentEvent',
+  'IssuesEvent',
+  'PullRequestEvent',
+  'PullRequestReviewEvent',
+  'PullRequestReviewCommentEvent',
+  'PushEvent',
+])
+const DELIVERY_NOT_OBSERVED_WARNING =
+  'No GitHub write by the run login was seen for this run; the response may not have been delivered'
+
+/**
+ * Report-only: did the run's own login write to GitHub since the run started? Asks the repo events feed once, and once more after
+ * `delayMs` if nothing matched. Never throws; an error, a missing login or a missing start time is `unknown`.
+ */
+async function readBackDelivery(
+  octokit: Octokit,
+  repo: string,
+  login: string | null,
+  startTime: number,
+  delay: (ms: number) => Promise<void>,
+): Promise<'true' | 'false' | 'unknown'> {
+  const [owner, name] = repo.split('/')
+  if (login == null || login.length === 0 || !Number.isFinite(startTime) || owner == null || name == null) {
+    return 'unknown'
+  }
+  try {
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      if (attempt > 0) await delay(DELIVERY_READBACK_RETRY_MS)
+      const {data} = await octokit.rest.activity.listRepoEvents({owner, repo: name, per_page: 100})
+      const seen = data.some(
+        event =>
+          event.actor.login === login &&
+          SELF_WRITE_EVENT_TYPES.has(event.type ?? '') &&
+          event.created_at != null &&
+          Date.parse(event.created_at) >= startTime,
+      )
+      if (seen) return 'true'
+    }
+    return 'false'
+  } catch {
+    return 'unknown'
+  }
+}
 
 /** Resolve the event-bound comment target (issue, PR, or discussion) shared by all error-comment paths. */
 function resolveCommentTarget(routing: RoutingPhaseResult): CommentTarget {
@@ -209,6 +256,10 @@ export interface FinalizePhaseOptions {
   readonly reviewDeliveryReceiptOps?: ReviewDeliveryReceiptOperations
   /** The finalize span of the lifecycle trace: posting the response is its child. */
   readonly traceSpan?: LifecycleSpan
+  /** The lifecycle trace root, which carries `fro_bot.delivery.observed` for a `model-gh` run. */
+  readonly traceRoot?: LifecycleSpan
+  /** The wait before the delivery read-back's retry. Injected so tests do not sleep. */
+  readonly readBackDelay?: (ms: number) => Promise<void>
 }
 
 export async function runFinalizeWithResult(
@@ -221,7 +272,13 @@ export async function runFinalizeWithResult(
   logger: Logger,
   options: FinalizePhaseOptions = {},
 ): Promise<FinalizeResult> {
-  const {knownExecutionVeto = false, reviewDeliveryReceiptOps, traceSpan} = options
+  const {
+    knownExecutionVeto = false,
+    reviewDeliveryReceiptOps,
+    traceSpan,
+    traceRoot,
+    readBackDelay = async ms => new Promise<void>(resolve => setTimeout(resolve, ms)),
+  } = options
   const duration = Date.now() - startTime
 
   setActionOutputs({
@@ -252,6 +309,18 @@ export async function runFinalizeWithResult(
       )
     }
     await writeJobSummary({...baseSummaryOptions, deliveryKind}, logger, execution.ownershipLedger)
+    if (bootstrap.delivery === 'model-gh') {
+      // Report-only: whatever this finds, the exit code and the outcome are the caller's.
+      const observed = await readBackDelivery(
+        routing.githubClient,
+        routing.agentContext.repo,
+        routing.botLogin,
+        startTime,
+        readBackDelay,
+      )
+      traceRoot?.setAttribute(LIFECYCLE_ATTRIBUTE.deliveryObserved, observed)
+      if (observed === 'false') logger.warning(DELIVERY_NOT_OBSERVED_WARNING)
+    }
     return {exitCode, deliveryKind}
   }
 

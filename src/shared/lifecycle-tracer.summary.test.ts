@@ -260,6 +260,25 @@ describe('the root span’s Langfuse summary', () => {
       expect(attr(root, 'langfuse.observation.level')).toBe('DEFAULT')
       expect(attr(root, 'langfuse.observation.status_message')).toBe('completed')
     })
+
+    it.each([
+      ['false', 'WARNING'],
+      ['true', 'DEFAULT'],
+      ['unknown', 'DEFAULT'],
+    ] as const)('maps delivery observed %s on a succeeded run to level %s', async (observed, level) => {
+      // #given a succeeded run whose root says whether the self-posted write was seen
+      const {target, tracer} = await setup()
+      tracer.root.setAttribute('fro_bot.delivery.observed', observed)
+      tracer.root.end({outcome: 'succeeded', reason: 'completed'})
+
+      // #when
+      await tracer.flush()
+
+      // #then
+      const root = named(exported(target), 'action.main')
+      expect(attr(root, 'fro_bot.delivery.observed')).toBe(observed)
+      expect(attr(root, 'langfuse.observation.level')).toBe(level)
+    })
   })
 
   describe('how the run ended', () => {

@@ -894,6 +894,7 @@ async function runWithTrace(trace: RunTrace, startTime: number, bootstrapLogger:
           knownExecutionVeto,
           reviewDeliveryReceiptOps,
           traceSpan: span,
+          traceRoot: tracer.root,
         }),
       finalized => (finalized.exitCode === 0 ? {outcome: 'succeeded'} : {outcome: 'failed', reason: 'delivery-failed'}),
     )

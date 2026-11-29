@@ -185,6 +185,10 @@ Tracing is independent of the run result. No `Trace relay started` line can mean
 
 A `schedule` or `workflow_dispatch` run with a prompt delivers its result through the agent's own `gh` (`model-gh` delivery), so the Action must provision the supplied `github-token` for this run. If it cannot (the `gh auth login` step fails, for example because the token expired), the run exits 1 before the agent starts, with `github-auth-unavailable` on the failure annotation and the trace root. The failure means the Action was unable to provision the supplied credential. On a non-isolated runner, an earlier step's `gh` login is no longer a fallback for `model-gh` delivery, even if it still works. Check that the `github-token` input holds a valid token. A run with no effective prompt skips with exit 0 and does not hit this check.
 
+### `fro_bot.delivery.observed`
+
+For a `model-gh` run, finalize looks in the repository's events feed for a write by the run's own login (comment, issue, pull request, review or push) at or after the run's start, retrying once after 20 seconds, and sets `fro_bot.delivery.observed` on the trace root to `true`, `false` or `unknown`. `false` raises the root's level to WARNING and logs one "No GitHub write by the run login was seen" line, but never changes the outcome or exit code; GitHub's events API can lag a write by minutes, so `false` is a hint, not proof, that the response was not delivered.
+
 ## Model Resolution Failures
 
 SDK failures now retain readable envelope details in diagnostics rather than collapsing to `[object Object]`. The shared `formatSdkError` helper prefers the nested SDK message and bounds the result to 500 characters; an unreadable or unserializable value becomes `[unprintable error]`. These strings are diagnostic descriptions, while retry and terminal-failure decisions retain their structured evidence (`packages/runtime/src/shared/errors.ts`).

@@ -109,6 +109,8 @@ export const LIFECYCLE_ATTRIBUTE = {
   invocationId: 'fro_bot.invocation.id',
   session: 'langfuse.session.id',
   errorType: 'error.type',
+  /** `true`, `false` or `unknown`: whether a self-posting run's GitHub write was seen. `false` raises the root's level to WARNING. */
+  deliveryObserved: 'fro_bot.delivery.observed',
 } as const
 
 /**
@@ -858,7 +860,9 @@ export function createLifecycleTracer(options: CreateLifecycleTracerOptions): Li
     const head = `**${escapeMarkdown(outcome)}** in ${formatDuration(duration)}, ${phases.length} ${phases.length === 1 ? 'phase' : 'phases'}${bounded === undefined ? '' : ` — ${escapeMarkdown(bounded.text)}`}`
     const output = admitSummary(preparation, spanText, 'summary.output', boundedOutput(head, phases))
     if (output !== undefined) attributes[SUMMARY_ATTRIBUTE.output] = output
-    attributes[SUMMARY_ATTRIBUTE.level] = levelOf(outcome)
+    const level = levelOf(outcome)
+    attributes[SUMMARY_ATTRIBUTE.level] =
+      level === 'DEFAULT' && record.attributes.get(LIFECYCLE_ATTRIBUTE.deliveryObserved) === 'false' ? 'WARNING' : level
     if (bounded !== undefined) attributes[SUMMARY_ATTRIBUTE.statusMessage] = bounded.text
 
     const metadata: Record<string, string | number | boolean | undefined> = {
