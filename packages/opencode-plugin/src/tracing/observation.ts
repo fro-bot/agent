@@ -59,11 +59,6 @@ export type Observation = ObservationBase &
         readonly sessionId: string
         readonly parentSessionId?: string | undefined
         readonly agent?: string | undefined
-        /**
-         * `location.directory` of the session. The pipeline takes it off at ingress, for the local repository label: the turn model never
-         * sees it.
-         */
-        readonly directory?: string | undefined
       }
     | {readonly kind: 'execution.started'; readonly sessionId: string}
     | {
@@ -102,6 +97,12 @@ export type Observation = ObservationBase &
         readonly agent?: string | undefined
         readonly model?: string | undefined
         readonly provider?: string | undefined
+        /**
+         * Where the step ran: `location.directory` of the event's envelope, which the server stamps from the instance the turn
+         * executes in. Present only for a bounded, absolute path with no workspace behind it (see `executionDirectoryOf`); absent
+         * otherwise. It is only an input to the local repository label, and the model reads it for the first root step alone.
+         */
+        readonly directory?: string | undefined
       }
     | {
         readonly kind: 'step.ended'
