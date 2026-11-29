@@ -85,6 +85,7 @@ export function buildPullRequestContextData(
     locked: event.pullRequest.locked,
     isDraft: event.pullRequest.draft,
     headSha: event.pullRequest.headSha,
+    beforeSha: event.pullRequest.beforeSha ?? undefined,
     requestedReviewerLogin: event.requestedReviewer?.login,
     requestedTeamSlug: event.requestedTeam?.slug,
     requestedReviewerLogins: event.pullRequest.requestedReviewers.map(reviewer => reviewer.login),

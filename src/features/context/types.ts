@@ -84,6 +84,8 @@ export interface ContextReview {
   readonly state: string
   readonly body: string
   readonly createdAt: string
+  /** SHA of the commit the review was submitted against; null when GitHub reports none. */
+  readonly commitId: string | null
   readonly comments: readonly ContextReviewComment[]
 }
 
@@ -282,6 +284,7 @@ export interface PullRequestGraphQLResponse {
           readonly body: string
           readonly createdAt: string
           readonly author: {readonly login: string} | null
+          readonly commit: {readonly oid: string} | null
           readonly comments: {
             readonly nodes: readonly {
               readonly id: string

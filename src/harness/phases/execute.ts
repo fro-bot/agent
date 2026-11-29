@@ -24,6 +24,7 @@ import * as core from '@actions/core'
 import {createOwnershipLedger} from '@fro-bot/runtime'
 import {resolveOutputMode} from '../../features/agent/index.js'
 import {inspectResponseFile, resolveResponseSurface} from '../../features/agent/response-file.js'
+import {BOT_LOGIN_FALLBACK} from '../../services/github/client.js'
 import {createLogger} from '../../shared/logger.js'
 import {STATE_KEYS} from '../config/state-keys.js'
 import {resolveBrokeredPushPlan} from './brokered-push-plan.js'
@@ -330,6 +331,8 @@ export async function runExecute(
     isContinuation: sessionPrep.isContinuation,
     currentThreadSessionId: sessionPrep.continueSessionId ?? null,
     triggerContext: routing.triggerResult.context,
+    botLogin:
+      routing.botLogin == null ? null : {login: routing.botLogin, verified: routing.botLogin !== BOT_LOGIN_FALLBACK},
     resolvedOutputMode,
     fileParts: sessionPrep.attachmentResult?.fileParts,
     responseMode: bootstrap.inputs.responseMode,
