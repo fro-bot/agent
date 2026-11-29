@@ -17,6 +17,8 @@ export interface DeduplicationMarker {
   readonly eventType: string
   readonly entityType: DedupEntityType
   readonly entityNumber: number
+  /** PR head SHA the run covered (pull_request only); absent on older markers */
+  readonly headSha?: string
 }
 
 export interface DeduplicationEntity {
