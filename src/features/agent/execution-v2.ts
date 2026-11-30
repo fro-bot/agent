@@ -1,4 +1,10 @@
-import type {ActionOpenCodeV2Client, ErrorInfo, OpenCodeV2ServerHandle, OwnershipLedger} from '@fro-bot/runtime'
+import type {
+  ActionOpenCodeV2Client,
+  ErrorInfo,
+  OpenCodeV2ServerHandle,
+  OwnershipLedger,
+  V2CallError,
+} from '@fro-bot/runtime'
 import type {LifecycleSpan} from '../../shared/lifecycle-tracer.js'
 import type {Logger} from '../../shared/logger.js'
 import type {AgentResultV2, AttemptResultV2, LiveObservationV2} from './live-observation-v2.js'
@@ -143,6 +149,50 @@ async function reassertSessionTitleV2(
       logger.warning('Best-effort session title re-assertion failed', {sessionId, error: toErrorMessage(error)})
     }
   }
+}
+
+/**
+ * The root session's instruction entries, in the order OpenCode renders them (ascending key): the invariant policy first,
+ * the operator's `system-prompt-append` text second.
+ */
+const POLICY_ENTRY_KEY = 'frobot-0-policy'
+const CALLER_ENTRY_KEY = 'frobot-1-caller'
+
+/**
+ * Make one entry write take effect, or throw. A failure that can pass by itself (a network error or a 5xx) gets exactly one
+ * more try; auth, a missing session, an oversized value, any other 4xx and an abort fail at once, and so does anything
+ * after the deadline fired. The message and the log carry the key, the operation, the status and the attempt count: never
+ * the entry text, a body or a header.
+ */
+async function syncInstructionEntry(input: {
+  readonly key: string
+  readonly operation: 'DELETE' | 'PUT'
+  readonly signal: AbortSignal
+  readonly logger: Logger
+  readonly write: () => ReturnType<ActionOpenCodeV2Client['putInstructionEntry']>
+}): Promise<void> {
+  const {key, operation, signal, logger} = input
+  const describeFailure = (error: V2CallError): string =>
+    error.kind === 'http' || error.kind === 'auth' ? `${error.kind} ${error.status}` : error.kind
+  const failed = (error: V2CallError, attempts: number): Error =>
+    new Error(
+      `Failed to sync session instruction entry ${key} (${operation}, ${describeFailure(error)}, ${attempts} ${attempts === 1 ? 'attempt' : 'attempts'})`,
+    )
+
+  if (signal.aborted) throw new Error(`Session instruction entry sync stopped before ${operation} ${key}: deadline`)
+  const first = await input.write()
+  if (first.success) return
+
+  const retryable = first.error.kind === 'network' || (first.error.kind === 'http' && first.error.status >= 500)
+  if (!retryable || signal.aborted) throw failed(first.error, 1)
+  logger.warning('Session instruction entry write failed; retrying once', {
+    key,
+    operation,
+    error: describeFailure(first.error),
+  })
+
+  const second = await input.write()
+  if (!second.success) throw failed(second.error, 2)
 }
 
 /** The V2 client over the handle's authenticated fetch: the password never leaves the handle. */
@@ -293,10 +343,42 @@ export async function executeOpenCodeV2(
       usageReadable = usageBaseline !== null
     }
 
-    const {text: initialPrompt, referenceFiles} = buildAgentPrompt(
-      {...promptOptions, sessionId: activeSessionId},
-      logger,
-    )
+    const {
+      text: initialPrompt,
+      policy,
+      referenceFiles,
+    } = buildAgentPrompt({...promptOptions, sessionId: activeSessionId}, logger)
+
+    // Fresh, resumed and replacement sessions all take this path. Every run writes both entries without reading first:
+    // OpenCode treats a byte-identical PUT and a DELETE of a missing key as no-ops, so the entries end up matching the
+    // current policy and input whatever an earlier release left behind. A failure ends the run before any prompt goes out.
+    const callerText = promptOptions.systemPromptAppend ?? null
+    await deadline.run(async () => {
+      await syncInstructionEntry({
+        key: POLICY_ENTRY_KEY,
+        operation: 'PUT',
+        signal: deadline.signal,
+        logger,
+        write: async () => client.putInstructionEntry(activeSessionId, POLICY_ENTRY_KEY, policy, deadline.signal),
+      })
+      await (callerText === null
+        ? syncInstructionEntry({
+            key: CALLER_ENTRY_KEY,
+            operation: 'DELETE',
+            signal: deadline.signal,
+            logger,
+            write: async () => client.deleteInstructionEntry(activeSessionId, CALLER_ENTRY_KEY, deadline.signal),
+          })
+        : syncInstructionEntry({
+            key: CALLER_ENTRY_KEY,
+            operation: 'PUT',
+            signal: deadline.signal,
+            logger,
+            write: async () =>
+              client.putInstructionEntry(activeSessionId, CALLER_ENTRY_KEY, callerText, deadline.signal),
+          }))
+    }, 'instruction entry sync')
+    logger.debug('Session instruction entries synced', {sessionId: activeSessionId, caller: callerText !== null})
     const logPath = getOpenCodeLogPath()
     await deadline.run(async () => fs.mkdir(logPath, {recursive: true}), 'OpenCode log directory creation')
 

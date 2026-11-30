@@ -15,7 +15,7 @@ const mocks = {
   setOutput: mockedCore.setOutput as unknown as CoreMock,
 }
 
-const {buildAppJwt, main, resolveAppTokenProfile, validateTokenResponse} = await import('./mint-app-token.js')
+const {buildAppJwt, main, validateTokenResponse} = await import('./mint-app-token.js')
 
 const {privateKey, publicKey} = generateKeyPairSync('rsa', {
   modulusLength: 2048,
@@ -55,8 +55,7 @@ function pastExpiry(): string {
   return new Date(Date.now() - 60_000).toISOString()
 }
 
-const SINGLE_REPO_PERMISSIONS = {contents: 'write', metadata: 'read'}
-const OWNER_WIDE_PERMISSIONS = {
+const PERMISSIONS = {
   contents: 'write',
   pull_requests: 'write',
   issues: 'write',
@@ -69,21 +68,16 @@ function futureExpiry(minutes = 30): string {
   return new Date(Date.now() + minutes * 60_000).toISOString()
 }
 
-function tokenBody(
-  profile: 'single-repo' | 'owner-wide-workflow' = 'single-repo',
-  overrides: Record<string, unknown> = {},
-) {
+function tokenBody(overrides: Record<string, unknown> = {}) {
   return {
     token: 'ghs_faketoken123',
     expires_at: futureExpiry(),
-    permissions: profile === 'single-repo' ? SINGLE_REPO_PERMISSIONS : OWNER_WIDE_PERMISSIONS,
-    ...(profile === 'single-repo' ? {repositories: [{name: 'agent'}]} : {}),
+    permissions: PERMISSIONS,
     ...overrides,
   }
 }
 
 const VALID_TOKEN_BODY = tokenBody()
-const VALID_OWNER_TOKEN_BODY = tokenBody('owner-wide-workflow')
 
 describe('buildAppJwt', () => {
   it('produces a JWT with RS256 header, correct iss, and backdated iat', () => {
@@ -112,7 +106,7 @@ describe('buildAppJwt', () => {
 })
 
 describe('validateTokenResponse', () => {
-  it('accepts a well-formed response', () => {
+  it('accepts a well-formed response with only the implicit metadata grant added', () => {
     // #given / #when
     const result = validateTokenResponse(VALID_TOKEN_BODY)
 
@@ -121,36 +115,29 @@ describe('validateTokenResponse', () => {
     expect((result as {ok: true; token: string}).token).toBe('ghs_faketoken123')
   })
 
-  it('accepts the owner-wide profile with only the implicit metadata grant added', () => {
-    // #given / #when
-    const result = validateTokenResponse(VALID_OWNER_TOKEN_BODY, 'owner-wide-workflow')
-
-    // #then
-    expect(result.ok).toBe(true)
-  })
-
-  it('does not use repository metadata as an owner-wide security boundary', () => {
+  it('does not use repository metadata as a security boundary', () => {
     // #given
-    const body = tokenBody('owner-wide-workflow', {repositories: [{name: 'some-other-repository'}]})
+    const body = tokenBody({repositories: [{name: 'some-other-repository'}]})
 
     // #when
-    const result = validateTokenResponse(body, 'owner-wide-workflow')
+    const result = validateTokenResponse(body)
 
     // #then
     expect(result.ok).toBe(true)
   })
 
   it.each([
-    ['missing contents', {...OWNER_WIDE_PERMISSIONS, contents: undefined}],
-    ['different contents grant', {...OWNER_WIDE_PERMISSIONS, contents: 'read'}],
-    ['missing implicit metadata', {...OWNER_WIDE_PERMISSIONS, metadata: undefined}],
-    ['extra grant', {...OWNER_WIDE_PERMISSIONS, discussions: 'write'}],
-  ])('rejects owner-wide permission echo with %s', (_label, permissions) => {
+    ['missing contents', {...PERMISSIONS, contents: undefined}],
+    ['different contents grant', {...PERMISSIONS, contents: 'read'}],
+    ['missing implicit metadata', {...PERMISSIONS, metadata: undefined}],
+    ['metadata other than read', {...PERMISSIONS, metadata: 'write'}],
+    ['extra grant', {...PERMISSIONS, discussions: 'write'}],
+  ])('rejects permission echo with %s', (_label, permissions) => {
     // #given
-    const body = tokenBody('owner-wide-workflow', {permissions})
+    const body = tokenBody({permissions})
 
     // #when
-    const result = validateTokenResponse(body, 'owner-wide-workflow')
+    const result = validateTokenResponse(body)
 
     // #then
     expect(result.ok).toBe(false)
@@ -160,23 +147,12 @@ describe('validateTokenResponse', () => {
     ['expired', pastExpiry()],
     ['malformed', 'not-a-timestamp'],
     ['too far in the future', new Date(Date.now() + 2 * 60 * 60_000).toISOString()],
-  ])('rejects a %s token expiration for the single-repo profile', (_label, expiresAt) => {
+  ])('rejects a %s token expiration', (_label, expiresAt) => {
     // #given
-    const body = tokenBody('single-repo', {expires_at: expiresAt})
+    const body = tokenBody({expires_at: expiresAt})
 
     // #when
-    const result = validateTokenResponse(body, 'single-repo')
-
-    // #then
-    expect(result.ok).toBe(false)
-  })
-
-  it('rejects an expired owner-wide token', () => {
-    // #given / #when
-    const result = validateTokenResponse(
-      tokenBody('owner-wide-workflow', {expires_at: pastExpiry()}),
-      'owner-wide-workflow',
-    )
+    const result = validateTokenResponse(body)
 
     // #then
     expect(result.ok).toBe(false)
@@ -203,80 +179,6 @@ describe('validateTokenResponse', () => {
     // #then
     expect(result.ok).toBe(false)
   })
-
-  it('rejects broader-than-requested permissions', () => {
-    // #given
-    const body = {...VALID_TOKEN_BODY, permissions: {contents: 'write', metadata: 'read', issues: 'write'}}
-
-    // #when
-    const result = validateTokenResponse(body)
-
-    // #then
-    expect(result.ok).toBe(false)
-  })
-
-  it('rejects narrower-than-requested permissions', () => {
-    // #given
-    const body = {...VALID_TOKEN_BODY, permissions: {contents: 'read', metadata: 'read'}}
-
-    // #when
-    const result = validateTokenResponse(body)
-
-    // #then
-    expect(result.ok).toBe(false)
-  })
-
-  it('rejects an echo missing the implied metadata:read grant', () => {
-    // #given
-    const body = {...VALID_TOKEN_BODY, permissions: {contents: 'write'}}
-
-    // #when
-    const result = validateTokenResponse(body)
-
-    // #then
-    expect(result.ok).toBe(false)
-  })
-
-  it('rejects an echo with metadata other than read', () => {
-    // #given
-    const body = {...VALID_TOKEN_BODY, permissions: {contents: 'write', metadata: 'write'}}
-
-    // #when
-    const result = validateTokenResponse(body)
-
-    // #then
-    expect(result.ok).toBe(false)
-  })
-
-  it.each([
-    ['empty repositories array', []],
-    ['two repositories', [{name: 'agent'}, {name: 'other'}]],
-    ['wrong repository name', [{name: 'other'}]],
-  ])('rejects repository echo: %s', (_label, repositories) => {
-    // #given
-    const body = {...VALID_TOKEN_BODY, repositories}
-
-    // #when
-    const result = validateTokenResponse(body)
-
-    // #then
-    expect(result.ok).toBe(false)
-  })
-})
-
-describe('resolveAppTokenProfile', () => {
-  it('defaults to the existing single-repo profile', () => {
-    expect(resolveAppTokenProfile(undefined)).toBe('single-repo')
-    expect(resolveAppTokenProfile('')).toBe('single-repo')
-  })
-
-  it('selects the explicit owner-wide workflow profile', () => {
-    expect(resolveAppTokenProfile('owner-wide-workflow')).toBe('owner-wide-workflow')
-  })
-
-  it('fails closed for an unknown profile', () => {
-    expect(() => resolveAppTokenProfile('untrusted-profile')).toThrow('unknown-app-token-profile')
-  })
 })
 
 describe('main — happy path', () => {
@@ -285,7 +187,6 @@ describe('main — happy path', () => {
     process.exitCode = 0
     process.env.APPLICATION_ID = 'app-123'
     process.env.APPLICATION_PRIVATE_KEY = privateKey
-    delete process.env.FRO_BOT_APP_TOKEN_PROFILE
   })
 
   afterEach(() => {
@@ -293,7 +194,6 @@ describe('main — happy path', () => {
     process.exitCode = 0
     delete process.env.APPLICATION_ID
     delete process.env.APPLICATION_PRIVATE_KEY
-    delete process.env.FRO_BOT_APP_TOKEN_PROFILE
   })
 
   it('emits the masked token as a step output', async () => {
@@ -390,7 +290,7 @@ describe('main — happy path', () => {
     }
   })
 
-  it('sends the correct POST body on the token mint request', async () => {
+  it('requests the owner-wide permissions with no repositories restriction', async () => {
     // #given
     const fetchMock = vi
       .fn()
@@ -405,24 +305,6 @@ describe('main — happy path', () => {
     const [url, init] = fetchMock.mock.calls[1] as [string, RequestInit]
     expect(url).toBe('https://api.github.com/app/installations/999/access_tokens')
     expect(init.method).toBe('POST')
-    expect(JSON.parse(init.body as string)).toEqual({repositories: ['agent'], permissions: {contents: 'write'}})
-  })
-
-  it('mints the owner-wide profile without repository restrictions', async () => {
-    // #given
-    process.env.FRO_BOT_APP_TOKEN_PROFILE = 'owner-wide-workflow'
-    const fetchMock = vi
-      .fn()
-      .mockResolvedValueOnce(jsonResponse(200, {id: 999}))
-      .mockResolvedValueOnce(jsonResponse(201, VALID_OWNER_TOKEN_BODY))
-    installFetchMock(fetchMock)
-
-    // #when
-    await main()
-
-    // #then
-    expect(process.exitCode).toBe(0)
-    const [, init] = fetchMock.mock.calls[1] as [string, RequestInit]
     expect(JSON.parse(init.body as string)).toEqual({
       permissions: {
         contents: 'write',
@@ -432,7 +314,6 @@ describe('main — happy path', () => {
         vulnerability_alerts: 'read',
       },
     })
-    expect(mocks.setOutput).toHaveBeenCalledWith('github-token', 'ghs_faketoken123')
   })
 
   it('verifies the JWT signature using the public key', async () => {
@@ -468,7 +349,6 @@ describe('main — error paths (fail closed)', () => {
     process.exitCode = 0
     process.env.APPLICATION_ID = 'app-123'
     process.env.APPLICATION_PRIVATE_KEY = privateKey
-    delete process.env.FRO_BOT_APP_TOKEN_PROFILE
   })
 
   afterEach(() => {
@@ -476,7 +356,6 @@ describe('main — error paths (fail closed)', () => {
     process.exitCode = 0
     delete process.env.APPLICATION_ID
     delete process.env.APPLICATION_PRIVATE_KEY
-    delete process.env.FRO_BOT_APP_TOKEN_PROFILE
   })
 
   it('exits non-zero and never fetches when APPLICATION_ID is missing', async () => {
@@ -497,21 +376,6 @@ describe('main — error paths (fail closed)', () => {
   it('exits non-zero and never fetches when APPLICATION_PRIVATE_KEY is empty', async () => {
     // #given
     process.env.APPLICATION_PRIVATE_KEY = ''
-    const fetchMock = vi.fn()
-    installFetchMock(fetchMock)
-
-    // #when
-    await main()
-
-    // #then
-    expect(process.exitCode).toBe(1)
-    expect(fetchMock).not.toHaveBeenCalled()
-    expect(mocks.setOutput).not.toHaveBeenCalled()
-  })
-
-  it('exits non-zero and emits no output for an unknown profile', async () => {
-    // #given
-    process.env.FRO_BOT_APP_TOKEN_PROFILE = 'untrusted-profile'
     const fetchMock = vi.fn()
     installFetchMock(fetchMock)
 
@@ -608,7 +472,7 @@ describe('main — error paths (fail closed)', () => {
       .fn()
       .mockResolvedValueOnce(jsonResponse(200, {id: 999}))
       .mockResolvedValueOnce(
-        jsonResponse(201, {...VALID_TOKEN_BODY, permissions: {contents: 'write', metadata: 'read', issues: 'write'}}),
+        jsonResponse(201, {...VALID_TOKEN_BODY, permissions: {...PERMISSIONS, administration: 'write'}}),
       )
     installFetchMock(fetchMock)
 
@@ -628,26 +492,6 @@ describe('main — error paths (fail closed)', () => {
       .mockResolvedValueOnce(
         jsonResponse(201, {...VALID_TOKEN_BODY, permissions: {contents: 'read', metadata: 'read'}}),
       )
-    installFetchMock(fetchMock)
-
-    // #when
-    await main()
-
-    // #then
-    expect(process.exitCode).toBe(1)
-    expect(mocks.setOutput).not.toHaveBeenCalled()
-  })
-
-  it.each([
-    ['empty repositories array', []],
-    ['two repositories', [{name: 'agent'}, {name: 'other'}]],
-    ['wrong repository name', [{name: 'other'}]],
-  ])('rejects repository echo: %s', async (_label, repositories) => {
-    // #given
-    const fetchMock = vi
-      .fn()
-      .mockResolvedValueOnce(jsonResponse(200, {id: 999}))
-      .mockResolvedValueOnce(jsonResponse(201, {...VALID_TOKEN_BODY, repositories}))
     installFetchMock(fetchMock)
 
     // #when

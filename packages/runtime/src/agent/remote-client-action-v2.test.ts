@@ -92,6 +92,84 @@ describe('createActionOpenCodeV2Client', () => {
     expect(await missing.waitSession({sessionId: 's'})).toEqual({success: false, error: {kind: 'http', status: 404}})
   })
 
+  it('writes an instruction entry with a PUT of {value} to the encoded entry path', async () => {
+    // #given
+    const {fetch, requests} = makeFetch(() => new Response(null, {status: 204}))
+    const client = createActionOpenCodeV2Client({baseUrl: 'http://w', headers: {authorization: 'x'}, fetch})
+
+    // #when
+    const result = await client.putInstructionEntry('ses/1', 'frobot-0-policy', 'policy text')
+
+    // #then
+    expect(result).toEqual({success: true, data: undefined})
+    expect(requests).toHaveLength(1)
+    expect(requests[0]).toMatchObject({
+      method: 'PUT',
+      url: 'http://w/api/experimental/session/ses%2F1/instructions/entries/frobot-0-policy',
+      body: {value: 'policy text'},
+    })
+    expect(requests[0]?.headers['content-type']).toBe('application/json')
+  })
+
+  it('deletes an instruction entry with a bodyless DELETE, including one that was never written', async () => {
+    // #given
+    const {fetch, requests} = makeFetch(() => new Response(null, {status: 204}))
+    const client = createActionOpenCodeV2Client({baseUrl: 'http://w', fetch})
+
+    // #when
+    const result = await client.deleteInstructionEntry('ses_1', 'frobot-1-caller')
+
+    // #then
+    expect(result).toEqual({success: true, data: undefined})
+    expect(requests[0]).toMatchObject({
+      method: 'DELETE',
+      url: 'http://w/api/experimental/session/ses_1/instructions/entries/frobot-1-caller',
+    })
+    expect(requests[0]?.body).toBeUndefined()
+  })
+
+  it('maps 413, 404 and 401 on an entry write to their status, without the value or the body', async () => {
+    // #given
+    const secret = 'ENTRY-VALUE-SECRET'
+    const clientFor = (status: number) =>
+      createActionOpenCodeV2Client({
+        baseUrl: 'http://w',
+        fetch: makeFetch(() => json(status, {message: 'secret body'})).fetch,
+      })
+
+    // #when
+    const tooLarge = await clientFor(413).putInstructionEntry('s', 'k', secret)
+    const missing = await clientFor(404).putInstructionEntry('s', 'k', secret)
+    const unauthorized = await clientFor(401).putInstructionEntry('s', 'k', secret)
+    const deleteMissing = await clientFor(404).deleteInstructionEntry('s', 'k')
+
+    // #then
+    expect(tooLarge).toEqual({success: false, error: {kind: 'http', status: 413}})
+    expect(missing).toEqual({success: false, error: {kind: 'http', status: 404}})
+    expect(unauthorized).toEqual({success: false, error: {kind: 'auth', status: 401}})
+    expect(deleteMissing).toEqual({success: false, error: {kind: 'http', status: 404}})
+    expect(JSON.stringify([tooLarge, missing, unauthorized])).not.toContain(secret)
+    expect(JSON.stringify([tooLarge, missing, unauthorized])).not.toContain('secret body')
+  })
+
+  it('maps a network failure on an entry write to the network kind', async () => {
+    // #given
+    const client = createActionOpenCodeV2Client({
+      baseUrl: 'http://w',
+      fetch: async () => {
+        throw new Error('connection reset')
+      },
+    })
+
+    // #when
+    const put = await client.putInstructionEntry('s', 'k', 'v')
+    const del = await client.deleteInstructionEntry('s', 'k')
+
+    // #then
+    expect(put).toEqual({success: false, error: {kind: 'network', message: 'connection reset'}})
+    expect(del).toEqual({success: false, error: {kind: 'network', message: 'connection reset'}})
+  })
+
   it('updates the title or archives a session with a PATCH', async () => {
     // #given
     const {fetch, requests} = makeFetch(() => new Response(null, {status: 204}))

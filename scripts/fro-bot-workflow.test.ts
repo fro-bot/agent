@@ -440,12 +440,11 @@ describe('fro-bot workflow — owner-wide App token routing', () => {
     const checkout = findStep(job, step => step.uses?.startsWith('actions/checkout@') === true)
     const checkoutToken = String(checkout.with?.token)
 
-    // #then minting is a plain checked-in script with the closed owner-wide profile
+    // #then minting is a plain checked-in script with only the App credentials
     expect(mintStep.run).toBe('node --experimental-strip-types scripts/harness/mint-app-token.ts')
     expect(mintStep.env).toEqual({
       APPLICATION_ID: `\${{ secrets.APPLICATION_ID }}`,
       APPLICATION_PRIVATE_KEY: `\${{ secrets.APPLICATION_PRIVATE_KEY }}`,
-      FRO_BOT_APP_TOKEN_PROFILE: 'owner-wide-workflow',
     })
 
     // #then checkout cannot depend on an output from the later mint step

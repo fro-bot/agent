@@ -401,7 +401,6 @@ jobs:
         env:
           APPLICATION_ID: ${{ secrets.APPLICATION_ID }}
           APPLICATION_PRIVATE_KEY: ${{ secrets.APPLICATION_PRIVATE_KEY }}
-          FRO_BOT_APP_TOKEN_PROFILE: owner-wide-workflow
 
       # Gathers #1598 runtime-verification evidence across the four owners the
       # roster spans. Daily-schedule only: the minted App token above is scoped

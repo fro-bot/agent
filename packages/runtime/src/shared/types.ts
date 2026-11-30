@@ -95,6 +95,8 @@ export interface ActionInputs {
   /** Trusted same-repository PR head SHA captured before model execution; empty when unavailable. */
   readonly trustedHeadSha: string
   readonly prompt: string | null
+  // Operator-only policy text for the root session's system prompt (the `system-prompt-append` input); null when unset.
+  readonly systemPromptAppend: string | null
   readonly outputMode: OutputMode
   readonly sessionRetention: number
   readonly storeConfig: ObjectStoreConfig

@@ -189,7 +189,7 @@ A `schedule` or `workflow_dispatch` run with a prompt delivers its result throug
 
 ### `fro_bot.delivery.activity_seen`
 
-On a traced `model-gh` run, finalize makes one bounded call (5 seconds) to the repository's events feed and sets `fro_bot.delivery.activity_seen` on the trace root to `true`, `false` or `unknown`. It reports repository activity by the run's login since the run started (comment, issue, pull request, review or push events), not proof that this run delivered. `unknown` means the call failed or timed out, or the login could not be resolved (an App installation token falls back to a placeholder login). GitHub's events API can lag a write, and issue edits never appear in the feed, so a run that only edited an issue reads `false`. The attribute never changes the outcome or exit code.
+On a traced `model-gh` run, finalize makes one bounded call (5 seconds) to the repository's events feed and sets `fro_bot.delivery.activity_seen` on the trace root to `true`, `false` or `unknown`. It reports repository activity by the run's login since the run started (comment, issue, pull request, review or push events), not proof that this run delivered. `unknown` means the call failed or timed out, or the login could not be resolved (an App installation token falls back to a placeholder login). GitHub's events API can lag a write, and issue edits never appear in the feed, so an issue edit does not count toward `activity_seen`. The attribute never changes the outcome or exit code.
 
 ## Model Resolution Failures
 
