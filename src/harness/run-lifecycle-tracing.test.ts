@@ -193,7 +193,7 @@ interface RunPlan {
   readonly lock?: 'held-by-other' | 'error'
   readonly cacheRestore?: 'null'
   readonly execute?: 'timeout' | 'throw-with-secret' | 'throws-in-session-prep'
-  readonly sandboxRestore?: 'unsafe'
+  readonly sandboxRestore?: 'unsafe' | 'never-started'
   readonly cleanup?: 'throws'
   readonly cacheSaveOutcome?: 'persisted'
   readonly traced?: boolean
@@ -307,11 +307,16 @@ function serverHandle(): OpenCodeV2ServerHandle {
   } as unknown as OpenCodeV2ServerHandle
 }
 
-function fakeSandbox(restore: 'restored' | 'unsafe'): SandboxLifecycle {
+function fakeSandbox(restore: 'restored' | 'unsafe' | 'never-started'): SandboxLifecycle {
   return {
     prepare: vi.fn(),
     launch: vi.fn(),
-    release: vi.fn(async () => ({stop: 'stopped', restore, reason: restore === 'unsafe' ? 'files left' : undefined})),
+    // `never-started` is what the real lifecycle reports when no account was ever created (a run that stopped before launch).
+    release: vi.fn(async () =>
+      restore === 'never-started'
+        ? {stop: 'never-started', restore: 'not-needed'}
+        : {stop: 'stopped', restore, reason: restore === 'unsafe' ? 'files left' : undefined},
+    ),
     startKeyProxy: vi.fn(),
     registerSignalStop: vi.fn(),
   } as unknown as SandboxLifecycle
@@ -799,6 +804,28 @@ describe('run with lifecycle tracing', () => {
       expect(exitCode).toBe(0)
       expect(phaseNames(spans)).toEqual([...upTo('dedup'), 'cleanup', 'report'])
       expect(attr(rootOf(spans), 'fro_bot.reason')).toBe('duplicate')
+    })
+
+    it('a dedup skip with a sandbox that never started: the take-back is skipped, not failed', async () => {
+      // #given an isolated run that stops at dedup, so its sandbox was never prepared or launched
+      const {exitCode, spans} = await execute({dedup: 'duplicate', sandboxRestore: 'never-started'})
+
+      // #then the teardown release has nothing to take back, which is not a failure
+      expect(exitCode).toBe(0)
+      const takeBack = byName(spans, 'isolation take-back')
+      expect(attr(takeBack, 'fro_bot.outcome')).toBe('skipped')
+      expect(attr(takeBack, 'fro_bot.reason')).toBe('never-started')
+      expect(takeBack.status?.code ?? 0).toBe(0)
+    })
+
+    it('a launched sandbox whose take-back fails during teardown: failed with not-restored', async () => {
+      // #given a run that stops at dedup but whose sandbox reports it could not be restored
+      const {spans} = await execute({dedup: 'duplicate', sandboxRestore: 'unsafe'})
+
+      // #then
+      const takeBack = byName(spans, 'isolation take-back')
+      expect(attr(takeBack, 'fro_bot.outcome')).toBe('failed')
+      expect(attr(takeBack, 'fro_bot.reason')).toBe('not-restored')
     })
 
     it('a held lock: through the lock, cleanup, report; exit 0', async () => {
