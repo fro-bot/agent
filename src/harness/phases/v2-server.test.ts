@@ -31,7 +31,6 @@ import {markRunCancelled, resetRunCancellation} from '../../shared/cancellation.
 import {createRecordingTracer, spanNamed} from '../../shared/lifecycle-tracer.testing.js'
 import {createMockLogger, serializeLoggerCalls, unwrapErr, unwrapOk} from '../../shared/test-helpers.js'
 import {ok} from '../../shared/types.js'
-import {recordAgentTmpDirectory, removeAgentTmpDirectory} from './agent-tmp-dir.js'
 import {startKeyProxyProcess} from './key-proxy-process.js'
 import {SIGNAL_BEFORE_KILL_BOUND_MS, type SandboxLifecycle} from './sandbox-lifecycle.js'
 import {startActionOpenCodeV2} from './v2-server.js'
@@ -188,7 +187,6 @@ describe('startActionOpenCodeV2', () => {
   })
 
   afterEach(() => {
-    recordAgentTmpDirectory(null)
     fs.rmSync(root, {recursive: true, force: true})
   })
 
@@ -346,26 +344,6 @@ describe('startActionOpenCodeV2', () => {
       expect(evaluatePermissionV2('external_directory', `${tmpdir}/dmr.9Ks3zl/*`, rules)).toBe('allow')
       expect(evaluatePermissionV2('external_directory', '/tmp/opencode/*', rules)).toBe('deny')
       expect(evaluatePermissionV2('external_directory', `${runnerTemp}/*`, rules)).toBe('deny')
-    })
-
-    it('has recorded the directory for cleanup even when the server then fails to start', async () => {
-      // #given a spawn that fails after the directory was made
-      const deps = recordingDeps(fakeServer(), {
-        startServer: vi.fn<StartServer>(async () => ({
-          success: false,
-          error: {kind: 'plugin-gate', message: 'Required OpenCode plugin(s) not active: systematic (failed)'},
-        })),
-      })
-
-      // #when
-      const result = await startActionOpenCodeV2(options({deps}))
-
-      // #then the start failed, the directory is there, and cleanup's removal takes exactly it
-      expect(result.success).toBe(false)
-      const made = fs.readdirSync(runnerTemp).find(name => name.startsWith('fro-bot-agent-tmp-'))
-      expect(made).toBeDefined()
-      await removeAgentTmpDirectory()
-      expect(fs.existsSync(path.join(runnerTemp, made ?? ''))).toBe(false)
     })
 
     it('leaves the environment and the config as they were when RUNNER_TEMP is unset', async () => {

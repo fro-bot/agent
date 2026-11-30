@@ -45,7 +45,6 @@ import {createLogger} from '../../shared/logger.js'
 import {setCacheSaveResultOutput} from '../config/outputs.js'
 import {STATE_KEYS} from '../config/state-keys.js'
 import {ACTION_LOCK_SCOPE} from './acquire-lock.js'
-import {removeAgentTmpDirectory} from './agent-tmp-dir.js'
 import {resolveLogReadPath} from './log-snapshot.js'
 
 export interface CleanupPhaseOptions {
@@ -238,18 +237,6 @@ export async function runCleanup(options: CleanupPhaseOptions): Promise<CleanupS
           error: toErrorMessage(attachmentDirError),
         })
       }
-    }
-
-    // The TMPDIR this invocation made for a run that was not isolated (fro-bot/agent#2440): exactly the recorded path, in its
-    // own best-effort step, so neither a failed attachment removal above nor this one skips the other. Nothing is removed when
-    // none was recorded.
-    try {
-      await removeAgentTmpDirectory()
-    } catch (agentTmpDirError) {
-      createLogger({phase: 'agent-tmp-dir-cleanup'}).warning(
-        'Agent temp directory cleanup failed (non-fatal); shutdown still proceeds',
-        {error: toErrorMessage(agentTmpDirError)},
-      )
     }
 
     // Reaction (hooray/confused/no terminal reaction) is handled by the caller, strictly

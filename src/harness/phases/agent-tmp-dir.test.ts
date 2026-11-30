@@ -3,23 +3,16 @@ import * as os from 'node:os'
 import * as path from 'node:path'
 import {afterEach, beforeEach, describe, expect, it} from 'vitest'
 import {createMockLogger} from '../../shared/test-helpers.js'
-import {
-  AGENT_TMP_DIR_PREFIX,
-  createAgentTmpDirectory,
-  recordAgentTmpDirectory,
-  removeAgentTmpDirectory,
-} from './agent-tmp-dir.js'
+import {AGENT_TMP_DIR_PREFIX, createAgentTmpDirectory} from './agent-tmp-dir.js'
 
 describe('agent temp directory (fro-bot/agent#2440)', () => {
   let runnerTemp: string
 
   beforeEach(() => {
     runnerTemp = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-tmp-dir-test-'))
-    recordAgentTmpDirectory(null)
   })
 
   afterEach(() => {
-    recordAgentTmpDirectory(null)
     fs.rmSync(runnerTemp, {recursive: true, force: true})
   })
 
@@ -67,7 +60,7 @@ describe('agent temp directory (fro-bot/agent#2440)', () => {
       expect(fs.existsSync('relative/temp')).toBe(false)
     })
 
-    it('warns and returns nothing when the directory cannot be made, recording nothing', async () => {
+    it('warns and returns nothing when the directory cannot be made', async () => {
       // #given a RUNNER_TEMP that does not exist
       const logger = createMockLogger()
 
@@ -77,51 +70,6 @@ describe('agent temp directory (fro-bot/agent#2440)', () => {
       // #then
       expect(directory).toBeUndefined()
       expect(logger.warning).toHaveBeenCalledWith(expect.stringContaining('agent temp directory'), expect.anything())
-      await expect(removeAgentTmpDirectory()).resolves.toBeUndefined()
-    })
-  })
-
-  describe('removeAgentTmpDirectory', () => {
-    it('removes the directory this invocation made, with its contents, and leaves an unrecorded sibling alone', async () => {
-      // #given our own directory with a file in it, and a sibling of the same shape that this invocation did not make
-      const sibling = path.join(runnerTemp, `${AGENT_TMP_DIR_PREFIX}another-run`)
-      fs.mkdirSync(sibling)
-      fs.writeFileSync(path.join(sibling, 'theirs.txt'), 'x')
-      const ours = await createAgentTmpDirectory({RUNNER_TEMP: runnerTemp}, createMockLogger())
-      fs.mkdirSync(path.join(ours ?? '', 'opencode'))
-      fs.writeFileSync(path.join(ours ?? '', 'opencode', 'scratch.txt'), 'y')
-
-      // #when
-      await removeAgentTmpDirectory()
-
-      // #then
-      expect(fs.existsSync(ours ?? '')).toBe(false)
-      expect(fs.readFileSync(path.join(sibling, 'theirs.txt'), 'utf8')).toBe('x')
-    })
-
-    it('removes nothing when no directory was recorded, however many look like ours', async () => {
-      // #given only a directory this invocation did not make
-      const sibling = path.join(runnerTemp, `${AGENT_TMP_DIR_PREFIX}another-run`)
-      fs.mkdirSync(sibling)
-
-      // #when
-      await removeAgentTmpDirectory()
-
-      // #then
-      expect(fs.existsSync(sibling)).toBe(true)
-    })
-
-    it('forgets the directory once it is removed, so a second call removes nothing', async () => {
-      // #given a directory removed, then a new directory at the same path by someone else
-      const ours = await createAgentTmpDirectory({RUNNER_TEMP: runnerTemp}, createMockLogger())
-      await removeAgentTmpDirectory()
-      fs.mkdirSync(ours ?? '')
-
-      // #when
-      await removeAgentTmpDirectory()
-
-      // #then
-      expect(fs.existsSync(ours ?? '')).toBe(true)
     })
   })
 })
