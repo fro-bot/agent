@@ -984,6 +984,9 @@ describe('createSandboxLifecycle', () => {
 
     // #then the account is stopped and deleted, and nothing was handed over
     expect(!prepared.success && prepared.error).toContain('/home/fro-bot-sandbox/tmp')
+    // #and the shell and tool-output spill directories the rules allow (fro-bot/agent#2440) are part of the same check
+    expect(!prepared.success && prepared.error).toContain('/home/fro-bot-sandbox/.local/share/opencode/shell')
+    expect(!prepared.success && prepared.error).toContain('/home/fro-bot-sandbox/.local/share/opencode/tool-output')
     expect(harness.mocks.handOff).not.toHaveBeenCalled()
     expect(harness.mocks.stop).toHaveBeenCalledTimes(1)
     expect(harness.mocks.deleteAccount).toHaveBeenCalledTimes(1)

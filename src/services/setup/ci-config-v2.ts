@@ -36,6 +36,13 @@ export interface CIConfigV2Inputs {
    */
   readonly agentTmpDirectory?: string
   /**
+   * `isolate-agent` runs: the subdirectories of OpenCode's data directory where it spills the agent's own long shell output
+   * and truncated tool output (`SANDBOX_SHELL_OUTPUT_DIRECTORY`, `SANDBOX_TOOL_OUTPUT_DIRECTORY`), so the agent can read
+   * them back (fro-bot/agent#2440). Each becomes one allow, covering the project-id subdirectory below it. Never the data
+   * directory itself: the session database and `auth.json` are there.
+   */
+  readonly agentOutputDirectories?: readonly string[]
+  /**
    * The installed Systematic `skills/` directory (`resolveSystematicSkillsDirsV2`), so a skill can read its own
    * references and run its own scripts under the outside-checkout deny (fro-bot/agent#2009). Becomes an authorized
    * exception of the permission gate. Empty or absent when unresolved: nothing is added.
@@ -364,6 +371,7 @@ export function buildCIConfigV2(inputs: CIConfigV2Inputs, logger: Logger): Resul
 
   // The isolated agent's own scratch directory, run-scoped like the response-file one and independent of RUNNER_TEMP.
   if (inputs.agentTmpDirectory !== undefined) allowedDirectories.push(inputs.agentTmpDirectory)
+  allowedDirectories.push(...(inputs.agentOutputDirectories ?? []))
 
   // The repo skills copy is a skills directory like the bundled ones: readable for its references and scripts, never
   // writable through the edit tools.

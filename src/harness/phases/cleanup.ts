@@ -13,6 +13,7 @@ import * as path from 'node:path'
 import process from 'node:process'
 import * as core from '@actions/core'
 import {
+  buildAgentTmpDir,
   buildAttachmentDir,
   createS3Adapter,
   DEFAULT_HEARTBEAT_INTERVAL_MS,
@@ -232,6 +233,11 @@ export async function runCleanup(options: CleanupPhaseOptions): Promise<CleanupS
           runAttempt: getGitHubRunAttempt(),
         })
         await fs.rm(attachmentDir, {recursive: true, force: true})
+        // And the TMPDIR a run that was not isolated gave the agent (`buildAgentTmpDir`, fro-bot/agent#2440).
+        await fs.rm(
+          buildAgentTmpDir({runnerTemp: runnerTemp.trim(), runId: getGitHubRunId(), runAttempt: getGitHubRunAttempt()}),
+          {recursive: true, force: true},
+        )
       } catch (attachmentDirError) {
         attachmentDirCleanupLogger.warning('Attachment directory cleanup failed (non-fatal); shutdown still proceeds', {
           error: toErrorMessage(attachmentDirError),

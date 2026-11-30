@@ -18,18 +18,22 @@ import type {LifecycleSpan} from '../../shared/lifecycle-tracer.js'
 import type {Logger} from '../../shared/logger.js'
 import type {KeyProxyProcess, KeyProxyStartError, StartKeyProxyProcessOptions} from './key-proxy-process.js'
 import type {V1DatabaseFacts, V1ImportWaitError, WaitForV1ImportOptions} from './v1-import-wait.js'
+import * as fs from 'node:fs/promises'
 import * as path from 'node:path'
 import {setTimeout as delay} from 'node:timers/promises'
 import {err, ok} from '@bfra.me/es/result'
 import {
   ACTION_TRACING_OFF,
+  buildAgentTmpDir,
   clearHeldClaims,
   filterAgentEnv,
   FRO_BOT_PLUGIN_ID,
   KEY_PROXY_MCP_PATH_PREFIX,
   modelProviderId,
   resolveSystematicSkillsDirsV2,
+  SANDBOX_SHELL_OUTPUT_DIRECTORY,
   SANDBOX_TMP_DIRECTORY,
+  SANDBOX_TOOL_OUTPUT_DIRECTORY,
   spawnConfigFromConfig,
   startOpenCodeV2Server,
   SYSTEMATIC_V2_PLUGIN_ID,
@@ -485,6 +489,10 @@ export async function startActionOpenCodeV2(
       }
     }
 
+    // Without isolation the agent shares the runner's `/tmp`, which no rule allows: it gets a TMPDIR of its own under RUNNER_TEMP
+    // instead, made before the config that allows it (fro-bot/agent#2440).
+    const agentTmpDirectory = options.sandbox == null ? await createAgentTmpDirectory(options, logger) : undefined
+
     const configInputs = {
       opencodeConfig: options.opencodeConfig,
       credential: options.credential,
@@ -496,9 +504,14 @@ export async function startActionOpenCodeV2(
         ? {}
         : {integrationWorkDir: options.env.FRO_BOT_INTEGRATION_WORK_DIR}),
       ...(options.sandbox == null
-        ? {providerKeyFiles: keyFiles}
-        : // The account (and so its TMPDIR) does not exist yet: the path is fixed and checked at the launch (`prepare`).
-          {proxiedProviders: proxied, agentTmpDirectory: SANDBOX_TMP_DIRECTORY}),
+        ? {providerKeyFiles: keyFiles, ...(agentTmpDirectory === undefined ? {} : {agentTmpDirectory})}
+        : // The account (and so its TMPDIR and data directory) does not exist yet: the paths are fixed and checked at the launch
+          // (`prepare`).
+          {
+            proxiedProviders: proxied,
+            agentTmpDirectory: SANDBOX_TMP_DIRECTORY,
+            agentOutputDirectories: [SANDBOX_SHELL_OUTPUT_DIRECTORY, SANDBOX_TOOL_OUTPUT_DIRECTORY],
+          }),
       ...(brokeredMcp === undefined ? {} : {brokeredMcp}),
       bundledSkillsDirectories,
       ...(repoSkillsDirectory === undefined ? {} : {repoSkillsDirectory}),
@@ -566,7 +579,7 @@ export async function startActionOpenCodeV2(
     //
     // After the last runner-side write to the restored database (the claim clear) and before the spawn. A failure here
     // has already rolled itself back inside `prepare`.
-    let sandboxEnv = options.env
+    let sandboxEnv = agentTmpDirectory === undefined ? options.env : {...options.env, TMPDIR: agentTmpDirectory}
     if (options.sandbox != null) {
       const ghConfigDir = provisionedGhConfigDir(options.env)
       // A `GH_CONFIG_DIR` that is not the provisioned temp dir (an ambient one from an earlier step) is not handed over,
@@ -936,6 +949,29 @@ function provisionedGhConfigDir(env: NodeJS.ProcessEnv): string | null {
   const runnerTemp = env.RUNNER_TEMP
   if (dir === undefined || dir.length === 0 || runnerTemp === undefined || runnerTemp.length === 0) return null
   return path.dirname(dir) === path.resolve(runnerTemp) && path.basename(dir).startsWith('gh-config-') ? dir : null
+}
+
+/**
+ * The 0700 `TMPDIR` of a run that is not isolated (`buildAgentTmpDir`), or undefined with `RUNNER_TEMP` unset or relative (local
+ * use, which keeps the ambient `TMPDIR`) or when the directory cannot be made: the run then goes on as it did before, and no
+ * rule is added for a directory that is not there.
+ */
+async function createAgentTmpDirectory(
+  options: Pick<StartActionOpenCodeV2Options, 'env' | 'runId' | 'runAttempt'>,
+  logger: Logger,
+): Promise<string | undefined> {
+  const runnerTemp = options.env.RUNNER_TEMP?.trim()
+  if (runnerTemp == null || runnerTemp.length === 0 || !path.isAbsolute(runnerTemp)) return undefined
+  const directory = buildAgentTmpDir({runnerTemp, runId: options.runId, runAttempt: options.runAttempt})
+  try {
+    await fs.mkdir(directory, {recursive: true, mode: 0o700})
+    return directory
+  } catch (error) {
+    logger.warning('Could not create the agent temp directory; the agent keeps the runner TMPDIR', {
+      error: toErrorMessage(error),
+    })
+    return undefined
+  }
 }
 
 function withoutKey(env: NodeJS.ProcessEnv, key: string): NodeJS.ProcessEnv {

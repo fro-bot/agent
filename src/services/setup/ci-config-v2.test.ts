@@ -1,5 +1,11 @@
 import type {PermissionRuleV2} from '@fro-bot/runtime'
-import {evaluatePermissionV2, resolveResponseDelivery, verifyPermissionRules} from '@fro-bot/runtime'
+import {
+  evaluatePermissionV2,
+  resolveResponseDelivery,
+  SANDBOX_SHELL_OUTPUT_DIRECTORY,
+  SANDBOX_TOOL_OUTPUT_DIRECTORY,
+  verifyPermissionRules,
+} from '@fro-bot/runtime'
 import {describe, expect, it, vi} from 'vitest'
 import {createMockLogger, serializeLoggerCalls, unwrapErr, unwrapOk} from '../../shared/test-helpers.js'
 import {buildCIConfigV2, prepareOperatorConfigV2} from './ci-config-v2.js'
@@ -297,6 +303,87 @@ describe('buildCIConfigV2', () => {
       // #then
       expect(wildcard.success).toBe(false)
       expect(relative.success).toBe(false)
+    })
+  })
+
+  describe("the agent's own output directories (fro-bot/agent#2440)", () => {
+    const DATA_ROOT = '/home/fro-bot-sandbox/.local/share/opencode'
+    const OUTPUT_DIRECTORIES = [SANDBOX_SHELL_OUTPUT_DIRECTORY, SANDBOX_TOOL_OUTPUT_DIRECTORY] as const
+
+    it('names only the shell and tool-output subdirectories of the data directory', () => {
+      // #given / #when / #then
+      expect(SANDBOX_SHELL_OUTPUT_DIRECTORY).toBe(`${DATA_ROOT}/shell`)
+      expect(SANDBOX_TOOL_OUTPUT_DIRECTORY).toBe(`${DATA_ROOT}/tool-output`)
+    })
+
+    it('allows a spill file at any depth under the shell and tool-output directories', () => {
+      // #given / #when
+      const rules = permissionsOf(build({agentOutputDirectories: OUTPUT_DIRECTORIES}).content)
+
+      // #then the project-id subdirectory of `shell/<projectId>/sh_*.out` is covered, since `*` crosses `/`
+      expect(evaluatePermissionV2('external_directory', `${DATA_ROOT}/shell/*`, rules)).toBe('allow')
+      expect(evaluatePermissionV2('external_directory', `${DATA_ROOT}/shell/prj_abc123/*`, rules)).toBe('allow')
+      expect(evaluatePermissionV2('external_directory', `${DATA_ROOT}/tool-output/*`, rules)).toBe('allow')
+    })
+
+    it('keeps the data directory (session database, auth.json), its siblings and the home denied', () => {
+      // #given / #when
+      const rules = permissionsOf(build({agentOutputDirectories: OUTPUT_DIRECTORIES}).content)
+
+      // #then `auth.json` and the database are asked about as `<data root>/*`
+      for (const resource of [
+        `${DATA_ROOT}/*`,
+        `${DATA_ROOT}/log/*`,
+        `${DATA_ROOT}/shell-other/*`,
+        `${DATA_ROOT}/tool-output-other/*`,
+        '/home/fro-bot-sandbox/.local/share/*',
+        '/home/fro-bot-sandbox/*',
+      ]) {
+        expect(evaluatePermissionV2('external_directory', resource, rules)).toBe('deny')
+      }
+    })
+
+    it('adds one allow per directory, after the others, and lists them for the permission gate', () => {
+      // #given / #when
+      const {content, expectations} = build({
+        agentTmpDirectory: '/home/fro-bot-sandbox/tmp',
+        agentOutputDirectories: OUTPUT_DIRECTORIES,
+      })
+
+      // #then
+      expect(permissionsOf(content).filter(rule => rule.action === 'external_directory')).toEqual([
+        {action: 'external_directory', resource: '*', effect: 'deny'},
+        {action: 'external_directory', resource: `${RESPONSE_DIR}/*`, effect: 'allow'},
+        {action: 'external_directory', resource: `${ATTACHMENT_DIR}/*`, effect: 'allow'},
+        {action: 'external_directory', resource: '/home/fro-bot-sandbox/tmp/*', effect: 'allow'},
+        {action: 'external_directory', resource: `${SANDBOX_SHELL_OUTPUT_DIRECTORY}/*`, effect: 'allow'},
+        {action: 'external_directory', resource: `${SANDBOX_TOOL_OUTPUT_DIRECTORY}/*`, effect: 'allow'},
+      ])
+      expect(expectations.allowedDirectories).toEqual([
+        RESPONSE_DIR,
+        ATTACHMENT_DIR,
+        '/home/fro-bot-sandbox/tmp',
+        ...OUTPUT_DIRECTORIES,
+      ])
+    })
+
+    it('adds nothing when none are given', () => {
+      // #given / #when
+      const {content} = build()
+
+      // #then
+      expect(JSON.stringify(content)).not.toContain('.local/share')
+    })
+
+    it('refuses a directory the server would read as a pattern', () => {
+      // #given / #when
+      const result = buildCIConfigV2(
+        {...BASE_INPUTS, agentOutputDirectories: ['/home/x/.local/share/opencode/sh*']},
+        createMockLogger(),
+      )
+
+      // #then
+      expect(result.success).toBe(false)
     })
   })
 

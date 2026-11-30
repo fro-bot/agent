@@ -27,6 +27,15 @@ export const SANDBOX_ACCOUNT_HOME = `/home/${SANDBOX_ACCOUNT_NAME}`
  */
 export const SANDBOX_TMP_DIRECTORY = `${SANDBOX_ACCOUNT_HOME}/tmp`
 
+/**
+ * Where OpenCode spills the agent's own long shell output (`shell/<projectId>/sh_*.out`) and truncated tool output
+ * (`tool-output/`), as the agent sees the paths: under `~/.local/share/opencode`, the link `createAgentXdg` makes to the
+ * server's data directory. Only these two subdirectories are allowed, never `opencode/` itself: its session database and
+ * `auth.json` live there. Fixed like `SANDBOX_TMP_DIRECTORY`, and the lifecycle refuses a launch whose account home differs.
+ */
+export const SANDBOX_SHELL_OUTPUT_DIRECTORY = `${SANDBOX_ACCOUNT_HOME}/.local/share/opencode/shell`
+export const SANDBOX_TOOL_OUTPUT_DIRECTORY = `${SANDBOX_ACCOUNT_HOME}/.local/share/opencode/tool-output`
+
 /** Bound on the kill/verify loop. A stubborn survivor past this makes the run decline persistence and publication. */
 export const DEFAULT_SANDBOX_STOP_BOUND_MS = 15_000
 const DEFAULT_STOP_POLL_MS = 100

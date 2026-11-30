@@ -1,4 +1,9 @@
-export {ATTACHMENT_DIR_SEGMENT, buildAttachmentDir, createAttachmentDirExclusive} from './attachment-dir.js'
+export {
+  ATTACHMENT_DIR_SEGMENT,
+  buildAgentTmpDir,
+  buildAttachmentDir,
+  createAttachmentDirExclusive,
+} from './attachment-dir.js'
 export {
   isSystematicSkillsDir,
   resolveSystematicSkillsDirsV1,
@@ -294,7 +299,9 @@ export {
   SANDBOX_ACCOUNT_CREATE_TIMEOUT_MS,
   SANDBOX_ACCOUNT_HOME,
   SANDBOX_ACCOUNT_NAME,
+  SANDBOX_SHELL_OUTPUT_DIRECTORY,
   SANDBOX_TMP_DIRECTORY,
+  SANDBOX_TOOL_OUTPUT_DIRECTORY,
   stopSandboxProcesses,
 } from './sandbox-identity.js'
 export type {

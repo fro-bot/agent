@@ -1174,6 +1174,19 @@ describe('runCleanup attachment directory removal', () => {
     })
   })
 
+  it('removes the run-scoped agent temp directory of a run that was not isolated (fro-bot/agent#2440)', async () => {
+    // #given RUNNER_TEMP is set, so the server was given a TMPDIR under it
+    process.env.RUNNER_TEMP = '/home/runner/work/_temp'
+    const {rm} = await import('node:fs/promises')
+    const {runCleanup} = await import('./cleanup.js')
+
+    // #when cleanup runs
+    await runCleanup(minimalOptions())
+
+    // #then
+    expect(rm).toHaveBeenCalledWith('/home/runner/work/_temp/fro-bot-agent-tmp/4242-3', {recursive: true, force: true})
+  })
+
   it('does not attempt removal when RUNNER_TEMP is unset', async () => {
     // #given RUNNER_TEMP is unset (deleted by afterEach/local, non-Actions runs)
     delete process.env.RUNNER_TEMP
