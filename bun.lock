@@ -53,7 +53,7 @@
       "version": "0.0.0-development",
       "dependencies": {
         "@hono/node-server": "2.1.11",
-        "hono": "4.13.22",
+        "hono": "4.13.23",
       },
       "devDependencies": {
         "vitest": "5.1.2",
@@ -68,7 +68,7 @@
         "@octokit/core": "7.0.8",
         "discord.js": "14.28.1",
         "effect": "3.22.5",
-        "hono": "4.13.22",
+        "hono": "4.13.23",
         "web-push": "3.6.7",
         "yaml": "2.9.1",
       },
@@ -1155,7 +1155,7 @@
 
     "highlight.js": ["highlight.js@10.7.3", "", {}, "sha512-tzcUFauisWKNHaRkN4Wjl/ZA07gENAjFl3J/c480dprkGTg5EQstgaNFqBfUqCq54kZRIEcreTsAgF/m2quD7A=="],
 
-    "hono": ["hono@4.13.22", "", {}, "sha512-wncKd5/40Pj8grx0RZ2fgNIicFEmVFwIHT5UFLTnphR8I6AQWFf9c2JoM6ZJ9g8y4pMzg3sNlCVNe0m2Yclg0Q=="],
+    "hono": ["hono@4.13.23", "", {}, "sha512-OS90dj7dcsftEEWCOef8jRbnHE5lbrOq0hNRqjSyPsOnaGZvvfof1KS05hQNb4kUOCfDq1mG3PmHoX37DMnHQg=="],
 
     "hook-std": ["hook-std@4.0.0", "", {}, "sha512-IHI4bEVOt3vRUDJ+bFA9VUJlo7SzvFARPNLw75pqSmAOP2HmTWfFJtPvLBrDrlgjEYXY9zs7SFdHPQaJShkSCQ=="],
 
