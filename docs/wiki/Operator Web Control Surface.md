@@ -1,7 +1,7 @@
 ---
 type: subsystem
-last-updated: "2026-11-23"
-updated-by: "8ca1022d"
+last-updated: "2026-11-30"
+updated-by: "b4bd0a93"
 sources:
   - packages/gateway/src/execute/format-part.ts
   - packages/gateway/src/execute/permission-detail-v2.ts
@@ -448,4 +448,4 @@ The unabridged form of invariant 9 in [ARCHITECTURE.md](../../ARCHITECTURE.md).
 
 ## Relationship to Other Surfaces
 
-This surface is one of three ways runs reach the gateway's execution engine, alongside Discord mentions and the GitHub Action. All three converge on the same `launchWork` admission gate and the same approval registry (`registry.handleDecision`) as the single settlement authority — which is exactly why the web tool-approval flow could be added without a parallel approval path: the browser is just another front-end onto the one registry the Discord buttons already drive. The conventions enforced here (functions only, dependency injection, fail-closed defaults, no secret leakage) match the rest of the project; see [[Conventions and Patterns]]. For the per-repo coordination locks (the gateway's `repo.json` and the Action's separate `action.json`), see [[Execution Lifecycle]].
+Browser and Discord launches share the gateway's `launchWork` admission gate and the same approval registry (`registry.handleDecision`). Both run on the workspace server, where each subagent dispatch starts a fresh child session. The GitHub Action runs its own execution pipeline, has no interactive approval flow, and can resume a child dispatched by the same caller during that run. See [[Background Subagents and Ownership]] for the ownership rules and [[Execution Lifecycle]] for the separate gateway and Action coordination locks.

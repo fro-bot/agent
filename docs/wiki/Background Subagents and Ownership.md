@@ -1,7 +1,7 @@
 ---
 type: subsystem
-last-updated: "2026-11-23"
-updated-by: "8ca1022d"
+last-updated: "2026-11-30"
+updated-by: "b4bd0a93"
 sources:
   - src/harness/phases/sandbox-lifecycle.ts
   - packages/runtime/src/agent/sandbox-namespace.ts
@@ -15,6 +15,7 @@ sources:
   - packages/runtime/src/agent/shell-notice.ts
   - packages/runtime/src/agent/directory-quiescence-v2.ts
   - packages/runtime/src/agent/server-v2.ts
+  - packages/opencode-plugin/src/setup.ts
   - src/features/agent/streaming-v2.ts
   - src/features/agent/subagent-notice-log.ts
   - src/features/agent/drain-v2.ts
@@ -87,6 +88,8 @@ Finally, the server is shut down and its exit confirmed. An unconfirmed director
 
 An isolated Action adds process-level confirmation after this OpenCode-level release. `src/harness/phases/sandbox-lifecycle.ts` stops the recorded mount namespace as root, confirms it is empty even if the launcher already exited, then kills and checks every process of the sandbox uid before restoring files to the runner. This catches processes outside OpenCode's session and shell accounting. The provider-key proxy is stopped after take-back; uncertain teardown blocks response-file reads, pushes, and session saving rather than treating a drained ledger as sufficient.
 
+On cancellation, a traced isolated server gets up to three seconds to exit after stdin closes, giving its plugin a chance to flush the interrupted turn before the namespace kill. That wait is for trace delivery; the namespace and uid checks still determine whether take-back is safe.
+
 Overflow recovery uses the same V2 backend and server as the original execution. It refuses to archive and restart when stopping the old session's work cannot be confirmed, preventing a replacement session from racing the old writer.
 
 The Action emits one `Run release verdict` line from `src/features/agent/drain-v2.ts` before pre-shutdown work. It records the drain outcome, whether stopping was needed, directory quietness, observation count and passing quiet streak, successful shell deletions and actual session interruptions, unresolved ownership count, and any decline reason. These are bounded counts and states, not model-controlled shell commands. Quietness still needs a separately confirmed server shutdown before persistence is safe.
@@ -107,7 +110,7 @@ Startup recovery and lock-takeover checks read workspace activity from the V2 se
 
 The Action rejects interactive requests rather than waiting for an absent human. It rejects permission asks and cancels forms. The gateway instead routes owned requests through its shared approval and question registries; applying CI's unconditional rejection there would cross run boundaries and bypass human interaction.
 
-`@fro.bot/opencode-plugin` decides, before dispatch, which `subagent` calls may resume an existing child session by carrying a `sessionID`. A fresh dispatch carries none and always passes. The guard records a child only when it saw a successful `subagent` call with no `sessionID` whose result names the child, and it takes the caller from the host-supplied session of that event, never from tool input or output. The record is bounded and held in memory, so a plugin reload empties it and refuses every resume until a new dispatch is seen. A resume is admitted only when its id names a recorded child of the calling session and the server's launcher variable names the Action as the host; that check holds whatever the tracing mode. Every other id gets one fixed refusal that carries no id, and the workspace server refuses every resume, so gateway runs always start a fresh child.
+`@fro.bot/opencode-plugin` guards subagent resumes only in Fro Bot's own launchers, regardless of tracing mode (`packages/opencode-plugin/src/setup.ts`). In the Action, a fresh dispatch carries no `sessionID` and always passes. The guard records a child only after a successful fresh dispatch names it, using the host-supplied caller session. A resume must name a recorded child of that caller. The record is bounded and in memory, so reloading the plugin clears it. The gateway workspace refuses all resumes, while a standalone OpenCode install leaves resume policy to OpenCode.
 
 An admitted resume would otherwise go untracked, because a settled ledger entry ignores a second adoption and the stream remembers which children it already saw settle. So when the stream sees the first progress frame of a `subagent` call whose input carries a `sessionID`, it reopens that child in the ledger once per call and forgets the earlier settlement, and the run waits again. A refused call never produces that frame, so it reopens nothing. The child's next report settles it as usual; on the pinned server a report is delivered once, and the parent has consumed the earlier one before it decides to resume. If the stream misses the frame, the entry stays settled and the directory stability gate still holds release while the child is active. Overlapping resumes of one child are not tracked apart from each other. Two parallel resumes of the same child can, in a window of a few milliseconds on the pinned server, leave the second prompt queued with nothing to wake the child; the run then holds until its drain deadline, or until the job times out when `timeout: 0` disables that deadline, and is never released early. Real-binary trials have not produced it.
 
