@@ -1,7 +1,7 @@
 ---
 type: architecture
-last-updated: "2026-11-23"
-updated-by: "8ca1022d"
+last-updated: "2026-11-30"
+updated-by: "b4bd0a93"
 sources:
   - docs/wiki/Architecture Overview.md
   - docs/wiki/Background Subagents and Ownership.md
@@ -54,7 +54,7 @@ An Obsidian-powered project wiki maintained by Fro Bot. This vault provides huma
 
 ## About This Wiki
 
-The wiki covers V2 execution, directory-based release, session restore, and the gateway's operator surface. [[Setup and Configuration]] explains where the runtime pins live, which triggers provision GitHub credentials to the agent, and how hosted-runner isolation and optional OpenTelemetry tracing work. [[Prompt Architecture]] describes how issue, PR, and discussion context becomes a prompt and how the Action routes the response.
+[[Execution Lifecycle]] follows the Action from GitHub routing and head-aware deduplication through review delivery and cancellation. [[Setup and Configuration]] explains runtime pins, credentials, isolation, and optional OpenTelemetry tracing. [[Prompt Architecture]] describes the event and review facts the agent sees, and [[Session Persistence]] explains how runs share history.
 
 - **Audience:** Human developers — contributors, reviewers, and maintainers
 - **Content:** Descriptive documentation (how the system works, why decisions were made)

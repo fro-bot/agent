@@ -1,7 +1,7 @@
 ---
 type: convention
-last-updated: "2026-11-23"
-updated-by: "8ca1022d"
+last-updated: "2026-11-30"
+updated-by: "b4bd0a93"
 sources:
   - packages/runtime/src/session/generation.ts
   - packages/runtime/src/agent/event-v2.ts
@@ -118,6 +118,8 @@ Raw GitHub webhook payloads are never accessed directly anywhere in the codebase
 | `NormalizedUnsupportedEvent`              | `type: 'unsupported'`                 |
 
 Downstream code narrows via `event.type` before accessing variant-specific fields. All fields are `readonly`. This pattern provides type safety across the entire event-handling pipeline and makes it impossible to accidentally read a field that doesn't exist for the current event type.
+
+Normalization preserves event-time facts that a later API lookup cannot reconstruct. A pull-request event carries the head SHA and, for a synchronize event, may carry the before SHA. The router carries them forward as optional values; the prompt can report them even when live PR hydration fails. A bare `discussion` event falls into the unsupported variant; only `discussion_comment` supplies the comment payload.
 
 ## Adapter Pattern
 

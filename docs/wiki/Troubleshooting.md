@@ -1,7 +1,7 @@
 ---
 type: convention
-last-updated: "2026-11-23"
-updated-by: "8ca1022d"
+last-updated: "2026-11-30"
+updated-by: "b4bd0a93"
 sources:
   - src/harness/phases/sandbox-lifecycle.ts
   - src/harness/phases/log-snapshot.ts
@@ -180,6 +180,8 @@ An isolated run without a confirmed log snapshot publishes no logs and never rea
 ### Missing or partial run traces
 
 Tracing is independent of the run result. No `Trace relay started` line can mean tracing was off or that the optional relay was unavailable. A `Trace relay stopped` line with dropped batches or incomplete counts means the collector may have received only part of the trace. Even an acknowledged batch confirms only the collector's HTTP response, not that its backend retained all the spans. See [[Setup and Configuration#Tracing a run]] for the relay's lifecycle, exporter limits, and collector configuration.
+
+A cancelled isolated run can still show its interrupted turn: the Action gives a tracing-enabled server up to three seconds to exit through stdin before killing the namespace. A missing turn after cancellation can still reflect a flush that did not finish or reach the collector in time.
 
 ### `github-auth-unavailable`
 
