@@ -159,6 +159,8 @@ export interface FakeServer {
     readonly switchAgent: ReturnType<typeof vi.fn>
     readonly switchModel: ReturnType<typeof vi.fn>
     readonly waitSession: ReturnType<typeof vi.fn>
+    readonly putInstructionEntry: ReturnType<typeof vi.fn>
+    readonly deleteInstructionEntry: ReturnType<typeof vi.fn>
   }
   /** Order in which routes were called, for sequencing assertions. */
   readonly order: string[]
@@ -223,6 +225,14 @@ export function createFakeServer(options: FakeServerOptions = {}): FakeServer {
     updateSession: vi.fn(async (_input: unknown) => ok(undefined)),
     switchAgent: vi.fn(async (_input: unknown) => ok(undefined)),
     switchModel: vi.fn(async (_input: unknown) => ok(undefined)),
+    putInstructionEntry: vi.fn(async (_sessionId: string, _key: string, _value: string, _signal?: AbortSignal) => {
+      order.push('putInstructionEntry')
+      return ok(undefined)
+    }),
+    deleteInstructionEntry: vi.fn(async (_sessionId: string, _key: string, _signal?: AbortSignal) => {
+      order.push('deleteInstructionEntry')
+      return ok(undefined)
+    }),
     waitSession: vi.fn(async (input: {signal?: AbortSignal}) => {
       waitCount += 1
       if (options.waitResponder !== undefined) return options.waitResponder(waitCount, input.signal)
