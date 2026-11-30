@@ -340,7 +340,10 @@ export interface ReferenceFile {
 }
 
 export interface PromptResult {
+  /** The per-run user turn: the delivery selector, GitHub context and task. It holds no policy text. */
   readonly text: string
+  /** The invariant system policy. The caller writes it to the session as an instruction entry; it is never sent as user text. */
+  readonly policy: string
   readonly referenceFiles: readonly ReferenceFile[]
 }
 
