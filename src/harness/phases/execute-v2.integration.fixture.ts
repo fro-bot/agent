@@ -35,14 +35,32 @@ export interface Sandbox {
   readonly env: NodeJS.ProcessEnv
 }
 
+let sharedPluginCache: string | undefined
+
+/**
+ * One XDG cache home for every sandbox of this suite file. The plugin install writes about half a GiB into it, and
+ * `installPluginsV2` skips a spec that is already cached, so each file pays for the install once instead of once per
+ * test. No test asserts a fresh install. Created on first use; hand `sharedPluginCacheRoots()` to `disposeSandboxes`.
+ */
+function sharedPluginCacheHome(): string {
+  sharedPluginCache ??= mkdtempSync(path.join(os.tmpdir(), 'v2-exec-it-cache-'))
+  return sharedPluginCache
+}
+
+/** The shared plugin cache directory, once a sandbox has created it. */
+export function sharedPluginCacheRoots(): readonly string[] {
+  return sharedPluginCache === undefined ? [] : [sharedPluginCache]
+}
+
 export function createSandbox(): Sandbox {
   const root = mkdtempSync(path.join(os.tmpdir(), 'v2-exec-it-'))
   const home = path.join(root, 'home')
-  const [config, data, cache, state, tmp] = ['config', 'data', 'cache', 'state', 'tmp'].map(name => {
+  const cache = sharedPluginCacheHome()
+  const [config, data, state, tmp] = ['config', 'data', 'state', 'tmp'].map(name => {
     const dir = path.join(home, name)
     mkdirSync(dir, {recursive: true})
     return dir
-  }) as [string, string, string, string, string]
+  }) as [string, string, string, string]
   const repo = path.join(root, 'repo')
   mkdirSync(repo, {recursive: true})
   const git = (...args: string[]): void => {

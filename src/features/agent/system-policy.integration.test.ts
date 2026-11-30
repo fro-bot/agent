@@ -12,7 +12,6 @@
 import type {OpenCodeV2ServerHandle} from '@fro-bot/runtime'
 import type {PromptOptions} from './types.js'
 import {execFileSync} from 'node:child_process'
-import {rmSync} from 'node:fs'
 import {afterAll, beforeAll, describe, expect, it, vi} from 'vitest'
 import {buildSystemPolicy} from '../../../packages/runtime/src/agent/system-policy.js'
 import pin from '../../../packages/runtime/src/shared/opencode-v2-pin.json'
@@ -21,12 +20,14 @@ import {
   createSandbox,
   handles,
   hasBinary,
+  sharedPluginCacheRoots,
   startRealServer,
   startScriptedProvider,
   type ModelRequest,
   type Provider,
   type Sandbox,
 } from '../../harness/phases/execute-v2.integration.fixture.js'
+import {disposeSandboxes} from '../../harness/phases/sandbox-dispose.fixture.js'
 import {createMockLogger} from '../../shared/test-helpers.js'
 import {createActionClientV2, executeOpenCodeV2} from './execution-v2.js'
 
@@ -166,9 +167,11 @@ describe.skipIf(!hasBinary)('the system policy against the real stock binary', (
   })
 
   afterAll(async () => {
-    for (const handle of handles) await handle.shutdown()
-    for (const provider of providers) await provider.stop()
-    for (const box of sandboxes) rmSync(box.root, {recursive: true, force: true})
+    await disposeSandboxes({
+      handles,
+      providers,
+      roots: [...sandboxes.map(box => box.root), ...sharedPluginCacheRoots()],
+    })
   }, 60_000)
 
   it('puts the policy, then the caller text, in the root system content, and leaves both out of the user turn and out of a subagent', async () => {

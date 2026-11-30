@@ -24,7 +24,7 @@ import type {SandboxLifecycle} from './sandbox-lifecycle.js'
 import type {SessionPrepPhaseResult} from './session-prep.js'
 import {Buffer} from 'node:buffer'
 import {execFileSync} from 'node:child_process'
-import {existsSync, rmSync, statSync, writeFileSync} from 'node:fs'
+import {existsSync, statSync, writeFileSync} from 'node:fs'
 import http from 'node:http'
 import path from 'node:path'
 import process from 'node:process'
@@ -48,6 +48,7 @@ import {
   hasBinary,
   MODEL,
   operatorConfig,
+  sharedPluginCacheRoots,
   sse,
   startRealServer,
   startScriptedProvider,
@@ -61,6 +62,7 @@ import {startKeyProxyProcess} from './key-proxy-process.js'
 import {createMcpUpstream, forwardToModel} from './mcp-upstream.fixture.js'
 import {findServicesOwnedByState, killOwnedServices} from './owned-service-processes.js'
 import {releaseOptionsFromExecution, runReleaseV2} from './release-v2.js'
+import {disposeSandboxes} from './sandbox-dispose.fixture.js'
 import {createSessionReaderV2, resolveSessionForLogicalKeyV2} from './session-v2.js'
 import {startActionOpenCodeV2} from './v2-server.js'
 
@@ -564,9 +566,11 @@ describe.skipIf(!hasBinary)('runExecute on OpenCode V2 against the real stock bi
   })
 
   afterAll(async () => {
-    for (const handle of handles) await handle.shutdown()
-    for (const provider of providers) await provider.stop()
-    for (const box of sandboxes) rmSync(box.root, {recursive: true, force: true})
+    await disposeSandboxes({
+      handles,
+      providers,
+      roots: [...sandboxes.map(box => box.root), ...sharedPluginCacheRoots()],
+    })
   }, 60_000)
 
   it('runs one prompt: the answer is captured without reasoning, the question tool is neutralized, the outside read is rejected', async () => {
