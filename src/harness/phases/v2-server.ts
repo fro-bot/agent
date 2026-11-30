@@ -29,7 +29,9 @@ import {
   KEY_PROXY_MCP_PATH_PREFIX,
   modelProviderId,
   resolveSystematicSkillsDirsV2,
+  SANDBOX_SHELL_OUTPUT_DIRECTORY,
   SANDBOX_TMP_DIRECTORY,
+  SANDBOX_TOOL_OUTPUT_DIRECTORY,
   spawnConfigFromConfig,
   startOpenCodeV2Server,
   SYSTEMATIC_V2_PLUGIN_ID,
@@ -62,6 +64,7 @@ import {resolveActionTracing} from '../../services/setup/tracing.js'
 import {isRunCancelled} from '../../shared/cancellation.js'
 import {toErrorMessage} from '../../shared/errors.js'
 import {NOOP_SPAN, withSpan} from '../../shared/lifecycle-tracer.js'
+import {createAgentTmpDirectory} from './agent-tmp-dir.js'
 import {logDefaultModelNotice, suppliedProviderIds, verifyDefaultModelProvider} from './default-model.js'
 import {probeKeyProxy} from './key-proxy-probe.js'
 import {startKeyProxyProcess} from './key-proxy-process.js'
@@ -485,6 +488,10 @@ export async function startActionOpenCodeV2(
       }
     }
 
+    // Without isolation the agent shares the runner's `/tmp`, which no rule allows: it gets a TMPDIR of its own under RUNNER_TEMP
+    // instead, made before the config that allows it (fro-bot/agent#2440).
+    const agentTmpDirectory = options.sandbox == null ? await createAgentTmpDirectory(options.env, logger) : undefined
+
     const configInputs = {
       opencodeConfig: options.opencodeConfig,
       credential: options.credential,
@@ -496,9 +503,14 @@ export async function startActionOpenCodeV2(
         ? {}
         : {integrationWorkDir: options.env.FRO_BOT_INTEGRATION_WORK_DIR}),
       ...(options.sandbox == null
-        ? {providerKeyFiles: keyFiles}
-        : // The account (and so its TMPDIR) does not exist yet: the path is fixed and checked at the launch (`prepare`).
-          {proxiedProviders: proxied, agentTmpDirectory: SANDBOX_TMP_DIRECTORY}),
+        ? {providerKeyFiles: keyFiles, ...(agentTmpDirectory === undefined ? {} : {agentTmpDirectory})}
+        : // The account (and so its TMPDIR and data directory) does not exist yet: the paths are fixed and checked at the launch
+          // (`prepare`).
+          {
+            proxiedProviders: proxied,
+            agentTmpDirectory: SANDBOX_TMP_DIRECTORY,
+            agentOutputDirectories: [SANDBOX_SHELL_OUTPUT_DIRECTORY, SANDBOX_TOOL_OUTPUT_DIRECTORY],
+          }),
       ...(brokeredMcp === undefined ? {} : {brokeredMcp}),
       bundledSkillsDirectories,
       ...(repoSkillsDirectory === undefined ? {} : {repoSkillsDirectory}),
@@ -566,7 +578,7 @@ export async function startActionOpenCodeV2(
     //
     // After the last runner-side write to the restored database (the claim clear) and before the spawn. A failure here
     // has already rolled itself back inside `prepare`.
-    let sandboxEnv = options.env
+    let sandboxEnv = agentTmpDirectory === undefined ? options.env : {...options.env, TMPDIR: agentTmpDirectory}
     if (options.sandbox != null) {
       const ghConfigDir = provisionedGhConfigDir(options.env)
       // A `GH_CONFIG_DIR` that is not the provisioned temp dir (an ambient one from an earlier step) is not handed over,

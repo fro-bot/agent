@@ -971,10 +971,14 @@ async function runWithTrace(trace: RunTrace, startTime: number, bootstrapLogger:
         const sandboxOutcome = await phase(
           'isolation take-back',
           async () => unsettledSandbox.release(),
-          released =>
-            released.restore === 'restored'
+          released => {
+            // No account was ever created (a run that stopped before the sandbox started, such as a duplicate skip): there
+            // was nothing to take back, which is not a failed take-back.
+            if (released.restore === 'not-needed') return {outcome: 'skipped', reason: 'never-started'}
+            return released.restore === 'restored'
               ? {outcome: 'succeeded', reason: 'restored'}
-              : {outcome: 'failed', reason: 'not-restored'},
+              : {outcome: 'failed', reason: 'not-restored'}
+          },
           {teardown: true},
         )
         recordSandboxRelease(sandboxOutcome)
