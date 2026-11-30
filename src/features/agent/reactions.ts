@@ -8,17 +8,37 @@ import {
   deleteCommentReaction,
   ensureLabelExists,
   listCommentReactions,
-  removeLabelFromIssue,
+  removeLabelFromIssueWithOutcome,
+  type CommentKind,
 } from '../../services/github/api.js'
 import {toErrorMessage} from '../../shared/errors.js'
+
+/**
+ * Discussion reactions and labels are GraphQL-only (they need node ids the normalized event does not carry), and a
+ * discussion's number/comment id belong to a different resource than the issue endpoints address -- so those calls are
+ * skipped, never sent to an issue endpoint.
+ */
+function skipsAcknowledgment(ctx: ReactionContext, logger: Logger): boolean {
+  if (ctx.eventType !== 'discussion_comment') return false
+  logger.debug('Skipping acknowledgment reactions and labels: discussion reactions and labels need GraphQL node ids', {
+    eventType: ctx.eventType,
+  })
+  return true
+}
+
+/** Review comments live in their own id space with their own reaction endpoints; everything else is an issue comment. */
+function commentKindOf(ctx: ReactionContext): CommentKind {
+  return ctx.eventType === 'pull_request_review_comment' ? 'review' : 'issue'
+}
 
 export async function addEyesReaction(client: Octokit, ctx: ReactionContext, logger: Logger): Promise<boolean> {
   if (ctx.commentId == null) {
     logger.debug('No comment ID, skipping eyes reaction')
     return false
   }
+  if (skipsAcknowledgment(ctx, logger)) return false
 
-  const result = await createCommentReaction(client, ctx.repo, ctx.commentId, 'eyes', logger)
+  const result = await createCommentReaction(client, ctx.repo, ctx.commentId, 'eyes', logger, commentKindOf(ctx))
   if (result != null) {
     logger.info('Added eyes reaction', {commentId: ctx.commentId})
     return true
@@ -31,6 +51,7 @@ export async function addWorkingLabel(client: Octokit, ctx: ReactionContext, log
     logger.debug('No issue number, skipping working label')
     return false
   }
+  if (skipsAcknowledgment(ctx, logger)) return false
 
   const labelCreated = await ensureLabelExists(
     client,
@@ -60,11 +81,12 @@ export async function acknowledgeReceipt(client: Octokit, ctx: ReactionContext, 
 async function removeEyesReaction(client: Octokit, ctx: ReactionContext, logger: Logger): Promise<void> {
   if (ctx.commentId == null || ctx.botLogin == null) return
 
-  const reactions = await listCommentReactions(client, ctx.repo, ctx.commentId, logger)
+  const kind = commentKindOf(ctx)
+  const reactions = await listCommentReactions(client, ctx.repo, ctx.commentId, logger, kind)
   const eyesReaction = reactions.find(r => r.content === 'eyes' && r.userLogin === ctx.botLogin)
 
   if (eyesReaction != null) {
-    await deleteCommentReaction(client, ctx.repo, ctx.commentId, eyesReaction.id, logger)
+    await deleteCommentReaction(client, ctx.repo, ctx.commentId, eyesReaction.id, logger, kind)
   }
 }
 
@@ -73,9 +95,9 @@ async function addReaction(
   ctx: ReactionContext,
   content: 'hooray' | 'confused',
   logger: Logger,
-): Promise<void> {
-  if (ctx.commentId == null) return
-  await createCommentReaction(client, ctx.repo, ctx.commentId, content, logger)
+): Promise<boolean> {
+  if (ctx.commentId == null) return false
+  return (await createCommentReaction(client, ctx.repo, ctx.commentId, content, logger, commentKindOf(ctx))) != null
 }
 
 export async function updateReactionOnSuccess(client: Octokit, ctx: ReactionContext, logger: Logger): Promise<void> {
@@ -83,11 +105,13 @@ export async function updateReactionOnSuccess(client: Octokit, ctx: ReactionCont
     logger.debug('Missing comment ID or bot login, skipping reaction update')
     return
   }
+  if (skipsAcknowledgment(ctx, logger)) return
 
   try {
     await removeEyesReaction(client, ctx, logger)
-    await addReaction(client, ctx, 'hooray', logger)
-    logger.info('Updated reaction to success indicator', {commentId: ctx.commentId, reaction: 'hooray'})
+    if (await addReaction(client, ctx, 'hooray', logger)) {
+      logger.info('Updated reaction to success indicator', {commentId: ctx.commentId, reaction: 'hooray'})
+    }
   } catch (error) {
     logger.warning('Failed to update reaction (non-fatal)', {
       error: toErrorMessage(error),
@@ -100,11 +124,13 @@ export async function updateReactionOnFailure(client: Octokit, ctx: ReactionCont
     logger.debug('Missing comment ID or bot login, skipping reaction update')
     return
   }
+  if (skipsAcknowledgment(ctx, logger)) return
 
   try {
     await removeEyesReaction(client, ctx, logger)
-    await addReaction(client, ctx, 'confused', logger)
-    logger.info('Updated reaction to confused', {commentId: ctx.commentId})
+    if (await addReaction(client, ctx, 'confused', logger)) {
+      logger.info('Updated reaction to confused', {commentId: ctx.commentId})
+    }
   } catch (error) {
     logger.warning('Failed to update failure reaction (non-fatal)', {
       error: toErrorMessage(error),
@@ -127,6 +153,7 @@ export async function updateReactionOnIncomplete(client: Octokit, ctx: ReactionC
     logger.debug('Missing comment ID or bot login, skipping reaction update')
     return
   }
+  if (skipsAcknowledgment(ctx, logger)) return
 
   try {
     await removeEyesReaction(client, ctx, logger)
@@ -166,9 +193,10 @@ export async function removeWorkingLabel(client: Octokit, ctx: ReactionContext, 
     logger.debug('No issue number, skipping label removal')
     return
   }
+  if (skipsAcknowledgment(ctx, logger)) return
 
-  const removed = await removeLabelFromIssue(client, ctx.repo, ctx.issueNumber, WORKING_LABEL, logger)
-  if (removed) {
+  const outcome = await removeLabelFromIssueWithOutcome(client, ctx.repo, ctx.issueNumber, WORKING_LABEL, logger)
+  if (outcome === 'removed') {
     logger.info('Removed working label', {issueNumber: ctx.issueNumber})
   }
 }

@@ -274,6 +274,8 @@ export type ClassificationPath = 'structured' | 'name' | 'fallback' | 'unclassif
 
 export interface ReactionContext {
   readonly repo: string
+  /** Selects the reaction/label endpoints; each event type's comment and thread ids belong to a different resource. */
+  readonly eventType: EventType
   readonly commentId: number | null
   readonly issueNumber: number | null
   readonly issueType: 'issue' | 'pr' | null

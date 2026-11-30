@@ -5,6 +5,12 @@ import {toErrorMessage} from '../../shared/errors.js'
 
 type ReactionContent = '+1' | '-1' | 'laugh' | 'confused' | 'heart' | 'hooray' | 'rocket' | 'eyes'
 
+/**
+ * Which comment resource an id belongs to. Issue/PR conversation comments and PR review comments are separate id
+ * spaces with separate reaction endpoints.
+ */
+export type CommentKind = 'issue' | 'review'
+
 export interface RepoIdentifier {
   readonly owner: string
   readonly repo: string
@@ -22,7 +28,7 @@ export function parseRepoString(repoString: string): RepoIdentifier {
 }
 
 /**
- * Create a reaction on an issue comment.
+ * Create a reaction on an issue comment (or a PR review comment when `commentKind` is `'review'`).
  */
 export async function createCommentReaction(
   client: Octokit,
@@ -30,16 +36,16 @@ export async function createCommentReaction(
   commentId: number,
   content: ReactionContent,
   logger: Logger,
+  commentKind: CommentKind = 'issue',
 ): Promise<{id: number} | null> {
   try {
     const {owner, repo} = parseRepoString(repoString)
     assertRunNotCancelled('the reaction')
-    const {data} = await client.rest.reactions.createForIssueComment({
-      owner,
-      repo,
-      comment_id: commentId,
-      content,
-    })
+    const params = {owner, repo, comment_id: commentId, content}
+    const {data} =
+      commentKind === 'review'
+        ? await client.rest.reactions.createForPullRequestReviewComment(params)
+        : await client.rest.reactions.createForIssueComment(params)
     logger.debug('Created comment reaction', {commentId, content, reactionId: data.id})
     return {id: data.id}
   } catch (error) {
@@ -53,22 +59,22 @@ export async function createCommentReaction(
 }
 
 /**
- * List reactions on an issue comment.
+ * List reactions on an issue comment (or a PR review comment when `commentKind` is `'review'`).
  */
 export async function listCommentReactions(
   client: Octokit,
   repoString: string,
   commentId: number,
   logger: Logger,
+  commentKind: CommentKind = 'issue',
 ): Promise<readonly {id: number; content: string; userLogin: string | null}[]> {
   try {
     const {owner, repo} = parseRepoString(repoString)
-    const {data} = await client.rest.reactions.listForIssueComment({
-      owner,
-      repo,
-      comment_id: commentId,
-      per_page: 100,
-    })
+    const params = {owner, repo, comment_id: commentId, per_page: 100}
+    const {data} =
+      commentKind === 'review'
+        ? await client.rest.reactions.listForPullRequestReviewComment(params)
+        : await client.rest.reactions.listForIssueComment(params)
     return data.map(r => ({
       id: r.id,
       content: r.content,
@@ -84,7 +90,7 @@ export async function listCommentReactions(
 }
 
 /**
- * Delete a reaction from an issue comment.
+ * Delete a reaction from an issue comment (or a PR review comment when `commentKind` is `'review'`).
  */
 export async function deleteCommentReaction(
   client: Octokit,
@@ -92,16 +98,15 @@ export async function deleteCommentReaction(
   commentId: number,
   reactionId: number,
   logger: Logger,
+  commentKind: CommentKind = 'issue',
 ): Promise<boolean> {
   try {
     const {owner, repo} = parseRepoString(repoString)
     assertRunNotCancelled('the reaction removal')
-    await client.rest.reactions.deleteForIssueComment({
-      owner,
-      repo,
-      comment_id: commentId,
-      reaction_id: reactionId,
-    })
+    const params = {owner, repo, comment_id: commentId, reaction_id: reactionId}
+    await (commentKind === 'review'
+      ? client.rest.reactions.deleteForPullRequestComment(params)
+      : client.rest.reactions.deleteForIssueComment(params))
     logger.debug('Deleted comment reaction', {commentId, reactionId})
     return true
   } catch (error) {

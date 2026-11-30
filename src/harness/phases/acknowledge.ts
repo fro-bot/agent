@@ -7,6 +7,7 @@ import {createLogger} from '../../shared/logger.js'
 export async function runAcknowledge(routing: RoutingPhaseResult, logger: Logger): Promise<ReactionContext> {
   const reactionCtx: ReactionContext = {
     repo: routing.agentContext.repo,
+    eventType: routing.triggerResult.context.eventType,
     commentId: routing.agentContext.commentId,
     issueNumber: routing.agentContext.issueNumber,
     issueType: routing.agentContext.issueType,

@@ -409,6 +409,7 @@ async function arrange(plan: RunPlan): Promise<void> {
   } else vi.mocked(runAcquireLock).mockResolvedValue({outcome: 's3-disabled'})
   vi.mocked(runAcknowledge).mockResolvedValue({
     repo: `${repo.owner}/${repo.repo}`,
+    eventType: 'issue_comment',
     commentId: 9,
     issueNumber: 42,
     issueType: 'issue',
