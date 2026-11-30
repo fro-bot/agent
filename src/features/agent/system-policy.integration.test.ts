@@ -36,6 +36,8 @@ vi.mock('../../shared/console.js', () => consoleMock)
 const CALLER_MARKER = 'CALLER-POLICY-MARKER-4e1c9a'
 const CHILD_TASK_MARKER = 'CHILD-TASK-MARKER-b72d05'
 const EARLIER_TURN_MARKER = 'EARLIER-RELEASE-TURN-3f8a61'
+const REPLACED_MARKER_A = 'CALLER-MARKER-A-91d3c7'
+const REPLACED_MARKER_B = 'CALLER-MARKER-B-5a02fe'
 /** The sentence OpenCode 2.4.3 writes into the conversation when an entry is deleted (`instruction-entry.ts`). */
 const REMOVAL_NOTICE = 'The context under "frobot-1-caller" no longer applies. Disregard it.'
 const CHANGE_NOTICE = 'changed and supersedes the previous value'
@@ -245,6 +247,73 @@ describe.skipIf(!hasBinary)('the system policy against the real stock binary', (
       expect(removal.filter(turn => turn.text.includes('"frobot-0-policy" no longer applies'))).toEqual([])
       expect(removal.filter(turn => turn.text.includes('"frobot-0-policy" changed'))).toEqual([])
       expect(where(removal, '<context key="frobot-0-policy">')).toHaveLength(1)
+    }, 180_000)
+
+    it('writes no caller entry and no removal notice when the caller text is unset on a fresh root run', async () => {
+      // #given a fresh session
+      const before = rootRequests(provider).length
+
+      // #when the Action runs it with `systemPromptAppend` unset: the sync DELETEs a key that was never written
+      const result = await runAction(handle, null)
+      expect(result).toMatchObject({success: true})
+
+      // #then the policy is in the root's system content
+      const request = rootRequests(provider)[before] as ModelRequest
+      const root = turnsOf(request)
+      expect(
+        where(
+          root.filter(turn => turn.role === 'system'),
+          POLICY_MARKER as string,
+        ),
+      ).toHaveLength(1)
+      expect(where(root, '<context key="frobot-0-policy">')).toHaveLength(1)
+
+      // #and no caller entry or removal notice appears anywhere in the request
+      expect(request.raw).not.toContain('frobot-1-caller')
+      expect(request.raw).not.toContain(CALLER_MARKER)
+      expect(request.raw).not.toContain(REMOVAL_NOTICE)
+      expect(request.raw).not.toContain('no longer applies')
+      expect(request.raw).not.toContain('Disregard it')
+    }, 180_000)
+
+    it('sends a replaced caller value as a tail update with the old value left in the frozen baseline', async () => {
+      // #given a fresh run with caller value A
+      const first = await runAction(handle, REPLACED_MARKER_A)
+      expect(first).toMatchObject({success: true})
+      const sessionId = first.sessionId as string
+      const before = rootRequests(provider).length
+
+      // #when it resumes with caller value B
+      const replaced = await runAction(handle, REPLACED_MARKER_B, sessionId)
+      expect(replaced).toMatchObject({success: true, sessionId})
+
+      // #then the next root request carries a change update for the caller entry holding B
+      const request = turnsOf(rootRequests(provider)[before] as ModelRequest)
+      const updates = request.filter(turn => turn.text.includes(CHANGE_NOTICE))
+      expect(updates).toHaveLength(1)
+      const update = updates[0] as Turn
+      expect(update.role).toBe('user')
+      expect(update.text).toContain('"frobot-1-caller" changed')
+      expect(update.text).toContain(REPLACED_MARKER_B)
+      expect(update.text).not.toContain('"frobot-0-policy" changed')
+      expect(update.text).not.toContain(REMOVAL_NOTICE)
+
+      // #and B appears only in that update; A appears only in the frozen system baseline, never in the update
+      expect(where(request, REPLACED_MARKER_B)).toEqual([`${update.role}#${update.index}`])
+      const aTurns = request.filter(turn => turn.text.includes(REPLACED_MARKER_A))
+      expect(aTurns.length).toBeGreaterThan(0)
+      expect(aTurns.every(turn => turn.role === 'system')).toBe(true)
+      expect(aTurns.some(turn => turn.text.includes('<context key="frobot-1-caller">'))).toBe(true)
+      expect(update.text).not.toContain(REPLACED_MARKER_A)
+
+      // #and the policy stays in the system baseline
+      expect(
+        where(
+          request.filter(turn => turn.role === 'system'),
+          POLICY_MARKER as string,
+        ),
+      ).toHaveLength(1)
+      expect(where(request, '<context key="frobot-0-policy">')).toHaveLength(1)
     }, 180_000)
 
     it('gives a session that already ran a step without entries the policy as a tail update, with its earlier turn kept', async () => {
