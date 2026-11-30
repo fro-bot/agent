@@ -18,13 +18,11 @@ import type {LifecycleSpan} from '../../shared/lifecycle-tracer.js'
 import type {Logger} from '../../shared/logger.js'
 import type {KeyProxyProcess, KeyProxyStartError, StartKeyProxyProcessOptions} from './key-proxy-process.js'
 import type {V1DatabaseFacts, V1ImportWaitError, WaitForV1ImportOptions} from './v1-import-wait.js'
-import * as fs from 'node:fs/promises'
 import * as path from 'node:path'
 import {setTimeout as delay} from 'node:timers/promises'
 import {err, ok} from '@bfra.me/es/result'
 import {
   ACTION_TRACING_OFF,
-  buildAgentTmpDir,
   clearHeldClaims,
   filterAgentEnv,
   FRO_BOT_PLUGIN_ID,
@@ -66,6 +64,7 @@ import {resolveActionTracing} from '../../services/setup/tracing.js'
 import {isRunCancelled} from '../../shared/cancellation.js'
 import {toErrorMessage} from '../../shared/errors.js'
 import {NOOP_SPAN, withSpan} from '../../shared/lifecycle-tracer.js'
+import {createAgentTmpDirectory} from './agent-tmp-dir.js'
 import {logDefaultModelNotice, suppliedProviderIds, verifyDefaultModelProvider} from './default-model.js'
 import {probeKeyProxy} from './key-proxy-probe.js'
 import {startKeyProxyProcess} from './key-proxy-process.js'
@@ -491,7 +490,7 @@ export async function startActionOpenCodeV2(
 
     // Without isolation the agent shares the runner's `/tmp`, which no rule allows: it gets a TMPDIR of its own under RUNNER_TEMP
     // instead, made before the config that allows it (fro-bot/agent#2440).
-    const agentTmpDirectory = options.sandbox == null ? await createAgentTmpDirectory(options, logger) : undefined
+    const agentTmpDirectory = options.sandbox == null ? await createAgentTmpDirectory(options.env, logger) : undefined
 
     const configInputs = {
       opencodeConfig: options.opencodeConfig,
@@ -949,29 +948,6 @@ function provisionedGhConfigDir(env: NodeJS.ProcessEnv): string | null {
   const runnerTemp = env.RUNNER_TEMP
   if (dir === undefined || dir.length === 0 || runnerTemp === undefined || runnerTemp.length === 0) return null
   return path.dirname(dir) === path.resolve(runnerTemp) && path.basename(dir).startsWith('gh-config-') ? dir : null
-}
-
-/**
- * The 0700 `TMPDIR` of a run that is not isolated (`buildAgentTmpDir`), or undefined with `RUNNER_TEMP` unset or relative (local
- * use, which keeps the ambient `TMPDIR`) or when the directory cannot be made: the run then goes on as it did before, and no
- * rule is added for a directory that is not there.
- */
-async function createAgentTmpDirectory(
-  options: Pick<StartActionOpenCodeV2Options, 'env' | 'runId' | 'runAttempt'>,
-  logger: Logger,
-): Promise<string | undefined> {
-  const runnerTemp = options.env.RUNNER_TEMP?.trim()
-  if (runnerTemp == null || runnerTemp.length === 0 || !path.isAbsolute(runnerTemp)) return undefined
-  const directory = buildAgentTmpDir({runnerTemp, runId: options.runId, runAttempt: options.runAttempt})
-  try {
-    await fs.mkdir(directory, {recursive: true, mode: 0o700})
-    return directory
-  } catch (error) {
-    logger.warning('Could not create the agent temp directory; the agent keeps the runner TMPDIR', {
-      error: toErrorMessage(error),
-    })
-    return undefined
-  }
 }
 
 function withoutKey(env: NodeJS.ProcessEnv, key: string): NodeJS.ProcessEnv {

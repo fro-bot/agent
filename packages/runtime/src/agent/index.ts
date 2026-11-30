@@ -1,9 +1,4 @@
-export {
-  ATTACHMENT_DIR_SEGMENT,
-  buildAgentTmpDir,
-  buildAttachmentDir,
-  createAttachmentDirExclusive,
-} from './attachment-dir.js'
+export {ATTACHMENT_DIR_SEGMENT, buildAttachmentDir, createAttachmentDirExclusive} from './attachment-dir.js'
 export {
   isSystematicSkillsDir,
   resolveSystematicSkillsDirsV1,

@@ -31,7 +31,8 @@ export const SANDBOX_TMP_DIRECTORY = `${SANDBOX_ACCOUNT_HOME}/tmp`
  * Where OpenCode spills the agent's own long shell output (`shell/<projectId>/sh_*.out`) and truncated tool output
  * (`tool-output/`), as the agent sees the paths: under `~/.local/share/opencode`, the link `createAgentXdg` makes to the
  * server's data directory. Only these two subdirectories are allowed, never `opencode/` itself: its session database and
- * `auth.json` live there. Fixed like `SANDBOX_TMP_DIRECTORY`, and the lifecycle refuses a launch whose account home differs.
+ * `auth.json` live there. The data directory is the runner's, reused from earlier invocations, so the allows also cover spill
+ * files those left: the same agent's own output. Fixed like `SANDBOX_TMP_DIRECTORY`, and the lifecycle refuses a launch whose account home differs.
  */
 export const SANDBOX_SHELL_OUTPUT_DIRECTORY = `${SANDBOX_ACCOUNT_HOME}/.local/share/opencode/shell`
 export const SANDBOX_TOOL_OUTPUT_DIRECTORY = `${SANDBOX_ACCOUNT_HOME}/.local/share/opencode/tool-output`

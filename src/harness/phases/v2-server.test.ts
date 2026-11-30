@@ -31,6 +31,7 @@ import {markRunCancelled, resetRunCancellation} from '../../shared/cancellation.
 import {createRecordingTracer, spanNamed} from '../../shared/lifecycle-tracer.testing.js'
 import {createMockLogger, serializeLoggerCalls, unwrapErr, unwrapOk} from '../../shared/test-helpers.js'
 import {ok} from '../../shared/types.js'
+import {recordAgentTmpDirectory, removeAgentTmpDirectory} from './agent-tmp-dir.js'
 import {startKeyProxyProcess} from './key-proxy-process.js'
 import {SIGNAL_BEFORE_KILL_BOUND_MS, type SandboxLifecycle} from './sandbox-lifecycle.js'
 import {startActionOpenCodeV2} from './v2-server.js'
@@ -153,6 +154,11 @@ function recordingBinary(root: string): {binaryPath: string; launcher: () => str
 }
 
 /** The config the child would receive: the late decision's when it has one, else the start's own. */
+/** A config document with the random name of the run's TMPDIR (fro-bot/agent#2440) masked. */
+function withoutTmpName(document: string): string {
+  return document.replaceAll(/fro-bot-agent-tmp-[A-Za-z0-9]+/g, 'fro-bot-agent-tmp-NAME')
+}
+
 function spawnedContent(deps: Partial<StartActionOpenCodeV2Deps>): Record<string, unknown> {
   const spawn = vi.mocked(deps.startServer as StartServer).mock.calls[0]?.[0]
   const decided = typeof spawn?.tracingHost === 'function' ? spawn.tracingHost().config : undefined
@@ -182,6 +188,7 @@ describe('startActionOpenCodeV2', () => {
   })
 
   afterEach(() => {
+    recordAgentTmpDirectory(null)
     fs.rmSync(root, {recursive: true, force: true})
   })
 
@@ -295,12 +302,10 @@ describe('startActionOpenCodeV2', () => {
     expect(startArgs?.directory).toBe('/workspace')
     // the process environment goes in as-is: the spawn scrubs it itself, so it is not filtered twice. The one addition is the
     // run's own TMPDIR under RUNNER_TEMP (fro-bot/agent#2440).
-    expect(startArgs?.env).toEqual({
-      RUNNER_TEMP: runnerTemp,
-      PATH: '/usr/bin',
-      XDG_CACHE_HOME: cacheHome,
-      TMPDIR: path.join(runnerTemp, 'fro-bot-agent-tmp', '42-1'),
-    })
+    const {TMPDIR: agentTmpdir, ...rest} = startArgs?.env ?? {}
+    expect(rest).toEqual({RUNNER_TEMP: runnerTemp, PATH: '/usr/bin', XDG_CACHE_HOME: cacheHome})
+    expect(path.dirname(agentTmpdir ?? '')).toBe(runnerTemp)
+    expect(path.basename(agentTmpdir ?? '')).toMatch(/^fro-bot-agent-tmp-/)
     // the guard for the agent's `opencode` command (#2369) is made in the runner's temp directory, which the runner removes
     expect(startArgs?.cliShimParentDirectory).toBe(runnerTemp)
 
@@ -323,15 +328,16 @@ describe('startActionOpenCodeV2', () => {
     it('gives the server a private TMPDIR under RUNNER_TEMP and allows exactly that directory', async () => {
       // #given a run with RUNNER_TEMP and no sandbox
       const deps = recordingDeps(fakeServer())
-      const tmpdir = path.join(runnerTemp, 'fro-bot-agent-tmp', '42-1')
 
       // #when
       const result = await startActionOpenCodeV2(options({deps}))
 
-      // #then the child's TMPDIR is a 0700 directory made before the spawn
+      // #then the child's TMPDIR is a fresh 0700 directory made before the spawn, directly under RUNNER_TEMP
       expect(result.success).toBe(true)
       const spawned = vi.mocked(deps.startServer as StartServer).mock.calls[0]?.[0]
-      expect(spawned?.env?.TMPDIR).toBe(tmpdir)
+      const tmpdir = spawned?.env?.TMPDIR ?? ''
+      expect(path.dirname(tmpdir)).toBe(runnerTemp)
+      expect(path.basename(tmpdir)).toMatch(/^fro-bot-agent-tmp-/)
       expect(fs.statSync(tmpdir).mode & 0o777).toBe(0o700)
       // #and the config allows it (OpenCode's own `<TMPDIR>/opencode` and `mktemp` land inside), and still not /tmp
       const rules = (spawned?.config as {permissions: readonly PermissionRuleV2[]}).permissions
@@ -340,6 +346,26 @@ describe('startActionOpenCodeV2', () => {
       expect(evaluatePermissionV2('external_directory', `${tmpdir}/dmr.9Ks3zl/*`, rules)).toBe('allow')
       expect(evaluatePermissionV2('external_directory', '/tmp/opencode/*', rules)).toBe('deny')
       expect(evaluatePermissionV2('external_directory', `${runnerTemp}/*`, rules)).toBe('deny')
+    })
+
+    it('has recorded the directory for cleanup even when the server then fails to start', async () => {
+      // #given a spawn that fails after the directory was made
+      const deps = recordingDeps(fakeServer(), {
+        startServer: vi.fn<StartServer>(async () => ({
+          success: false,
+          error: {kind: 'plugin-gate', message: 'Required OpenCode plugin(s) not active: systematic (failed)'},
+        })),
+      })
+
+      // #when
+      const result = await startActionOpenCodeV2(options({deps}))
+
+      // #then the start failed, the directory is there, and cleanup's removal takes exactly it
+      expect(result.success).toBe(false)
+      const made = fs.readdirSync(runnerTemp).find(name => name.startsWith('fro-bot-agent-tmp-'))
+      expect(made).toBeDefined()
+      await removeAgentTmpDirectory()
+      expect(fs.existsSync(path.join(runnerTemp, made ?? ''))).toBe(false)
     })
 
     it('leaves the environment and the config as they were when RUNNER_TEMP is unset', async () => {
@@ -356,23 +382,6 @@ describe('startActionOpenCodeV2', () => {
       expect(spawned?.env).toEqual(env)
       expect(JSON.stringify(spawned?.config)).not.toContain('fro-bot-agent-tmp')
       expect(fs.readdirSync(runnerTemp)).toEqual([])
-    })
-
-    it('starts as before, with no TMPDIR, when the directory cannot be made', async () => {
-      // #given a file where the directory's parent would go
-      fs.writeFileSync(path.join(runnerTemp, 'fro-bot-agent-tmp'), '')
-      const deps = recordingDeps(fakeServer())
-      const logger = createMockLogger()
-
-      // #when
-      const result = await startActionOpenCodeV2(options({deps, logger}))
-
-      // #then the run goes on with the runner's own TMPDIR, and no allow for a directory that does not exist
-      expect(result.success).toBe(true)
-      const spawned = vi.mocked(deps.startServer as StartServer).mock.calls[0]?.[0]
-      expect(spawned?.env?.TMPDIR).toBeUndefined()
-      expect(JSON.stringify(spawned?.config)).not.toContain('fro-bot-agent-tmp')
-      expect(logger.warning).toHaveBeenCalledWith(expect.stringContaining('agent temp directory'), expect.anything())
     })
   })
 
@@ -531,7 +540,8 @@ describe('startActionOpenCodeV2', () => {
         // #then the child holds exactly what a tracing-off run gives it: the off document and the off config, byte for byte
         expect(child.launcher).toBe(OFF_LAUNCHER)
         expect(child.launcher).toBe(baseline.launcher)
-        expect(child.config).toBe(baseline.config)
+        // each spawn has a TMPDIR of its own, named at random: the documents are the same once that name is
+        expect(withoutTmpName(child.config)).toBe(withoutTmpName(baseline.config))
         // and that is the order of today: this plugin before the operator's, the operator's own entry for it kept
         const [systematic, froBot] = PLUGIN_SPECS
         expect((JSON.parse(child.config) as {plugins: string[]}).plugins).toEqual([
@@ -549,7 +559,8 @@ describe('startActionOpenCodeV2', () => {
         const child = await spawnChild({tracing: liveSource, relayDownBeforeStart: true})
 
         expect(child.launcher).toBe(baseline.launcher)
-        expect(child.config).toBe(baseline.config)
+        // each spawn has a TMPDIR of its own, named at random: the documents are the same once that name is
+        expect(withoutTmpName(child.config)).toBe(withoutTmpName(baseline.config))
       })
     })
   })

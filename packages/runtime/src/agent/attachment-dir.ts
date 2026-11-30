@@ -44,19 +44,6 @@ export function buildAttachmentDir(parts: {
   return path.join(parts.runnerTemp, ATTACHMENT_DIR_SEGMENT, `${parts.runId}-${parts.runAttempt}`)
 }
 
-/**
- * The run-scoped `TMPDIR` of a run that is not isolated, under `RUNNER_TEMP` (the runner removes it with the job; the
- * cleanup phase removes it earlier). OpenCode's own temp directory is `<TMPDIR>/opencode` and the model's `mktemp` lands in
- * `TMPDIR`, so one allow for this directory covers both (fro-bot/agent#2440). The path of one run, never `/tmp`.
- */
-export function buildAgentTmpDir(parts: {
-  readonly runnerTemp: string
-  readonly runId: string | number
-  readonly runAttempt: string | number
-}): string {
-  return path.join(parts.runnerTemp, 'fro-bot-agent-tmp', `${parts.runId}-${parts.runAttempt}`)
-}
-
 function isErrnoException(error: unknown): error is NodeJS.ErrnoException {
   return error instanceof Error && 'code' in error
 }

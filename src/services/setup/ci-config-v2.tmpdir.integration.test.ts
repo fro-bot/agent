@@ -16,7 +16,7 @@ import http from 'node:http'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import process from 'node:process'
-import {ACTION_TRACING_OFF, buildAgentTmpDir, startOpenCodeV2Server} from '@fro-bot/runtime'
+import {ACTION_TRACING_OFF, startOpenCodeV2Server} from '@fro-bot/runtime'
 import {afterAll, beforeAll, describe, expect, it} from 'vitest'
 import pin from '../../../packages/runtime/src/shared/opencode-v2-pin.json'
 import {createMockLogger} from '../../shared/test-helpers.js'
@@ -274,6 +274,7 @@ describe.skipIf(!hasBinary)(
     let root = ''
     let tmpdir = ''
     let outside = ''
+    let checkout = ''
     let provider: Provider
     let scriptLength = 0
     let handle: OpenCodeV2ServerHandle
@@ -281,7 +282,7 @@ describe.skipIf(!hasBinary)(
     beforeAll(async () => {
       root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'fro-bot-run-tmpdir-')))
       const home = path.join(root, 'home')
-      const checkout = path.join(root, 'checkout')
+      checkout = path.join(root, 'checkout')
       const runnerTemp = path.join(root, 'runner-temp')
       for (const dir of [home, checkout, runnerTemp]) fs.mkdirSync(dir, {recursive: true})
       execFileSync('git', ['init', '-q', '-b', 'main', checkout])
@@ -289,8 +290,7 @@ describe.skipIf(!hasBinary)(
 
       // What the Action does for a run without `isolate-agent`: the run's directory under RUNNER_TEMP is the server's TMPDIR and
       // the one allowed directory. `outside` stands for the runner's shared `/tmp/opencode`, which no rule allows.
-      tmpdir = buildAgentTmpDir({runnerTemp, runId: 2440, runAttempt: 1})
-      fs.mkdirSync(tmpdir, {recursive: true, mode: 0o700})
+      tmpdir = fs.mkdtempSync(path.join(runnerTemp, 'fro-bot-agent-tmp-'))
       outside = path.join(root, 'shared-tmp', 'opencode', 'dmr.refused')
       fs.mkdirSync(path.join(tmpdir, 'opencode', 'dmr.9Ks3zl'), {recursive: true})
       fs.mkdirSync(outside, {recursive: true})
@@ -309,6 +309,9 @@ describe.skipIf(!hasBinary)(
       if (!built.success) throw new Error(built.error)
 
       const script: readonly ScriptStep[] = [
+        // No path at all: where the shell's own `$TMPDIR` points, run from the checkout (always allowed). The file goes where a bare
+        // `mktemp -d` would on Linux; BSD `mktemp` (macOS) ignores `TMPDIR`, so the write is spelled out.
+        {tool: 'shell', args: {command: 'printf "%s" "$TMPDIR" > shell-tmpdir.txt && touch "$TMPDIR/via-env.txt"'}},
         {tool: 'shell', args: {command: 'touch via-workdir.txt', workdir: path.join(tmpdir, 'opencode', 'dmr.9Ks3zl')}},
         {tool: 'shell', args: {command: `cd ${path.join(tmpdir, 'opencode', 'dmr.9Ks3zl')} || exit; touch via-cd.txt`}},
         {tool: 'shell', args: {command: `cd ${outside} || exit; touch via-cd.txt`}},
@@ -386,6 +389,11 @@ describe.skipIf(!hasBinary)(
       expect(fs.existsSync(path.join(worked, 'via-cd.txt'))).toBe(true)
     })
 
+    it("gives the shell the agent's TMPDIR, so what it writes there is allowed and not refused", () => {
+      expect(fs.realpathSync(fs.readFileSync(path.join(checkout, 'shell-tmpdir.txt'), 'utf8'))).toBe(tmpdir)
+      expect(fs.existsSync(path.join(tmpdir, 'via-env.txt'))).toBe(true)
+    })
+
     it('still refuses a directory outside it, as the shared /tmp/opencode is', () => {
       expect(fs.existsSync(path.join(outside, 'via-cd.txt'))).toBe(false)
       const body = JSON.parse(provider.turns.at(-1) ?? '{}') as {
@@ -396,8 +404,8 @@ describe.skipIf(!hasBinary)(
           .filter(message => message.role === 'tool')
           .map(message => [message.tool_call_id, JSON.stringify(message.content)]),
       )
-      expect(results.get('call_3')).toContain('external_directory')
-      for (const id of [1, 2]) expect(results.get(`call_${id}`)).not.toContain('external_directory')
+      expect(results.get('call_4')).toContain('external_directory')
+      for (const id of [1, 2, 3]) expect(results.get(`call_${id}`)).not.toContain('external_directory')
     })
   },
 )
