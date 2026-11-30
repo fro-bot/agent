@@ -267,3 +267,145 @@ describe.skipIf(!hasBinary)('isolated agent temp directory (real binary, fro-bot
     }
   })
 })
+
+describe.skipIf(!hasBinary)(
+  'a run that is not isolated gets a TMPDIR of its own (real binary, fro-bot/agent#2440)',
+  () => {
+    let root = ''
+    let tmpdir = ''
+    let outside = ''
+    let checkout = ''
+    let provider: Provider
+    let scriptLength = 0
+    let handle: OpenCodeV2ServerHandle
+
+    beforeAll(async () => {
+      root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'fro-bot-run-tmpdir-')))
+      const home = path.join(root, 'home')
+      checkout = path.join(root, 'checkout')
+      const runnerTemp = path.join(root, 'runner-temp')
+      for (const dir of [home, checkout, runnerTemp]) fs.mkdirSync(dir, {recursive: true})
+      execFileSync('git', ['init', '-q', '-b', 'main', checkout])
+      fs.writeFileSync(path.join(checkout, 'a.txt'), 'hello\n')
+
+      // What the Action does for a run without `isolate-agent`: the run's directory under RUNNER_TEMP is the server's TMPDIR and
+      // the one allowed directory. `outside` stands for the runner's shared `/tmp/opencode`, which no rule allows.
+      tmpdir = fs.mkdtempSync(path.join(runnerTemp, 'fro-bot-agent-tmp-'))
+      outside = path.join(root, 'shared-tmp', 'opencode', 'dmr.refused')
+      fs.mkdirSync(path.join(tmpdir, 'opencode', 'dmr.9Ks3zl'), {recursive: true})
+      fs.mkdirSync(outside, {recursive: true})
+      const built = buildCIConfigV2(
+        {
+          opencodeConfig: null,
+          plugins: [],
+          runnerTemp,
+          runId: 2440,
+          runAttempt: 1,
+          credential: 'provision',
+          agentTmpDirectory: tmpdir,
+        },
+        createMockLogger(),
+      )
+      if (!built.success) throw new Error(built.error)
+
+      const script: readonly ScriptStep[] = [
+        // No path at all: where the shell's own `$TMPDIR` points, run from the checkout (always allowed). The file goes where a bare
+        // `mktemp -d` would on Linux; BSD `mktemp` (macOS) ignores `TMPDIR`, so the write is spelled out.
+        {tool: 'shell', args: {command: 'printf "%s" "$TMPDIR" > shell-tmpdir.txt && touch "$TMPDIR/via-env.txt"'}},
+        {tool: 'shell', args: {command: 'touch via-workdir.txt', workdir: path.join(tmpdir, 'opencode', 'dmr.9Ks3zl')}},
+        {tool: 'shell', args: {command: `cd ${path.join(tmpdir, 'opencode', 'dmr.9Ks3zl')} || exit; touch via-cd.txt`}},
+        {tool: 'shell', args: {command: `cd ${outside} || exit; touch via-cd.txt`}},
+      ]
+      scriptLength = script.length
+      provider = await startScriptedProvider(script)
+
+      const [config, data, cache, state] = ['config', 'data', 'cache', 'state'].map(name => {
+        const dir = path.join(home, name)
+        fs.mkdirSync(dir, {recursive: true})
+        return dir
+      }) as [string, string, string, string]
+      const started = await startOpenCodeV2Server(
+        {
+          binaryPath: BIN as string,
+          directory: checkout,
+          expectedPluginIds: [],
+          tracingHost: ACTION_TRACING_OFF,
+          env: {
+            PATH: process.env.PATH,
+            HOME: home,
+            XDG_CONFIG_HOME: config,
+            XDG_DATA_HOME: data,
+            XDG_CACHE_HOME: cache,
+            XDG_STATE_HOME: state,
+            TMPDIR: tmpdir,
+            OPENCODE_DISABLE_MODELS_FETCH: '1',
+          },
+          config: {
+            share: 'disabled',
+            provider: {
+              fake: {
+                npm: '@ai-sdk/openai-compatible',
+                name: 'Fake',
+                options: {baseURL: provider.baseURL, apiKey: 'fake-integration-key-not-a-credential'},
+                models: {'fixture-model': {name: 'Fixture', tool_call: true, limit: {context: 100_000, output: 8000}}},
+              },
+            },
+            model: 'fake/fixture-model',
+            ...built.data.content,
+          },
+          timeouts: {agentReadyTimeoutMs: 90_000, pluginGateTimeoutMs: 1500, exitTimeoutMs: 10_000},
+        },
+        createMockLogger(),
+      )
+      if (!started.success) throw new Error(`server start failed: ${started.error.kind}: ${started.error.message}`)
+      handle = started.data
+
+      const created = (await (
+        await handle.fetch('/api/session', {
+          method: 'POST',
+          headers: {'content-type': 'application/json'},
+          body: JSON.stringify({location: {directory: checkout}}),
+        })
+      ).json()) as {data: {id: string}}
+      const prompted = await handle.fetch(`/api/session/${created.data.id}/prompt`, {
+        method: 'POST',
+        headers: {'content-type': 'application/json'},
+        body: JSON.stringify({text: 'Work in the temp directory.'}),
+      })
+      if (prompted.status >= 300) throw new Error(`prompt failed: HTTP ${prompted.status}`)
+      const finished = await waitFor(() => provider.turns.length > scriptLength, 90_000)
+      if (!finished) throw new Error(`the scripted turn stalled after ${provider.turns.length} model requests`)
+    }, 180_000)
+
+    afterAll(async () => {
+      if (handle !== undefined) await handle.shutdown()
+      if (provider !== undefined) await provider.stop()
+      fs.rmSync(root, {recursive: true, force: true})
+    }, 60_000)
+
+    it('lets a shell work in a directory under it (the `dmr.*` of the issue), by working directory and by `cd`', () => {
+      const worked = path.join(tmpdir, 'opencode', 'dmr.9Ks3zl')
+      expect(fs.existsSync(path.join(worked, 'via-workdir.txt'))).toBe(true)
+      expect(fs.existsSync(path.join(worked, 'via-cd.txt'))).toBe(true)
+    })
+
+    it("gives the shell the agent's TMPDIR, so what it writes there is allowed and not refused", () => {
+      expect(fs.realpathSync(fs.readFileSync(path.join(checkout, 'shell-tmpdir.txt'), 'utf8'))).toBe(tmpdir)
+      expect(fs.existsSync(path.join(tmpdir, 'via-env.txt'))).toBe(true)
+    })
+
+    it('still refuses a directory outside it, as the shared /tmp/opencode is', () => {
+      expect(fs.existsSync(path.join(outside, 'via-cd.txt'))).toBe(false)
+      const body = JSON.parse(provider.turns.at(-1) ?? '{}') as {
+        messages?: {role?: string; tool_call_id?: string; content?: unknown}[]
+      }
+      const results = new Map(
+        (body.messages ?? [])
+          .filter(message => message.role === 'tool')
+          .map(message => [message.tool_call_id, JSON.stringify(message.content)]),
+      )
+      expect(results.get('call_4')).toContain('external_directory')
+      for (const id of [1, 2, 3]) expect(results.get(`call_${id}`)).not.toContain('external_directory')
+    })
+  },
+)

@@ -43,7 +43,9 @@ import {
   parseMountInfo,
   prependPathDirectory,
   readCliShimProbe,
+  SANDBOX_SHELL_OUTPUT_DIRECTORY,
   SANDBOX_TMP_DIRECTORY,
+  SANDBOX_TOOL_OUTPUT_DIRECTORY,
   SANDBOX_VIEW_TEMP_MOUNTS,
   stopLaunch,
   stopSandboxProcesses,
@@ -1130,9 +1132,16 @@ export function createSandboxLifecycle(options: SandboxLifecycleOptions): Sandbo
       if (cancelled) return await failAndRelease('isolate-agent setup was cancelled by a signal')
       // The CI permission rules allow `SANDBOX_TMP_DIRECTORY` and were built before this account existed: the agent's `TMPDIR`
       // must be exactly that path, or its own scratch directory would be refused again (fro-bot/agent#2404).
-      if (path.join(account.home, 'tmp') !== SANDBOX_TMP_DIRECTORY) {
+      // The same holds for the spill directories of the agent's own shell and tool output (fro-bot/agent#2440), which live in
+      // the data directory `createAgentXdg` links under this home.
+      const dataDirectory = path.join(account.home, '.local', 'share', 'opencode')
+      if (
+        path.join(account.home, 'tmp') !== SANDBOX_TMP_DIRECTORY ||
+        path.join(dataDirectory, 'shell') !== SANDBOX_SHELL_OUTPUT_DIRECTORY ||
+        path.join(dataDirectory, 'tool-output') !== SANDBOX_TOOL_OUTPUT_DIRECTORY
+      ) {
         return await failAndRelease(
-          `isolate-agent: the sandbox home is not the expected one, so the agent temp directory would not be ${SANDBOX_TMP_DIRECTORY}`,
+          `isolate-agent: the sandbox home is not the expected one, so the agent directories would not be ${SANDBOX_TMP_DIRECTORY}, ${SANDBOX_SHELL_OUTPUT_DIRECTORY} and ${SANDBOX_TOOL_OUTPUT_DIRECTORY}`,
         )
       }
 
