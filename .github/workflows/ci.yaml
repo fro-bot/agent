@@ -196,6 +196,11 @@ jobs:
         env:
           FRO_BOT_OPENCODE_V2_BIN: ${{ steps.opencode.outputs.binary }}
         run: bunx vitest run src/services/setup/ci-config-v2.tmpdir.integration.test.ts
+      - name: Run the system policy's real-binary test
+        if: ${{ !cancelled() }}
+        env:
+          FRO_BOT_OPENCODE_V2_BIN: ${{ steps.opencode.outputs.binary }}
+        run: bunx vitest run src/features/agent/system-policy.integration.test.ts
 
   test-action:
     if: >-

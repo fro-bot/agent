@@ -222,7 +222,7 @@ All GitHub webhook payloads are normalized through `normalizeEvent()` (`src/serv
 
 ### XML-Tagged Prompt Architecture
 
-Agent prompts are assembled from named XML-tagged sections with an explicit authority hierarchy. Reference data comes first (`<harness_rules>`, `<identity>`, `<environment>`, `<issue>`/`<pull_request>`, `<session_context>`), task and instructions last (`<task>`, `<user_supplied_instructions>`, `<output_contract>`, `<agent_context>`). `<harness_rules>` takes precedence over `<user_supplied_instructions>`. The canonical builder is `buildAgentPrompt` in `packages/runtime/src/agent/prompt.ts`.
+The invariant system policy (`buildSystemPolicy`, `packages/runtime/src/agent/system-policy.ts`) holds every delivery and surface rule and no run values. `executeOpenCodeV2` writes it, with the `system-prompt-append` text, to the root session's instruction entries before each prompt; a failed write ends the run unprompted. The XML-tagged user turn (`buildAgentPrompt`, `packages/runtime/src/agent/prompt.ts`) opens with the `<delivery_selector>` that governs delivery, then reference data, then `<task>` and the subordinate `<user_supplied_instructions>`.
 
 > See also: [Prompt Architecture](docs/wiki/Prompt%20Architecture.md)
 

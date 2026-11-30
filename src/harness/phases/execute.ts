@@ -322,6 +322,7 @@ export async function runExecute(
   const promptOptions: PromptOptions = {
     context: routing.agentContext,
     customPrompt: bootstrap.inputs.prompt,
+    systemPromptAppend: bootstrap.inputs.systemPromptAppend,
     cacheStatus: cacheRestore.cacheStatus,
     sessionContext: {
       recentSessions: sessionPrep.recentSessions,

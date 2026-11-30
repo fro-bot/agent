@@ -70,7 +70,7 @@ The harness test suite reads repo-root `src/services/setup/opencode.ts` as sourc
 
 ## Releases
 
-The release workflows (`harness-integrate.yaml`, `harness-release.yaml`) and the model-credential minter went away when the Action moved to OpenCode V2 only, so this repo can no longer build or publish a harness release. Published versions stay on npm and GitHub Releases. `BOOTSTRAP.md` describes the retired first-publish procedure.
+The release workflows (`harness-integrate.yaml`, `harness-release.yaml`) and the model-credential minter went away when the Action moved to OpenCode V2 only, so this repo can no longer build or publish a harness release. Published versions stay on npm and GitHub Releases.
 
 ## Carry Policy
 

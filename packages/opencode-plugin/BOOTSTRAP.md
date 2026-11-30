@@ -1,6 +1,6 @@
 # @fro.bot/opencode-plugin: First-Publish Bootstrap Runbook
 
-One-time steps to claim the `@fro.bot/opencode-plugin` name on npm and attach GitHub Actions as its trusted publisher. After this, every release runs tokenless from `.github/workflows/opencode-plugin-release.yaml`. The `@fro.bot` scope already exists, so org setup is done. This is the same stub-then-trusted-publisher flow as [`packages/harness/BOOTSTRAP.md`](../harness/BOOTSTRAP.md), for one package.
+One-time steps to claim the `@fro.bot/opencode-plugin` name on npm and attach GitHub Actions as its trusted publisher. After this, every release runs tokenless from `.github/workflows/opencode-plugin-release.yaml`. The `@fro.bot` scope already exists, so org setup is done.
 
 ## Prerequisites
 

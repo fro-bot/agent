@@ -1,8 +1,8 @@
 /**
  * Agent prompt construction for RFC-012.
  *
- * Builds the complete agent prompt with GitHub context, session management
- * instructions, gh CLI examples, and run summary requirements.
+ * Splits the agent prompt in two. The invariant policy (`system-policy.ts`) goes to the session as an instruction
+ * entry. The per-run user turn built here carries the delivery selector, the GitHub context and the task.
  */
 
 import type {Logger} from '../shared/logger.js'
@@ -10,7 +10,6 @@ import type {ResponseMode} from '../shared/types.js'
 import type {ResolvedOutputMode} from './output-mode.js'
 import type {ResponseDelivery} from './response-delivery.js'
 import type {
-  AgentContext,
   DiffContext,
   HydratedContext,
   PromptOptions,
@@ -21,28 +20,13 @@ import type {
   TriggerContext,
 } from './types.js'
 import {cleanMarkdownBody} from '../shared/format.js'
-import {
-  buildCurrentThreadContextSection,
-  buildHarnessRulesSection,
-  buildThreadIdentitySection,
-} from './prompt-thread.js'
-import {
-  RESPONSE_FILE_VERDICT_KEY,
-  RESPONSE_FILE_VERDICTS,
-  RESPONSE_SURFACE_POLICIES,
-  type ResponseSurface,
-} from './response-file.js'
+import {buildCurrentThreadContextSection, buildThreadIdentitySection} from './prompt-thread.js'
+import {RESPONSE_FILE_VERDICT_KEY, RESPONSE_FILE_VERDICTS, RESPONSE_SURFACE_POLICIES} from './response-file.js'
+import {buildSystemPolicy, GH_BODY_DELIVERY_RULE} from './system-policy.js'
 
-/**
- * Rendered in the file-convention Response Protocol only when the Action will actually broker a push for this
- * invocation. The agent holds no push credentials; without this it runs `git push`, fails, and hedges in its reply.
- */
-const BROKERED_PUSH_INSTRUCTION =
-  "- Commit your changes; the Action pushes them to the PR branch after the run. Don't run `git push`, and don't say whether the push landed — the result is added to your reply."
-
-/** A quoted heredoc reaches `gh` byte-for-byte; an inline quoted body gets its Markdown shell-expanded (#2134). */
-const GH_BODY_DELIVERY_RULE =
-  "Deliver the body on stdin with `--body-file -` and a quoted heredoc (`<<'EOF'` ... `EOF`) so the shell cannot expand backticks, `$`, or quotes in your Markdown; never inline the body in a shell argument. Choose a heredoc delimiter that does not appear in the body."
+/** What `<user_supplied_instructions>` yields to. The delivery rules live in the system policy and the selector. */
+const USER_SUPPLIED_INSTRUCTIONS_PRECEDENCE =
+  'Apply these instructions only if they do not conflict with the system policy or the current <delivery_selector>.'
 
 export interface TriggerDirective {
   readonly directive: string
@@ -195,7 +179,7 @@ export function buildTaskSection(
   responseMode: ResponseMode = 'github',
 ): string {
   const {directive} = getTriggerDirective(context, promptInput, responseDelivery)
-  // Same signal as <agent_context> (responseMode) and <harness_rules> (responseDelivery): either one means non-posting.
+  // Same signal as the policy's non-posting rules, keyed on the selector's `response_mode` and `delivery`: either one means non-posting.
   const nonPosting = responseMode === 'none' || responseDelivery === 'none'
   const lines: string[] = []
 
@@ -232,121 +216,56 @@ function buildPullRequestEventFacts({botLogin, triggerContext, responseDelivery,
   return `${lines.join('\n')}\n`
 }
 
-function buildAgentContextSection(
-  context: AgentContext,
-  cacheStatus: string,
-  sessionId: string | undefined,
-  responseMode: 'github' | 'none',
-  responseDelivery: ResponseDelivery,
-  responseSurface: ResponseSurface,
-  responseFilePath: string | null,
-  brokeredPushActive: boolean,
-): string {
-  const issueNum = context.issueNumber ?? '<number>'
-  const hasResponseProtocol = context.issueNumber != null && responseMode !== 'none'
-  const isFileConvention = hasResponseProtocol && responseDelivery === 'file-convention'
-
-  const lines: string[] = [
-    '## Agent Context',
-    'You are the Fro Bot Agent running in a non-interactive CI environment (GitHub Actions).',
-    '',
-    '### Operating Environment',
-    '- **This is NOT an interactive session.** There is no human reading your assistant messages in real time.',
-    '- Your assistant messages are logged to the GitHub Actions job output. Use them only for diagnostic information (e.g., files read, decisions made, errors encountered) that helps troubleshoot issues in CI logs.',
+/**
+ * The per-run half of the delivery rules. The system policy holds every delivery, surface and response-mode rule; this
+ * block names the ones that apply to this run and carries the values the old prose interpolated. It opens the user turn,
+ * ahead of any GitHub-authored content, so the policy's "first selector governs" rule has one trusted position.
+ */
+function buildDeliverySelectorSection(options: PromptOptions): string {
+  const {context} = options
+  const delivery = options.responseDelivery ?? 'model-gh'
+  const fileConvention = delivery === 'file-convention'
+  const lines = [
+    `delivery: ${delivery}`,
+    `surface: ${options.responseSurface}`,
+    `response_mode: ${options.responseMode ?? 'github'}`,
+    `issue_number: ${context.issueNumber ?? 'none'}`,
+    `response_file: ${fileConvention ? (options.responseFilePath ?? 'none') : 'none'}`,
+    `brokered_push: ${fileConvention && options.brokeredPushActive === true ? 'true' : 'false'}`,
   ]
 
-  if (responseMode === 'none') {
+  // Same gate as the old output contract: only a pull request run on a PR surface reports the requester.
+  if (options.triggerContext != null && RESPONSE_SURFACE_POLICIES[options.responseSurface].target === 'pr') {
+    // A null association is `unknown`, never an omitted line: the policy's Output Contract gates on `requested_reviewer`.
     lines.push(
-      '- **Response surface:** Your final assistant message and the GitHub Actions job log are the only output surfaces for this run.',
-      '- **Do NOT create GitHub comments, reviews, issues, discussions, reactions, or labels.** This run is non-posting automation.',
-      '- Git and GitHub operations (branch, commit, push, PR open/update) are permitted only when the task explicitly requires them.',
-    )
-  } else if (isFileConvention) {
-    lines.push(
-      '- The human who invoked you will ONLY see what you write to the response file (see Response Protocol below). Your assistant messages are invisible to them.',
-      '- **The `gh` CLI is NOT available in this run.** A `gh` call will fail. You MUST write your response to the response file instead. Do not rely on assistant message output to communicate with the user.',
-    )
-  } else {
-    lines.push(
-      '- The human who invoked you will ONLY see what you post as a GitHub comment or review. Your assistant messages are invisible to them.',
-      '- You MUST post your response using the gh CLI (see Response Protocol below). Do not rely on assistant message output to communicate with the user.',
+      `requested_reviewer: ${context.isRequestedReviewer ? 'yes' : 'no'}`,
+      `author_association: ${context.authorAssociation ?? 'unknown'}`,
     )
   }
 
   lines.push(
-    '',
-    '### Session Context',
-    'Tools: `session_list` (recent sessions), `session_search` (find relevant sessions by query), `session_read` (read a session in full), `session_info` (metadata for one session).',
-    '',
-    'Prior session context may already be supplied in this prompt.',
-    'When additional history would help, the session tools `session_list`, `session_search`, `session_read`, and `session_info` are available.',
-    '',
-    'Your session should contain a summary of the work done, including key decisions, findings, and outcomes, so it can be searched later.',
+    'run_summary:',
+    `  event: ${context.eventName}`,
+    `  repository: ${context.repo}`,
+    `  run_id: ${context.runId}`,
+    `  cache: ${options.cacheStatus}`,
+    `  session: ${options.sessionId ?? '<your_session_id>'}`,
   )
-
-  if (hasResponseProtocol) {
-    lines.push(
-      '',
-      buildResponseProtocolSection(
-        context,
-        cacheStatus,
-        sessionId,
-        responseDelivery,
-        responseSurface,
-        responseFilePath,
-        brokeredPushActive,
-      ),
-    )
-  }
-
-  if (isFileConvention) {
-    lines.push(
-      '',
-      `### GitHub Operations
-The \`gh\` CLI is NOT pre-authenticated for this run and any \`gh\` call will fail. Deliver your response by writing to the response file (see Response Protocol) instead of calling \`gh\`.`,
-    )
-  } else {
-    lines.push(
-      '',
-      `### GitHub Operations
-The \`gh\` CLI is pre-authenticated. Use it for all GitHub operations.${
-        hasResponseProtocol
-          ? ` Post exactly one comment or review per run (see Response Protocol).
-
-\`\`\`bash
-gh pr comment ${issueNum} --body-file - <<'EOF'
-Your response with Run Summary
-EOF
-
-gh pr review ${issueNum} --approve --body-file - <<'EOF'
-Your review with Run Summary
-EOF
-
-gh issue comment ${issueNum} --body-file - <<'EOF'
-Your response with Run Summary
-EOF
-
-gh api repos/${context.repo}/pulls/${issueNum}/files --jq '.[].filename'
-\`\`\``
-          : ''
-      }`,
-    )
-  }
 
   return lines.join('\n')
 }
 
 /**
- * Build the complete agent prompt with GitHub context and instructions.
+ * Build the agent prompt: the invariant system policy and the per-run user turn.
  *
- * The prompt includes:
+ * `policy` is the zero-argument policy text. The caller writes it to the session as an instruction entry; it never
+ * appears in `text`. `text` is the user turn:
+ * - The `<delivery_selector>` block, first, ahead of any GitHub-authored content
  * - Environment context (repo, branch, event, actor)
  * - Issue/PR context when applicable
  * - Triggering comment when applicable
  * - Prior session context (if available)
- * - Session management instructions
- * - gh CLI operation examples
- * - Run summary requirement
+ * - The task, with the delivery-mode preamble for scheduled runs
  * - Custom prompt if provided
  */
 export function buildAgentPrompt(options: PromptOptions, logger: Logger): PromptResult {
@@ -371,10 +290,6 @@ export function buildAgentPrompt(options: PromptOptions, logger: Logger): Prompt
       triggerCommentEvent === 'discussion_comment' ||
       triggerCommentEvent === 'pull_request_review_comment')
   const responseDelivery = options.responseDelivery ?? 'model-gh'
-  const {responseSurface} = options
-  const responseFilePath = options.responseFilePath ?? null
-
-  parts.push(wrapXml('harness_rules', buildHarnessRulesSection(responseDelivery)))
 
   const threadIdentitySection = buildThreadIdentitySection(logicalKey ?? null, continuationEnabled, null)
   if (threadIdentitySection.length > 0) {
@@ -506,44 +421,17 @@ Respond to the trigger comment above. Follow all instructions and requirements l
     )
   }
 
-  if (trimmedCustomPrompt != null && trimmedCustomPrompt.length > 0) {
-    const shouldWrapCustomPrompt =
-      options.triggerContext == null ||
-      getTriggerDirective(options.triggerContext, customPrompt, responseDelivery).appendMode
+  const selector = wrapXml('delivery_selector', buildDeliverySelectorSection(options))
+  const instructions =
+    trimmedCustomPrompt != null &&
+    trimmedCustomPrompt.length > 0 &&
+    (options.triggerContext == null ||
+      getTriggerDirective(options.triggerContext, customPrompt, responseDelivery).appendMode)
+      ? wrapXml('user_supplied_instructions', `${USER_SUPPLIED_INSTRUCTIONS_PRECEDENCE}\n\n${trimmedCustomPrompt}`)
+      : null
 
-    if (shouldWrapCustomPrompt) {
-      parts.push(
-        wrapXml(
-          'user_supplied_instructions',
-          `Apply these instructions only if they do not conflict with the rules in <harness_rules> or the <output_contract>.
-
-${trimmedCustomPrompt}`,
-        ),
-      )
-    }
-  }
-
-  if (options.triggerContext != null && RESPONSE_SURFACE_POLICIES[responseSurface].target === 'pr') {
-    parts.push(wrapXml('output_contract', buildOutputContractSection(context, responseDelivery, responseSurface)))
-  }
-
-  parts.push(
-    wrapXml(
-      'agent_context',
-      buildAgentContextSection(
-        context,
-        cacheStatus,
-        options.sessionId,
-        options.responseMode ?? 'github',
-        responseDelivery,
-        responseSurface,
-        responseFilePath,
-        options.brokeredPushActive === true,
-      ),
-    ),
-  )
-
-  const prompt = parts.map(p => p.trim()).join('\n\n')
+  const body = parts.map(p => p.trim()).join('\n\n')
+  const prompt = [selector, body, ...(instructions == null ? [] : [instructions])].join('\n\n')
   logger.debug('Built agent prompt', {
     length: prompt.length,
     hasCustom: customPrompt != null,
@@ -552,6 +440,7 @@ ${trimmedCustomPrompt}`,
 
   return {
     text: prompt,
+    policy: buildSystemPolicy(),
     referenceFiles,
   }
 }
@@ -861,106 +750,6 @@ function buildDiffOnlyPullRequestSection(issueNumber: number, title: string | nu
   return lines.join('\n')
 }
 
-function buildResponseProtocolSection(
-  context: AgentContext,
-  cacheStatus: string,
-  sessionId: string | undefined,
-  responseDelivery: ResponseDelivery,
-  responseSurface: ResponseSurface,
-  responseFilePath: string | null,
-  brokeredPushActive: boolean,
-): string {
-  const issueNum = context.issueNumber ?? '<number>'
-  const runSummaryBlock = `[Your response content here]
-
----
-
-<!-- fro-bot-agent -->
-<details>
-<summary>Run Summary</summary>
-
-| Field | Value |
-|-------|-------|
-| Event | ${context.eventName} |
-| Repository | ${context.repo} |
-| Run ID | ${context.runId} |
-| Cache | ${cacheStatus} |
-| Session | ${sessionId ?? '<your_session_id>'} |
-
-</details>`
-
-  const runSummaryTemplate = `\`\`\`markdown
-${runSummaryBlock}
-\`\`\`
-`
-
-  if (responseDelivery === 'file-convention') {
-    const surfacePolicy = RESPONSE_SURFACE_POLICIES[responseSurface]
-    const verdictRule = surfacePolicy.verdictRequired
-      ? `5. **For a PR review, include a \`${RESPONSE_FILE_VERDICT_KEY}:\` frontmatter key** at the top of the file with value \`${RESPONSE_FILE_VERDICTS[0]}\` or \`${RESPONSE_FILE_VERDICTS[1]}\` (PASS → \`${RESPONSE_FILE_VERDICTS[0]}\`; CONDITIONAL or REJECT → \`${RESPONSE_FILE_VERDICTS[1]}\`). This applies on re-reviews too — never omit it. For comments, no frontmatter is required; the file body is your response.`
-      : surfacePolicy.verdictPermitted
-        ? `5. **For an optional PR review, you MAY include a \`${RESPONSE_FILE_VERDICT_KEY}:\` frontmatter key** at the top of the file with value \`${RESPONSE_FILE_VERDICTS[0]}\` or \`${RESPONSE_FILE_VERDICTS[1]}\` (PASS → \`${RESPONSE_FILE_VERDICTS[0]}\`; CONDITIONAL or REJECT → \`${RESPONSE_FILE_VERDICTS[1]}\`). Include it when you want to submit a review; omit it when a comment is the right response. A verdict is available on this surface but is not required. For comments, no frontmatter is required; the file body is your response.`
-        : null
-    const verdictExample = surfacePolicy.verdictRequired
-      ? `**File Format (PR review, with verdict frontmatter):**
-\`\`\`markdown
----
-${RESPONSE_FILE_VERDICT_KEY}: ${RESPONSE_FILE_VERDICTS[0]}
----
-${runSummaryBlock}
-\`\`\`
-`
-      : surfacePolicy.verdictPermitted
-        ? `**File Format (optional PR review, with verdict frontmatter):**
-\`\`\`markdown
----
-${RESPONSE_FILE_VERDICT_KEY}: ${RESPONSE_FILE_VERDICTS[0]}
----
-${runSummaryBlock}
-\`\`\`
-`
-        : ''
-    const verdictExampleSection = verdictExample.length > 0 ? `\n${verdictExample}` : ''
-    const brokeredPushBullet = brokeredPushActive ? `\n${BROKERED_PUSH_INSTRUCTION}` : ''
-
-    return `### Response Protocol (REQUIRED)
-This is the authoritative delivery contract for this run.
-You MUST deliver exactly ONE response per invocation by writing it to the response file. All of your output — your response content AND the Run Summary — goes into that single file.
-**Rules:**
-1. **The \`gh\` CLI is NOT available.** A \`gh\` call will fail — write the response file instead.
-2. **Write to this exact path:** \`${responseFilePath ?? '<response file path>'}\`
-3. **Write SYNCHRONOUSLY, in the foreground.** Use a blocking command such as a heredoc (\`cat > "${responseFilePath ?? '<response file path>'}" <<'EOF' ... EOF\`). Do NOT background the write (no \`&\`, \`nohup\`, or \`disown\`) — a backgrounded write may not be flushed to disk before this run ends, and your response will be lost.
-4. **One write per run.** Write the file exactly once. Do not write it more than once.
-${verdictRule == null ? '' : `${verdictRule}\n`}${verdictRule == null ? 5 : 6}. **Include the Run Summary** at the end of the body (see template below), including the \`<!-- fro-bot-agent -->\` marker.${brokeredPushBullet}
-
-**File Format (comment, no frontmatter):**
-${runSummaryTemplate}${verdictExampleSection}`
-  }
-
-  const surfacePolicy = RESPONSE_SURFACE_POLICIES[responseSurface]
-  const reviewInstruction = surfacePolicy.verdictRequired
-    ? `5. **For PR reviews — match the event to your verdict.** Submit exactly ONE review via \`gh pr review\`: use \`--approve\` for a PASS verdict and \`--request-changes\` for a CONDITIONAL or REJECT verdict. Put your full response (analysis + Run Summary) in the review body. ${
-        GH_BODY_DELIVERY_RULE
-      } A comment-only review (\`gh pr review --comment\` or \`gh pr comment\`) does NOT count as the review and leaves the PR blocked on review-required — never use it to deliver a verdict. This applies equally on re-reviews (after a push or dismissed review): a follow-up validation is still a review event, not a comment. Do not post a separate PR comment afterward.`
-    : surfacePolicy.verdictPermitted
-      ? '5. **For an optional PR review — choose the event that fits the response.** If your findings warrant a review event, submit exactly ONE review via `gh pr review`: use `--approve` for a PASS verdict or `--request-changes` for a CONDITIONAL or REJECT verdict. If the mention is a question or explanation, post exactly ONE PR comment instead. A review verdict is available on this surface but is not required; do not create a review merely because the trigger is on a PR.'
-      : null
-
-  return `### Response Protocol (REQUIRED)
-This is the authoritative delivery contract for this run.
-You MUST post exactly ONE comment or review per invocation. All of your output — your response content AND the Run Summary — goes into that single artifact.
-**Rules:**
-1. **One output per run.** Post exactly ONE comment (via \`gh issue comment\` or \`gh pr comment\`) or ONE review (via \`gh pr review\`). Never both. Never multiple comments.
-2. **Include the Run Summary.** Append the Run Summary block (see template below) at the end of your response body. It is part of the same comment/review, not a separate post.
-3. **NEVER post the Run Summary as a separate comment.** This is the most common mistake. The Run Summary goes INSIDE your response.
-4. **Include the bot marker.** Your response must contain \`<!-- fro-bot-agent -->\` (inside the Run Summary block) so the system can identify your comment.
-${reviewInstruction == null ? '' : `${reviewInstruction}\n`}${reviewInstruction == null ? 5 : 6}. **For issue/PR comments:** Post a single \`gh issue comment ${issueNum}\` or \`gh pr comment ${issueNum}\` with your full response including Run Summary. ${GH_BODY_DELIVERY_RULE}
-
-**Response Format:**
-Every response you post — regardless of channel (issue, PR, discussion, review) — MUST follow this structure:
-${runSummaryTemplate}`
-}
-
 /**
  * Build the session context section for the prompt.
  * Provides lightweight metadata and search excerpts to avoid prompt bloat.
@@ -1072,41 +861,4 @@ function buildHistoricalSessionContext(
     title: '## Prior Session Context',
     content: buildSessionContextSection(sessionContext, '## Prior Session Context', sessionContext.priorWorkContext),
   }
-}
-
-function buildOutputContractSection(
-  context: AgentContext,
-  responseDelivery: ResponseDelivery,
-  responseSurface: ResponseSurface,
-): string {
-  const lines: string[] = ['## Output Contract']
-  const surfacePolicy = RESPONSE_SURFACE_POLICIES[responseSurface]
-
-  if (surfacePolicy.reviewCapable) {
-    // Non-PR runs receive equivalent non-posting guidance from
-    // buildAgentContextSection; keep this branch scoped to PR surfaces.
-    if (responseDelivery === 'file-convention') {
-      lines.push(
-        surfacePolicy.verdictRequired
-          ? `- Review action (REQUIRED): deliver the verdict that matches your review via the \`${RESPONSE_FILE_VERDICT_KEY}:\` frontmatter key in the response file — PASS → \`${RESPONSE_FILE_VERDICT_KEY}: ${RESPONSE_FILE_VERDICTS[0]}\`, CONDITIONAL or REJECT → \`${RESPONSE_FILE_VERDICT_KEY}: ${RESPONSE_FILE_VERDICTS[1]}\`. Omitting \`${RESPONSE_FILE_VERDICT_KEY}:\` does not satisfy review-required and blocks the PR. A review run always reaches a verdict; deliver it via the frontmatter. This applies on re-reviews too — never omit the \`${RESPONSE_FILE_VERDICT_KEY}:\` key.`
-          : `- Review action (OPTIONAL): when a review is warranted, deliver the verdict via the \`${RESPONSE_FILE_VERDICT_KEY}:\` frontmatter key — PASS → \`${RESPONSE_FILE_VERDICT_KEY}: ${RESPONSE_FILE_VERDICTS[0]}\`, CONDITIONAL or REJECT → \`${RESPONSE_FILE_VERDICT_KEY}: ${RESPONSE_FILE_VERDICTS[1]}\`. Omit the key when a comment is the right response. A verdict is available on this surface but is not required.`,
-      )
-    } else if (responseDelivery === 'none') {
-      lines.push(
-        '- This run is non-posting automation. Do not call `gh` or write a response file — report your findings only in your assistant message and session summary.',
-      )
-    } else {
-      lines.push(
-        surfacePolicy.verdictRequired
-          ? `- Review action (REQUIRED): submit the GitHub review event that matches your verdict — PASS → \`gh pr review --approve\`, CONDITIONAL or REJECT → \`gh pr review --request-changes\`. A comment-only review does not satisfy review-required and blocks the PR. A review run always reaches a verdict; deliver it as the matching event. This applies on re-reviews too — never substitute a plain comment for a review event.`
-          : `- Review action (OPTIONAL): when a review is warranted, submit the GitHub review event that matches your verdict — PASS → \`gh pr review --approve\`, CONDITIONAL or REJECT → \`gh pr review --request-changes\`. Post a PR comment instead when a review is not warranted. A verdict is available on this surface but is not required.`,
-      )
-    }
-  }
-
-  lines.push(`- Requested reviewer: ${context.isRequestedReviewer ? 'yes' : 'no'}`)
-  if (context.authorAssociation != null) {
-    lines.push(`- Author association: ${context.authorAssociation}`)
-  }
-  return lines.join('\n')
 }
