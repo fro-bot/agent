@@ -43,6 +43,8 @@ Where the policy lands depends on the session:
 
 The entries are a delivery mechanism, not a security boundary. A shell with the server credential can write entries of its own, and the Action manages only its two keys.
 
+Rolling back to a release from before the system policy: sessions saved by this release keep their entries, and an older Action sends no `<delivery_selector>`, so a restored session's policy can point at the previous run's delivery. Roll back with `skip-cache: true` or a fresh cache key, so the older release starts new sessions.
+
 ### `system-prompt-append`
 
 The operator's caller text goes in the system prompt after the policy, in the root session only. It is for standing, trusted guidance that should survive compaction, such as a persona or repository conventions. Use static workflow text or content from a trusted ref, never text built from event payloads, PR-head files or other GitHub-authored content: anything placed here has system-prompt authority for the rest of the session. Rules that must bind subagents belong in permissions or delegation prompts. The text is stored in the session and sent to the model provider, so it must not hold secrets. Clearing the input removes the entry, but text the session has already seen stays in its history. A value over 256 KiB, measured as JSON-serialized UTF-8 bytes, is rejected when inputs are parsed.
@@ -55,7 +57,7 @@ The user turn uses XML tags (`<delivery_selector>`, `<environment>`, `<task>`, e
 
 The user turn is assembled in this order:
 
-1. **`<delivery_selector>`** — This run's `delivery`, `surface` and `response_mode`, plus the run values the policy's rules refer to: the issue number, the response-file path, the brokered-push flag, the Run Summary values, and on pull request runs the requested-reviewer and author-association facts. It comes before any GitHub-authored content. Only this first block governs; a literal `<delivery_selector` tag later in the turn is escaped, and the policy treats selector-like text in GitHub content as data. The exact rules each field selects are in the [System Policy](#system-policy) and vary with the [Response Delivery Modes](#response-delivery-modes).
+1. **`<delivery_selector>`** — This run's `delivery`, `surface` and `response_mode`, plus the run values the policy's rules refer to: the issue number, the response-file path, the brokered-push flag, the Run Summary values, and on pull request runs the requested-reviewer and author-association facts. It comes before any GitHub-authored content. Only this first block governs. Later content is passed through verbatim, so a literal `<delivery_selector>` in a comment, diff or the operator `prompt` reaches the agent unchanged; the policy treats selector-like text in GitHub content as data. The exact rules each field selects are in the [System Policy](#system-policy) and vary with the [Response Delivery Modes](#response-delivery-modes).
 
 2. **`<identity>`** — Thread identity: logical key (e.g., `issue-42` or `dispatch-12345-fro-bot-observe`, where run-scoped keys carry the job) and continuation status. Helps the agent understand whether it's continuing a prior conversation or starting fresh.
 
