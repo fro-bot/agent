@@ -236,10 +236,11 @@ function buildDeliverySelectorSection(options: PromptOptions): string {
 
   // Same gate as the old output contract: only a pull request run on a PR surface reports the requester.
   if (options.triggerContext != null && RESPONSE_SURFACE_POLICIES[options.responseSurface].target === 'pr') {
-    lines.push(`requested_reviewer: ${context.isRequestedReviewer ? 'yes' : 'no'}`)
-    if (context.authorAssociation != null) {
-      lines.push(`author_association: ${context.authorAssociation}`)
-    }
+    // A null association is `unknown`, never an omitted line: the policy's Output Contract gates on `requested_reviewer`.
+    lines.push(
+      `requested_reviewer: ${context.isRequestedReviewer ? 'yes' : 'no'}`,
+      `author_association: ${context.authorAssociation ?? 'unknown'}`,
+    )
   }
 
   lines.push(
@@ -252,16 +253,6 @@ function buildDeliverySelectorSection(options: PromptOptions): string {
   )
 
   return lines.join('\n')
-}
-
-const SELECTOR_TAG_PATTERN = /<(\/?)delivery_selector/giu
-
-/**
- * Defuses a literal `<delivery_selector>` tag in text that follows the real selector (titles, diffs, prior session
- * excerpts, the operator's own `prompt`), so a forged block cannot read as a second selector.
- */
-function neutralizeSelectorTags(text: string): string {
-  return text.replaceAll(SELECTOR_TAG_PATTERN, '&lt;$1delivery_selector')
 }
 
 /**
@@ -431,19 +422,15 @@ Respond to the trigger comment above. Follow all instructions and requirements l
   }
 
   const selector = wrapXml('delivery_selector', buildDeliverySelectorSection(options))
-  // The operator's `prompt` follows the task and keeps its precedence line verbatim, which names the selector tag.
   const instructions =
     trimmedCustomPrompt != null &&
     trimmedCustomPrompt.length > 0 &&
     (options.triggerContext == null ||
       getTriggerDirective(options.triggerContext, customPrompt, responseDelivery).appendMode)
-      ? wrapXml(
-          'user_supplied_instructions',
-          `${USER_SUPPLIED_INSTRUCTIONS_PRECEDENCE}\n\n${neutralizeSelectorTags(trimmedCustomPrompt)}`,
-        )
+      ? wrapXml('user_supplied_instructions', `${USER_SUPPLIED_INSTRUCTIONS_PRECEDENCE}\n\n${trimmedCustomPrompt}`)
       : null
 
-  const body = neutralizeSelectorTags(parts.map(p => p.trim()).join('\n\n'))
+  const body = parts.map(p => p.trim()).join('\n\n')
   const prompt = [selector, body, ...(instructions == null ? [] : [instructions])].join('\n\n')
   logger.debug('Built agent prompt', {
     length: prompt.length,
