@@ -18,16 +18,14 @@ import pin from '../../../packages/runtime/src/shared/opencode-v2-pin.json'
 import {
   BINARY,
   createSandbox,
-  handles,
+  disposeSuite,
   hasBinary,
-  sharedPluginCacheRoots,
   startRealServer,
   startScriptedProvider,
   type ModelRequest,
   type Provider,
   type Sandbox,
 } from '../../harness/phases/execute-v2.integration.fixture.js'
-import {disposeSandboxes} from '../../harness/phases/sandbox-dispose.fixture.js'
 import {createMockLogger} from '../../shared/test-helpers.js'
 import {createActionClientV2, executeOpenCodeV2} from './execution-v2.js'
 
@@ -167,11 +165,7 @@ describe.skipIf(!hasBinary)('the system policy against the real stock binary', (
   })
 
   afterAll(async () => {
-    await disposeSandboxes({
-      handles,
-      providers,
-      roots: [...sandboxes.map(box => box.root), ...sharedPluginCacheRoots()],
-    })
+    await disposeSuite(sandboxes, providers)
   }, 60_000)
 
   it('puts the policy, then the caller text, in the root system content, and leaves both out of the user turn and out of a subagent', async () => {

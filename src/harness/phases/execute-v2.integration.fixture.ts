@@ -14,10 +14,9 @@ import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import process from 'node:process'
-import {ACTION_TRACING_OFF} from '@fro-bot/runtime'
-import {createExecAdapter} from '../../services/setup/adapters.js'
-import {installPluginsV2, resolvePluginSpecsV2} from '../../services/setup/plugin-install-v2.js'
+import {ACTION_TRACING_OFF, DEFAULT_OPENCODE_V2_TIMEOUTS} from '@fro-bot/runtime'
 import {createMockLogger, unwrapOk} from '../../shared/test-helpers.js'
+import {disposeSandboxes} from './sandbox-dispose.fixture.js'
 import {startActionOpenCodeV2} from './v2-server.js'
 
 export const BINARY = process.env.FRO_BOT_OPENCODE_V2_BIN
@@ -35,12 +34,16 @@ export interface Sandbox {
   readonly env: NodeJS.ProcessEnv
 }
 
+/** Every server a suite started; its `afterAll` shuts them down. */
+export const handles: OpenCodeV2ServerHandle[] = []
+
 let sharedPluginCache: string | undefined
 
 /**
- * One XDG cache home for every sandbox of this suite file. The plugin install writes about half a GiB into it, and
- * `installPluginsV2` skips a spec that is already cached, so each file pays for the install once instead of once per
- * test. No test asserts a fresh install. Created on first use; hand `sharedPluginCacheRoots()` to `disposeSandboxes`.
+ * One XDG cache home for every sandbox of this suite file. The plugin install writes about half a GiB into it.
+ * `startActionOpenCodeV2` checks that cache before it installs (`arePluginsCachedV2`), and the suites no longer install
+ * on their own, so each file pays for the install once instead of once per test. No test asserts a fresh install.
+ * Created on first use and removed by `disposeSuite`.
  */
 function sharedPluginCacheHome(): string {
   sharedPluginCache ??= mkdtempSync(path.join(os.tmpdir(), 'v2-exec-it-cache-'))
@@ -50,6 +53,45 @@ function sharedPluginCacheHome(): string {
 /** The shared plugin cache directory, once a sandbox has created it. */
 export function sharedPluginCacheRoots(): readonly string[] {
   return sharedPluginCache === undefined ? [] : [sharedPluginCache]
+}
+
+/**
+ * The longest a server's own shutdown can run: it interrupts owned sessions for up to `interruptSettleTimeoutMs`, waits
+ * `exitTimeoutMs` for the exit and `killConfirmTimeoutMs` after a SIGKILL (`DEFAULT_OPENCODE_V2_TIMEOUTS`), plus 3 s of slack. The
+ * suites override only `agentReadyTimeoutMs`, so the defaults hold.
+ */
+export const SERVER_SHUTDOWN_DEADLINE_MS =
+  DEFAULT_OPENCODE_V2_TIMEOUTS.interruptSettleTimeoutMs +
+  DEFAULT_OPENCODE_V2_TIMEOUTS.exitTimeoutMs +
+  DEFAULT_OPENCODE_V2_TIMEOUTS.killConfirmTimeoutMs +
+  3_000
+
+/** A scripted provider stops by closing its HTTP server; no budget behind it, so a short deadline. */
+export const PROVIDER_STOP_DEADLINE_MS = 5_000
+
+/**
+ * The `afterAll` of a suite file: shuts every started server down, stops the providers, and removes every sandbox and the
+ * shared plugin cache, whatever failed before. Worst case is both deadlines in sequence (20 s + 5 s), inside the suites'
+ * 60 s hook budget.
+ */
+export async function disposeSuite(
+  sandboxes: readonly Sandbox[],
+  providers: readonly Provider[],
+  remove?: (root: string) => void,
+): Promise<void> {
+  const roots = [...sandboxes.map(box => box.root), ...sharedPluginCacheRoots()]
+  try {
+    await disposeSandboxes({
+      handles,
+      providers,
+      roots,
+      serverTimeoutMs: SERVER_SHUTDOWN_DEADLINE_MS,
+      providerTimeoutMs: PROVIDER_STOP_DEADLINE_MS,
+      ...(remove === undefined ? {} : {remove}),
+    })
+  } finally {
+    sharedPluginCache = undefined
+  }
 }
 
 export function createSandbox(): Sandbox {
@@ -161,9 +203,6 @@ export function operatorConfig(
   })
 }
 
-/** Every server a suite started; its `afterAll` shuts them down. */
-export const handles: OpenCodeV2ServerHandle[] = []
-
 export type ScriptStep = {readonly tool: string; readonly args: Record<string, unknown>} | {readonly text: string}
 
 /**
@@ -250,17 +289,6 @@ export async function startRealServer(
   process.env.GITHUB_WORKSPACE = box.repo
   process.env.GITHUB_RUN_ID = '78'
   process.env.GITHUB_RUN_ATTEMPT = '1'
-  const specs = unwrapOk(resolvePluginSpecsV2('latest')).specs
-  unwrapOk(
-    await installPluginsV2({
-      logger: createMockLogger(),
-      execAdapter: createExecAdapter(),
-      opencodeBinaryPath: BINARY as string,
-      specs,
-      cacheHome: box.cacheHome,
-      env: box.env,
-    }),
-  )
   const started = await startActionOpenCodeV2({
     binaryPath: BINARY as string,
     workspacePath: box.repo,

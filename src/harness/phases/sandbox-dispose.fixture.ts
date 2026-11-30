@@ -8,57 +8,82 @@
 
 import {rmSync} from 'node:fs'
 
-const DEFAULT_STEP_TIMEOUT_MS = 15_000
-
 export interface DisposeSandboxesOptions {
   readonly handles: readonly {readonly shutdown: () => Promise<unknown>}[]
   readonly providers: readonly {readonly stop: () => Promise<unknown>}[]
   /** Directories to remove: every sandbox root, plus anything shared across them (the plugin cache). */
   readonly roots: readonly string[]
-  /** Bound on each `shutdown()` and each `stop()`. Default 15 s. */
-  readonly timeoutMs?: number
+  /**
+   * Deadline for each server `shutdown()`. It must exceed the runtime's own shutdown budget (interrupt settle + exit +
+   * kill confirm): the race stops waiting without cancelling, so a deadline inside that budget would let the roots be
+   * removed under a server that is still exiting.
+   */
+  readonly serverTimeoutMs: number
+  /** Deadline for each provider `stop()`. */
+  readonly providerTimeoutMs: number
+  /** Removes one root. Default: recursive, forced `rmSync`. A seam for a removal that fails. */
+  readonly remove?: (root: string) => void
 }
 
-/** Runs `step` and returns what it rejected with, or what it timed out with; `undefined` when it finished in time. */
-async function settle(label: string, timeoutMs: number, step: () => Promise<unknown>): Promise<unknown> {
+type Settled = {readonly failed: false} | {readonly failed: true; readonly error: unknown}
+
+/**
+ * Runs `step` and reports whether it rejected or ran past `timeoutMs`. Success is tracked apart from the reason, so a
+ * rejection with no reason (`Promise.reject()`) still counts as a failure.
+ */
+async function settle(label: string, timeoutMs: number, step: () => Promise<unknown>): Promise<Settled> {
   let timer: ReturnType<typeof setTimeout> | undefined
   const timeout = new Promise<never>((_, reject) => {
     timer = setTimeout(() => reject(new Error(`${label} timed out after ${timeoutMs} ms`)), timeoutMs)
   })
   try {
     await Promise.race([Promise.resolve().then(step), timeout])
-    return undefined
+    return {failed: false}
   } catch (error) {
-    return error
+    return {failed: true, error}
   } finally {
     clearTimeout(timer)
   }
 }
 
+function collect(failures: unknown[], settled: readonly Settled[]): void {
+  for (const outcome of settled) {
+    if (outcome.failed) failures.push(outcome.error)
+  }
+}
+
+const removeRecursively = (root: string): void => {
+  rmSync(root, {recursive: true, force: true})
+}
+
 /**
- * Stops every server and provider, then removes every root, whatever happened before. Failures are collected and thrown
- * as one `AggregateError` after the removal, so they stay visible without leaving directories behind.
+ * Stops every server and provider, then attempts to remove every root, whatever happened before. Failures are collected
+ * and thrown as one `AggregateError` after the removals, so they stay visible without leaving directories behind.
  */
 export async function disposeSandboxes(options: DisposeSandboxesOptions): Promise<void> {
-  const timeoutMs = options.timeoutMs ?? DEFAULT_STEP_TIMEOUT_MS
+  const remove = options.remove ?? removeRecursively
   const failures: unknown[] = []
   try {
-    const shutdowns = await Promise.all(
-      options.handles.map(async (handle, index) =>
-        settle(`server shutdown #${index}`, timeoutMs, async () => handle.shutdown()),
+    collect(
+      failures,
+      await Promise.all(
+        options.handles.map(async (handle, index) =>
+          settle(`server shutdown #${index}`, options.serverTimeoutMs, async () => handle.shutdown()),
+        ),
       ),
     )
-    failures.push(...shutdowns.filter(failure => failure !== undefined))
-    const stops = await Promise.all(
-      options.providers.map(async (provider, index) =>
-        settle(`provider stop #${index}`, timeoutMs, async () => provider.stop()),
+    collect(
+      failures,
+      await Promise.all(
+        options.providers.map(async (provider, index) =>
+          settle(`provider stop #${index}`, options.providerTimeoutMs, async () => provider.stop()),
+        ),
       ),
     )
-    failures.push(...stops.filter(failure => failure !== undefined))
   } finally {
     for (const root of options.roots) {
       try {
-        rmSync(root, {recursive: true, force: true})
+        remove(root)
       } catch (error) {
         failures.push(error)
       }
@@ -67,7 +92,7 @@ export async function disposeSandboxes(options: DisposeSandboxesOptions): Promis
   if (failures.length > 0) {
     throw new AggregateError(
       failures,
-      `Sandbox disposal had ${failures.length} failure(s); every root was still removed`,
+      `Sandbox disposal had ${failures.length} failure(s); removal was attempted for all ${options.roots.length} root(s)`,
     )
   }
 }

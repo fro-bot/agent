@@ -37,18 +37,16 @@ import {startTlsUpstream, type TlsUpstream} from '../../../packages/runtime/src/
 import pin from '../../../packages/runtime/src/shared/opencode-v2-pin.json'
 import {createActionClientV2} from '../../features/agent/execution-v2.js'
 import {checkpointDatabase} from '../../services/cache/checkpoint.js'
-import {createExecAdapter} from '../../services/setup/adapters.js'
-import {installPluginsV2, resolvePluginSpecsV2} from '../../services/setup/plugin-install-v2.js'
 import {createMockLogger, unwrapOk} from '../../shared/test-helpers.js'
 import {
   BINARY,
   CANARY,
   createSandbox,
+  disposeSuite,
   handles,
   hasBinary,
   MODEL,
   operatorConfig,
-  sharedPluginCacheRoots,
   sse,
   startRealServer,
   startScriptedProvider,
@@ -62,7 +60,6 @@ import {startKeyProxyProcess} from './key-proxy-process.js'
 import {createMcpUpstream, forwardToModel} from './mcp-upstream.fixture.js'
 import {findServicesOwnedByState, killOwnedServices} from './owned-service-processes.js'
 import {releaseOptionsFromExecution, runReleaseV2} from './release-v2.js'
-import {disposeSandboxes} from './sandbox-dispose.fixture.js'
 import {createSessionReaderV2, resolveSessionForLogicalKeyV2} from './session-v2.js'
 import {startActionOpenCodeV2} from './v2-server.js'
 
@@ -444,17 +441,6 @@ async function startBrokeredServer(
   process.env.GITHUB_WORKSPACE = box.repo
   process.env.GITHUB_RUN_ID = '79'
   process.env.GITHUB_RUN_ATTEMPT = '1'
-  const specs = unwrapOk(resolvePluginSpecsV2('latest')).specs
-  unwrapOk(
-    await installPluginsV2({
-      logger: createMockLogger(),
-      execAdapter: createExecAdapter(),
-      opencodeBinaryPath: BINARY as string,
-      specs,
-      cacheHome: box.cacheHome,
-      env: box.env,
-    }),
-  )
   const server = {type: 'remote', url: `${upstream.origin}/mcp`, headers: {Authorization: MCP_AUTHORIZATION}}
   const lifecycle = createUnsandboxedLifecycle()
   const spawned = {config: '', env: ''}
@@ -566,11 +552,7 @@ describe.skipIf(!hasBinary)('runExecute on OpenCode V2 against the real stock bi
   })
 
   afterAll(async () => {
-    await disposeSandboxes({
-      handles,
-      providers,
-      roots: [...sandboxes.map(box => box.root), ...sharedPluginCacheRoots()],
-    })
+    await disposeSuite(sandboxes, providers)
   }, 60_000)
 
   it('runs one prompt: the answer is captured without reasoning, the question tool is neutralized, the outside read is rejected', async () => {
@@ -586,17 +568,6 @@ describe.skipIf(!hasBinary)('runExecute on OpenCode V2 against the real stock bi
     process.env.GITHUB_RUN_ID = '77'
     process.env.GITHUB_RUN_ATTEMPT = '1'
 
-    const specs = unwrapOk(resolvePluginSpecsV2('latest')).specs
-    unwrapOk(
-      await installPluginsV2({
-        logger: createMockLogger(),
-        execAdapter: createExecAdapter(),
-        opencodeBinaryPath: BINARY as string,
-        specs,
-        cacheHome: box.cacheHome,
-        env: box.env,
-      }),
-    )
     const started = await startActionOpenCodeV2({
       binaryPath: BINARY as string,
       workspacePath: box.repo,
