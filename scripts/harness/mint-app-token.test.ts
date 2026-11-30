@@ -472,7 +472,7 @@ describe('main — error paths (fail closed)', () => {
       .fn()
       .mockResolvedValueOnce(jsonResponse(200, {id: 999}))
       .mockResolvedValueOnce(
-        jsonResponse(201, {...VALID_TOKEN_BODY, permissions: {contents: 'write', metadata: 'read', issues: 'write'}}),
+        jsonResponse(201, {...VALID_TOKEN_BODY, permissions: {...PERMISSIONS, administration: 'write'}}),
       )
     installFetchMock(fetchMock)
 
