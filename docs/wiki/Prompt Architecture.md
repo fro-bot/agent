@@ -1,7 +1,7 @@
 ---
 type: subsystem
-last-updated: "2026-11-23"
-updated-by: "8ca1022d"
+last-updated: "2026-11-30"
+updated-by: "b4bd0a93"
 sources:
   - src/harness/phases/brokered-push-plan.ts
   - src/features/agent/prompt-sender-v2.ts
@@ -88,6 +88,8 @@ Reference files are materialized to disk before being attached to the SDK sessio
 Materialization failures use the runtime's non-throwing `toErrorMessage` helper, so even an error value with a broken string conversion can be logged without replacing the original failure with a reporting exception (`packages/runtime/src/agent/reference-files.ts`).
 
 ## Hydrated Context
+
+On `pull_request` runs, the environment section reports the posting login and event head SHA, and a synchronize event adds the before SHA. These fields come from setup and the normalized trigger, so they remain visible if PR hydration fails. The posting login is identified as unverified when appropriate and as not applicable when posting is disabled. Hydrated review entries separately show the commit attached to each review when GitHub supplied it, so a verdict on an earlier commit can be distinguished from one on the event head.
 
 Discussion mentions use the trusted discussion target for a bounded GraphQL read (`src/features/context/discussion.ts`). The prompt puts the resulting metadata under `<discussion>` and attaches the body and comments as reference files. If hydration fails, the prompt keeps the event's facts; it does not look up an issue with the same number.
 

@@ -1,7 +1,7 @@
 ---
 type: subsystem
-last-updated: "2026-11-23"
-updated-by: "8ca1022d"
+last-updated: "2026-11-30"
+updated-by: "b4bd0a93"
 sources:
   - src/services/cache/paths.ts
   - src/harness/phases/log-snapshot.ts
@@ -82,6 +82,8 @@ The repository segment replaces its slash with a dash. Branch-specific restore i
 For a V2 run, restore first checks the configured object store's `sessions-v2/` object, then its V1 `sessions/` object. Only after those miss does Actions-cache restore try V2 branch, V1 branch, V2 repository, and V1 repository, in that order. Each cache tier has its own path list and call because Actions cache derives an archive version from those paths. V2 saves only to its own namespace, leaving V1 backups available. Both generations currently name the main database `opencode.db`, but share neither cache prefix nor object-store prefix.
 
 V2 is now the default in cache-key and content-sync helpers, not a choice derived from a saved version string. The main step and post hook always save V2 paths; V1 is requested explicitly only by restore fallback tiers. This retains migration without retaining a V1 execution backend.
+
+`skip-cache: true` (or the legacy `SKIP_CACHE=true`) bypasses session restore and save, including the S3 session object. The Action saves the input in step state so the post hook honors it even if the main step stopped before recording a save result. Logs and run metadata remain eligible under their own rules.
 
 ### V1 history import on a V2 run
 
