@@ -170,6 +170,7 @@ Provide inputs via the `with:` block. Only `github-token` and `auth-json` are re
 A few inputs most workflows touch:
 
 - **`prompt`** — custom prompt; required for `schedule` and `workflow_dispatch`.
+- **`system-prompt-append`** — trusted, static guidance added to the root agent's system prompt.
 - **`agent`** / **`model`** — choose the agent (a primary agent, not a subagent) or the model (`provider/model`). With no `model`, the run uses `opencode/big-pickle`, a free model that needs no credentials. Supplying credentials in `auth-json` does not change that: set `model` to run on your own provider. The Action leaves every built-in provider enabled unless you restrict them in `opencode-config`; see [Choosing a model and restricting providers](docs/wiki/Setup%20and%20Configuration.md#choosing-a-model-and-restricting-providers).
 - **`timeout`** — OpenCode execution timeout in milliseconds; governs the Action's internal execution deadline only, not the whole GitHub Actions job. Default `1800000` (30 minutes); `0` disables the Action-internal execution deadline. Set the job's `timeout-minutes` as the whole-job/process backstop, with headroom beyond this value for setup, fallback response delivery, and cleanup.
 - **`response-mode`** — `github` (default) posts exactly one comment or review; `none` suppresses all GitHub writes and uses the run log as the response surface.
@@ -184,6 +185,7 @@ A few inputs most workflows touch:
 | `auth-json` | Yes | — | JSON object mapping provider IDs to auth configs. These credentials are used only by a model on those providers: set `model` to choose one. Pass `{}` to run on the free default model with no credentials |
 | `trusted-head-sha` | No | — | Trusted same-repository PR head SHA anchor used for brokered pushes; empty when unavailable |
 | `prompt` | No | — | Custom prompt for the agent |
+| `system-prompt-append` | No | — | Trusted, static guidance appended to the root agent's system prompt (not subagents'). Never build it from event payloads or PR content, and never put secrets in it. See [System Policy](docs/wiki/Prompt%20Architecture.md#system-policy) |
 | `output-mode` | No | `auto` | Requested delivery mode for `schedule`/`workflow_dispatch` runs (`auto`, `working-dir`, `branch-pr`) |
 | `session-retention` | No | `50` | Number of sessions to retain before pruning |
 | `s3-backup` | No | `false` | Enable S3 write-through backup. Also enables Action coordination: a lock acquisition error fails the run (`invocation-outcome=failed`) instead of running unlocked |

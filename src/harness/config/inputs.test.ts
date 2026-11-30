@@ -681,6 +681,115 @@ describe('parseActionInputs', () => {
     })
   })
 
+  describe('system-prompt-append', () => {
+    // The OpenCode instruction-entry cap: 256 KiB of the JSON-serialized value, which includes its two quotes.
+    const LIMIT = 262144
+
+    it('trims the text and carries it through', () => {
+      // #given
+      mockInputs({'system-prompt-append': '  Always cite sources.\n'})
+
+      // #when
+      const result = parseActionInputs()
+
+      // #then
+      expect(result.success && result.data.systemPromptAppend).toBe('Always cite sources.')
+    })
+
+    it.each([undefined, '', '   ', '\n\t  \n'])('parses %j to null', value => {
+      // #given
+      mockInputs(value === undefined ? {} : {'system-prompt-append': value})
+
+      // #when
+      const result = parseActionInputs()
+
+      // #then
+      expect(result.success && result.data.systemPromptAppend).toBeNull()
+    })
+
+    it('accepts a value serialized to exactly 256 KiB and rejects one byte more', () => {
+      // #given the two quotes of the serialized form count against the limit
+      const atLimit = 'a'.repeat(LIMIT - 2)
+      const overLimit = 'a'.repeat(LIMIT - 1)
+
+      // #when
+      mockInputs({'system-prompt-append': atLimit})
+      const accepted = parseActionInputs()
+      mockInputs({'system-prompt-append': overLimit})
+      const rejected = parseActionInputs()
+
+      // #then
+      expect(accepted.success && accepted.data.systemPromptAppend).toBe(atLimit)
+      expect(rejected.success).toBe(false)
+    })
+
+    it.each([
+      ['a multibyte character', 'é', 2],
+      ['a quote', '"', 2],
+      ['a backslash', '\\', 2],
+      ['a newline', '\n', 2],
+    ])('counts %s at its serialized size', (_name, char, bytes) => {
+      // #given a value that serializes to exactly the limit, and one that serializes to two bytes more
+      const edge = (repeat: number): string => `x${char.repeat(repeat)}x`
+      const fits = (LIMIT - 4) / bytes
+
+      // #when
+      mockInputs({'system-prompt-append': edge(fits)})
+      const accepted = parseActionInputs()
+      mockInputs({'system-prompt-append': edge(fits + 1)})
+      const rejected = parseActionInputs()
+
+      // #then
+      expect(accepted.success).toBe(true)
+      expect(rejected.success).toBe(false)
+    })
+
+    it('names the input and its serialized size in the rejection, without any of its text', () => {
+      // #given
+      const marker = 'OPERATOR-TEXT-MARKER'
+      mockInputs({'system-prompt-append': marker + 'a'.repeat(LIMIT)})
+
+      // #when
+      const result = parseActionInputs()
+
+      // #then
+      const message = result.success ? '' : result.error.message
+      expect(message).toContain('system-prompt-append')
+      expect(message).toContain(String(LIMIT + marker.length + 2))
+      expect(message).not.toContain(marker)
+    })
+
+    it('does not register the text as a secret', () => {
+      // #given
+      mockInputs({'system-prompt-append': 'Policy text'})
+
+      // #when
+      parseActionInputs()
+
+      // #then
+      expect(mocks.setSecret).not.toHaveBeenCalledWith('Policy text')
+    })
+
+    it('documents the root-only trust boundary in action.yaml and gives the input no default', () => {
+      // #given the committed action metadata
+      const actionYaml = fs.readFileSync(path.resolve(import.meta.dirname, '../../../action.yaml'), 'utf8')
+
+      // #when locating the input block
+      const block = /\n {2}system-prompt-append:\n([\s\S]*?)(?=\n {2}[\w-]+:\n|\n\S)/.exec(actionYaml)?.[1] ?? ''
+      const description = block.replaceAll(/\s+/g, ' ')
+
+      // #then
+      expect(block.length).toBeGreaterThan(0)
+      expect(block).not.toContain('default:')
+      expect(description).toContain('root')
+      expect(description).toContain('subagents')
+      expect(description).toContain('static')
+      expect(description).toContain('event payloads')
+      expect(description).toContain('permissions')
+      expect(description).toContain('secrets')
+    })
+  })
+
   describe('isolate-agent', () => {
     it.each(['', '  ', 'false', 'FALSE', ' False '])('does not treat %j as an isolation request', value => {
       // #when / #then

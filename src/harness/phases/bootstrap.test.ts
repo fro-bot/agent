@@ -80,6 +80,7 @@ function createActionInputs(overrides: Partial<ActionInputs> = {}): ActionInputs
     authJson: '{"anthropic":{"type":"api","key":"sk-ant-test"}}',
     trustedHeadSha: '',
     prompt: null,
+    systemPromptAppend: null,
     sessionRetention: 50,
     opencodeVersion: DEFAULT_OPENCODE_VERSION,
     outputMode: 'branch-pr',

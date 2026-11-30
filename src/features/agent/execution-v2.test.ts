@@ -3,7 +3,7 @@
  * reasoning, form cancel, permission reject, retry on a stream that never connects, provider-error mapping and the
  * deadline interrupt. The V1 counterparts live in `execution.test.ts` and `execution.stream-connect.test.ts`.
  */
-import type {OpenCodeV2ServerHandle} from '@fro-bot/runtime'
+import type {OpenCodeV2ServerHandle, V2CallError} from '@fro-bot/runtime'
 import type {LifecycleSpan} from '../../shared/lifecycle-tracer.js'
 import type {Logger} from '../../shared/logger.js'
 import type {PromptOptions} from './types.js'
@@ -29,6 +29,7 @@ import {
   type EventPipe,
 } from './execution-v2.fixture.js'
 import {cancelFormV2, executeOpenCodeV2, interruptRootSession, replyToPermissionAskV2} from './execution-v2.js'
+import {buildAgentPrompt} from './prompt.js'
 import {EVENT_STREAM_CONNECT_TIMEOUT_MS, MAX_LLM_RETRIES, RETRY_DELAYS_MS} from './retry-v2.js'
 
 const consoleMock = vi.hoisted(() => ({outputTextContent: vi.fn(), outputToolExecution: vi.fn()}))
@@ -41,7 +42,7 @@ vi.mock('node:fs/promises', () => ({
 }))
 
 vi.mock('./prompt.js', () => ({
-  buildAgentPrompt: vi.fn().mockReturnValue({text: 'Built prompt', referenceFiles: []}),
+  buildAgentPrompt: vi.fn().mockReturnValue({text: 'Built prompt', policy: 'Built policy', referenceFiles: []}),
 }))
 
 vi.mock('./reference-files.js', () => ({
@@ -96,6 +97,26 @@ function usageRecord(input: number, cost: number): unknown {
       model: {providerID: 'anthropic', id: 'claude-x'},
     },
   }
+}
+
+function putCalls(server: ReturnType<typeof createFakeServer>): readonly [string, string, string, AbortSignal][] {
+  return server.calls.putInstructionEntry.mock.calls as [string, string, string, AbortSignal][]
+}
+
+/** A write that answers 503, but only once the deadline has aborted it. */
+async function http503OnAbort(
+  _sessionId: string,
+  _key: string,
+  _value: string,
+  signal?: AbortSignal,
+): Promise<unknown> {
+  return new Promise(resolve => {
+    signal?.addEventListener('abort', () => resolve({success: false, error: {kind: 'http', status: 503}}), {once: true})
+  })
+}
+
+function loggedText(logger: Logger): string {
+  return JSON.stringify([logger.debug, logger.info, logger.warning, logger.error].map(fn => (fn as Mock).mock.calls))
 }
 
 async function advance(totalMs: number, stepMs = 250): Promise<void> {
@@ -419,6 +440,287 @@ describe('executeOpenCodeV2', () => {
       // #then the wait ended and the POST never went out
       expect(await result).toMatchObject({success: false})
       expect(server.calls.prompt).not.toHaveBeenCalled()
+    })
+  })
+
+  describe('instruction entry sync', () => {
+    const POLICY_MARKER = 'POLICY-MARKER-7f3a'
+    const CALLER_MARKER = 'CALLER-MARKER-9c1e'
+    const OK = {success: true, data: undefined} as const
+    const failure = (error: V2CallError) => ({success: false, error}) as const
+
+    beforeEach(() => {
+      vi.mocked(buildAgentPrompt).mockReturnValue({
+        text: 'Built prompt',
+        policy: POLICY_MARKER,
+        referenceFiles: [],
+      })
+    })
+
+    afterEach(() => {
+      vi.mocked(buildAgentPrompt).mockReturnValue({text: 'Built prompt', policy: 'Built policy', referenceFiles: []})
+    })
+
+    async function runSync(
+      server: ReturnType<typeof createFakeServer>,
+      options: {readonly caller?: string | null; readonly resume?: boolean; readonly timeoutMs?: number} = {},
+    ) {
+      const result = executeOpenCodeV2(
+        {...promptOptions(), systemPromptAppend: options.caller ?? null},
+        logger,
+        {
+          agent: null,
+          model: null,
+          timeoutMs: options.timeoutMs ?? 60_000,
+          ...(options.resume === true ? {continueSessionId: ROOT_SESSION_ID} : {}),
+        },
+        handle(),
+        undefined,
+        server.client,
+      )
+      await advance(2_000)
+      return result
+    }
+
+    it('writes the policy, then deletes the caller entry when the input is unset, before the prompt of a fresh session', async () => {
+      // #given
+      const server = createFakeServer({onPrompt: (_, pipe) => succeedWithText(pipe)})
+
+      // #when
+      const outcome = await runSync(server)
+
+      // #then
+      expect(outcome).toMatchObject({success: true})
+      expect(server.order.filter(step => step !== 'subscribe')).toEqual([
+        'createSession',
+        'putInstructionEntry',
+        'deleteInstructionEntry',
+        'prompt',
+      ])
+      expect(server.calls.putInstructionEntry).toHaveBeenCalledTimes(1)
+      expect(server.calls.putInstructionEntry).toHaveBeenCalledWith(
+        ROOT_SESSION_ID,
+        'frobot-0-policy',
+        POLICY_MARKER,
+        expect.any(AbortSignal),
+      )
+      expect(server.calls.deleteInstructionEntry).toHaveBeenCalledWith(
+        ROOT_SESSION_ID,
+        'frobot-1-caller',
+        expect.any(AbortSignal),
+      )
+    })
+
+    it('writes the policy and the caller entry after the switch on a resumed session, before the prompt', async () => {
+      // #given
+      const server = createFakeServer({onPrompt: (_, pipe) => succeedWithText(pipe)})
+
+      // #when
+      const outcome = await runSync(server, {resume: true, caller: CALLER_MARKER})
+
+      // #then
+      expect(outcome).toMatchObject({success: true})
+      expect(server.calls.createSession).not.toHaveBeenCalled()
+      expect(server.calls.deleteInstructionEntry).not.toHaveBeenCalled()
+      expect(putCalls(server).map(call => [call[1], call[2]])).toEqual([
+        ['frobot-0-policy', POLICY_MARKER],
+        ['frobot-1-caller', CALLER_MARKER],
+      ])
+      const switched = server.calls.switchModel.mock.invocationCallOrder[0] ?? Number.POSITIVE_INFINITY
+      const [policyPut = 0, callerPut = 0] = server.calls.putInstructionEntry.mock.invocationCallOrder
+      const prompted = server.calls.prompt.mock.invocationCallOrder[0] ?? 0
+      expect(switched).toBeLessThan(policyPut)
+      expect(policyPut).toBeLessThan(callerPut)
+      expect(callerPut).toBeLessThan(prompted)
+    })
+
+    it('sends a user turn with the delivery selector and none of the policy', async () => {
+      // #given the real prompt builder
+      const actual = await vi.importActual<typeof import('./prompt.js')>('./prompt.js')
+      vi.mocked(buildAgentPrompt).mockImplementationOnce(actual.buildAgentPrompt)
+      const server = createFakeServer({onPrompt: (_, pipe) => succeedWithText(pipe)})
+
+      // #when
+      await runSync(server)
+
+      // #then
+      const sentText = (server.calls.prompt.mock.calls[0]?.[0] as {text: string}).text
+      const policy = server.calls.putInstructionEntry.mock.calls[0]?.[2] as string
+      expect(sentText).toContain('<delivery_selector>')
+      expect(policy.length).toBeGreaterThan(500)
+      const policyLines = policy.split('\n').filter(line => line.trim().length > 40)
+      expect(policyLines.length).toBeGreaterThan(5)
+      expect(policyLines.filter(line => sentText.includes(line))).toEqual([])
+    })
+
+    it('retries a policy write that failed with a 5xx once, then sends the prompt', async () => {
+      // #given
+      const server = createFakeServer({onPrompt: (_, pipe) => succeedWithText(pipe)})
+      server.calls.putInstructionEntry.mockResolvedValueOnce(failure({kind: 'http', status: 503}))
+
+      // #when
+      const outcome = await runSync(server)
+
+      // #then
+      expect(outcome).toMatchObject({success: true})
+      expect(server.calls.putInstructionEntry).toHaveBeenCalledTimes(2)
+      expect(putCalls(server).map(call => call[1])).toEqual(['frobot-0-policy', 'frobot-0-policy'])
+      expect(server.calls.prompt).toHaveBeenCalledTimes(1)
+    })
+
+    it('retries a network failure once', async () => {
+      // #given
+      const server = createFakeServer({onPrompt: (_, pipe) => succeedWithText(pipe)})
+      server.calls.putInstructionEntry.mockResolvedValueOnce(failure({kind: 'network', message: 'reset'}))
+
+      // #when
+      const outcome = await runSync(server)
+
+      // #then
+      expect(outcome).toMatchObject({success: true})
+      expect(server.calls.putInstructionEntry).toHaveBeenCalledTimes(2)
+    })
+
+    it('fails the run before any prompt when the 5xx repeats', async () => {
+      // #given
+      const server = createFakeServer()
+      server.calls.putInstructionEntry
+        .mockResolvedValueOnce(failure({kind: 'http', status: 500}))
+        .mockResolvedValueOnce(failure({kind: 'http', status: 502}))
+
+      // #when
+      const outcome = await runSync(server)
+
+      // #then
+      expect(outcome).toMatchObject({success: false, exitCode: 1})
+      expect(outcome.error).toBe('Failed to sync session instruction entry frobot-0-policy (PUT, http 502, 2 attempts)')
+      expect(server.calls.putInstructionEntry).toHaveBeenCalledTimes(2)
+      expect(server.calls.deleteInstructionEntry).not.toHaveBeenCalled()
+      expect(server.calls.prompt).not.toHaveBeenCalled()
+      expect(server.calls.subscribeEvents).not.toHaveBeenCalled()
+    })
+
+    it.each([
+      [{kind: 'http', status: 413} as const, 'http 413'],
+      [{kind: 'http', status: 404} as const, 'http 404'],
+      [{kind: 'auth', status: 401} as const, 'auth 401'],
+      [{kind: 'http', status: 400} as const, 'http 400'],
+      [{kind: 'aborted'} as const, 'aborted'],
+    ])('fails at once, without a retry or a prompt, on %j', async (error, detail) => {
+      // #given
+      const server = createFakeServer()
+      server.calls.putInstructionEntry.mockResolvedValueOnce(failure(error))
+
+      // #when
+      const outcome = await runSync(server)
+
+      // #then
+      expect(outcome).toMatchObject({success: false})
+      expect(outcome.error).toBe(`Failed to sync session instruction entry frobot-0-policy (PUT, ${detail}, 1 attempt)`)
+      expect(server.calls.putInstructionEntry).toHaveBeenCalledTimes(1)
+      expect(server.calls.deleteInstructionEntry).not.toHaveBeenCalled()
+      expect(server.calls.prompt).not.toHaveBeenCalled()
+    })
+
+    it('fails before the prompt, naming the caller entry, when the policy lands and the caller write fails twice', async () => {
+      // #given
+      const server = createFakeServer()
+      server.calls.putInstructionEntry
+        .mockResolvedValueOnce(OK)
+        .mockResolvedValueOnce(failure({kind: 'http', status: 500}))
+        .mockResolvedValueOnce(failure({kind: 'http', status: 500}))
+
+      // #when
+      const outcome = await runSync(server, {caller: CALLER_MARKER})
+
+      // #then
+      expect(outcome).toMatchObject({success: false})
+      expect(outcome.error).toBe('Failed to sync session instruction entry frobot-1-caller (PUT, http 500, 2 attempts)')
+      expect(server.calls.putInstructionEntry).toHaveBeenCalledTimes(3)
+      expect(server.calls.prompt).not.toHaveBeenCalled()
+    })
+
+    it('names the operation when removing the caller entry fails', async () => {
+      // #given
+      const server = createFakeServer()
+      server.calls.deleteInstructionEntry.mockResolvedValueOnce(failure({kind: 'http', status: 401}))
+
+      // #when
+      const outcome = await runSync(server)
+
+      // #then
+      expect(outcome.error).toBe(
+        'Failed to sync session instruction entry frobot-1-caller (DELETE, http 401, 1 attempt)',
+      )
+      expect(server.calls.prompt).not.toHaveBeenCalled()
+    })
+
+    it('reports a deadline that expires during the sync as the execution timeout and writes nothing more', async () => {
+      // #given a policy write that never answers
+      const server = createFakeServer()
+      server.calls.putInstructionEntry.mockReturnValueOnce(new Promise<never>(() => undefined))
+
+      // #when
+      const result = executeOpenCodeV2(
+        {...promptOptions(), systemPromptAppend: CALLER_MARKER},
+        logger,
+        {agent: null, model: null, timeoutMs: 3_000},
+        handle(),
+        undefined,
+        server.client,
+      )
+      await advance(8_000)
+
+      // #then
+      const outcome = await result
+      expect(outcome).toMatchObject({success: false, exitCode: 130})
+      expect(outcome.error).toContain('timed out')
+      expect(server.calls.putInstructionEntry).toHaveBeenCalledTimes(1)
+      expect(server.calls.deleteInstructionEntry).not.toHaveBeenCalled()
+      expect(server.calls.prompt).not.toHaveBeenCalled()
+    })
+
+    it('does not retry a write that fails after the deadline fired', async () => {
+      // #given a policy write that fails with a 5xx only after the deadline
+      const server = createFakeServer()
+      // The fixture types its mocks as bare `vi.fn`, whose implementation slot lint reads as a void callback.
+      // eslint-disable-next-line @typescript-eslint/no-misused-promises
+      server.calls.putInstructionEntry.mockImplementationOnce(http503OnAbort)
+
+      // #when
+      const result = executeOpenCodeV2(
+        promptOptions(),
+        logger,
+        {agent: null, model: null, timeoutMs: 3_000},
+        handle(),
+        undefined,
+        server.client,
+      )
+      await advance(8_000)
+
+      // #then
+      expect(await result).toMatchObject({success: false, exitCode: 130})
+      expect(server.calls.putInstructionEntry).toHaveBeenCalledTimes(1)
+      expect(server.calls.prompt).not.toHaveBeenCalled()
+    })
+
+    it('puts neither the policy nor the caller text in a failure message or a log line', async () => {
+      // #given a caller write that fails twice
+      const server = createFakeServer()
+      server.calls.putInstructionEntry
+        .mockResolvedValueOnce(OK)
+        .mockResolvedValueOnce(failure({kind: 'http', status: 500}))
+        .mockResolvedValueOnce(failure({kind: 'http', status: 500}))
+
+      // #when
+      const outcome = await runSync(server, {caller: CALLER_MARKER})
+
+      // #then
+      expect(outcome.success).toBe(false)
+      const everything = `${outcome.error ?? ''}${loggedText(logger)}`
+      expect(everything).toContain('frobot-1-caller')
+      expect(everything).not.toContain(POLICY_MARKER)
+      expect(everything).not.toContain(CALLER_MARKER)
     })
   })
 

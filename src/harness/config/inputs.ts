@@ -2,6 +2,7 @@ import type {Result} from '@bfra.me/es/result'
 import type {ObjectStoreConfig} from '@fro-bot/runtime'
 import type {SecretRegistry} from '../../shared/secret-registry.js'
 import type {ActionInputs, ModelConfig, OutputMode, ResponseMode, TracingInputs} from '../../shared/types.js'
+import {Buffer} from 'node:buffer'
 import process from 'node:process'
 import * as core from '@actions/core'
 import * as github from '@actions/github'
@@ -201,6 +202,8 @@ export function parseActionInputs(options: ParseActionInputsOptions = {}): Resul
     const promptRaw = core.getInput('prompt').trim()
     const prompt = promptRaw.length > 0 ? promptRaw : null
 
+    const systemPromptAppend = parseSystemPromptAppend(core.getInput('system-prompt-append'))
+
     const outputModeRaw = core.getInput('output-mode').trim().toLowerCase()
     const outputMode: OutputMode = outputModeRaw.length > 0 ? parseOutputMode(outputModeRaw) : 'auto'
 
@@ -321,6 +324,7 @@ export function parseActionInputs(options: ParseActionInputsOptions = {}): Resul
       authJson,
       trustedHeadSha,
       prompt,
+      systemPromptAppend,
       outputMode,
       responseMode,
       sessionRetention,
@@ -345,6 +349,26 @@ export function parseActionInputs(options: ParseActionInputsOptions = {}): Resul
   } catch (error) {
     return err(error instanceof Error ? error : new Error(String(error)))
   }
+}
+
+/**
+ * OpenCode rejects a session instruction entry whose JSON-serialized value exceeds 256 KiB (HTTP 413), so the input is
+ * bounded at parse time instead of failing every run at the sync. The text is operator-written policy and is never
+ * echoed: the error carries only the input name and the size.
+ */
+const MAX_SYSTEM_PROMPT_APPEND_BYTES = 262144
+
+function parseSystemPromptAppend(input: string): string | null {
+  const value = input.trim()
+  if (value.length === 0) return null
+
+  const bytes = Buffer.byteLength(JSON.stringify(value), 'utf8')
+  if (bytes > MAX_SYSTEM_PROMPT_APPEND_BYTES) {
+    throw new Error(
+      `Input 'system-prompt-append' is too large: ${bytes} bytes serialized, maximum ${MAX_SYSTEM_PROMPT_APPEND_BYTES}`,
+    )
+  }
+  return value
 }
 
 /**

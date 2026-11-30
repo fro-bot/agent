@@ -14,9 +14,13 @@ import {createRemoteOpenCodeV2Client} from './remote-client-v2.js'
  *
  * They are a separate factory on purpose: the gateway's workspace proxy allowlists exactly what
  * `createRemoteOpenCodeV2Client` sends (`gateway-routes-v2.ts`, with a drift guard), so a route added to that client
- * widens the privileged bearer proxy. These four routes are the Action's own, against a server it owns, and are never
+ * widens the privileged bearer proxy. These routes are the Action's own, against a server it owns, and are never
  * allowlisted for the gateway.
  *
+ * - `PUT`/`DELETE /api/experimental/session/:id/instructions/entries/:key` write and remove a session instruction entry
+ *   (204 on success, 404 for an unknown session, 413 above 256 KiB serialized). A PUT before the session's first model
+ *   step lands in its frozen system baseline; a byte-identical PUT and a DELETE of a missing key are no-ops. Subagent
+ *   sessions get no entries.
  * - `POST /api/session/:id/agent` and `/model` set the agent and model of a continued session. A new session takes
  *   them at creation (`createSession`).
  * - `POST /api/experimental/session/:id/wait` answers 204 once no execution of the session is active. It also answers
@@ -52,6 +56,17 @@ export interface ActionOpenCodeV2Client extends RemoteOpenCodeV2Client {
     readonly archived?: boolean
     readonly signal?: AbortSignal
   }) => Promise<Result<undefined, V2CallError>>
+  readonly putInstructionEntry: (
+    sessionId: string,
+    key: string,
+    value: string,
+    signal?: AbortSignal,
+  ) => Promise<Result<undefined, V2CallError>>
+  readonly deleteInstructionEntry: (
+    sessionId: string,
+    key: string,
+    signal?: AbortSignal,
+  ) => Promise<Result<undefined, V2CallError>>
 }
 
 function trimTrailingSlashes(value: string): string {
@@ -66,7 +81,7 @@ export function createActionOpenCodeV2Client(options: RemoteOpenCodeV2ClientOpti
   const doFetch = options.fetch ?? fetch
 
   async function sendNoContent(input: {
-    readonly method: 'PATCH' | 'POST'
+    readonly method: 'DELETE' | 'PATCH' | 'POST' | 'PUT'
     readonly path: string
     readonly body?: unknown
     readonly signal?: AbortSignal
@@ -95,6 +110,8 @@ export function createActionOpenCodeV2Client(options: RemoteOpenCodeV2ClientOpti
     providerID: model.providerID,
   })
   const sessionPath = (sessionId: string): string => `/api/session/${encodeURIComponent(sessionId)}`
+  const entryPath = (sessionId: string, key: string): string =>
+    `/api/experimental/session/${encodeURIComponent(sessionId)}/instructions/entries/${encodeURIComponent(key)}`
 
   return {
     ...base,
@@ -119,6 +136,21 @@ export function createActionOpenCodeV2Client(options: RemoteOpenCodeV2ClientOpti
       sendNoContent({
         method: 'POST',
         path: `/api/experimental/session/${encodeURIComponent(sessionId)}/wait`,
+        ...(signal === undefined ? {} : {signal}),
+      }),
+
+    putInstructionEntry: async (sessionId, key, value, signal) =>
+      sendNoContent({
+        method: 'PUT',
+        path: entryPath(sessionId, key),
+        body: {value},
+        ...(signal === undefined ? {} : {signal}),
+      }),
+
+    deleteInstructionEntry: async (sessionId, key, signal) =>
+      sendNoContent({
+        method: 'DELETE',
+        path: entryPath(sessionId, key),
         ...(signal === undefined ? {} : {signal}),
       }),
 
