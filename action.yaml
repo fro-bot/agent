@@ -17,6 +17,13 @@ inputs:
   prompt:
     description: Custom prompt for the agent
     required: false
+  system-prompt-append:
+    description: >-
+      Operator-controlled policy appended to the root agent's system prompt. It reaches only the root session, not
+      subagents; rules that must bind subagents belong in permissions or delegation prompts. Use static workflow text or
+      trusted-ref content, never text built from event payloads, PR-head files or other GitHub-authored content. It is
+      stored in the session and sent to the model provider, so it must not hold secrets.
+    required: false
   output-mode:
     description: >-
       Requested delivery mode for schedule/workflow_dispatch runs only. Values:

@@ -288,6 +288,8 @@ export interface SessionContext {
 export interface PromptOptions {
   readonly context: AgentContext
   readonly customPrompt: string | null
+  /** Operator-only `system-prompt-append` text; goes into a session instruction entry, never into the user turn. */
+  readonly systemPromptAppend?: string | null
   readonly cacheStatus: 'corrupted' | 'hit' | 'miss'
   readonly sessionContext?: SessionContext
   readonly logicalKey?: LogicalSessionKey | null

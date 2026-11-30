@@ -105,6 +105,7 @@ function createBootstrap(
       authJson: '{}',
       trustedHeadSha: '',
       prompt: null,
+      systemPromptAppend: null,
       outputMode: 'branch-pr',
       sessionRetention: 50,
       storeConfig: {enabled: false, bucket: '', region: '', prefix: 'test'},

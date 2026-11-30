@@ -132,6 +132,7 @@ function createBootstrap(sandbox?: SandboxLifecycle, tracing: TracingInputs = TR
       authJson: '{}',
       trustedHeadSha: '',
       prompt: null,
+      systemPromptAppend: null,
       outputMode: 'auto',
       sessionRetention: 50,
       storeConfig: {enabled: false, bucket: '', region: '', prefix: ''},
