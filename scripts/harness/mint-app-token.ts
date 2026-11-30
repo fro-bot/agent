@@ -10,9 +10,10 @@
 //      for a SINGLE bounded GET + SINGLE bounded POST under one shared
 //      timeout — no retry loop.
 //   3. Validate the minted token response ALL-OR-NOTHING: token, expires_at,
-//      exact permissions echo, and exact single-repo echo must all hold or
-//      the entire mint is rejected. GitHub adds the implied `metadata: read`
-//      grant to every installation access token — it is not requestable or
+//      and exact permissions echo must all hold or the entire mint is
+//      rejected. The mint is owner-wide: the request carries no
+//      `repositories` field. GitHub adds the implied `metadata: read` grant
+//      to every installation access token — it is not requestable or
 //      declinable — so the echo is pinned to exactly the requested grant
 //      plus that implied read; any other extra, missing, or different grant
 //      still rejects.
@@ -46,10 +47,7 @@ const MINT_TIMEOUT_MS = 30_000
 const JWT_BACKDATE_SECONDS = 60
 const JWT_LIFETIME_SECONDS = 540
 const MAX_TOKEN_LIFETIME_MS = 60 * 60 * 1000
-const SINGLE_REPO_PROFILE = 'single-repo'
-const OWNER_WIDE_PROFILE = 'owner-wide-workflow'
-const SINGLE_REPO_PERMISSIONS: Readonly<Record<string, string>> = {contents: 'write'}
-const OWNER_WIDE_PERMISSIONS: Readonly<Record<string, string>> = {
+const PERMISSIONS: Readonly<Record<string, string>> = {
   contents: 'write',
   pull_requests: 'write',
   issues: 'write',
@@ -61,34 +59,9 @@ const OWNER_WIDE_PERMISSIONS: Readonly<Record<string, string>> = {
 // it is always present in the response echo. The validator pins the echo to
 // exactly the requested grant plus that implied read; any other extra,
 // missing, or different grant still rejects.
-const SINGLE_REPO_PERMISSIONS_ECHO: Readonly<Record<string, string>> = {
-  ...SINGLE_REPO_PERMISSIONS,
+const PERMISSIONS_ECHO: Readonly<Record<string, string>> = {
+  ...PERMISSIONS,
   metadata: 'read',
-}
-const OWNER_WIDE_PERMISSIONS_ECHO: Readonly<Record<string, string>> = {
-  ...OWNER_WIDE_PERMISSIONS,
-  metadata: 'read',
-}
-
-export type AppTokenProfile = typeof SINGLE_REPO_PROFILE | typeof OWNER_WIDE_PROFILE
-
-export function resolveAppTokenProfile(value: string | undefined): AppTokenProfile {
-  const profile = value?.trim() ?? ''
-  if (profile === '' || profile === SINGLE_REPO_PROFILE) {
-    return SINGLE_REPO_PROFILE
-  }
-  if (profile === OWNER_WIDE_PROFILE) {
-    return OWNER_WIDE_PROFILE
-  }
-  throw new Error('unknown-app-token-profile')
-}
-
-function profilePermissions(profile: AppTokenProfile): Readonly<Record<string, string>> {
-  return profile === OWNER_WIDE_PROFILE ? OWNER_WIDE_PERMISSIONS : SINGLE_REPO_PERMISSIONS
-}
-
-function profilePermissionEcho(profile: AppTokenProfile): Readonly<Record<string, string>> {
-  return profile === OWNER_WIDE_PROFILE ? OWNER_WIDE_PERMISSIONS_ECHO : SINGLE_REPO_PERMISSIONS_ECHO
 }
 
 function base64url(input: Buffer | string): string {
@@ -120,11 +93,7 @@ export type ValidateTokenResponseResult =
  * Validate the installation access-token response ALL-OR-NOTHING. Pure — no
  * I/O, never throws; every branch returns a discriminated result.
  */
-export function validateTokenResponse(
-  parsed: unknown,
-  profile: AppTokenProfile = SINGLE_REPO_PROFILE,
-  nowMs = Date.now(),
-): ValidateTokenResponseResult {
+export function validateTokenResponse(parsed: unknown, nowMs = Date.now()): ValidateTokenResponseResult {
   if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
     return {ok: false, reason: 'token response is not an object'}
   }
@@ -146,28 +115,13 @@ export function validateTokenResponse(
     return {ok: false, reason: 'token response permissions is not an object'}
   }
   const permissionEntries = Object.entries(permissions as Record<string, unknown>)
-  const expectedEntries = Object.entries(profilePermissionEcho(profile))
+  const expectedEntries = Object.entries(PERMISSIONS_ECHO)
   if (permissionEntries.length !== expectedEntries.length) {
     return {ok: false, reason: 'token response permissions do not match the requested scope exactly'}
   }
   for (const [key, value] of expectedEntries) {
     if ((permissions as Record<string, unknown>)[key] !== value) {
       return {ok: false, reason: 'token response permissions do not match the requested scope exactly'}
-    }
-  }
-
-  if (profile === SINGLE_REPO_PROFILE) {
-    const repositories = body.repositories
-    if (!Array.isArray(repositories) || repositories.length !== 1) {
-      return {ok: false, reason: 'token response repositories does not name exactly one repository'}
-    }
-    const repository: unknown = repositories[0]
-    if (
-      typeof repository !== 'object' ||
-      repository === null ||
-      (repository as Record<string, unknown>).name !== REPO
-    ) {
-      return {ok: false, reason: 'token response repository echo does not match the requested repository'}
     }
   }
 
@@ -193,7 +147,6 @@ export async function main(): Promise<void> {
     if (privateKey.length > 0) {
       core.setSecret(privateKey)
     }
-    const profile = resolveAppTokenProfile(process.env.FRO_BOT_APP_TOKEN_PROFILE)
     if (appId.length === 0 || privateKey.trim().length === 0) {
       throw new Error('missing-app-credentials')
     }
@@ -252,11 +205,7 @@ export async function main(): Promise<void> {
           'X-GitHub-Api-Version': '2022-11-28',
           'Content-Type': 'application/json',
         },
-        body: JSON.stringify(
-          profile === OWNER_WIDE_PROFILE
-            ? {permissions: profilePermissions(profile)}
-            : {repositories: [REPO], permissions: profilePermissions(profile)},
-        ),
+        body: JSON.stringify({permissions: PERMISSIONS}),
         // Single attempt — no retry loop.
         signal,
       })
@@ -273,7 +222,7 @@ export async function main(): Promise<void> {
       throw new Error('token-mint-failed')
     }
 
-    const result = validateTokenResponse(tokenBody, profile)
+    const result = validateTokenResponse(tokenBody)
     if (!result.ok) {
       throw new Error('token-mint-failed')
     }

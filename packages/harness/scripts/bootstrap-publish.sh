@@ -8,7 +8,7 @@
 #
 # REQUIREMENTS:
 #   - NODE_AUTH_TOKEN must be set to a granular npm token with read+write access
-#     scoped to the five @fro.bot/harness* packages (see BOOTSTRAP.md Step 1).
+#     scoped to the five @fro.bot/harness* packages.
 #   - Or: be logged in via `npm login` with a token that has publish rights.
 #   - npm must be installed and on PATH.
 #
@@ -119,6 +119,6 @@ echo "Bootstrap complete. All 5 package names are now claimed on npm."
 echo ""
 echo "NEXT STEPS:"
 echo "  1. See the revoke reminder below (printed by the exit trap)."
-echo "  2. Configure trusted publishing for each package (see BOOTSTRAP.md Step 2)."
-echo "  3. Run the dry-run validation (see BOOTSTRAP.md Step 3)."
+echo "  2. Configure trusted publishing for each package on npmjs.com."
+echo "  3. Run a dry-run publish to validate the setup."
 echo "================================================================"
