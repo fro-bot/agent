@@ -15,7 +15,14 @@ import * as os from 'node:os'
 import * as path from 'node:path'
 import {DatabaseSync} from 'node:sqlite'
 import {err} from '@bfra.me/es/result'
-import {ACTION_TRACING_OFF, clearHeldClaims, evaluatePermissionV2, SANDBOX_TMP_DIRECTORY} from '@fro-bot/runtime'
+import {
+  ACTION_TRACING_OFF,
+  clearHeldClaims,
+  evaluatePermissionV2,
+  SANDBOX_SHELL_OUTPUT_DIRECTORY,
+  SANDBOX_TMP_DIRECTORY,
+  SANDBOX_TOOL_OUTPUT_DIRECTORY,
+} from '@fro-bot/runtime'
 import {afterEach, beforeEach, describe, expect, it, vi, type Mock} from 'vitest'
 import {checkConfigForKeys} from '../../services/setup/key-proxy-providers.js'
 import {pluginCacheDir, resolvePluginSpecsV2} from '../../services/setup/plugin-install-v2.js'
@@ -146,6 +153,11 @@ function recordingBinary(root: string): {binaryPath: string; launcher: () => str
 }
 
 /** The config the child would receive: the late decision's when it has one, else the start's own. */
+/** A config document with the random name of the run's TMPDIR (fro-bot/agent#2440) masked. */
+function withoutTmpName(document: string): string {
+  return document.replaceAll(/fro-bot-agent-tmp-[A-Za-z0-9]+/g, 'fro-bot-agent-tmp-NAME')
+}
+
 function spawnedContent(deps: Partial<StartActionOpenCodeV2Deps>): Record<string, unknown> {
   const spawn = vi.mocked(deps.startServer as StartServer).mock.calls[0]?.[0]
   const decided = typeof spawn?.tracingHost === 'function' ? spawn.tracingHost().config : undefined
@@ -286,8 +298,12 @@ describe('startActionOpenCodeV2', () => {
     expect(startArgs?.expectedPluginIds).toEqual([SYSTEMATIC, FRO_BOT])
     expect(startArgs?.binaryPath).toBe('/opt/opencode')
     expect(startArgs?.directory).toBe('/workspace')
-    // the process environment goes in as-is: the spawn scrubs it itself, so it is not filtered twice
-    expect(startArgs?.env).toEqual({RUNNER_TEMP: runnerTemp, PATH: '/usr/bin', XDG_CACHE_HOME: cacheHome})
+    // the process environment goes in as-is: the spawn scrubs it itself, so it is not filtered twice. The one addition is the
+    // run's own TMPDIR under RUNNER_TEMP (fro-bot/agent#2440).
+    const {TMPDIR: agentTmpdir, ...rest} = startArgs?.env ?? {}
+    expect(rest).toEqual({RUNNER_TEMP: runnerTemp, PATH: '/usr/bin', XDG_CACHE_HOME: cacheHome})
+    expect(path.dirname(agentTmpdir ?? '')).toBe(runnerTemp)
+    expect(path.basename(agentTmpdir ?? '')).toMatch(/^fro-bot-agent-tmp-/)
     // the guard for the agent's `opencode` command (#2369) is made in the runner's temp directory, which the runner removes
     expect(startArgs?.cliShimParentDirectory).toBe(runnerTemp)
 
@@ -304,6 +320,47 @@ describe('startActionOpenCodeV2', () => {
     ])
     // the config JSON holds the reference, never the key
     expect(JSON.stringify(startArgs?.config)).not.toContain(CANARY)
+  })
+
+  describe('the agent temp directory of a run that is not isolated (fro-bot/agent#2440)', () => {
+    it('gives the server a private TMPDIR under RUNNER_TEMP and allows exactly that directory', async () => {
+      // #given a run with RUNNER_TEMP and no sandbox
+      const deps = recordingDeps(fakeServer())
+
+      // #when
+      const result = await startActionOpenCodeV2(options({deps}))
+
+      // #then the child's TMPDIR is a fresh 0700 directory made before the spawn, directly under RUNNER_TEMP
+      expect(result.success).toBe(true)
+      const spawned = vi.mocked(deps.startServer as StartServer).mock.calls[0]?.[0]
+      const tmpdir = spawned?.env?.TMPDIR ?? ''
+      expect(path.dirname(tmpdir)).toBe(runnerTemp)
+      expect(path.basename(tmpdir)).toMatch(/^fro-bot-agent-tmp-/)
+      expect(fs.statSync(tmpdir).mode & 0o777).toBe(0o700)
+      // #and the config allows it (OpenCode's own `<TMPDIR>/opencode` and `mktemp` land inside), and still not /tmp
+      const rules = (spawned?.config as {permissions: readonly PermissionRuleV2[]}).permissions
+      expect(evaluatePermissionV2('external_directory', `${tmpdir}/*`, rules)).toBe('allow')
+      expect(evaluatePermissionV2('external_directory', `${tmpdir}/opencode/*`, rules)).toBe('allow')
+      expect(evaluatePermissionV2('external_directory', `${tmpdir}/dmr.9Ks3zl/*`, rules)).toBe('allow')
+      expect(evaluatePermissionV2('external_directory', '/tmp/opencode/*', rules)).toBe('deny')
+      expect(evaluatePermissionV2('external_directory', `${runnerTemp}/*`, rules)).toBe('deny')
+    })
+
+    it('leaves the environment and the config as they were when RUNNER_TEMP is unset', async () => {
+      // #given no RUNNER_TEMP, as in a local run
+      const deps = recordingDeps(fakeServer())
+      const env = {PATH: '/usr/bin', XDG_CACHE_HOME: cacheHome}
+
+      // #when
+      const result = await startActionOpenCodeV2(options({deps, env}))
+
+      // #then no TMPDIR is set and no directory is allowed or created
+      expect(result.success).toBe(true)
+      const spawned = vi.mocked(deps.startServer as StartServer).mock.calls[0]?.[0]
+      expect(spawned?.env).toEqual(env)
+      expect(JSON.stringify(spawned?.config)).not.toContain('fro-bot-agent-tmp')
+      expect(fs.readdirSync(runnerTemp)).toEqual([])
+    })
   })
 
   describe('tracing', () => {
@@ -461,7 +518,8 @@ describe('startActionOpenCodeV2', () => {
         // #then the child holds exactly what a tracing-off run gives it: the off document and the off config, byte for byte
         expect(child.launcher).toBe(OFF_LAUNCHER)
         expect(child.launcher).toBe(baseline.launcher)
-        expect(child.config).toBe(baseline.config)
+        // each spawn has a TMPDIR of its own, named at random: the documents are the same once that name is
+        expect(withoutTmpName(child.config)).toBe(withoutTmpName(baseline.config))
         // and that is the order of today: this plugin before the operator's, the operator's own entry for it kept
         const [systematic, froBot] = PLUGIN_SPECS
         expect((JSON.parse(child.config) as {plugins: string[]}).plugins).toEqual([
@@ -479,7 +537,8 @@ describe('startActionOpenCodeV2', () => {
         const child = await spawnChild({tracing: liveSource, relayDownBeforeStart: true})
 
         expect(child.launcher).toBe(baseline.launcher)
-        expect(child.config).toBe(baseline.config)
+        // each spawn has a TMPDIR of its own, named at random: the documents are the same once that name is
+        expect(withoutTmpName(child.config)).toBe(withoutTmpName(baseline.config))
       })
     })
   })
@@ -1974,6 +2033,40 @@ describe('startActionOpenCodeV2 with isolate-agent', () => {
 
     // #then the rules name no sandbox directory
     expect(JSON.stringify(vi.mocked(deps.startServer).mock.calls[0]?.[0].config)).not.toContain(SANDBOX_TMP_DIRECTORY)
+  })
+
+  it('allows the shell and tool-output spill directories, not the data directory, in the isolated config (fro-bot/agent#2440)', async () => {
+    // #given an isolated run
+    const deps = depsFor(fakeServer())
+
+    // #when started
+    const result = await run(fakeSandbox().sandbox, deps)
+
+    // #then OpenCode's spill files for shell output and truncated tool output are readable, at any depth
+    expect(result.success).toBe(true)
+    const rules = (vi.mocked(deps.startServer).mock.calls[0]?.[0].config as {permissions: readonly PermissionRuleV2[]})
+      .permissions
+    const dataRoot = `${LAUNCH.account.home}/.local/share/opencode`
+    expect(SANDBOX_SHELL_OUTPUT_DIRECTORY).toBe(`${dataRoot}/shell`)
+    expect(SANDBOX_TOOL_OUTPUT_DIRECTORY).toBe(`${dataRoot}/tool-output`)
+    expect(evaluatePermissionV2('external_directory', `${dataRoot}/shell/prj_abc/*`, rules)).toBe('allow')
+    expect(evaluatePermissionV2('external_directory', `${dataRoot}/tool-output/*`, rules)).toBe('allow')
+    // #and the data directory, where the session database and auth.json are, is still refused
+    expect(evaluatePermissionV2('external_directory', `${dataRoot}/*`, rules)).toBe('deny')
+    expect(evaluatePermissionV2('external_directory', `${dataRoot}/log/*`, rules)).toBe('deny')
+  })
+
+  it('sets no TMPDIR of its own for an isolated run: the launch gives it the sandbox one', async () => {
+    // #given an isolated run
+    const deps = depsFor(fakeServer())
+
+    // #when started
+    await run(fakeSandbox().sandbox, deps)
+
+    // #then neither the config nor the child env carries the non-isolated run's directory
+    const spawned = vi.mocked(deps.startServer).mock.calls[0]?.[0]
+    expect(spawned?.env?.TMPDIR).toBeUndefined()
+    expect(JSON.stringify(spawned?.config)).not.toContain('fro-bot-agent-tmp')
   })
 
   it('hands over only the provisioned gh config dir and drops an ambient one from the child env', async () => {
