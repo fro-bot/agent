@@ -38,7 +38,7 @@ Before each prompt, `executeOpenCodeV2` (`src/features/agent/execution-v2.ts`) w
 Where the policy lands depends on the session:
 
 - **A new session** gets both entries in its system prompt, because they are written before its first model step.
-- **A session from an earlier release** already froze its system prompt, so the entries arrive as a `<system-update>` user-role message on the next request. Its history still holds the full prompts older releases sent. The policy says the selector in the latest user turn decides delivery, and delivery instructions in earlier turns do not apply.
+- **A session from an earlier release** already froze its system prompt, so the entries arrive as a `<system-update>` user-role message on the next request. Its history still holds the full prompts older releases sent. The policy says the most recent selector decides delivery, messages without one (compaction checkpoints, subagent results) do not replace it, and delivery instructions in earlier turns do not apply.
 - **Subagent sessions** get neither entry. OpenCode creates them with `Session.create`, not a fork. The Response Protocol is the root agent's job.
 
 The entries are a delivery mechanism, not a security boundary. A shell with the server credential can write entries of its own, and the Action manages only its two keys.

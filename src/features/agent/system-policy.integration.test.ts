@@ -44,7 +44,7 @@ const SUBAGENT_PREAMBLE = 'You are a subagent spawned by another session.'
 const MODEL_REF = {providerID: 'fake', modelID: 'fixture-model'} as const
 
 // A distinctive phrase of the real policy with no character XML escaping would change (a tail update arrives escaped).
-const POLICY_PHRASE = 'LATEST user turn decides this run'
+const POLICY_PHRASE = 'in this session decides this run'
 const POLICY_MARKER = buildSystemPolicy().includes(POLICY_PHRASE) ? POLICY_PHRASE : undefined
 
 const sandboxes: Sandbox[] = []
