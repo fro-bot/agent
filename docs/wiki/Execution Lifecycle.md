@@ -1,7 +1,7 @@
 ---
 type: architecture
-last-updated: "2026-11-23"
-updated-by: "8ca1022d"
+last-updated: "2026-11-30"
+updated-by: "b4bd0a93"
 sources:
   - src/harness/phases/sandbox-lifecycle.ts
   - src/harness/phases/repo-skills.ts
@@ -46,6 +46,7 @@ sources:
   - src/harness/phases/finalize.ts
   - src/harness/phases/cleanup.ts
   - src/harness/phases/dedup.ts
+  - src/services/github/review-delivery-receipt.ts
   - src/harness/phases/review-reconciliation.ts
   - src/harness/post.ts
   - src/features/triggers/router.ts
@@ -115,6 +116,8 @@ post.ts
 
 Parses action inputs (`parseActionInputs`), validates credentials, and ensures the OpenCode CLI is available. If the tools aren't already cached, the setup module installs OpenCode and the Systematic plugin (see [[Setup and Configuration]]). On failure, the run exits immediately with code 1.
 
+Setup probes GitHub with the Action credential. A definitive connectivity or authentication failure ends bootstrap as `github-auth-unavailable`, before routing or agent execution.
+
 Bootstrap also resolves the run's **response-delivery decision** — a two-axis object (`resolveResponseDelivery()` in `packages/runtime/src/agent/response-delivery.ts`) that decides both _how_ the agent's answer reaches GitHub and _whether the agent is given a GitHub credential at all_. Every trigger except `schedule` and `workflow_dispatch` (comments, reviews, issues, discussions and any other event name) resolves to `file-convention` delivery with the credential **withheld**; `schedule` and `workflow_dispatch` resolve to `model-gh` delivery with the credential **provisioned**, because those flows legitimately create branches, commits, and PRs on their own. The decision is made once here from the raw event name and carried on the bootstrap result: setup provisions (or withholds) the credential from it, and cache restore and execution read it from the same result. See [[Setup and Configuration]] for how the credential is withheld and [[Prompt Architecture]] for how the delivery mode reshapes the response protocol the agent is told to follow.
 
 With `isolate-agent`, bootstrap first checks the hosted Linux runner, published-install provenance, required privileged tools, and absence of persisted checkout credentials. Unsupported installs fail before setup rather than silently running without isolation. After routing, optional repository skills are staged from a freshly fetched default branch; this is separate from credential provisioning and never trusts skills from the checked-out PR or dispatch branch.
@@ -132,6 +135,8 @@ Pull-request events also carry an **opt-out label** check (`src/features/trigger
 ## 3. Deduplication
 
 A lightweight guard against duplicate runs for the same entity within a configurable window (default: 10 minutes). Uses cache-based sentinel markers — not an in-flight lock. This is best-effort suppression; workflow-level concurrency groups provide the stronger guarantee.
+
+For a PR event, a recent marker from another run suppresses the event when both head SHAs are known and equal, even on `synchronize` or `reopened`. A changed head proceeds. If either SHA is missing, including on an older marker, `synchronize` and `reopened` retain their bypass. A retry of the same workflow run also passes this check.
 
 ## 4. Acquire Lock
 
@@ -157,6 +162,8 @@ Posts visual feedback so the user knows the agent received their request. For co
 ## 6. Cache Restore
 
 Restores the OpenCode storage directory from S3 backup first when configured, then falls back to GitHub Actions cache. The cache key is scoped by repository, branch, and OS to prevent cross-branch contamination. After restore, the module checks for corruption (unreadable directory, version mismatch) and falls back to clean state if needed. Credentials (`auth.json`) that may have leaked into cache from a prior run are deleted as a security measure.
+
+`skip-cache` bypasses session restore and save on both backends, including the post-action retry. Run logs and metadata have independent recovery rules; see [[Session Persistence]].
 
 This phase also starts the OpenCode V2 server (`src/harness/phases/v2-server.ts`): prepare owner-only provider-key files on ordinary runs, or the runner-owned key proxy on isolated runs; remove stale `auth.json`; ensure both required plugins are installed; assemble the ordered permission rules; clear held execution claims from restored state; then spawn and verify plugins, effective permissions, and provider authentication. Finally it waits for the V1 history-import endpoint to report completed. A failed gate shuts the server down and disables the main-step cache save.
 
@@ -194,9 +201,13 @@ Directory quietness and server exit are not enough for an isolated run. Before r
 
 After confirmed take-back, `log-snapshot.ts` copies the log directory to a runner-owned invocation-specific snapshot. Cleanup and the post hook publish that copy, never a shared directory a later isolated step can write. [[Session Persistence]] describes the copy bounds and refusal behavior.
 
+On a cancellation signal, `v2-server.ts` closes stdin for a traced isolated server and gives it up to three seconds to exit before namespace teardown. The relay remains alive for that attempt to flush the open turn. The wait shares the signal teardown budget and does not run when the server launched without tracing.
+
 ## 10. Review Reconciliation
 
 Both reconciliation and file-driven review delivery pin the review to the head captured before execution, not to a new head read during delivery. `resolveReviewedHeadSha` (`src/features/reviews/reviewed-head.ts`) uses the webhook head for `pull_request` and the head hydrated with the displayed diff for a PR comment. A missing pin fails closed. `review-guards.ts` compares the live head to that pin immediately before submission and again after a delivery-receipt reservation; a moved head blocks publication rather than attributing a review of the old code to the new code.
+
+An S3-backed review receipt can survive a cancelled attempt even if it never posted a review. A later attempt of the same run can replace that reservation only when it was written by marker-aware code and a GitHub review lookup finds no matching marker for the earlier attempt. Replacement is conditional on the receipt's ETag. A delivered receipt, an older unmarked reservation, or a failed lookup still blocks submission (`src/services/github/review-delivery-receipt.ts`).
 
 Runs after Execute, before Finalize, only for `pull_request` review triggers on the model-`gh` posting path (`workflow_dispatch`/`schedule`). Calls `decideReconciliation()` in `src/features/reviews/review-reconciliation.ts` to inspect the agent's posted review body for a verdict signal. If the verdict warrants a formal GitHub APPROVE, the phase submits one automatically via the GitHub review API through the shared review guards (fork/self/head-SHA/TOCTOU). This removes the manual step of having the agent issue the `gh pr review --approve` command itself on approve-verdicts.
 
@@ -207,6 +218,8 @@ The phase is **fail-safe**: any error logs a warning and no-ops. It never throws
 ## 11. Finalize
 
 Collects metrics and sets action outputs (session ID, cache status, duration), and owns response delivery. The run writes no session summary and has already pruned during release, before shutting down the server, so neither is repeated here.
+
+With `response-mode: none`, Finalize still reports the job result but does not publish a response or a fallback error comment to GitHub.
 
 The Actions job summary is HTML, while the comment footer is Markdown. `src/shared/summary-html.ts` builds escaped links, emphasis, code spans, and paragraphs for `job-summary.ts`, because GitHub does not interpret Markdown inside the toolkit's HTML tables and lists. Dynamic diagnostic text is escaped once, and remediation paragraphs stay outside the tables, preserving readable links and line breaks without treating error text as markup.
 

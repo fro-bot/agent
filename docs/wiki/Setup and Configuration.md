@@ -1,7 +1,7 @@
 ---
 type: subsystem
-last-updated: "2026-11-23"
-updated-by: "8ca1022d"
+last-updated: "2026-11-30"
+updated-by: "b4bd0a93"
 sources:
   - src/harness/phases/sandbox-lifecycle.ts
   - src/services/setup/sandbox-preflight.ts
@@ -24,6 +24,7 @@ sources:
   - packages/runtime/src/agent/trace-relay.ts
   - packages/runtime/src/agent/tracing-launcher.ts
   - packages/runtime/src/tracing/exporter.ts
+  - src/shared/lifecycle-tracer.ts
   - src/harness/phases/default-model.ts
   - src/harness/phases/repo-skills.ts
   - src/services/setup/repo-skills.ts
@@ -130,7 +131,7 @@ The Action no longer runs V1. A V1 `opencode-version` (a stock 1.x version or a 
 
 `src/services/setup/opencode.ts` verifies stock V2 archives against the asset digests recorded in `packages/runtime/src/shared/opencode-v2-pin.json`. An unrecorded V2 version or missing digest fails closed, as does a mismatched download; V2 does not silently fall back to a V1 binary. Linux uses tar archives and macOS uses zip archives; the workspace image selects the matching Linux musl asset.
 
-V2 installs both Systematic and `@fro.bot/opencode-plugin` (`0.3.0`). The latter supplies the four session-history tools, the same-run subagent resume guard and, when `trace-endpoint` is set, the run's [trace](#tracing-a-run). `plugin-install-v2.ts` performs bounded preparation outside the real session database. `src/harness/phases/v2-server.ts` checks both exact plugin specs before every spawn. A warm plugin cache makes this a cheap check; a missing plugin uses the bounded installer before the shorter server-readiness deadline begins. Failed preparation or an inactive required plugin prevents execution.
+V2 installs both Systematic and `@fro.bot/opencode-plugin`, pinned by `DEFAULT_SYSTEMATIC_VERSION` and `FRO_BOT_PLUGIN_VERSION` in `packages/runtime/src/shared/constants.ts`. The latter supplies the four session-history tools, the same-run subagent resume guard and, when `trace-endpoint` is set, the run's [trace](#tracing-a-run). `plugin-install-v2.ts` performs bounded preparation outside the real session database. `src/harness/phases/v2-server.ts` checks both exact plugin specs before every spawn. A warm plugin cache makes this a cheap check; a missing plugin uses the bounded installer before the shorter server-readiness deadline begins. Failed preparation or an inactive required plugin prevents execution.
 
 Plugin activation has its own readiness gate in `packages/runtime/src/agent/server-v2.ts`. Since upstream 2.2.7, `/api/agent` can answer successfully while `/api/plugin` is still empty. The harness polls the plugin list for up to 60 seconds until every expected plugin is active; a listed failure stops the gate immediately. An HTTP-ready server is therefore not yet a runnable agent.
 
@@ -138,7 +139,7 @@ Plugin activation has its own readiness gate in `packages/runtime/src/agent/serv
 
 On non-isolated runs, the Action narrows `auth-json` to supported API-key entries and writes each key to its own owner-only file outside cached paths (`credential-files-v2.ts`). Configuration refers to those files through `{file:...}` rather than embedding key bytes. The provided file reference wins over an inline operator key for the same provider while preserving its other settings. Isolated runs instead use [the key proxy](#isolate-agent-the-key-proxy), without key files. Stale `auth.json` is removed before spawn so V2's legacy migration cannot import provider secrets into the database that will later be cached.
 
-Held execution claims from a killed invocation are cleared in the restored database before the server starts. After spawn, a provider credential gate checks the effective model's provider, or the supplied providers when no model selects one. It accepts configured authentication references or a reported connection without reading secret values. Startup then waits for V1 history import to complete before any prompt; [[Session Persistence]] explains that migration barrier.
+Held execution claims from a killed invocation are cleared in the restored database before the server starts. After spawn, the credential gate checks the provider selected by the `model` input, even if no corresponding key was supplied, or checks the supplied providers if there is no `model` input. It accepts configured authentication references or a reported connection without reading secret values. In isolation, the separate provider proxy probe checks the selected model's route only when it is proxied; an MCP-only proxy has no model route to probe. Startup then waits for V1 history import to complete before any prompt; [[Session Persistence]] explains that migration barrier.
 
 ### Choosing a model and restricting providers
 
@@ -186,7 +187,7 @@ On a provisioned run `mcp` passes through after validation. The parser checks th
 
 V2 workspace provisioning does not create `auth.json` and removes a stale one. Credentials are supplied through the authenticated per-spawn API instead, avoiding an unused secret-bearing file in the agent's home. `workspace-config-v2.ts` sets the per-location idle timeout to ten minutes rather than upstream's sixty, releasing idle location memory without changing the gateway's completion gate.
 
-The runtime images separate tool needs as well. `deploy/gateway.Dockerfile` removes npm, Yarn, and Corepack because the daemon needs no package manager. `deploy/workspace.Dockerfile` supplies the verified Bun binary and npm/npx `12.2.2` for agent tasks, replacing the base image's npm tree and removing Yarn and Corepack. This image provisioning is separate from Action setup, which installs no JavaScript runtime.
+The runtime images separate tool needs as well. `deploy/gateway.Dockerfile` removes npm, Yarn, and Corepack because the daemon needs no package manager. `deploy/workspace.Dockerfile` supplies verified Bun and pins npm/npx through its `NPM_VERSION` build argument for agent tasks, replacing the base image's npm tree and removing Yarn and Corepack. This image provisioning is separate from Action setup, which installs no JavaScript runtime.
 
 `packages/runtime/src/agent/server-v2.ts` runs `serve --stdio` with held stdin, an explicit loopback port, a per-spawn Basic credential, and a scrubbed child environment. Readiness includes the agent endpoint and an active-plugin check, followed by the surface's permission and credential gates. Shutdown interrupts remaining sessions, closes stdin, and confirms process exit; [[Background Subagents and Ownership]] explains the directory-release check that precedes it.
 
@@ -420,6 +421,8 @@ This trace carries what the run log shows for those phases: the repository, ref,
 So that Langfuse's Sessions view shows something for the run, `action.main` also carries a summary written as Markdown, because Langfuse renders a string as Markdown and shows a JSON object as a collapsed key-value table. The input is one line, such as `` `pull_request.opened` on `owner/repo` @ `2091/merge`, isolated ``: the event (or the trigger, when the event is not known), the repository, the ref and whether `isolate-agent` is on, with any part that is not known left out. The output is a first line such as `**succeeded** in 1m 48s, 3 phases — completed`, then a table with the outcome and time of each phase in order. Each is capped at 4 KiB; a table that would pass the cap is cut at a whole row and ends with a row that counts the rest. Values are escaped (`|`, backticks and line breaks) so a ref or phase name cannot break the table. The level is `ERROR` for a failed run and `WARNING` for a cancelled, skipped or incomplete one, and the reason is the status message. The same facts, as typed fields for filtering, are on `action.main` alone as `langfuse.observation.metadata.*`: `trigger`, `event`, `repository`, `ref`, `isolate_agent`, `outcome`, `reason`, `duration_ms`, `phase_count` and `failed_phases` (the phases that failed; skipped, cancelled and unfinished phases are not counted). When the trace carries no free text, the repository and ref are left out of the input and the metadata. Each text field is scrubbed on its own before the Markdown is built, and an input or output that the scrubber would still change is left out rather than rewritten.
 
 It shares the session with the run's turn traces, and each turn's root span links to `action.main`. In Langfuse, a session shows every run of a conversation in order, each run's lifecycle trace beside its turns. In Tempo, the link leads from a turn to its run.
+
+For an isolated server launched with tracing, cancellation gives OpenCode up to three seconds to exit through stdin and flush the open turn to the relay before the namespace is killed. This is separate from the lifecycle span export and is best-effort; an abrupt runner kill can still lose either trace.
 
 A run that ends early has spans for every phase it reached, then cleanup and report. A cancelled run with `isolate-agent` marks the phase it was in and the root `cancelled`, and sends the spans it reached within its sandbox teardown window; whatever is not delivered by then is lost. Spans for a cancelled isolated run are sent only while the sandbox's signal handler is installed; a cancel after take-back (for example during response delivery) sends none. The export prepares spans between turns of the event loop and, one second after the signal, drops the spans it has not prepared rather than delay the teardown. A cancelled run without `isolate-agent` sends no lifecycle trace and ends as it always did. A runner that is killed outright, including at a job timeout, sends nothing more. If a trace input is invalid, or `NODE_DEBUG` is set, the run is untraced.
 
