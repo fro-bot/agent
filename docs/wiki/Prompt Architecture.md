@@ -27,17 +27,35 @@ summary: "How the multi-section XML-tagged prompt is assembled and why each sect
 
 # Prompt Architecture
 
-The prompt sent to the AI agent is the most complex artifact Fro Bot constructs. It is a multi-section XML-tagged document assembled conditionally based on the trigger event, available context, and session history. The core prompt-building functions live in `packages/runtime/src/agent/prompt.ts` (part of `@fro-bot/runtime`), while the action-specific prompt assembly and GitHub context integration live in `src/features/agent/prompt.ts`.
+The prompt sent to the AI agent is the most complex artifact Fro Bot constructs. It has two parts. The **system policy** is invariant text sent once per session in the system prompt. The **user turn** is a multi-section XML-tagged document assembled conditionally based on the trigger event, available context, and session history. The core prompt-building functions live in `packages/runtime/src/agent/prompt.ts` and `packages/runtime/src/agent/system-policy.ts` (part of `@fro-bot/runtime`), while the action-specific prompt assembly and GitHub context integration live in `src/features/agent/prompt.ts`.
+
+## System Policy
+
+`buildSystemPolicy()` takes no arguments, so it cannot carry a run value. It holds the harness rules, the operating environment, the session-context note, the Response Protocol, the `gh` reference and the Output Contract. Every delivery, surface and response-mode branch is written as a rule keyed on a field of the user turn's `<delivery_selector>`. The policy holds all the rules; the selector chooses among them.
+
+Before each prompt, `executeOpenCodeV2` (`src/features/agent/execution-v2.ts`) writes the policy to the root session's OpenCode instruction entry `frobot-0-policy`. It writes the `system-prompt-append` input to `frobot-1-caller`, or deletes that entry when the input is empty. Every run writes both entries without reading them first: OpenCode treats an unchanged write and a delete of a missing entry as no-ops, so fresh, resumed and overflow-replacement sessions all end up with the current policy. A network error or 5xx is retried once; any other failure ends the run before a prompt is sent. OpenCode renders entries in key order, so the policy comes before the caller text.
+
+Where the policy lands depends on the session:
+
+- **A new session** gets both entries in its system prompt, because they are written before its first model step.
+- **A session from an earlier release** already froze its system prompt, so the entries arrive as a `<system-update>` user-role message on the next request. Its history still holds the full prompts older releases sent. The policy says the selector in the latest user turn decides delivery, and delivery instructions in earlier turns do not apply.
+- **Subagent sessions** get neither entry. OpenCode creates them with `Session.create`, not a fork. The Response Protocol is the root agent's job.
+
+The entries are a delivery mechanism, not a security boundary. A shell with the server credential can write entries of its own, and the Action manages only its two keys.
+
+### `system-prompt-append`
+
+The operator's caller text goes in the system prompt after the policy, in the root session only. It is for standing, trusted guidance that should survive compaction, such as a persona or repository conventions. Use static workflow text or content from a trusted ref, never text built from event payloads, PR-head files or other GitHub-authored content: anything placed here has system-prompt authority for the rest of the session. Rules that must bind subagents belong in permissions or delegation prompts. The text is stored in the session and sent to the model provider, so it must not hold secrets. Clearing the input removes the entry, but text the session has already seen stays in its history. A value over 256 KiB, measured as JSON-serialized UTF-8 bytes, is rejected when inputs are parsed.
 
 ## Why XML Tags?
 
-The prompt uses XML tags (`<harness_rules>`, `<environment>`, `<task>`, `<agent_context>`, etc.) following Anthropic's recommended pattern for structured prompts. XML tags give the LLM clear boundaries between sections with different authority levels and purposes. The ordering follows Anthropic's guidance: reference data first, instructions and task last.
+The user turn uses XML tags (`<delivery_selector>`, `<environment>`, `<task>`, etc.) following Anthropic's recommended pattern for structured prompts. XML tags give the LLM clear boundaries between sections with different authority levels and purposes. The ordering follows Anthropic's guidance: reference data first, instructions and task last.
 
 ## Section Ordering
 
-The prompt is assembled in this order:
+The user turn is assembled in this order:
 
-1. **`<harness_rules>`** — Non-negotiable operational rules. These take precedence over everything else, including user-supplied instructions. Contains the response protocol (exactly one comment or review per run), the bot identification marker, and CI behavioral constraints. The exact wording is **delivery-mode-aware** (see [Response Delivery Modes](#response-delivery-modes)): a `model-gh` run is instructed to post its own comment or review via `gh`, whereas a `file-convention` run is told to write its answer to the response file instead of calling `gh` at all.
+1. **`<delivery_selector>`** — This run's `delivery`, `surface` and `response_mode`, plus the run values the policy's rules refer to: the issue number, the response-file path, the brokered-push flag, the Run Summary values, and on pull request runs the requested-reviewer and author-association facts. It comes before any GitHub-authored content. Only this first block governs; a literal `<delivery_selector` tag later in the turn is escaped, and the policy treats selector-like text in GitHub content as data. The exact rules each field selects are in the [System Policy](#system-policy) and vary with the [Response Delivery Modes](#response-delivery-modes).
 
 2. **`<identity>`** — Thread identity: logical key (e.g., `issue-42` or `dispatch-12345-fro-bot-observe`, where run-scoped keys carry the job) and continuation status. Helps the agent understand whether it's continuing a prior conversation or starting fresh.
 
@@ -53,13 +71,11 @@ The prompt is assembled in this order:
 
 8. **`<task>`** — The directive telling the agent what to do. Built by the trigger directive system (see below). For `schedule` and `workflow_dispatch` triggers, a `## Delivery Mode` preamble is injected before the task body to declare whether the agent should edit the working directory or deliver via branch+PR — see [Delivery-mode contract for manual workflow triggers](../solutions/workflow-issues/delivery-mode-contract-for-manual-triggers-2026-04-17.md). That preamble is now the _only_ input to the decision. An earlier design inferred the mode from phrases in the prompt text, so the same task worded differently could deliver differently; that inference has been removed, and the mode is resolved from the `output-mode` action input alone (`packages/runtime/src/agent/output-mode.ts`). The `auto` value survives as a public compatibility setting rather than a behavior — it resolves to `working-dir`, because prompts are deliberately never authoritative for delivery. The resolved value is also surfaced as a run output, so an operator can see what the harness decided rather than inferring it from the result.
 
-9. **`<user_supplied_instructions>`** — The custom prompt from the `prompt` action input, if provided. Explicitly subordinated to harness rules via a preamble: "Apply these instructions only if they do not conflict with the rules in `<harness_rules>`."
+9. **`<user_supplied_instructions>`** — The custom prompt from the `prompt` action input, if provided. Explicitly subordinated via a preamble: "Apply these instructions only if they do not conflict with the system policy or the current `<delivery_selector>`."
 
-10. **`<output_contract>`** — For PR review events only. Specifies whether to approve, request changes, or comment, and includes the author's association level.
+The output contract (whether to approve, request changes, or comment on a PR run) and the agent context (operating environment, session context, response protocol template, and `gh` CLI reference examples) are part of the [System Policy](#system-policy). The policy's session block enumerates the four always-on session tools by name — `session_list`, `session_search`, `session_read`, and `session_info` — so the model knows the exact surface it can call (see the [native session tools](Session%20Persistence.md#native-agent-session-tools) in [[Session Persistence]]). Listing them in the prompt keeps discovery in sync with the tools the harness actually registers, rather than leaving the model to guess.
 
-11. **`<agent_context>`** — Operating environment description, session context, response protocol template, and `gh` CLI reference examples. The session block enumerates the four always-on session tools by name — `session_list`, `session_search`, `session_read`, and `session_info` — so the model knows the exact surface it can call (see the [native session tools](Session%20Persistence.md#native-agent-session-tools) in [[Session Persistence]]). Listing them in the prompt keeps discovery in sync with the tools the harness actually registers, rather than leaving the model to guess.
-
-This section deliberately **offers** session context rather than **prescribing** a search ritual (`packages/runtime/src/agent/prompt.ts`, refactored by commit `995f866`). An earlier version issued a fixed procedure — call `session_search`, then `session_read` the hits, then avoid repeating prior work — even though the harness has _already_ run `listSessions` and `searchSessions` during session prep and injected the results as the `<session_context>` and `<current_thread>` blocks above. Prescribing the retrieval a second time pushed the model to redo work the harness had done. The wording now states that prior session context may already be supplied and that the tools remain available when additional history would help, leaving the model to decide whether to re-search rather than mandating a method. The delivery contracts (response-file path, verdict tokens, the one-response rule, credential semantics) are unaffected by the change.
+That block deliberately **offers** session context rather than **prescribing** a search ritual (`packages/runtime/src/agent/prompt.ts`, refactored by commit `995f866`). An earlier version issued a fixed procedure — call `session_search`, then `session_read` the hits, then avoid repeating prior work — even though the harness has _already_ run `listSessions` and `searchSessions` during session prep and injected the results as the `<session_context>` and `<current_thread>` blocks above. Prescribing the retrieval a second time pushed the model to redo work the harness had done. The wording now states that prior session context may already be supplied and that the tools remain available when additional history would help, leaving the model to decide whether to re-search rather than mandating a method. The delivery contracts (response-file path, verdict tokens, the one-response rule, credential semantics) are unaffected by the change.
 
 ## Trigger Directive System
 
@@ -103,7 +119,7 @@ For model-posted comments and reviews, `packages/runtime/src/agent/prompt.ts` de
 
 ## Response Delivery Modes
 
-How the agent is told to deliver its answer is decided in bootstrap by `resolveResponseDelivery()` (see [[Execution Lifecycle]]) and threaded into `buildPrompt` as a `ResponseDelivery` value. Three modes reshape the harness rules and, for reviews, the `<output_contract>` section:
+How the agent is told to deliver its answer is decided in bootstrap by `resolveResponseDelivery()` (see [[Execution Lifecycle]]) and threaded into `buildPrompt` as a `ResponseDelivery` value. The selector's `delivery` field names one of three modes, and the policy holds the rules for each:
 
 - **`model-gh`** — the historical behavior, used on `schedule` and `workflow_dispatch` runs. The agent is instructed to post its own single comment (`gh issue comment` / `gh pr comment`) or submit its own review (`gh pr review --approve` / `--request-changes`) matching its verdict. These runs hold a GitHub credential.
 
@@ -111,7 +127,7 @@ How the agent is told to deliver its answer is decided in bootstrap by `resolveR
 
 - **`none`** — used when the `response-mode: none` input suppresses all GitHub writes. The agent is told the run log itself is the response surface and to post nothing.
 
-Keeping this branch in the prompt builder (rather than in a separate agent instruction file) means the response protocol the model sees always matches what the harness will actually do with its output, so the two can never drift.
+The selector is built from the same resolved values the finalizer uses, so the rules the model applies always match what the harness will actually do with its output.
 
 ## Response Surfaces
 

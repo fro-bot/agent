@@ -155,7 +155,7 @@ sequenceDiagram
 
 ## Implementation Units
 
-- [ ] **Unit 1: Entry calls in the Action V2 client**
+- [x] **Unit 1: Entry calls in the Action V2 client**
 
 **Goal:** Add calls that write and remove a session instruction entry.
 
@@ -186,7 +186,7 @@ sequenceDiagram
 
 **Verification:** The client tests pass, and the fixture exposes both calls to the execution tests.
 
-- [ ] **Unit 2: Split the prompt into policy and user turn**
+- [x] **Unit 2: Split the prompt into policy and user turn**
 
 **Goal:** Produce the invariant policy text and a user turn that holds no policy text.
 
@@ -223,7 +223,7 @@ sequenceDiagram
 
 **Verification:** No user turn contains any sentence of the policy text, and the parity table passes.
 
-- [ ] **Unit 3: `system-prompt-append` input**
+- [x] **Unit 3: `system-prompt-append` input**
 
 **Goal:** Parse, bound and carry the operator's caller text.
 
@@ -256,7 +256,7 @@ sequenceDiagram
 
 **Verification:** Input tests pass, and `action-input-defaults-guard` still passes.
 
-- [ ] **Unit 4: Entry sync before the prompt**
+- [x] **Unit 4: Entry sync before the prompt**
 
 **Goal:** Bring the root session's entries to the current state before every prompt, or fail the run before prompting.
 
@@ -295,7 +295,7 @@ sequenceDiagram
 
 **Verification:** Sync runs exactly once per execution and before any prompt POST, and every failure leaves no prompt sent. `bun run build` leaves no diff after the rebuilt `dist/` is committed.
 
-- [ ] **Unit 5: Real-binary wire test and its CI step**
+- [x] **Unit 5: Real-binary wire test and its CI step**
 
 **Goal:** Prove the policy's placement against the pinned OpenCode binary.
 
@@ -325,7 +325,7 @@ sequenceDiagram
 
 **Verification:** The test runs and passes in CI on the pinned binary rather than skipping. Run it locally once with `FRO_BOT_OPENCODE_V2_BIN` set.
 
-- [ ] **Unit 6: Documentation**
+- [x] **Unit 6: Documentation**
 
 **Goal:** Document the new layout and the input.
 
