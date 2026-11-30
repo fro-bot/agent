@@ -166,6 +166,9 @@ export function createMockOctokit(overrides: MockOctokitOverrides = {}): Octokit
           typeof overrides.deleteReaction === 'function'
             ? overrides.deleteReaction
             : vi.fn().mockResolvedValue({data: overrides.deleteReaction ?? undefined}),
+        createForPullRequestReviewComment: vi.fn().mockResolvedValue({data: {id: 123}}),
+        listForPullRequestReviewComment: vi.fn().mockResolvedValue({data: []}),
+        deleteForPullRequestComment: vi.fn().mockResolvedValue({data: undefined}),
       },
       repos: {
         getContent:

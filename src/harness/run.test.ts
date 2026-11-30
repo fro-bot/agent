@@ -235,6 +235,7 @@ async function runWithFailedCacheRestore() {
   vi.mocked(runAcquireLock).mockResolvedValue({outcome: 's3-disabled'})
   vi.mocked(runAcknowledge).mockResolvedValue({
     repo: 'owner/repo',
+    eventType: 'issue_comment',
     commentId: 99,
     issueNumber: 42,
     issueType: 'pr',
@@ -564,6 +565,7 @@ describe('run', () => {
     vi.mocked(runAcquireLock).mockResolvedValue({outcome: 's3-disabled'})
     vi.mocked(runAcknowledge).mockResolvedValue({
       repo: 'owner/repo',
+      eventType: 'issue_comment',
       commentId: 99,
       issueNumber: 42,
       issueType: 'pr',
@@ -641,6 +643,7 @@ describe('run', () => {
     })
     vi.mocked(runAcknowledge).mockResolvedValue({
       repo: 'owner/repo',
+      eventType: 'issue_comment',
       commentId: null,
       issueNumber: 42,
       issueType: 'pr',
@@ -768,6 +771,7 @@ describe('run', () => {
     vi.mocked(runAcquireLock).mockResolvedValue({outcome: 's3-disabled'})
     vi.mocked(runAcknowledge).mockResolvedValue({
       repo: 'owner/repo',
+      eventType: 'issue_comment',
       commentId: null,
       issueNumber: 42,
       issueType: 'pr',
@@ -860,6 +864,7 @@ async function mockHappyPathThrough(overrides?: {
   vi.mocked(runAcquireLock).mockResolvedValue({outcome: 's3-disabled'})
   vi.mocked(runAcknowledge).mockResolvedValue({
     repo: 'owner/repo',
+    eventType: 'issue_comment',
     commentId: 99,
     issueNumber: 42,
     issueType: 'pr',
@@ -1227,6 +1232,7 @@ describe('knownExecutionVeto threading (src/harness/run.ts)', () => {
     vi.mocked(runAcquireLock).mockResolvedValue({outcome: 's3-disabled'})
     vi.mocked(runAcknowledge).mockResolvedValue({
       repo: 'owner/repo',
+      eventType: 'issue_comment',
       commentId: 99,
       issueNumber: 42,
       issueType: 'pr',
