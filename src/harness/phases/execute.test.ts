@@ -405,6 +405,34 @@ describe('runExecute overflow recovery', () => {
     })
   })
 
+  it('starts the replacement session through the same execution path with the same operator policy text', async () => {
+    // #given an operator policy input, and a first execution that overflows
+    // `executeOpenCodeV2` is mocked here, so the entry sync itself is asserted in execution-v2.test.ts: a run without
+    // `continueSessionId` (which is what this restart is) creates a session and syncs both entries before its prompt.
+    const bootstrap = createBootstrap(1_000)
+    mocks.searchSessions.mockResolvedValue({success: true, data: []})
+    mocks.executeOpenCodeV2
+      .mockResolvedValueOnce(createAgentResult())
+      .mockResolvedValueOnce(createAgentResult({success: true, exitCode: 0, error: null, llmError: null}))
+
+    // #when
+    await runExecute(
+      {...bootstrap, inputs: {...bootstrap.inputs, systemPromptAppend: 'OPERATOR-POLICY-MARKER'}},
+      createRouting(),
+      createCacheRestore(),
+      createSessionPrep(),
+      createMetrics(),
+    )
+
+    // #then both executions receive the text, and the restart is a new session, so it takes the sync's fresh-session path
+    expect(mocks.executeOpenCodeV2).toHaveBeenCalledTimes(2)
+    expect(mocks.executeOpenCodeV2.mock.calls.map(call => call[0].systemPromptAppend)).toEqual([
+      'OPERATOR-POLICY-MARKER',
+      'OPERATOR-POLICY-MARKER',
+    ])
+    expect(mocks.executeOpenCodeV2.mock.calls[1]?.[2]?.continueSessionId).toBeUndefined()
+  })
+
   it('still recovers from an overflow when the timeout is 0, and keeps the recovery attempt unbounded', async () => {
     // #given the `timeout` input is 0 (no Action deadline) and the first execution overflows
     const recoveredResult = createAgentResult({
