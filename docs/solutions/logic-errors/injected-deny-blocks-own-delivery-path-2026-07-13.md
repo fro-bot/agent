@@ -44,16 +44,16 @@ The flat deny became an ordered rule list: `buildCIConfigV2` (`src/services/setu
 {action: 'external_directory', resource: '<RUNNER_TEMP>/fro-bot-response/<runId>-<attempt>/*', effect: 'allow'}
 ```
 
-Everything external stays denied; only the harness-owned response and attachment areas (and the other run-scoped exception directories) are writable. Key mechanics, verified against the vendored OpenCode source:
+At the tool-permission layer everything external stays denied except the harness-owned response and attachment areas and the other configured exception directories. This is OpenCode tool permission, not filesystem write confinement: it gates what the tools ask about, not what the OS lets the process write, and `external_directory` allows are not read-only, so a shell command can write to an allowed directory. OS-level isolation is a separate layer (the sandbox account of an `isolate-agent` run). Key mechanics, verified against the vendored OpenCode source:
 
 - A config pattern's `*` compiles to regex `.*` and matches `/`, so a single pattern covers both the shell scanner's directory glob and the write tool's parent-directory glob.
 - Permission evaluation is last-match-wins (`rules.findLast` in `evaluatePermissionV2`, `packages/runtime/src/agent/permission-gate-v2.ts`), so the `'*'` deny is deliberately placed *before* the specific allow.
 - The `fro-bot-response` path segment is a shared exported constant (`RESPONSE_FILE_DIR_SEGMENT` in `packages/runtime/src/agent/response-file.ts`) used by both the path builder and the config builder, so the two cannot drift apart.
-- If `RUNNER_TEMP` is unset, the builder emits only the flat outside deny (fail-safe).
+- If `RUNNER_TEMP` is unset, `buildCIConfigV2` skips only the exceptions derived from it: the response-file and attachment directories, their workspace-relative `edit` shadows, and the integration workdir. The exceptions configured independently (`agentTmpDirectory`, `agentOutputDirectories` and the bundled skills directories) are still applied, and the repo skills directory is applied only when supplied; the outside deny stays first.
 
 ## Why This Works
 
-The trust argument is unchanged: the model still cannot write anywhere external except the nonce-named, run-scoped directory the harness itself created and asserted empty. The workspace-preseed defense is untouched. The fail-closed delivery assertion still catches a missing file.
+The trust argument is unchanged at the tool-permission layer: the tools still refuse every external directory except the configured exceptions, which include the nonce-named, run-scoped response directory the harness itself created and asserted empty. The workspace-preseed defense is untouched. The fail-closed delivery assertion still catches a missing file.
 
 ## Prevention
 

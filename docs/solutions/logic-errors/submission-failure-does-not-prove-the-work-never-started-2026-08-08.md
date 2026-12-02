@@ -59,6 +59,8 @@ return failure.llmError?.retryable === true ? 'turn_failed_retryable' : 'turn_fa
 
 If current-turn activity was observed, the turn was accepted regardless of what the submit call reported. It is reclassified as a failed turn, and the observed `eventStreamResult` is kept, so artifacts detected during that turn survive. Only `submit_failed` before any acceptance lets `executeOpenCodeV2` (`src/features/agent/execution-v2.ts`) send the original prompt again. A turn that fails after the prompt was accepted ends the run: V2 has no continuation prompt (see `src/features/agent/AGENTS.md`).
 
+An ambiguous POST failure is never replayed, whatever the stream saw. A transport (`network`) failure of the prompt POST cannot be told from one after admission, so `startPrompt` in `prompt-sender-v2.ts` returns a non-retryable `submit_failed` result flagged `sendUncertain`. `canResendOriginalPrompt` needs `llmError.retryable === true`, so it is false even when the stream showed no activity. The run fails and the caller declines the save. A refused or answered request (a 429, a 5xx, an auth failure) keeps its own classification, and a failure before the send (the event subscription) stays retryable. Tests: `attempt-outcome.test.ts` pins the classification (`submission failure before the turn was accepted reports submit_failed`, and the `complement` case above). `execution-v2.test.ts` pins the single POST (`never sends the prompt again, fails the run, and reports the send as uncertain`, and `does not resend it either when a retryable turn failure arrives alongside, and that failure was observed`).
+
 The tracker is created per attempt (`createActivityTrackerV2`), so `firstMeaningfulEventReceived` cannot be satisfied by activity from a previous turn.
 
 ## Why This Works

@@ -110,14 +110,21 @@ const stopEventProcessor = async (): Promise<void> => {
 
 If the deadline expires after terminal success, artifact reconciliation is skipped or allowed to return no enrichment; it does not throw a replacement timeout. Title reassertion is skipped when the deadline is already expired.
 
-Root interrupt is authorized by an explicit stopping cause in `executeOpenCodeV2` (`src/features/agent/execution-v2.ts`): `stoppingCause` is set to `deadline` only when an attempt settled on the deadline (or an untagged exception arrived after it expired), and the finalizer calls `interruptRootSession` only for `deadline`. A result accepted before the deadline gives teardown no interrupt authority. The interrupt request itself is bounded and fail-soft.
+Root interrupt is authorized by an explicit stopping cause in `executeOpenCodeV2` (`src/features/agent/execution-v2.ts`). `stoppingCause` is selected once per decision point and never re-derived from a later clock read:
+
+- The budget is checked before each attempt: an expired deadline sets `deadline` and returns the timeout result without sending anything.
+- A tagged `DeadlineExceededError` (`createDeadlineExceededError`, raised by an attempt, subscription or send that the deadline aborted) sets `deadline` explicitly, by error name.
+- An attempt result sets `deadline` only when its settlement is `deadline`, and any other result sets `other`.
+- An untagged exception never became an attempt result: it sets `deadline` if the deadline had already expired, otherwise `other`.
+
+The finalizer interrupts the root when a session exists and the selected `stoppingCause` is `deadline`, without rereading the clock (`interruptRootSession`). A result accepted before the deadline gives teardown no interrupt authority. The interrupt request itself is bounded and fail-soft.
 
 ## Why This Works
 
 The fix separates four responsibilities that previously shared timeout state:
 
 1. **Execution** produces the authoritative success or failure.
-2. **Deadline classification** decides whether that result arrived in time using the wall clock.
+2. **Deadline classification** decides once, at the point the attempt settles, whether the run stopped on the deadline.
 3. **Cleanup and enrichment** harvest metadata and release resources within bounded budgets.
 4. **Delivery** reports the result without replacing its causal failure.
 

@@ -43,7 +43,7 @@ In #1889, an operator cancel was followed by 11 more minutes of writes. Every la
 
 ## Solution
 
-Every stop after the session exists goes through `throwWithBarrier` in `packages/gateway/src/execute/run-core-v2.ts`, and the barrier has no fast path. The ledger and the root's last frame cannot say the directory is quiet, so neither lets a stop skip it. That covers:
+Every stop once the run has subscribed to events goes through `throwWithBarrier` in `packages/gateway/src/execute/run-core-v2.ts`, and the barrier has no fast path. The ledger and the root's last frame cannot say the directory is quiet, so neither lets a stop skip it. That covers:
 
 - the wall-clock and operator-cancel timeouts;
 - inactivity and drain timeout;
@@ -51,7 +51,7 @@ Every stop after the session exists goes through `throwWithBarrier` in `packages
 - an abort or failure while subscribing, while sending the prompt, or after it;
 - a provider failure.
 
-Only a failure before the session exists (nothing to stop) skips the barrier.
+Two exits skip the barrier because no prompt can be running: a failure before the session exists, and a cancel right after `createSession` returns. The post-create abort check throws a plain `RunCoreError('timeout')` before the run subscribes or sends a prompt.
 
 `throwWithBarrier` runs `settleOwnedSessionsV2` (`packages/gateway/src/execute/settle-owned-sessions-v2.ts`). It reads the directory, DELETEs every running shell and interrupts every active session, root first (`stopDirectoryActivityV2` in `root-stop-v2.ts`), and repeats until the directory stays quiet for a window, all within the 15 s `DEFAULT_SETTLE_TIMEOUT_MS`. If it cannot confirm that, the run quarantines and `startQuarantineWatchV2` keeps stopping what shows up for the whole hold:
 
@@ -77,9 +77,9 @@ A `promptAsync` that throws goes through the barrier whether or not the run sign
 
 ## Prevention
 
-- `throwWithBarrier` has no opt-out: a new termination path after the session exists that throws a `RunCoreError` raw, outside it, skips the stop and releases the lock. Route every such failure through it.
-- `packages/gateway/src/execute/run-core-v2.root-abort.test.ts` runs every stop reason against an absent ledger and against an empty one. It covers quarantine when the root stays live and when the interrupt fails, and checks that a clean completion sends no interrupt. `has no fast path` pins that a failure after the root already halted still waits for the directory to stay quiet.
-- The same file's `does not release on an absent root` and `quarantines when the prompt is admitted late and never stops` model a cold server that starts the prompt after the stop begins, and `keeps interrupting during the hold` pins the quarantine watch. When `base_version` in `packages/harness/harness.config.json` moves, re-run the live probe against a COLD server: abort at 0 ms and 500 ms after the `204`, then watch for busy status or written files for 40 s.
+- `throwWithBarrier` has no opt-out: a new termination path after the run subscribes that throws a `RunCoreError` raw, outside it, skips the stop and releases the lock. Route every such failure through it.
+- `packages/gateway/src/execute/run-core-v2.root-abort.test.ts` runs these stop reasons: wall-clock timeout, operator cancel, operator cancel during a tool call, signal aborted after the prompt was sent, signal aborted while the prompt was in flight (acknowledgment still pending), inactivity, stream ended and stream lost. The first case runs against an absent ledger and against an empty one. The suite also covers quarantine when the root stays live and when the interrupt fails, and checks that a clean completion sends no interrupt. Provider failure, drain timeout, subscribe failure and first-frame failure are not in that matrix. `has no fast path` pins that a failure after the root already halted still waits for the directory to stay quiet.
+- The same file's `does not release on an absent root` and `quarantines when the prompt is admitted late and never stops` model a cold server that starts the prompt after the stop begins, and `keeps interrupting during the hold` pins the quarantine watch. When `version` in `packages/runtime/src/shared/opencode-v2-pin.json` moves, re-run the live probe against a COLD server: abort at 0 ms and 500 ms after the `204`, and abort while the prompt request is still unacknowledged, then watch for busy status or written files for 40 s.
 
 ## Related Issues
 
