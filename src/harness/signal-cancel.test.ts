@@ -125,13 +125,18 @@ describe.skipIf(!hasBun)('a signal to a real process', () => {
   // `kill(pid, 0)` also answers for a zombie, and the signalled command is only SIGKILLed (not waited for) by the fixture that
   // then ends: it is reparented and reaped whenever init gets to it. Gone means not running, so a zombie counts as gone.
   const isZombie = (pid: number): boolean =>
-    spawnSync('ps', ['-o', 'stat=', '-p', String(pid)], {encoding: 'utf8'})
-      .stdout.trim()
+    (spawnSync('ps', ['-o', 'stat=', '-p', String(pid)], {encoding: 'utf8', timeout: 500}).stdout ?? '')
+      .trim()
       .startsWith('Z')
+  // The last `alive` recheck covers the child being reaped between the first check and the `ps` sample.
+  const gone = (pid: number): boolean => !alive(pid) || isZombie(pid) || !alive(pid)
   const waitUntilGone = async (pid: number, deadlineMs = 1_000): Promise<boolean> => {
     const deadline = Date.now() + deadlineMs
-    while (alive(pid) && !isZombie(pid) && Date.now() < deadline) await tick(25)
-    return !alive(pid) || isZombie(pid)
+    while (Date.now() < deadline) {
+      if (gone(pid)) return true
+      await tick(25)
+    }
+    return gone(pid)
   }
 
   describe('without isolate-agent: a signal ends the run as it always did', () => {
