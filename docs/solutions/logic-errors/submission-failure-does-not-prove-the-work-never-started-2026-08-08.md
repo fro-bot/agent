@@ -26,25 +26,7 @@ The agent retry path classified an attempt from the return value of the submit c
 
 That inference is only valid if a submission failure proves the server never received the request. It does not. A transport error on the _response_ path is indistinguishable, from the client, from a transport error on the _request_ path. In the first case the turn is already running.
 
-The code had the evidence to tell the difference and threw it away:
-
-```ts
-// Ensure the lazy SDK SSE stream begins connecting before prompt submission. Without this,
-// event.subscribe().stream is only consumed after promptAsync returns, so early current-turn
-// events can be missed while the agent is already working.
-await Promise.resolve()
-```
-
-The event stream is subscribed _before_ submission, deliberately, precisely because the agent can start working before the submit call returns. Then:
-
-```ts
-if (promptStartResult != null) {
-  await collectEventResults()
-  return promptStartResult // observed activity discarded
-}
-```
-
-`collectEventResults()` drains the stream, and the result is dropped on the floor. The comment three lines up describes the exact race the next branch ignores.
+The code had the evidence to tell the difference: the event stream is subscribed _before_ submission, deliberately, because the agent can start working before the submit call returns. Reading only the submit call's return value discarded what that stream had already observed, including the artifacts it detected.
 
 ## Symptoms
 
@@ -60,30 +42,24 @@ if (promptStartResult != null) {
 
 ## Solution
 
-Consult the observation that was already running before deciding what the failure means:
+Consult the observation that was already running before deciding what the failure means. `runPromptAttemptV2` (`src/features/agent/retry-v2.ts`) records whether the current turn showed any activity and reduces the failure with that evidence:
 
 ```ts
-if (promptStartResult != null) {
-  await collectEventResults()
-  if (activityTracker.firstMeaningfulEventReceived === true) {
-    const effectiveLlmError = eventStreamResult.llmError ?? promptStartResult.llmError
-    const outcome: AttemptOutcome =
-      effectiveLlmError?.retryable === true ? "turn_failed_retryable" : "turn_failed_terminal"
-    return {
-      ...promptStartResult,
-      llmError: effectiveLlmError,
-      outcome,
-      shouldRetry: shouldRetryFromOutcome(outcome),
-      eventStreamResult,
-    }
-  }
-  return promptStartResult
-}
+const turnEvidence: TurnEvidence = {accepted: tracker.firstMeaningfulEventReceived}
+const reduced = reduceAttemptOutcome({settlement: {kind: 'failure-observed'}, failures}, null, turnEvidence)
 ```
 
-If current-turn activity was observed, the turn was accepted regardless of what the submit call reported. It is reclassified as a failed turn, so recovery sends a continuation instead of replaying, and `eventStreamResult` is returned so artifacts observed during that turn survive.
+`outcomeForFailure` in `src/features/agent/attempt-outcome.ts` then classifies a submission failure by that evidence:
 
-`activityTracker.currentTurnArmed` is set immediately before submission, so `firstMeaningfulEventReceived` cannot be satisfied by activity from a previous turn.
+```ts
+// source === 'submission'
+if (!turnEvidence.accepted) return 'submit_failed'
+return failure.llmError?.retryable === true ? 'turn_failed_retryable' : 'turn_failed_terminal'
+```
+
+If current-turn activity was observed, the turn was accepted regardless of what the submit call reported. It is reclassified as a failed turn, and the observed `eventStreamResult` is kept, so artifacts detected during that turn survive. Only `submit_failed` before any acceptance lets `executeOpenCodeV2` (`src/features/agent/execution-v2.ts`) send the original prompt again. A turn that fails after the prompt was accepted ends the run: V2 has no continuation prompt (see `src/features/agent/AGENTS.md`).
+
+The tracker is created per attempt (`createActivityTrackerV2`), so `firstMeaningfulEventReceived` cannot be satisfied by activity from a previous turn.
 
 ## Why This Works
 
@@ -94,7 +70,7 @@ The window between "server accepted the request" and "client learned the outcome
 - **When observation starts before an operation, the operation's failure is not the whole story.** Before treating a failed call as "never happened", ask what else was watching during that call, and consult it.
 - **Separate "which call reported the error" from "what side effects occurred."** They are different facts and only the second one licenses a replay.
 - **Retryable means safe to repeat only when the operation is idempotent.** For non-idempotent work, transport retryability and replay safety are independent questions.
-- **Test the accepted-then-failed interleaving explicitly.** A test that only covers a clean submit failure will pass against the broken classification. Drive stream activity first, _then_ fail the submit, and assert the follow-up is a continuation rather than the original request.
+- **Test the accepted-then-failed interleaving explicitly.** A test that only covers a clean submit failure will pass against the broken classification. Drive stream activity first, _then_ fail the submit, and assert the outcome is a failed turn, not `submit_failed`, so the original request is not sent again (`attempt-outcome.test.ts`, `complement: the same submission failure after the turn was accepted folds into turn_failed_* instead`).
 
 ## Related Issues
 
