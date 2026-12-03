@@ -13,6 +13,7 @@ const OPENCODE_BINARY = '/opt/hostedtoolcache/opencode/1.19.5/x64/opencode'
 
 const mocks = vi.hoisted(() => ({
   setFailed: vi.fn(),
+  warning: vi.fn(),
   saveState: vi.fn(),
   githubContext: {eventName: 'issues'},
   parseActionInputs: vi.fn(),
@@ -28,7 +29,7 @@ vi.mock('@actions/core', () => ({
   setFailed: mocks.setFailed,
   saveState: mocks.saveState,
   info: vi.fn(),
-  warning: vi.fn(),
+  warning: mocks.warning,
   error: vi.fn(),
   debug: vi.fn(),
 }))
@@ -94,6 +95,7 @@ function createActionInputs(overrides: Partial<ActionInputs> = {}): ActionInputs
     systematicConfig: null,
     dedupWindow: 0,
     responseMode: 'github',
+    expectDelivery: {kind: 'off'},
     reviewSkipLabel: null,
     brokeredPushExtraPaths: [],
     repoSkills: false,
@@ -112,6 +114,12 @@ function createActionInputs(overrides: Partial<ActionInputs> = {}): ActionInputs
 
 // #given a temp dir standing in for RUNNER_TEMP for each test
 let runnerTempDir: string
+
+function declare(expectDelivery: ActionInputs['expectDelivery'], eventName = 'workflow_dispatch'): void {
+  mocks.githubContext.eventName = eventName
+  vi.stubEnv('GITHUB_WORKSPACE', path.join(runnerTempDir, 'repo'))
+  mocks.parseActionInputs.mockReturnValue({success: true, data: createActionInputs({expectDelivery})})
+}
 
 describe('runBootstrap response-delivery wiring', () => {
   beforeEach(async () => {
@@ -223,6 +231,152 @@ describe('runBootstrap response-delivery wiring', () => {
     expect(result).not.toBeNull()
     expect(result?.delivery).toBe('model-gh')
     expect(result?.responseFilePath).toBeNull()
+  })
+
+  describe('expect-delivery gate', () => {
+    it('keeps the declaration on a model-gh run, without a warning', async () => {
+      // #given a workflow_dispatch run that declares a deliverable
+      mocks.githubContext.eventName = 'workflow_dispatch'
+      mocks.parseActionInputs.mockReturnValue({
+        success: true,
+        data: createActionInputs({expectDelivery: {kind: 'comment', number: 12}}),
+      })
+      const {runBootstrap} = await import('./bootstrap.js')
+
+      // #when bootstrap runs
+      const result = await runBootstrap(createMockLogger())
+
+      // #then the declaration is in force and nothing was warned
+      expect(result?.expectDelivery).toEqual({kind: 'comment', number: 12})
+      expect(mocks.warning).not.toHaveBeenCalled()
+    })
+
+    it('ignores the declaration with exactly one warning on a file-convention run (AE8)', async () => {
+      // #given an issue_comment run (file-convention) that declares a deliverable
+      mocks.githubContext.eventName = 'issue_comment'
+      vi.stubEnv('GITHUB_WORKSPACE', path.join(runnerTempDir, 'repo'))
+      mocks.parseActionInputs.mockReturnValue({
+        success: true,
+        data: createActionInputs({expectDelivery: {kind: 'infer'}}),
+      })
+      const {runBootstrap} = await import('./bootstrap.js')
+
+      // #when bootstrap runs
+      const result = await runBootstrap(createMockLogger())
+
+      // #then delivery is unchanged, the declaration is off, and one warning names the mode
+      expect(result?.delivery).toBe('file-convention')
+      expect(result?.responseFilePath).not.toBeNull()
+      expect(result?.expectDelivery).toEqual({kind: 'off'})
+      expect(mocks.warning).toHaveBeenCalledTimes(1)
+      expect(mocks.warning.mock.calls[0]?.[0]).toContain('file-convention')
+    })
+
+    it('ignores the declaration with one warning when response-mode is none', async () => {
+      // #given a schedule run whose response-mode none selects no delivery
+      mocks.githubContext.eventName = 'schedule'
+      mocks.parseActionInputs.mockReturnValue({
+        success: true,
+        data: createActionInputs({responseMode: 'none', expectDelivery: {kind: 'update', number: 7}}),
+      })
+      const {runBootstrap} = await import('./bootstrap.js')
+
+      // #when bootstrap runs
+      const result = await runBootstrap(createMockLogger())
+
+      // #then the declaration is off and warned once
+      expect(result?.expectDelivery).toEqual({kind: 'off'})
+      expect(mocks.warning).toHaveBeenCalledTimes(1)
+    })
+
+    it('adds no warning when nothing is declared (AE7)', async () => {
+      // #given a file-convention run with no declaration
+      mocks.githubContext.eventName = 'issue_comment'
+      vi.stubEnv('GITHUB_WORKSPACE', path.join(runnerTempDir, 'repo'))
+      const {runBootstrap} = await import('./bootstrap.js')
+
+      // #when bootstrap runs
+      const result = await runBootstrap(createMockLogger())
+
+      // #then it stays off and silent
+      expect(result?.expectDelivery).toEqual({kind: 'off'})
+      expect(mocks.warning).not.toHaveBeenCalled()
+    })
+  })
+
+  describe('delivery receipt path', () => {
+    const responseDir = () => path.join(runnerTempDir, 'fro-bot-response', '555-2')
+
+    it('creates an absolute nonce path in the run-scoped directory for a model-gh infer run, with no file yet', async () => {
+      // #given a workflow_dispatch run declared infer
+      declare({kind: 'infer'})
+      const {runBootstrap} = await import('./bootstrap.js')
+
+      // #when bootstrap runs
+      const result = await runBootstrap(createMockLogger())
+
+      // #then the path is absolute, under the response directory, its directory exists and the file does not
+      expect(result?.deliveryReceiptPath).toBe(path.join(responseDir(), 'test-nonce.receipt.json'))
+      expect(path.isAbsolute(result?.deliveryReceiptPath as string)).toBe(true)
+      await expect(fs.stat(responseDir())).resolves.toBeDefined()
+      await expect(fs.lstat(result?.deliveryReceiptPath as string)).rejects.toMatchObject({code: 'ENOENT'})
+      expect(result?.responseFilePath).toBeNull()
+    })
+
+    it.each([[{kind: 'comment', number: 3}], [{kind: 'update', number: 3}], [{kind: 'off'}]] as const)(
+      'makes no receipt path and no directory for %j',
+      async expectDelivery => {
+        declare(expectDelivery)
+        const {runBootstrap} = await import('./bootstrap.js')
+
+        const result = await runBootstrap(createMockLogger())
+
+        expect(result?.deliveryReceiptPath).toBeNull()
+        await expect(fs.stat(responseDir())).rejects.toMatchObject({code: 'ENOENT'})
+      },
+    )
+
+    it('makes none for a file-convention run that declared infer, which is ignored', async () => {
+      declare({kind: 'infer'}, 'issue_comment')
+      const {runBootstrap} = await import('./bootstrap.js')
+
+      const result = await runBootstrap(createMockLogger())
+
+      expect(result?.deliveryReceiptPath).toBeNull()
+      expect(result?.responseFilePath).toBe(path.join(responseDir(), 'test-nonce.md'))
+    })
+
+    it('refuses a receipt file that already exists (preseed guard)', async () => {
+      declare({kind: 'infer'})
+      await fs.mkdir(responseDir(), {recursive: true})
+      await fs.writeFile(path.join(responseDir(), 'test-nonce.receipt.json'), '[]')
+      const {runBootstrap} = await import('./bootstrap.js')
+
+      await expect(runBootstrap(createMockLogger())).rejects.toThrow('preseed guard tripped')
+    })
+
+    it('hands an isolated infer run the receipt directory, and an isolated comment run nothing new', async () => {
+      const lifecycle = {prepare: vi.fn(), release: vi.fn(), launch: vi.fn()}
+      mocks.createSandboxLifecycle.mockReturnValue(lifecycle)
+      mocks.runSandboxPreflight.mockResolvedValue({ok: true, tools: {} as never})
+      const {runBootstrap} = await import('./bootstrap.js')
+
+      declare({kind: 'infer'})
+      mocks.parseActionInputs.mockReturnValue({
+        success: true,
+        data: createActionInputs({expectDelivery: {kind: 'infer'}, isolateAgent: true}),
+      })
+      await runBootstrap(createMockLogger())
+      expect(mocks.createSandboxLifecycle.mock.calls[0]?.[0]).toMatchObject({responseDir: responseDir()})
+
+      mocks.createSandboxLifecycle.mockClear()
+      mocks.parseActionInputs.mockReturnValue({
+        success: true,
+        data: createActionInputs({expectDelivery: {kind: 'comment', number: 3}, isolateAgent: true}),
+      })
+      await runBootstrap(createMockLogger())
+      expect(mocks.createSandboxLifecycle.mock.calls[0]?.[0]).toMatchObject({responseDir: null})
+    })
   })
 
   it('resolves none delivery with a null response file path when responseMode is none', async () => {

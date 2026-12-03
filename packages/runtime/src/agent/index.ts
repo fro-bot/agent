@@ -265,6 +265,7 @@ export type {RemoteQuestionClient, RemoteQuestionResponse} from './remote-questi
 export {resolveResponseDelivery} from './response-delivery.js'
 export type {CredentialDisposition, ResponseDelivery, ResponseDeliveryDecision} from './response-delivery.js'
 export {
+  buildDeliveryReceiptPath,
   buildResponseFileDir,
   buildResponseFileFallbackRoots,
   buildResponseFilePath,

@@ -1,4 +1,9 @@
-import type {CredentialDisposition, ResponseDelivery, ResponseFilePathCandidates} from '@fro-bot/runtime'
+import type {
+  CredentialDisposition,
+  DeliveryExpectation,
+  ResponseDelivery,
+  ResponseFilePathCandidates,
+} from '@fro-bot/runtime'
 import type {EnsureOpenCodeResult} from '../../features/agent/types.js'
 import type {SandboxToolPaths} from '../../services/setup/sandbox-preflight.js'
 import type {LifecycleSpan} from '../../shared/lifecycle-tracer.js'
@@ -13,6 +18,7 @@ import * as core from '@actions/core'
 import * as github from '@actions/github'
 import {
   buildAttachmentDir,
+  buildDeliveryReceiptPath,
   buildResponseFileDir,
   buildResponseFilePathCandidates,
   ensureOpenCodeAvailable,
@@ -50,6 +56,11 @@ export interface BootstrapPhaseResult {
    */
   readonly githubAuthUnavailable?: boolean
   /**
+   * The `expect-delivery` declaration in force: the input for a `model-gh` run, `off` for every other delivery (the
+   * declaration is ignored there, with one warning). Later phases read the effective value from here.
+   */
+  readonly expectDelivery: DeliveryExpectation
+  /**
    * The exact run+attempt+nonce scoped path (outside the checkout, under
    * `RUNNER_TEMP`) the model must write its response to, generated once here
    * and shared verbatim with the prompt and the finalize reader. Non-null iff
@@ -59,6 +70,11 @@ export interface BootstrapPhaseResult {
    */
   readonly responseFilePath: string | null
   readonly responseFilePathCandidates: ResponseFilePathCandidates | null
+  /**
+   * The absolute, nonce'd path the agent writes its delivery receipt to. Set only for a `model-gh` run declared `infer`;
+   * its directory exists and does not already hold that file. Null or absent otherwise.
+   */
+  readonly deliveryReceiptPath?: string | null
   /** Trusted PR head SHA captured by workflow setup; empty when brokered push is unavailable. */
   readonly trustedHeadSha: string
   /**
@@ -160,7 +176,16 @@ export async function runBootstrap(
     }
   }
 
+  let expectDelivery = inputs.expectDelivery
+  if (expectDelivery.kind !== 'off' && delivery !== 'model-gh') {
+    core.warning(
+      `expect-delivery is ignored for ${delivery} delivery: it applies only to runs where the agent posts to GitHub itself (model-gh)`,
+    )
+    expectDelivery = {kind: 'off'}
+  }
+
   const responseFile = await resolveResponseFilePath(delivery, logger)
+  const deliveryReceiptPath = await resolveDeliveryReceiptPath(delivery, expectDelivery, logger)
 
   // Set by setup while it runs: the model's own `gh` is left without a credential although the run was to provision one.
   // Only a `model-gh` run listens: it is the one delivery where the model itself writes to GitHub through `gh`
@@ -212,13 +237,16 @@ export async function runBootstrap(
     delivery,
     credential,
     githubAuthUnavailable: ghChildAuthUnavailable,
+    expectDelivery,
     responseFilePath: responseFile?.responseFilePath ?? null,
     responseFilePathCandidates: responseFile?.responseFilePathCandidates ?? null,
+    deliveryReceiptPath,
     trustedHeadSha: inputs.trustedHeadSha,
     sandboxTools,
     sandbox: createRunSandbox(
       sandboxTools,
-      responseFile?.responseFilePath ?? null,
+      // Both files live in one run-scoped directory, which the isolated agent needs to be able to write.
+      responseFile?.responseFilePath ?? deliveryReceiptPath,
       runnerPath,
       // `opencodeResult.path` is the executable setup resolved; the agent's `PATH` wants its directory.
       path.isAbsolute(opencodeResult.path) ? path.dirname(opencodeResult.path) : null,
@@ -259,6 +287,45 @@ function createRunSandbox(
     recordState: state => core.saveState(STATE_KEYS.SANDBOX_STATE, state),
     ...(signalTrace === undefined ? {} : {signalTrace}),
   })
+}
+
+/**
+ * For a `model-gh` run declared `infer`, builds the nonce'd receipt path in the run-scoped response directory (outside
+ * the checkout, under `RUNNER_TEMP`), creates the directory and asserts the file does not already exist. The agent
+ * learns the path only from the prompt. Returns `null` for every other run.
+ */
+async function resolveDeliveryReceiptPath(
+  delivery: ResponseDelivery,
+  expectDelivery: DeliveryExpectation,
+  logger: Logger,
+): Promise<string | null> {
+  if (delivery !== 'model-gh' || expectDelivery.kind !== 'infer') return null
+
+  const runnerTemp = process.env.RUNNER_TEMP
+  if (runnerTemp == null || runnerTemp.trim().length === 0) {
+    throw new Error('RUNNER_TEMP is required for the delivery receipt but was not set')
+  }
+
+  const receiptPath = buildDeliveryReceiptPath({
+    runnerTemp,
+    runId: getGitHubRunId(),
+    runAttempt: getGitHubRunAttempt(),
+    nonce: crypto.randomUUID(),
+  })
+  await fs.mkdir(path.dirname(receiptPath), {recursive: true})
+
+  const alreadyExists = await fs
+    .lstat(receiptPath)
+    .then(() => true)
+    .catch(() => false)
+  if (alreadyExists) {
+    throw new Error(
+      `Delivery receipt already exists before execution (preseed guard tripped) in directory: ${path.dirname(receiptPath)}`,
+    )
+  }
+
+  logger.debug('Resolved delivery receipt path', {directory: path.dirname(receiptPath)})
+  return receiptPath
 }
 
 /**

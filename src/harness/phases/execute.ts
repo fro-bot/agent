@@ -339,6 +339,8 @@ export async function runExecute(
     responseMode: bootstrap.inputs.responseMode,
     responseDelivery: bootstrap.delivery,
     responseFilePath: bootstrap.responseFilePath,
+    expectDelivery: bootstrap.expectDelivery,
+    deliveryReceiptPath: bootstrap.deliveryReceiptPath ?? null,
     responseSurface: resolveResponseSurface(routing.agentContext, routing.triggerResult.context),
     brokeredPushActive: brokeredPushPlan.eligible,
   }

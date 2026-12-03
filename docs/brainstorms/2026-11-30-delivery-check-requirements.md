@@ -54,7 +54,7 @@ Existing signals don't close the gap:
 - R8. After the run, the Action reads back each declared target or receipt item. Each kind verifies differently:
   - A comment verifies when its author is the run's identity and it was created after the run started.
   - A new issue or PR listed in a receipt verifies when its creator is the run's identity and it was created after the run started. An older item edited during the run does not count as new.
-  - An issue body edit verifies when the issue's last editor is the run's identity and the last edit time is after the run started. If the edit metadata is missing or unreadable, the edit fails as `unverifiable`. Edits to existing PRs don't count.
+  - An issue body edit verifies when any of the issue's recent body edits (its `userContentEdits` history) was made by the run's identity at or after the run started. If the edit history can't be read, the edit fails as `unverifiable`. Edits to existing PRs don't count.
   - "After the run started" means at or after the run's start, rounded down to whole seconds, because GitHub timestamps have one-second precision. Clock skew between the runner and GitHub moves this boundary by the size of the skew.
 - R9. The run's identity is resolved from the token the run holds. The first release verifies this for PATs. If it can't be resolved, every target fails as `unverifiable`, and the check never falls back to a guessed login.
 - R10. Read-back has a bounded total time. An API error or a timeout fails the target as `unverifiable`.
@@ -72,7 +72,7 @@ Existing signals don't close the gap:
 - AE1. **Covers R1, R8, R11.** A run is declared to comment on issue #12. It exits cleanly, but #12 has no comment by its identity since the run started. The job fails with `not-delivered`.
 - AE2. **Covers R4, R6.** A run declared `infer` posts its report only as assistant text and writes no receipt. The job fails with `not-delivered`.
 - AE3. **Covers R5.** Under `infer`, the receipt lists a comment URL on another repository's issue. That item fails as `wrong-target`, and the Action makes no API call for it.
-- AE4. **Covers R8.** A daily-report run declared `infer` edits the body of the rolling report issue and lists that issue's URL. The issue's last editor is the run's identity, and the last edit is after the run started, so the target verifies.
+- AE4. **Covers R8.** A daily-report run declared `infer` edits the body of the rolling report issue and lists that issue's URL. One of the issue's recent body edits was made by the run's identity after the run started, so the target verifies.
 - AE5. **Covers R8.** Under `infer`, the receipt lists an issue the bot opened last week and only labelled during this run. That issue doesn't count as new and has no qualifying edit, so it fails as `not-delivered`.
 - AE6. **Covers R9.** A run uses a token whose identity the Action can't resolve. Every target fails as `unverifiable`.
 - AE7. **Covers R2.** A caller with no declaration sees no new API calls, no new warning, and the same outcome as today.
@@ -107,7 +107,7 @@ Existing signals don't close the gap:
 - **Verify the deliverable instead of intercepting writes.** While the agent holds its own token, any interception point can be bypassed. A read-back of a named or listed target can't pass without a real write by the run's identity.
 - **Two explicit forms plus `infer`.** Explicit declarations name a target that already exists, either a comment on it or an update to it, so the read-back always has something concrete to read. Creations have no URL before the run, so they come through the receipt.
 - **`infer`'s guarantee is stated narrowly.** It verifies that the agent's claimed writes are real. That catches the confirmed #2414 failures, all of which delivered nothing. It doesn't judge whether the claimed writes were the right ones.
-- **Body edits use edit metadata, not activity time.** REST shows an issue's creator and its last activity, which can't prove who edited the body or when. GraphQL exposes an issue's last editor and last edit time. Planning starts by checking those fields with a real PAT. A check that can't read them fails closed.
+- **Body edits use edit metadata, not activity time.** REST shows an issue's creator and its last activity, which can't prove who edited the body or when. GraphQL exposes an issue's body-edit history, with an editor and time for each edit. The "last editor" fields describe only the latest edit and can be overwritten by a later edit from another login, so the check reads the history. Planning checked this with a real PAT. A check that can't read them fails closed.
 - **Fail closed when uncertain.** An unresolved identity, missing edit metadata, an API error or a timeout all fail the run as `unverifiable`. The caller opted in to a red check, so an unproven delivery doesn't pass.
 - **The caller opts in, and a failed check fails the job.** A caller who opts in wants a red check when delivery is missing. Callers who don't opt in see nothing new.
 - **Prior work:** #2428 made a lost GitHub login fail fast for `model-gh`. #2438 shipped `activity_seen` as an informational read-back after a shell-text guard was rejected. This design replaces neither. It adds the check those two couldn't make.

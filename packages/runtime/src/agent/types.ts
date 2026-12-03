@@ -1,5 +1,5 @@
 import type {LogicalSessionKey, SessionSearchResult, SessionSummary} from '../session/index.js'
-import type {ModelConfig, ResolvedOutputMode, ResponseMode, TokenUsage} from '../shared/types.js'
+import type {DeliveryExpectation, ModelConfig, ResolvedOutputMode, ResponseMode, TokenUsage} from '../shared/types.js'
 import type {ErrorInfo} from './error-format/types.js'
 import type {ResponseDelivery} from './response-delivery.js'
 import type {ResponseSurface} from './response-file.js'
@@ -326,6 +326,13 @@ export interface PromptOptions {
    * `responseDelivery === 'file-convention'`; ignored otherwise.
    */
   readonly responseFilePath?: string | null
+  /**
+   * The `expect-delivery` declaration in force for this run (always `off` unless the run is `model-gh`). Anything but
+   * `off` adds the `expected_delivery` selector field. Omitted means `off`.
+   */
+  readonly expectDelivery?: DeliveryExpectation
+  /** The absolute, run-scoped path the agent writes its delivery receipt to. Rendered only under `infer`. */
+  readonly deliveryReceiptPath?: string | null
   /**
    * `true` only when the Action will attempt a brokered push of this run's changes to the PR branch
    * (credentials are withheld from the agent, so it cannot push itself). Resolved once per invocation by
