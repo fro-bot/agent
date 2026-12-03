@@ -146,7 +146,7 @@ On `model-gh` runs the agent holds the token and writes to GitHub itself. Finali
 
 - **One input, a small grammar.** `expect-delivery` accepts `comment:<n>`, `update:<n>` or `infer`. An empty value means off, and anything else fails at input parsing, the same way `response-mode` does. It is one input because the three forms are mutually exclusive.
 - **Identity comes from the shared token through GraphQL `viewer`.** The Action's Octokit and the agent's `gh` use the same `github-token`, so the run's identity is that token's login. It is resolved once at finalize, and only when a declaration is active. If the lookup fails, every target fails as `unverifiable`, and the `fro-bot` sentinel is never used. Unit 1 confirms, with `FRO_BOT_PAT`, that `viewer` names the login that authors comments and edits. The first release supports PAT credentials only. App installation tokens and `GITHUB_TOKEN` are not probed, and with those credentials the check can report `unverifiable` even after a successful write. The caller docs say so (Unit 5).
-- **Body edits use GraphQL `editor` and `lastEditedAt`.** Comments and creations use REST or GraphQL author and created time. A null `lastEditedAt` means the issue was never edited, so the edit doesn't count. `update:<n>` on an issue then passes only if a comment on that issue matches, and otherwise it is `not-delivered`. The comment fallback applies only to `update:<n>` on an issue, never to a PR, and never to a bare issue URL in a receipt. A non-null `lastEditedAt` with a null or unreadable `editor` means `unverifiable`. Unit 1 confirms both fields.
+- **Body edits use GraphQL `userContentEdits`.** Comments and creations use REST or GraphQL author and created time. A body edit verifies when any of the issue's last 20 `userContentEdits` nodes has `editor.login` equal to `viewer` and `editedAt` at or after the run's start second. `lastEditedAt` and `editor` are not the test, because they describe only the latest edit, so a later edit by another login would hide this run's edit (Unit 1, S5). The creation node (editor = creator, `editedAt` = `createdAt`) needs no special case. Zero matching nodes means `not-delivered`. A read failure or the deadline running out means `unverifiable`. `update:<n>` on an issue with no matching node passes only if a comment on that issue matches, and otherwise it is `not-delivered`. The comment fallback applies only to `update:<n>` on an issue, never to a PR, and never to a bare issue URL in a receipt. A title-only edit leaves no trace in these fields, so it proves nothing.
 - **The receipt reuses the response-file mechanics.** It gets a separate nonce file in the same run-scoped directory, created only when the declaration is `infer`. It has a strict schema (a bounded list of URL strings) and is read with the same no-follow, size-capped read. URLs are parsed into owner, repository, kind, number and optional comment id with a fixed pattern. The only fragments accepted are GitHub's own comment anchors, `#issuecomment-<id>` and `#discussion_r<id>`. Host, owner and repo are compared case-insensitively with the run's server URL and repository. Queries are built only from the run's own repository and the parsed integers, and receipt URLs are never fetched as written. A missing, empty, unreadable, invalid or over-cap receipt is `not-delivered` (origin R6).
 - **Run start time.** This is the existing pre-bootstrap `Date.now()`, rounded down to the second. A write counts only when its GitHub timestamp is at or after that second. There is no lookback slack. A write timestamped in the start second counts even if it came just before the run started, because one-second timestamps can't tell the two apart. Any earlier write doesn't count. Any skew between the runner clock and GitHub's clock moves this boundary by the same amount. A runner clock that is behind could admit a write made just before the start, and one that is ahead could reject a write made just after it. Hosted runners keep their clocks synchronized, so the docs state the boundary as the run's start, give or take clock skew.
 - **The check runs in `finish()`, and only when the incoming exit code is 0.** An earlier failure keeps its outcome and reason (origin R13). The recoverable-LLM-error branch exits 0 after the Action posts its own error comment under the same login. With a declaration active, that branch fails as `not-delivered` without a read-back, so the error comment can't satisfy `comment:<n>`.
@@ -166,7 +166,6 @@ On `model-gh` runs the agent holds the token and writes to GitHub itself. Finali
 ### Deferred to Implementation
 
 - The exact receipt schema field names and the item cap (around 10 URLs).
-- Whether body-edit metadata comes from issue `lastEditedAt` alone, or also needs `userContentEdits` to name the editor. The Unit 1 probe decides.
 - Exact GraphQL query shapes.
 
 ## High-Level Technical Design
@@ -186,7 +185,7 @@ On `model-gh` runs the agent holds the token and writes to GitHub itself. Finali
 
 ## Implementation Units
 
-- [ ] **Unit 1: Probe identity and edit metadata on real tokens**
+- [x] **Unit 1: Probe identity and edit metadata on real tokens**
 
 **Goal:** Confirm the GraphQL `viewer` login, comment author, issue creator, and issue-body `editor`/`lastEditedAt` with `FRO_BOT_PAT`, the token the first adopter uses. The check depends on all of these.
 
@@ -213,6 +212,14 @@ On `model-gh` runs the agent holds the token and writes to GitHub itself. Finali
 
 - `viewer` equals the author and creator logins and the body editor. If it doesn't, the plan's identity decision is revised before Unit 4.
 
+**As built:** Live probe, run 47033372709 in fro-bot/.github (scratch issues and branch deleted).
+
+- With `FRO_BOT_PAT`, `viewer` is `fro-bot` (User). It equals the issue author, the comment author (GraphQL and REST) and the body editor of a PAT edit.
+- A comment's parent reads correctly from both REST `issue_url` and GraphQL `issue.number`, per issue.
+- GitHub timestamps are whole seconds, and runner/GitHub skew was under a second.
+- A title-only edit leaves `lastEditedAt` and `editor` null and `userContentEdits` empty. Only `updatedAt` moves, and comments move it too, so it carries no signal.
+- `editor` and `lastEditedAt` reflect only the latest edit. A later `GITHUB_TOKEN` edit replaced the bot's (`editor` = `github-actions`). So the edit test uses `userContentEdits`, not those two fields (Unit 4 and Key Technical Decisions changed to match).
+- `userContentEdits` also holds the creation as a node. `viewer` under `GITHUB_TOKEN` or an installation token was not probed, so it stays fail-closed.
 - [ ] **Unit 2: `expect-delivery` input**
 
 **Goal:** Parse the declaration, and warn and ignore it outside `model-gh`.
@@ -308,8 +315,8 @@ On `model-gh` runs the agent holds the token and writes to GitHub itself. Finali
 - Match rules:
   - comments by author and created time;
   - creations by creator and created time;
-  - a body edit by editor and last-edit time, or, for `update:<n>` on an issue only, by a matching comment on that issue.
-- A null `lastEditedAt` means no edit. A read error, an edit time with an unreadable editor, or a deadline that expires before the evidence is complete (for example, before paging finishes) means `unverifiable`.
+  - a body edit by any of the issue's last 20 `userContentEdits` nodes with `editor.login` equal to `viewer` and `editedAt` at or after the start second, or, for `update:<n>` on an issue only, by a matching comment on that issue.
+- Zero matching edit nodes means `not-delivered`. A read error, or a deadline that expires before the evidence is complete (for example, before paging finishes), means `unverifiable`.
 - Reason precedence across targets: `wrong-target` before `unverifiable` before `not-delivered`.
 - On failure, finalize returns exit 1 with the reason. It logs one `core.setFailed` message naming the target kind and the reason, with no URLs or content. `run.ts` copies the reason into `failureReason`. The root gets a `delivery.check` event.
 
@@ -322,7 +329,7 @@ On `model-gh` runs the agent holds the token and writes to GitHub itself. Finali
 **Test scenarios:**
 
 - Happy path: `comment:12` with a comment by the identity after start passes (AE1 inverse). `update:4` with a body edit by the identity after start passes. `infer` listing an existing issue whose body the identity edited after start passes (AE4). `infer` with two valid items passes.
-- Edge case: a comment by the identity in the start second passes. One a second earlier fails. A qualifying comment on page 3 of #n's comments passes. An old issue that was only labelled during the run fails as `not-delivered` (AE5). `update:4` on a never-edited issue (null `lastEditedAt`) with no matching comment fails as `not-delivered`. With a matching comment, it passes. An edit time with a null editor gives `unverifiable`. A receipt with a `not-delivered` item listed before a `wrong-target` item reports `wrong-target`.
+- Edge case: a comment by the identity in the start second passes. One a second earlier fails. A qualifying comment on page 3 of #n's comments passes. An old issue that was only labelled during the run fails as `not-delivered` (AE5). `update:4` on a never-edited issue (no edit nodes) with no matching comment fails as `not-delivered`. With a matching comment, it passes. A body edit by `viewer` that a later edit by another login overwrote still passes, through `userContentEdits`. A title-only edit fails as `not-delivered`. Edit nodes by another login, or before the start second, don't match. A receipt with a `not-delivered` item listed before a `wrong-target` item reports `wrong-target`.
 - Error path: no matching comment means `not-delivered` (AE1). Identity lookup failure means `unverifiable` (AE6). One read returning 500 or timing out makes that target `unverifiable`. A deadline that expires while paging, before a match turns up, gives `unverifiable`, not `not-delivered`. A receipt mixing a valid item with a foreign URL fails as `wrong-target`.
 - Error path, wrong object:
   - A same-repository comment whose parent differs from the URL's number fails.
@@ -355,6 +362,7 @@ On `model-gh` runs the agent holds the token and writes to GitHub itself. Finali
 - State what each form proves, and say that `infer` doesn't judge content. List the three reasons, with one Troubleshooting entry for each.
 - State that the first release supports PAT credentials only. With an App installation token or `GITHUB_TOKEN`, the check can report `unverifiable` even after a successful write.
 - State the time boundary: the run's start, give or take clock skew.
+- State that a title edit proves nothing: `update:<n>` proves a body edit or a comment.
 
 **Test scenarios:**
 
