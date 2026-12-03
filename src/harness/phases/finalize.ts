@@ -289,7 +289,7 @@ export async function runFinalizeWithResult(
     runId: Number(routing.agentContext.runId),
     runUrl: `https://github.com/${routing.agentContext.repo}/actions/runs/${routing.agentContext.runId}`,
     metrics: metrics.getMetrics(),
-    agent: bootstrap.inputs.agent ?? 'build (default)',
+    agent: bootstrap.inputs.agent ?? 'host default',
     resolvedOutputMode: execution.resolvedOutputMode,
   }
   const finish = async (exitCode: number, deliveryKind: ResponseDeliveryKind = 'none'): Promise<FinalizeResult> => {

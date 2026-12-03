@@ -160,15 +160,15 @@ describe('generateCommentSummary', () => {
     expect(summary).toContain('✅ hit')
   })
 
-  it('renders build (default) when agent is the fallback label', () => {
+  it('renders host default when agent is the fallback label', () => {
     // #given
-    const options = createMockOptions({agent: 'build (default)'})
+    const options = createMockOptions({agent: 'host default'})
 
     // #when
     const summary = generateCommentSummary(options)
 
     // #then
-    expect(summary).toContain('build (default)')
+    expect(summary).toContain('host default')
   })
 
   it('includes bot marker for identification', () => {
