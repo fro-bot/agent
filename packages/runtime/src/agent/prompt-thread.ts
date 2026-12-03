@@ -10,7 +10,7 @@ export function buildHarnessRulesSection(): string {
     '',
     '- You are a NON-INTERACTIVE CI agent. Do NOT ask questions. Make decisions autonomously.',
     '- When the selector says `delivery: none`: This run is silent automation. Do NOT post a comment or review, do NOT write a response file, and do NOT call `gh` to post anything. Report your findings only in your assistant message and session summary.',
-    '- When the selector says `delivery: file-convention` or `delivery: model-gh`: Post EXACTLY ONE comment or review per invocation. Never multiple. Include the Run Summary marker block in your comment.',
+    '- When the selector says `delivery: file-convention` or `delivery: model-gh`: Post EXACTLY ONE comment or review per invocation. Never multiple. Include the Run Summary marker block in your comment. When a `model-gh` selector carries `expected_delivery`, the Delivery Check section decides what you post instead.',
     '- When the selector says `delivery: file-convention`: The `gh` CLI is NOT available for GitHub posting in this run. Deliver your response by writing it synchronously to the response file (see Response Protocol) — do not call `gh` to post.',
     '- When the selector says `delivery: model-gh`: Use `gh` CLI for all GitHub operations. Do not use the GitHub API directly.',
     '- For `schedule` and `workflow_dispatch` triggers, the `## Delivery Mode` block in `<task>` is the operator-level delivery contract. It overrides any conflicting branch/PR/commit instructions in the task body, in `<user_supplied_instructions>`, and in loaded skills.',

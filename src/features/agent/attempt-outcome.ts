@@ -1,5 +1,5 @@
 /**
- * Step 1 of a 7-step restructure of `retry.ts`'s attempt-outcome logic.
+ * Attempt-outcome reduction for `runPromptAttemptV2` (`retry-v2.ts`).
  *
  * The bug pattern across seven review rounds: outcome was inferred from a clock
  * reading taken after an `await`, rather than from what actually ended
@@ -13,8 +13,7 @@
  *
  * This module is intentionally narrow: two types, one record, one pure
  * function. No lifecycle framework, no event bus, no historical observation
- * log. Nothing imports it yet — it is wired into `retry.ts` in a later step of
- * this restructure.
+ * log. `retry-v2.ts` and `prompt-sender-v2.ts` import it.
  */
 import type {ClassificationPath, ErrorInfo} from '@fro-bot/runtime'
 import type {EventStreamResult} from './streaming-v2.js'
@@ -35,7 +34,7 @@ export interface AttemptResult {
    * -- never re-derived later from a clock read. See attempt-outcome.ts's module doc for the
    * governing invariant: selecting an error never proves quiescence, and observing quiescence
    * never erases an error. Every `AttemptResult` construction site states the settlement it
-   * actually observed; callers (execution.ts) read this instead of inferring a cause from deadline
+   * actually observed; callers (execution-v2.ts) read this instead of inferring a cause from deadline
    * or ledger state observed after the fact.
    */
   readonly settlement: AttemptSettlement
@@ -82,7 +81,7 @@ export interface AttemptObservation {
 /**
  * Current-turn acceptance/activity evidence captured alongside the winning
  * observation. `accepted` mirrors "did the remote turn actually start" (e.g.
- * `activityTracker.firstMeaningfulEventReceived` in `retry.ts`) and is what
+ * `tracker.firstMeaningfulEventReceived` in `retry-v2.ts`) and is what
  * distinguishes a submission failure that never reached the remote
  * (`submit_failed`) from one folded into an in-progress turn.
  */
@@ -105,9 +104,8 @@ export interface AttemptOutcomeResult {
 /**
  * Single source of truth for the outcome-to-retry mapping. Lives beside the reducer that needs it
  * internally -- this module is the pure leaf in the attempt-outcome/retry relationship, so it must
- * not import back from retry.ts (the orchestrator that already imports `reduceAttemptOutcome` from
- * here); that would close the two into a cycle. retry.ts re-exports this for prompt-sender.ts,
- * which already depends on retry.ts at runtime.
+ * not import from retry-v2.ts (which imports `reduceAttemptOutcome` from here); that would close the
+ * two into a cycle. `retry-v2.ts` and `prompt-sender-v2.ts` import this directly.
  */
 export function shouldRetryFromOutcome(outcome: AttemptOutcome): boolean {
   return outcome === 'turn_failed_retryable'
