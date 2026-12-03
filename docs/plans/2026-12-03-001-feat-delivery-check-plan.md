@@ -220,7 +220,7 @@ On `model-gh` runs the agent holds the token and writes to GitHub itself. Finali
 - A title-only edit leaves `lastEditedAt` and `editor` null and `userContentEdits` empty. Only `updatedAt` moves, and comments move it too, so it carries no signal.
 - `editor` and `lastEditedAt` reflect only the latest edit. A later `GITHUB_TOKEN` edit replaced the bot's (`editor` = `github-actions`). So the edit test uses `userContentEdits`, not those two fields (Unit 4 and Key Technical Decisions changed to match).
 - `userContentEdits` also holds the creation as a node. `viewer` under `GITHUB_TOKEN` or an installation token was not probed, so it stays fail-closed.
-- [ ] **Unit 2: `expect-delivery` input**
+- [x] **Unit 2: `expect-delivery` input**
 
 **Goal:** Parse the declaration, and warn and ignore it outside `model-gh`.
 
@@ -253,7 +253,7 @@ On `model-gh` runs the agent holds the token and writes to GitHub itself. Finali
 
 - Parsing tests pass, and the warning is emitted once.
 
-- [ ] **Unit 3: Receipt path and agent instruction**
+- [x] **Unit 3: Receipt path and agent instruction**
 
 **Goal:** Give the agent its declared target and, under `infer`, an absolute receipt path. Read the receipt back safely.
 

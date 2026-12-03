@@ -7,7 +7,9 @@ import type {BootstrapPhaseResult} from './bootstrap.js'
 import type {CacheRestorePhaseResult} from './cache-restore.js'
 import type {RoutingPhaseResult} from './routing.js'
 import type {SessionPrepPhaseResult} from './session-prep.js'
+import {buildAgentPrompt} from '@fro-bot/runtime'
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest'
+import {createMockLogger} from '../../shared/test-helpers.js'
 import {computeDrainDeadlineMs, DEFAULT_DRAIN_TEARDOWN_RESERVE_MS, runExecute} from './execute.js'
 
 const mocks = vi.hoisted(() => ({
@@ -98,7 +100,10 @@ function createAgentResult(overrides: Partial<AgentResult> = {}): AgentResult {
 function createBootstrap(
   timeoutMs: number,
   overrides: Partial<
-    Pick<BootstrapPhaseResult, 'credential' | 'delivery' | 'expectDelivery' | 'responseFilePath'>
+    Pick<
+      BootstrapPhaseResult,
+      'credential' | 'delivery' | 'deliveryReceiptPath' | 'expectDelivery' | 'responseFilePath'
+    >
   > = {},
 ): BootstrapPhaseResult {
   return {
@@ -137,6 +142,7 @@ function createBootstrap(
     expectDelivery: overrides.expectDelivery ?? {kind: 'off'},
     responseFilePath: overrides.responseFilePath ?? null,
     responseFilePathCandidates: null,
+    deliveryReceiptPath: overrides.deliveryReceiptPath ?? null,
     trustedHeadSha: '',
     sandboxTools: null,
   }
@@ -992,6 +998,49 @@ async function runAndGetPromptOptions(
   await runExecute(inputs.bootstrap, inputs.routing, createCacheRestore(), createSessionPrep(), createMetrics(), plan)
   return mocks.executeOpenCodeV2.mock.calls[0]?.[0]
 }
+
+async function renderSelector(overrides: Parameters<typeof createBootstrap>[1]): Promise<string> {
+  const bootstrap = createBootstrap(1_000, {delivery: 'model-gh', ...overrides})
+  const promptOptions = await runAndGetPromptOptions({bootstrap, routing: createRouting()})
+  if (promptOptions === undefined) throw new Error('execution was not reached')
+  return buildAgentPrompt(promptOptions, createMockLogger()).text
+}
+
+describe('runExecute delivery check prompt fields', () => {
+  const receiptPath = '/runner/temp/fro-bot-response/55-1/nonce.receipt.json'
+
+  beforeEach(() => {
+    vi.clearAllMocks()
+    mocks.executeOpenCodeV2.mockReset()
+    mocks.resolveOutputMode.mockReturnValue('branch-pr')
+    mocks.getInput.mockReturnValue('branch-pr')
+    mocks.searchSessions.mockResolvedValue({success: true, data: []})
+  })
+
+  it('renders both selector fields for an infer run', async () => {
+    // #given a model-gh run declared infer, with the receipt path bootstrap created
+    // #when the prompt execute.ts hands the runner is rendered
+    const text = await renderSelector({expectDelivery: {kind: 'infer'}, deliveryReceiptPath: receiptPath})
+
+    // #then the agent sees the declaration and the absolute receipt path
+    expect(text).toContain('expected_delivery: infer')
+    expect(text).toContain(`delivery_receipt: ${receiptPath}`)
+  })
+
+  it('renders only the declaration for a comment run', async () => {
+    const text = await renderSelector({expectDelivery: {kind: 'comment', number: 12}})
+
+    expect(text).toContain('expected_delivery: comment:12')
+    expect(text).not.toContain('delivery_receipt:')
+  })
+
+  it('renders neither field for a run with no declaration', async () => {
+    const text = await renderSelector({})
+
+    expect(text).not.toContain('expected_delivery:')
+    expect(text).not.toContain('delivery_receipt:')
+  })
+})
 
 describe('runExecute brokered push prompt flag', () => {
   beforeEach(() => {

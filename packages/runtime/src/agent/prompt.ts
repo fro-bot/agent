@@ -234,6 +234,12 @@ function buildDeliverySelectorSection(options: PromptOptions): string {
     `brokered_push: ${fileConvention && options.brokeredPushActive === true ? 'true' : 'false'}`,
   ]
 
+  const expected = options.expectDelivery ?? {kind: 'off'}
+  if (expected.kind !== 'off') {
+    lines.push(`expected_delivery: ${expected.kind === 'infer' ? 'infer' : `${expected.kind}:${expected.number}`}`)
+    if (expected.kind === 'infer') lines.push(`delivery_receipt: ${options.deliveryReceiptPath ?? 'none'}`)
+  }
+
   // Same gate as the old output contract: only a pull request run on a PR surface reports the requester.
   if (options.triggerContext != null && RESPONSE_SURFACE_POLICIES[options.responseSurface].target === 'pr') {
     // A null association is `unknown`, never an omitted line: the policy's Output Contract gates on `requested_reviewer`.

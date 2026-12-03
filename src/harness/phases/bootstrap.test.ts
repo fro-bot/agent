@@ -115,6 +115,12 @@ function createActionInputs(overrides: Partial<ActionInputs> = {}): ActionInputs
 // #given a temp dir standing in for RUNNER_TEMP for each test
 let runnerTempDir: string
 
+function declare(expectDelivery: ActionInputs['expectDelivery'], eventName = 'workflow_dispatch'): void {
+  mocks.githubContext.eventName = eventName
+  vi.stubEnv('GITHUB_WORKSPACE', path.join(runnerTempDir, 'repo'))
+  mocks.parseActionInputs.mockReturnValue({success: true, data: createActionInputs({expectDelivery})})
+}
+
 describe('runBootstrap response-delivery wiring', () => {
   beforeEach(async () => {
     vi.clearAllMocks()
@@ -295,6 +301,81 @@ describe('runBootstrap response-delivery wiring', () => {
       // #then it stays off and silent
       expect(result?.expectDelivery).toEqual({kind: 'off'})
       expect(mocks.warning).not.toHaveBeenCalled()
+    })
+  })
+
+  describe('delivery receipt path', () => {
+    const responseDir = () => path.join(runnerTempDir, 'fro-bot-response', '555-2')
+
+    it('creates an absolute nonce path in the run-scoped directory for a model-gh infer run, with no file yet', async () => {
+      // #given a workflow_dispatch run declared infer
+      declare({kind: 'infer'})
+      const {runBootstrap} = await import('./bootstrap.js')
+
+      // #when bootstrap runs
+      const result = await runBootstrap(createMockLogger())
+
+      // #then the path is absolute, under the response directory, its directory exists and the file does not
+      expect(result?.deliveryReceiptPath).toBe(path.join(responseDir(), 'test-nonce.receipt.json'))
+      expect(path.isAbsolute(result?.deliveryReceiptPath as string)).toBe(true)
+      await expect(fs.stat(responseDir())).resolves.toBeDefined()
+      await expect(fs.lstat(result?.deliveryReceiptPath as string)).rejects.toMatchObject({code: 'ENOENT'})
+      expect(result?.responseFilePath).toBeNull()
+    })
+
+    it.each([[{kind: 'comment', number: 3}], [{kind: 'update', number: 3}], [{kind: 'off'}]] as const)(
+      'makes no receipt path and no directory for %j',
+      async expectDelivery => {
+        declare(expectDelivery)
+        const {runBootstrap} = await import('./bootstrap.js')
+
+        const result = await runBootstrap(createMockLogger())
+
+        expect(result?.deliveryReceiptPath).toBeNull()
+        await expect(fs.stat(responseDir())).rejects.toMatchObject({code: 'ENOENT'})
+      },
+    )
+
+    it('makes none for a file-convention run that declared infer, which is ignored', async () => {
+      declare({kind: 'infer'}, 'issue_comment')
+      const {runBootstrap} = await import('./bootstrap.js')
+
+      const result = await runBootstrap(createMockLogger())
+
+      expect(result?.deliveryReceiptPath).toBeNull()
+      expect(result?.responseFilePath).toBe(path.join(responseDir(), 'test-nonce.md'))
+    })
+
+    it('refuses a receipt file that already exists (preseed guard)', async () => {
+      declare({kind: 'infer'})
+      await fs.mkdir(responseDir(), {recursive: true})
+      await fs.writeFile(path.join(responseDir(), 'test-nonce.receipt.json'), '[]')
+      const {runBootstrap} = await import('./bootstrap.js')
+
+      await expect(runBootstrap(createMockLogger())).rejects.toThrow('preseed guard tripped')
+    })
+
+    it('hands an isolated infer run the receipt directory, and an isolated comment run nothing new', async () => {
+      const lifecycle = {prepare: vi.fn(), release: vi.fn(), launch: vi.fn()}
+      mocks.createSandboxLifecycle.mockReturnValue(lifecycle)
+      mocks.runSandboxPreflight.mockResolvedValue({ok: true, tools: {} as never})
+      const {runBootstrap} = await import('./bootstrap.js')
+
+      declare({kind: 'infer'})
+      mocks.parseActionInputs.mockReturnValue({
+        success: true,
+        data: createActionInputs({expectDelivery: {kind: 'infer'}, isolateAgent: true}),
+      })
+      await runBootstrap(createMockLogger())
+      expect(mocks.createSandboxLifecycle.mock.calls[0]?.[0]).toMatchObject({responseDir: responseDir()})
+
+      mocks.createSandboxLifecycle.mockClear()
+      mocks.parseActionInputs.mockReturnValue({
+        success: true,
+        data: createActionInputs({expectDelivery: {kind: 'comment', number: 3}, isolateAgent: true}),
+      })
+      await runBootstrap(createMockLogger())
+      expect(mocks.createSandboxLifecycle.mock.calls[0]?.[0]).toMatchObject({responseDir: null})
     })
   })
 

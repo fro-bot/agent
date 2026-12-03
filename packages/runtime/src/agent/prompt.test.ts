@@ -2913,6 +2913,63 @@ describe('delivery and surface parity', () => {
       expect(result.policy).toContain('when `session` is `<your_session_id>`, use your own session ID')
     })
 
+    describe('delivery check fields', () => {
+      const spec = {eventType: 'schedule', surface: 'issue-comment', target: 'none'} as const
+      const receipt = '/runner/temp/fro-bot-response/55-1/nonce.receipt.json'
+
+      it.each([
+        [{kind: 'comment', number: 12}, 'expected_delivery: comment:12'],
+        [{kind: 'update', number: 7}, 'expected_delivery: update:7'],
+      ] as const)('carries %j as expected_delivery and no receipt path', (expectDelivery, line) => {
+        const result = buildAgentPrompt({...buildParityOptions(spec), expectDelivery}, mockLogger)
+
+        expect(selectorLinesOf(result)).toContain(line)
+        expect(selectorLinesOf(result).some(entry => entry.startsWith('delivery_receipt:'))).toBe(false)
+      })
+
+      it('carries infer with the absolute receipt path, after brokered_push and before run_summary', () => {
+        const result = buildAgentPrompt(
+          {...buildParityOptions(spec), expectDelivery: {kind: 'infer'}, deliveryReceiptPath: receipt},
+          mockLogger,
+        )
+
+        const lines = selectorLinesOf(result)
+        expect(lines).toContain('expected_delivery: infer')
+        expect(lines).toContain(`delivery_receipt: ${receipt}`)
+        expect(lines.indexOf('expected_delivery: infer')).toBeGreaterThan(lines.indexOf('brokered_push: false'))
+        expect(lines.indexOf(`delivery_receipt: ${receipt}`)).toBeLessThan(lines.indexOf('run_summary:'))
+      })
+
+      it.each([undefined, {kind: 'off'} as const])('adds neither field when the declaration is %j', expectDelivery => {
+        const result = buildAgentPrompt(
+          {
+            ...buildParityOptions(spec),
+            ...(expectDelivery === undefined ? {} : {expectDelivery}),
+            deliveryReceiptPath: receipt,
+          },
+          mockLogger,
+        )
+
+        expect(selectorLinesOf(result)).toEqual(expectedSelectorLines(spec))
+        expect(result.text).not.toContain(receipt)
+      })
+
+      it('keeps the rule in the policy, keyed on the selector field, and out of the user turn', () => {
+        const result = buildAgentPrompt(
+          {...buildParityOptions(spec), expectDelivery: {kind: 'infer'}, deliveryReceiptPath: receipt},
+          mockLogger,
+        )
+
+        expect(result.policy).toContain('## Delivery Check')
+        expect(result.policy).toContain('Applies only when the selector carries an `expected_delivery` line')
+        expect(result.policy).toContain('`expected_delivery: infer`')
+        expect(result.policy).toContain('`delivery_receipt` path')
+        expect(result.policy).toContain('A title edit does not count')
+        expect(result.policy).toBe(buildSystemPolicy())
+        expect(result.text).not.toContain('## Delivery Check')
+      })
+    })
+
     it('names a non-posting selector for response-mode none, and the user turn posts nothing', () => {
       // #given a silent pull request review
       const spec = {

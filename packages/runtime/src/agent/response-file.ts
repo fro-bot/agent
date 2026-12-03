@@ -134,6 +134,19 @@ export function buildResponseFilePath(parts: {
 }
 
 /**
+ * Build the run-scoped delivery-receipt path (`expect-delivery: infer`). It shares the response-file directory, so the
+ * permission allow-list and the sandbox handover that cover that directory cover it too, and takes its own nonce.
+ */
+export function buildDeliveryReceiptPath(parts: {
+  readonly runnerTemp: string
+  readonly runId: string | number
+  readonly runAttempt: string | number
+  readonly nonce: string
+}): string {
+  return path.resolve(buildResponseFileDir(parts), `${parts.nonce}.receipt.json`)
+}
+
+/**
  * The path the harness tells the model to write, plus the ordered locations the
  * write may land in when OpenCode resolves a relative path against the checkout.
  */
