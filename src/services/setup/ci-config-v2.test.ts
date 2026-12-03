@@ -47,14 +47,14 @@ function buildWith(opencodeConfig: unknown, credential: 'provision' | 'withhold'
 
 describe('buildCIConfigV2', () => {
   describe('V2 shape and placement', () => {
-    it('emits the V2 keys and pins update, default agent and subagent depth', () => {
+    it('emits the V2 keys and pins update and subagent depth, leaving the default agent to the host', () => {
       // #given / #when
       const {content} = build()
 
       // #then
       expect(content.plugins).toEqual(['@fro.bot/systematic@9.9.9'])
       expect(content.update).toBe('disable')
-      expect(content.default_agent).toBe('build')
+      expect(content).not.toHaveProperty('default_agent')
       expect(content.experimental).toEqual({subagent_depth: 1})
     })
 
@@ -488,7 +488,7 @@ describe('buildCIConfigV2', () => {
       expect(content.experimental).toEqual({todo: true, subagent_depth: 1})
     })
 
-    it('pins default agent and update over operator values', () => {
+    it('passes the operator default agent through and pins update over the operator value', () => {
       // #given
       const opencodeConfig = JSON.stringify({default_agent: 'plan', update: 'auto'})
 
@@ -496,7 +496,7 @@ describe('buildCIConfigV2', () => {
       const {content} = build({opencodeConfig})
 
       // #then
-      expect(content.default_agent).toBe('build')
+      expect(content.default_agent).toBe('plan')
       expect(content.update).toBe('disable')
     })
 

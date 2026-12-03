@@ -4,7 +4,6 @@ import type {ObserverHost} from './record-observations.js'
 import {readFileSync} from 'node:fs'
 
 import {buildTracingLauncherValue} from '@fro-bot/runtime'
-import {scrubSafeSessionId} from '@fro-bot/runtime/tracing/session-id'
 import {afterEach, describe, expect, it, vi} from 'vitest'
 import {startOtlpSink, type OtlpSink} from '../integration.fixture.js'
 import {createScrubber} from './content.js'
@@ -540,31 +539,31 @@ describe('startTracing', () => {
       }
     })
 
-    it('exports two conversations whose ids would redact alike as two sessions, when the ids come from the helper', async () => {
-      // #given two logical keys in a repository the scrubber reads as a name and value, each passed through the shared helper
-      const helperScrubber = createScrubber()
-      const first = scrubSafeSessionId('acme/password-manager:issue-42', helperScrubber)
-      const second = scrubSafeSessionId('acme/password-manager:issue-43', helperScrubber)
-      expect(first).toBeDefined()
-      expect(second).toBeDefined()
-
+    it.each([
+      ['acme/password-manager:issue-42', 'acme/password-manager:issue-43'],
+      ['marcusrbrown/tokentoilet:pr-1793', 'acme/secret-santa:issue-3'],
+    ])('exports %s and %s verbatim as two sessions, though the scrubber would redact both', async (first, second) => {
+      // #given two ids the scrubber reads as a name and value
       // #when each conversation's turn is exported
-      const one = await exportTurn(launched(first ?? ''))
-      const two = await exportTurn(launched(second ?? ''))
+      const one = await exportTurn(launched(first))
+      const two = await exportTurn(launched(second))
 
       // #then the sessions are the two distinct ids, exactly as given, and no redaction marker stands in for either
       expect(one.spans.length).toBeGreaterThan(1)
       expect(two.spans.length).toBeGreaterThan(1)
       expect(new Set(one.spans.map(span => attribute(span, 'langfuse.session.id')))).toEqual(new Set([first]))
       expect(new Set(two.spans.map(span => attribute(span, 'langfuse.session.id')))).toEqual(new Set([second]))
-      expect(first).not.toBe(second)
       expect(one.text).not.toContain('REDACTED')
       expect(two.text).not.toContain('REDACTED')
     })
 
-    it('exports the OpenCode root session, never `[REDACTED]`, for a session id that scrubbing would change', async () => {
-      // #given a launcher that carries the raw id, not the helper's
-      const {spans, text} = await exportTurn(launched('acme/password-manager:issue-42'))
+    it.each([
+      ['a space', 'acme/repo:issue 42'],
+      ['a newline', 'acme/repo:issue-42\n'],
+      ['a bracket', 'acme/repo:issue-[42]'],
+    ])('exports the OpenCode root session, never the launcher id, for a session id with %s', async (_label, id) => {
+      // #given a launcher that carries an id outside the grammar
+      const {spans, text} = await exportTurn(launched(id))
 
       // #then every span falls back to the OpenCode root session
       expect(spans.length).toBeGreaterThan(1)
@@ -572,19 +571,27 @@ describe('startTracing', () => {
       expect(text).not.toContain('REDACTED')
     })
 
-    it('exports the OpenCode root session when a literal added after the run started matches the session id', async () => {
-      // #given a scrubber that learns the id as a secret once the run has begun
-      const scrubber = createScrubber()
-      scrubber.addLiterals?.([SESSION_ID])
+    it.each([
+      ['registered at creation', () => createScrubber({extraSecrets: ['payments-repo']})],
+      [
+        'added after the scrubber was built',
+        () => {
+          const scrubber = createScrubber()
+          scrubber.addLiterals?.(['payments-repo'])
+          return scrubber
+        },
+      ],
+    ])('exports the OpenCode root session for an id holding a literal %s', async (_label, makeScrubber) => {
+      // #given a scrubber that knows the id's repository as a secret
+      const scrubber = makeScrubber()
 
       // #when the turn is exported
-      const {spans, text} = await exportTurn(launched(SESSION_ID), scrubber)
+      const {spans, text} = await exportTurn(launched('acme/payments-repo:issue-42'), scrubber)
 
-      // #then the session is the OpenCode root, and the id itself is nowhere in the payload
+      // #then every span falls back to the root session, and the literal is nowhere in the payload
       expect(spans.length).toBeGreaterThan(1)
       for (const span of spans) expect(attribute(span, 'langfuse.session.id')).toBe(SES)
-      expect(text).not.toContain(SESSION_ID)
-      expect(text).not.toContain('REDACTED')
+      expect(text).not.toContain('payments-repo')
     })
   })
 

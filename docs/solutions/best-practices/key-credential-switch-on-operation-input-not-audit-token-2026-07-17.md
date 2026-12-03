@@ -61,7 +61,7 @@ token: ${{ github.event.inputs.release-tag != '' && github.token || ((github.eve
 ```
 
 This expression selects the **checkout** token only. The token passed to the
-agent action is a separate expression (`fro-bot.yaml:514`):
+agent action is a separate expression (the `Run Fro Bot` step's `github-token`):
 
 ```yaml
 github-token: ${{ steps.mint-app-token.outputs.github-token || (github.event.inputs.release-tag != '' && github.token) || secrets.FRO_BOT_PAT }}
@@ -69,8 +69,8 @@ github-token: ${{ steps.mint-app-token.outputs.github-token || (github.event.inp
 
 The two paths are independent:
 
-- **Checkout token** (`fro-bot.yaml:376`): `release-tag` set → `github.token`; direct `schedule`/`workflow_dispatch` of `fro-bot.yaml` → `github.token`; everything else → PAT.
-- **Action token** (`fro-bot.yaml:514`): the minted owner-wide App token when the mint step ran → else `github.token` when `release-tag` is set → else PAT. The mint step runs for direct `schedule`/`workflow_dispatch` runs with `release-tag` empty (`fro-bot.yaml:385-397`).
+- **Checkout token** (the `Checkout repository` step in the generate job): `release-tag` set → `github.token`; direct `schedule`/`workflow_dispatch` of `fro-bot.yaml` → `github.token`; everything else → PAT.
+- **Action token** (the `Run Fro Bot` step): the minted owner-wide App token when the mint step ran → else `github.token` when `release-tag` is set → else PAT. The mint step runs for direct `schedule`/`workflow_dispatch` runs with `release-tag` empty (the `Mint owner-wide workflow App token` step).
 
 A direct dispatch that carries `correlation-id` without `release-tag` therefore skips the apply job but still receives the minted owner-wide App token in the action, which carries write permissions (`contents`, `pull_requests`, `issues`: write). The read-only guarantee holds for a dispatch with `release-tag` set and `correlation-id` absent: the apply job is skipped, the mint step is skipped, and both the checkout and the action get `github.token`. It does not hold for a dispatch that sets only `correlation-id`.
 

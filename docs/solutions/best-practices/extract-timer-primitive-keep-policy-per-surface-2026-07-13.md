@@ -42,15 +42,17 @@ export interface InactivityTimer {
 
 `timeoutMs <= 0` produces an inert instance whose signal never aborts — callers that treat "no timeout configured" as "feature disabled" get that for free.
 
-The gateway (`packages/gateway/src/execute/run-core.ts`) composes the primitive with its own event-driven policy:
+The gateway (`packages/gateway/src/execute/run-core-v2.ts`) composes the primitive with its own event-driven policy:
 
 ```ts
-// When inactivityTimeoutMs is set (>0), the shared `createInactivityTimer` primitive
-// arms a timeout that fires after the configured window of silence. It is reset on
-// every text delta, tool completion, and permission.replied event. It is paused on
-// permission.asked and resumed+reset on permission.replied.
+// Armed only once the prompt is sent (`resetInactivity` after it succeeds), so the primitive's auto-arm is paused at
+// once. Paused while a human is waited on or while the run drains; see `resetInactivity`.
 const inactivityTimer = createInactivityTimer({timeoutMs: inactivityTimeoutMs ?? 0})
+const inactivityArmed = inactivityTimeoutMs !== undefined && inactivityTimeoutMs > 0
+inactivityTimer.pause()
 ```
+
+Activity (text, tool and reasoning events) re-arms the window through `resetInactivity`, the single re-arm path. It is a no-op while the run drains or any approval or question is outstanding (`outstandingHumanWaits`), so a quiet human wait cannot trip `inactivity-timeout` before the question deadline.
 
 The gateway's pre-existing timeout tests passed unchanged after the refactor onto the shared primitive — the unchanged-tests property is the behavior-preservation proof, not an assertion of it.
 
@@ -78,6 +80,7 @@ Caller (policy, no mechanism):
 const inactivityArmed = inactivityTimeoutMs !== undefined && inactivityTimeoutMs > 0
 function resetInactivity(): void {
   if (!inactivityArmed) return
+  if (draining || outstandingHumanWaits.size > 0) return
   inactivityTimer.reset()
 }
 ```

@@ -77,7 +77,7 @@ The probe made the difference concrete by driving the real `analyzeCommits()` an
 
 The middle row is the one that argues for a probe rather than a smoke test. A run that merely completes looks like success; only the baseline comparison reveals that suppressed commits were being promoted to the most alarming section in the changelog.
 
-**Case 2: the type/runtime split.** `@types/node` v26 against a Node 24 runtime is the inverse failure. Every runtime surface here is Node 24 — `using: node24` in `action.yaml`, `node:24.19.0-alpine` in both deploy Dockerfiles, `node-version: '24'` in the harness release workflow, `24.19.0` in `.node-version`. Newer types describe a standard library none of them ship. A Node 26-only API would type-check cleanly and fail on the runner, and no amount of type-checking can detect that, because type-checking against newer types succeeding is the expected behavior.
+**Case 2: the type/runtime split.** `@types/node` v26 against a Node 24 runtime is the inverse failure. Every runtime surface here is Node 24 — `using: node24` in `action.yaml`, `node:24.x-alpine` in both deploy Dockerfiles (`deploy/gateway.Dockerfile`, `deploy/workspace.Dockerfile`), `node-version: '24'` in `opencode-plugin-release.yaml`, a 24.x patch in `.node-version`. Newer types describe a standard library none of them ship. A Node 26-only API would type-check cleanly and fail on the runner, and no amount of type-checking can detect that, because type-checking against newer types succeeding is the expected behavior.
 
 ## When to Apply
 

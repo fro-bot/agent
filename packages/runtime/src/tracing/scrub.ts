@@ -525,6 +525,8 @@ function decodeKey(raw: string, layers: number): string | undefined {
   return current
 }
 
+const NAME_VALUE_MATCHER_ID = 'name-value-pair'
+
 /**
  * `name=value` and `name: value`, in plain text and in JSON text (`\"name\": \"value\"`): the range is the value.
  *
@@ -558,7 +560,7 @@ function nameValueMatcher(): ScrubMatcher {
   const SKIP = -1
   const WITHHELD = -2
   return {
-    id: 'name-value-pair',
+    id: NAME_VALUE_MATCHER_ID,
     find: (text, lower, emit, withhold) => {
       const named = SECRET_NEEDLES.some(needle => lower.includes(needle))
       // A key whose word is spelled with escapes or zero-width characters has no needle in its raw text.
@@ -1012,6 +1014,11 @@ export interface Scrubber {
    * secrets, not arbitrary text.
    */
   readonly addLiterals?: (values: readonly string[]) => void
+  /**
+   * `scrub` without the name/value rule (a secret word in a name, then `:` or `=`), for an identifier that is known to be a
+   * repository slug and a key. Every other rule still runs, the literals included.
+   */
+  readonly scrubIdentifier?: (text: string) => ScrubResult
 }
 
 export interface ScrubberOptions {
@@ -1097,7 +1104,19 @@ export function createScrubber(options: ScrubberOptions = {}): Scrubber {
   const known = new Set(literals)
   const search = createLiteralSearch()
   const matchers = [...(options.patterns ?? SCRUB_PATTERNS), literalMatcher(literals, search)]
+  const identifierMatchers = matchers.filter(matcher => matcher.id !== NAME_VALUE_MATCHER_ID)
   let survivals = 0
+  const scrubWith = (list: readonly ScrubMatcher[], text: string): ScrubResult => {
+    if (text.length > ceiling) return {ok: false, reason: 'over-input-ceiling'}
+    try {
+      const result = scrubWithMatchers(text, list)
+      return result.withheld
+        ? {ok: false, reason: 'sensitive-value-unbounded'}
+        : {ok: true, text: result.text, redactions: result.redactions}
+    } catch (error) {
+      return {ok: false, reason: error instanceof TooManyRangesError ? 'too-many-ranges' : 'scrub-failed'}
+    }
+  }
   return {
     addLiterals: values => {
       for (const value of values) {
@@ -1119,17 +1138,8 @@ export function createScrubber(options: ScrubberOptions = {}): Scrubber {
       return false
     },
     survivalCount: () => survivals,
-    scrub: text => {
-      if (text.length > ceiling) return {ok: false, reason: 'over-input-ceiling'}
-      try {
-        const result = scrubWithMatchers(text, matchers)
-        return result.withheld
-          ? {ok: false, reason: 'sensitive-value-unbounded'}
-          : {ok: true, text: result.text, redactions: result.redactions}
-      } catch (error) {
-        return {ok: false, reason: error instanceof TooManyRangesError ? 'too-many-ranges' : 'scrub-failed'}
-      }
-    },
+    scrub: text => scrubWith(matchers, text),
+    scrubIdentifier: text => scrubWith(identifierMatchers, text),
   }
 }
 

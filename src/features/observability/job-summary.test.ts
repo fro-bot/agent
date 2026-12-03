@@ -111,16 +111,16 @@ describe('writeJobSummary', () => {
     expect(tableCall.some(row => Array.isArray(row) && row.includes('build'))).toBe(true)
   })
 
-  it('renders build (default) when agent is null', async () => {
+  it('renders host default when agent is null', async () => {
     // #given
-    const options = createMockOptions({agent: 'build (default)'})
+    const options = createMockOptions({agent: 'host default'})
 
     // #when
     await writeJobSummary(options, logger)
 
     // #then
     const tableCall = vi.mocked(core.summary).addTable.mock.calls[0]![0]
-    expect(tableCall).toContainEqual(['Agent', 'build (default)'])
+    expect(tableCall).toContainEqual(['Agent', 'host default'])
   })
 
   it('includes Output Mode row when resolved mode is set', async () => {
