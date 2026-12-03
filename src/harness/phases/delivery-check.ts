@@ -205,12 +205,26 @@ function createVerifier(params: {
     }
   }
 
+  /** What `number` is, from REST (a PR carries `pull_request`), or `unknown` when it can't be established. */
+  async function parentKind(number: number): Promise<'issue' | 'pull' | 'unknown'> {
+    try {
+      const {data} = await deadline.guard(async () =>
+        octokit.rest.issues.get({owner, repo, issue_number: number, request}),
+      )
+      return data.pull_request == null ? 'issue' : 'pull'
+    } catch {
+      return 'unknown'
+    }
+  }
+
   async function checkUpdate(number: number): Promise<TargetResult> {
     let issue: IssueEvidence | null
     try {
       issue = await readIssue(number)
     } catch {
-      // The edit history can't be read, but a matching comment still proves the update.
+      // The edit history can't be read. A comment still proves the update, but only on an issue: a PR never satisfies
+      // `update:<n>`, so the parent's kind is confirmed first and an unknown kind proves nothing.
+      if ((await parentKind(number)) !== 'issue') return 'unverifiable'
       return (await checkComments(number)) === 'verified' ? 'verified' : 'unverifiable'
     }
     // Not an issue (a PR, or nothing): neither an edit nor a comment counts.
@@ -273,6 +287,17 @@ function createVerifier(params: {
   return {checkComments, checkTarget, checkUpdate}
 }
 
+/** The same item listed twice is read once. Identity is the parsed kind, number and comment id, not the URL text. */
+function uniqueTargets(targets: readonly ReceiptTarget[]): readonly ReceiptTarget[] {
+  const seen = new Set<string>()
+  return targets.filter(target => {
+    const key = `${target.kind}:${target.number}:${'commentId' in target ? target.commentId : ''}`
+    if (seen.has(key)) return false
+    seen.add(key)
+    return true
+  })
+}
+
 function checked(kind: CheckedKind, result: TargetResult): readonly CheckedTarget[] {
   return [{kind, result}]
 }
@@ -292,7 +317,7 @@ export async function runDeliveryCheck(params: DeliveryCheckParams): Promise<Del
     if (receiptPath === null) return conclude(checked('receipt', 'not-delivered'))
     const receipt = await readDeliveryReceipt(receiptPath, scope, logger)
     if (receipt.status === 'rejected') return conclude(checked('receipt', receipt.reason))
-    receiptTargets = receipt.targets
+    receiptTargets = uniqueTargets(receipt.targets)
   }
 
   const kinds: readonly CheckedKind[] =

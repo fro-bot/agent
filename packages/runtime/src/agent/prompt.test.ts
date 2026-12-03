@@ -2965,6 +2965,8 @@ describe('delivery and surface parity', () => {
         expect(result.policy).toContain('`expected_delivery: infer`')
         expect(result.policy).toContain('`delivery_receipt` path')
         expect(result.policy).toContain('A title edit does not count')
+        expect(result.policy).toContain('plain permalink')
+        expect(result.policy).toContain('no query string')
         expect(result.policy).toBe(buildSystemPolicy())
         expect(result.text).not.toContain('## Delivery Check')
       })

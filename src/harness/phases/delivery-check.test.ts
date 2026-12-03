@@ -80,13 +80,14 @@ function createClient(
     return {data: result}
   })
   const getComment = vi.fn()
+  const getIssue = vi.fn(async () => ({data: {}}))
   const getReviewComment = vi.fn()
   const getPull = vi.fn()
   const octokit = {
     graphql,
-    rest: {issues: {listComments, getComment}, pulls: {getReviewComment, get: getPull}},
+    rest: {issues: {listComments, getComment, get: getIssue}, pulls: {getReviewComment, get: getPull}},
   } as unknown as Octokit
-  return {octokit, graphql, listComments, getComment, getReviewComment, getPull}
+  return {octokit, graphql, listComments, getComment, getIssue, getReviewComment, getPull}
 }
 
 let dir: string
@@ -158,6 +159,18 @@ describe('comment:<n>', () => {
 
     expect(inSecond.passed).toBe(true)
     expect(earlier).toMatchObject({passed: false, reason: 'not-delivered'})
+  })
+
+  it('lists only comments updated since the run start, and ignores an older comment edited during the run', async () => {
+    // #given the API returns a comment created before the run but updated during it (that is what `since` admits)
+    const client = createClient({comments: () => [comment(VIEWER, A_SECOND_EARLIER)]})
+
+    // #when
+    const result = await check(client, {kind: 'comment', number: 12})
+
+    // #then `since` is the start second, and the creation time still decides
+    expect(client.listComments).toHaveBeenCalledWith(expect.objectContaining({since: '2026-12-03T04:11:37.000Z'}))
+    expect(result).toMatchObject({passed: false, reason: 'not-delivered'})
   })
 
   it('finds a qualifying comment on page 3', async () => {
@@ -297,6 +310,38 @@ describe('update:<n>', () => {
     expect((await check(client, {kind: 'update', number: 4})).passed).toBe(true)
   })
 
+  it('does not let a comment on a PR pass update:<n> when the edit history cannot be read', async () => {
+    // #given PR #42: the GraphQL read fails with a 502, REST says it is a PR, and the bot commented on it
+    const client = createClient({comments: () => [comment(VIEWER, DURING_RUN)]})
+    client.getIssue.mockResolvedValue({
+      data: {pull_request: {url: 'https://api.github.com/repos/fro-bot/agent/pulls/42'}},
+    })
+    client.graphql.mockImplementation(async (query: string) => {
+      if (!query.includes('repository')) return {viewer: {login: VIEWER}}
+      throw httpError(502)
+    })
+
+    // #when
+    const result = await check(client, {kind: 'update', number: 42})
+
+    // #then it does not pass, and the comments were never consulted
+    expect(result.passed).toBe(false)
+    expect(client.getIssue).toHaveBeenCalledWith(expect.objectContaining({issue_number: 42}))
+    expect(client.listComments).not.toHaveBeenCalled()
+  })
+
+  it('is unverifiable when the edit history cannot be read and the parent kind cannot be established', async () => {
+    const client = createClient({comments: () => [comment(VIEWER, DURING_RUN)]})
+    client.getIssue.mockRejectedValue(httpError(500))
+    client.graphql.mockImplementation(async (query: string) => {
+      if (!query.includes('repository')) return {viewer: {login: VIEWER}}
+      throw httpError(502)
+    })
+
+    expect(await check(client, {kind: 'update', number: 42})).toMatchObject({passed: false, reason: 'unverifiable'})
+    expect(client.listComments).not.toHaveBeenCalled()
+  })
+
   it('is unverifiable when the edit history cannot be read and no comment matches', async () => {
     const client = createClient()
     client.graphql.mockImplementation(async (query: string) => {
@@ -332,6 +377,19 @@ describe('infer', () => {
       expect.objectContaining({owner: 'fro-bot', repo: 'agent', comment_id: 345}),
     )
     expect(client.getReviewComment).toHaveBeenCalledWith(expect.objectContaining({comment_id: 987}))
+  })
+
+  it('reads an item listed twice once', async () => {
+    await writeReceipt([`${BASE}/issues/12#issuecomment-345`, `${BASE}/issues/12#issuecomment-345`])
+    const client = createClient()
+    client.getComment.mockResolvedValue({
+      data: {issue_url: `https://api.github.com/repos/${REPOSITORY}/issues/12`, ...comment(VIEWER, DURING_RUN)},
+    })
+
+    const result = await check(client, {kind: 'infer'})
+
+    expect(result).toEqual({passed: true, targets: [{kind: 'issue-comment', result: 'verified'}]})
+    expect(client.getComment).toHaveBeenCalledTimes(1)
   })
 
   it('passes for an existing issue whose body the identity edited after the start (AE4)', async () => {
