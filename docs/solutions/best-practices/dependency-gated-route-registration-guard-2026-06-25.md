@@ -31,18 +31,20 @@ tags:
 The gateway operator HTTP surface (`packages/gateway/src/web/server.ts`, `buildOperatorApp`)
 mounts each route behind a runtime **dependency-presence gate**:
 
-- `GET /operator/repos` mounts only if `deps.listBindings !== undefined`
-- `POST /operator/runs` mounts only if `deps.getBindingByRepo !== undefined && deps.launchWorkDeps !== undefined`
-- `GET /operator/runs` mounts only if the browser guard deps are present (`allowlist`, `csrfSecret`,
-  `auditLogger`, `sessionStore`, which must be supplied all together or not at all) **and**
-  `deps.sessionStore`, `denylistCache`, `listBindings`, `allowlist`, `auditLogger`, `runIndex`,
-  `approvalRegistry` and `questionRegistry` are all defined
+Every privileged route first needs the browser guard and the denylist: `allowlist`, `csrfSecret`,
+`auditLogger` and `sessionStore` (all four or none; partial wiring throws at startup) plus
+`deps.denylistCache`. On top of that, each route needs its own deps:
+
+- `GET /operator/repos`: `deps.listBindings`
+- `POST /operator/runs`: `deps.getBindingByRepo` and `deps.launchWorkDeps`
+- `GET /operator/runs`: `deps.listBindings`, `runIndex`, `approvalRegistry` and `questionRegistry`
 - `POST /operator/runs/:runId/approvals/:requestId/decision` and
-  `GET /operator/runs/:runId/approvals` mount only if `deps.approvalRegistry !== undefined`
+  `GET /operator/runs/:runId/approvals`: `deps.bindingsLookup`, `runIndex` and `approvalRegistry`
 
 Every gated dep is **optional** on `OperatorServerDeps`. So a construction site that forgets to
-pass one compiles clean, `buildOperatorApp` silently drops the route, and the framework's catch-all
-404 is indistinguishable from a path that simply doesn't exist. Three omissions actually shipped to
+pass one compiles clean, `buildOperatorApp` silently drops the route (a partial browser guard is the
+exception: it throws), and the framework's catch-all 404 is indistinguishable from a path that
+simply doesn't exist. Three omissions actually shipped to
 production, in sequence: `listBindings` (#1001 → #1020), then `getBindingByRepo` + `launchWorkDeps`
 (#1030), then `approvalRegistry` (#1031). The launch route and both approval routes were **404 in the
 deployed image** while the code looked correct.
