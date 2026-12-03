@@ -1,47 +1,28 @@
-/**
- * A session id that survives export. The telemetry session id (`<owner>/<repo>:<logical key>`) is a plain attribute value, so
- * the exporter scrubs it like any other text. A repository named `password-manager` reads to the scrubber as a name and a value
- * (`password…:`), and `acme/password-manager:issue-42` and `…:issue-43` would both leave as `acme/password-manager:[REDACTED]`:
- * two conversations merged into one session. A caller that computes a session id passes it through here first.
- *
- * This is the only place a session id is derived. The plugin uses the id it is handed verbatim, and falls back to OpenCode's own
- * session when the export would change it (see `toExportSpan` in the plugin).
- */
-
 import type {Scrubber} from './scrub.js'
 
-import {createHash} from 'node:crypto'
+/**
+ * The telemetry session id, `<owner>/<repo>:<logical key>`, built by the Action from the repository slug and its own logical key.
+ * It is exported verbatim, never redacted: the scrubber's name/value rule reads a repository like `tokentoilet` followed by `:`
+ * as a credential assignment. The grammar is the guard, checked where the Action builds the id: a GitHub owner, a GitHub
+ * repository name, a key of `[\w.-]`, at most 200 characters. At export, `exportableSessionId` also drops an id that holds a
+ * registered literal or matches any other scrub rule; an id that is dropped has no session.
+ */
+const TRACE_SESSION_ID = /^[A-Z0-9-]{1,39}\/[\w.-]{1,100}:[\w.-]+$/i
 
-import {isUsableTracingField} from '../agent/tracing-launcher.js'
+const TRACE_SESSION_ID_MAX_CHARS = 200
 
-/** Hex characters of the SHA-256 digest the hashed id keeps: 128 bits, so two conversations do not meet by accident. */
-const HASH_HEX_CHARS = 32
-
-/** Whether the scrubber would export `text` exactly as written: no range replaced, nothing withheld, nothing it cannot read. */
-function exportsUnchanged(text: string, scrubber: Scrubber): boolean {
-  try {
-    const result = scrubber.scrub(text)
-    return result.ok && result.text === text && scrubber.survived?.(text) !== true
-  } catch {
-    return false
-  }
+/** Whether `value` is a session id the Action could have built, and so may be exported without scrubbing. */
+export function isTraceSessionId(value: unknown): value is string {
+  return typeof value === 'string' && value.length <= TRACE_SESSION_ID_MAX_CHARS && TRACE_SESSION_ID.test(value)
 }
 
 /**
- * The id to use for `candidate`, which is always the same for the same candidate:
- * - `candidate` itself, when `scrubber` leaves it byte-identical and the launcher would accept it (non-empty, at most 200
- *   characters, no control characters);
- * - otherwise `sha256:` and the first 32 hex characters of the SHA-256 of `candidate` (UTF-8), when `scrubber` leaves that
- *   form byte-identical;
- * - otherwise `undefined`: no session id, and the turn spans keep OpenCode's own session.
- *
- * An empty candidate names no conversation and gives `undefined`. So does an ill-formed one (a lone surrogate): UTF-8 encoding
- * replaces each with U+FFFD, so `…\uD800` and `…\uD801` would hash to the same id and two conversations would share a session,
- * and the exporter would write the candidate itself lossily too.
+ * `value` when it may be exported as the session id, else `undefined`: it matches the grammar, and the scrubber, with its
+ * name/value rule left out, neither changes it nor finds a registered literal in it. Call it at export, so a literal learned
+ * since the id was built counts. A scrubber with no `scrubIdentifier` applies its full `scrub`.
  */
-export function scrubSafeSessionId(candidate: string, scrubber: Scrubber): string | undefined {
-  if (candidate.length === 0 || !candidate.isWellFormed()) return undefined
-  if (isUsableTracingField(candidate) && exportsUnchanged(candidate, scrubber)) return candidate
-  const hashed = `sha256:${createHash('sha256').update(candidate, 'utf8').digest('hex').slice(0, HASH_HEX_CHARS)}`
-  return exportsUnchanged(hashed, scrubber) ? hashed : undefined
+export function exportableSessionId(value: unknown, scrubber: Scrubber): string | undefined {
+  if (!isTraceSessionId(value)) return undefined
+  const result = (scrubber.scrubIdentifier ?? scrubber.scrub)(value)
+  return result.ok && result.text === value && scrubber.survived?.(value) !== true ? value : undefined
 }

@@ -246,7 +246,7 @@ describe('the post step’s span', () => {
       expect(target.received()).toBe(1)
     })
 
-    it('omits a session id that scrubbing would change, rather than send a redacted one', async () => {
+    it('sends a session id the scrubber would redact whole, never a redacted one', async () => {
       // #given a repository whose name trips the scrubber's name/value rule
       setState(traced({lifecycleSession: 'acme/password-manager:issue-42'}))
 
@@ -254,8 +254,19 @@ describe('the post step’s span', () => {
       await post()
 
       // #then
-      expect(attr(named(spansOf(target), 'post'), 'langfuse.session.id')).toBeUndefined()
+      expect(attr(named(spansOf(target), 'post'), 'langfuse.session.id')).toBe('acme/password-manager:issue-42')
       expect(target.requests.map(request => request.text).join('')).not.toContain('REDACTED')
+    })
+
+    it('omits a session id outside the session id grammar', async () => {
+      // #given
+      setState(traced({lifecycleSession: 'acme/repo:issue 42'}))
+
+      // #when
+      await post()
+
+      // #then
+      expect(attr(named(spansOf(target), 'post'), 'langfuse.session.id')).toBeUndefined()
     })
 
     it('sends no prompt, output or tool content keys', async () => {

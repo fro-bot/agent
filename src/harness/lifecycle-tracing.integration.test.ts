@@ -2,12 +2,7 @@ import type {OtlpSink, SinkRequest} from '../../packages/runtime/src/tracing/otl
 import {afterEach, describe, expect, it, vi} from 'vitest'
 import {startOtlpSink} from '../../packages/runtime/src/tracing/otlp-sink.testing.js'
 import {buildTraceSessionId, buildTracingRunLink} from '../services/setup/tracing.js'
-import {
-  createLifecycleTracer,
-  createRegistryScrubber,
-  LIFECYCLE_SERVICE_NAME,
-  withSpan,
-} from '../shared/lifecycle-tracer.js'
+import {createLifecycleTracer, LIFECYCLE_SERVICE_NAME, withSpan} from '../shared/lifecycle-tracer.js'
 import {createSecretRegistry} from '../shared/secret-registry.js'
 import {createMockLogger} from '../shared/test-helpers.js'
 
@@ -72,7 +67,7 @@ async function exportRun(): Promise<{
     env: {},
     identity: {repository: 'fro-bot/agent', runId: '77', attempt: '1', job: 'triage', trigger: 'issue_comment'},
   })
-  const sessionId = buildTraceSessionId('fro-bot', 'agent', 'issue-42', createRegistryScrubber(registry))
+  const sessionId = buildTraceSessionId('fro-bot', 'agent', 'issue-42')
   if (sessionId !== undefined) tracer.setSessionId(sessionId)
   tracer.setRunInput({ref: 'main', event: 'issue_comment.created', isolateAgent: false})
 

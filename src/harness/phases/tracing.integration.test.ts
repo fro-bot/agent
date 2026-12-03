@@ -65,7 +65,7 @@ import {
   buildTracingRunLink,
   relayRequestFromInputs,
 } from '../../services/setup/tracing.js'
-import {createLifecycleTracer, createRegistryScrubber} from '../../shared/lifecycle-tracer.js'
+import {createLifecycleTracer} from '../../shared/lifecycle-tracer.js'
 import {createSecretRegistry} from '../../shared/secret-registry.js'
 import {createMockLogger, serializeLoggerCalls, unwrapOk} from '../../shared/test-helpers.js'
 import {parseTraceInputs} from '../config/trace-inputs.js'
@@ -706,7 +706,7 @@ async function linkedRun(repository: {readonly owner: string; readonly repo: str
     },
   })
   expect(tracer.enabled).toBe(true)
-  const sessionId = buildTraceSessionId(repository.owner, repository.repo, 'issue-42', createRegistryScrubber(registry))
+  const sessionId = buildTraceSessionId(repository.owner, repository.repo, 'issue-42')
   if (sessionId !== undefined) tracer.setSessionId(sessionId)
   const phase = tracer.startSpan('execution')
 

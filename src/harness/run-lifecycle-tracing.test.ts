@@ -5,7 +5,6 @@ import type {BootstrapPhaseResult} from './phases/bootstrap.js'
 import type {CacheRestorePhaseResult, CacheRestoreTrace} from './phases/cache-restore.js'
 import type {RoutingPhaseResult, RoutingPhaseSkip} from './phases/routing.js'
 import type {SandboxLifecycle} from './phases/sandbox-lifecycle.js'
-import {createHash} from 'node:crypto'
 import process from 'node:process'
 import {ACTION_TRACING_OFF, buildTracingLauncherValue, TRACING_IDENTITY_FIELD_MAX_CHARS} from '@fro-bot/runtime'
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest'
@@ -1115,15 +1114,12 @@ describe('run with lifecycle tracing', () => {
       expect(vi.mocked(core.saveState).mock.calls.filter(call => call[0] === 'lifecycleSession')).toEqual([])
     })
 
-    it('sends no session on either side, keeping the root span link, when no scrub-safe id exists', async () => {
-      // #given secret-named variables that hold the candidate and its hash, so the scrubber knows each as a secret
-      const candidate = 'fro-bot/agent:issue-42'
-      const hashed = `sha256:${createHash('sha256').update(candidate, 'utf8').digest('hex').slice(0, 32)}`
-      vi.stubEnv('FRO_TEST_ONE_SECRET', candidate)
-      vi.stubEnv('FRO_TEST_TWO_SECRET', hashed)
+    it('sends no session on either side, keeping the root span link, when the id is outside the session id grammar', async () => {
+      // #given a repository whose name the grammar refuses
+      const repo = {owner: 'acme', repo: 'bad repo'}
 
       // #when
-      const {spans} = await execute({relay: 'live'})
+      const {spans} = await execute({relay: 'live', repo})
       const {document} = await launcherOf()
       const core = await import('@actions/core')
 
@@ -1134,24 +1130,55 @@ describe('run with lifecycle tracing', () => {
       expect(vi.mocked(core.saveState).mock.calls.filter(call => call[0] === 'lifecycleSession')).toEqual([])
     })
 
-    it('bounds a session id past 200 characters the same way on the launcher and on the lifecycle spans', async () => {
+    it('sends no session past 200 characters on either side, never a hash', async () => {
       // #given a dispatched run whose job id is long enough to push `<owner>/<repo>:dispatch-<run>-<job>` past 200 characters
       const job = 'j'.repeat(TRACING_IDENTITY_FIELD_MAX_CHARS - 10)
       vi.stubEnv('GITHUB_JOB', job)
-      const candidate = `fro-bot/agent:dispatch-77-${job}`
-      expect(candidate.length).toBeGreaterThan(TRACING_IDENTITY_FIELD_MAX_CHARS)
 
       // #when
       const {spans} = await execute({relay: 'live', dispatch: true})
       const {document} = await launcherOf()
 
-      // #then both carry the one hashed form
-      const session = (document as {sessionId: string}).sessionId
-      expect(session).toBe(`sha256:${createHash('sha256').update(candidate, 'utf8').digest('hex').slice(0, 32)}`)
-      expect(sessionsOf(spans)).toEqual(new Set([session]))
+      // #then neither side carries a session
+      expect(document).not.toHaveProperty('sessionId')
+      expect(sessionsOf(spans)).toEqual(new Set([undefined]))
     })
 
-    it('hashes a session id the scrubber would redact, the same on both sides', async () => {
+    it('sends no session on either side when a registered secret is in the logical key, and saves none', async () => {
+      // #given a dispatched run whose job id holds a secret the Action's registry knows (a secret-named variable)
+      vi.stubEnv('FRO_TEST_ONE_SECRET', 'sentinel-secret-9876')
+      vi.stubEnv('GITHUB_JOB', 'job-sentinel-secret-9876')
+
+      // #when
+      const {spans} = await execute({relay: 'live', dispatch: true})
+      const {document} = await launcherOf()
+      const core = await import('@actions/core')
+
+      // #then the launcher document, the saved state and the lifecycle spans carry no session
+      expect(document).not.toHaveProperty('sessionId')
+      expect(vi.mocked(core.saveState).mock.calls.filter(call => call[0] === 'lifecycleSession')).toEqual([])
+      expect(sessionsOf(spans)).toEqual(new Set([undefined]))
+    })
+
+    it('still passes a repository named like a secret through and saves it, when no registered secret overlaps', async () => {
+      // #given a secret in the registry that the id does not hold
+      vi.stubEnv('FRO_TEST_ONE_SECRET', 'sentinel-secret-9876')
+      const repo = {owner: 'marcusrbrown', repo: 'tokentoilet'}
+
+      // #when
+      const {spans} = await execute({relay: 'live', repo})
+      const {document} = await launcherOf()
+      const core = await import('@actions/core')
+
+      // #then both sides and the state carry the readable id
+      expect((document as {sessionId: string}).sessionId).toBe('marcusrbrown/tokentoilet:issue-42')
+      expect(vi.mocked(core.saveState).mock.calls.filter(call => call[0] === 'lifecycleSession')).toEqual([
+        ['lifecycleSession', 'marcusrbrown/tokentoilet:issue-42'],
+      ])
+      expect(sessionsOf(spans)).toEqual(new Set(['marcusrbrown/tokentoilet:issue-42']))
+    })
+
+    it('sends a session id the scrubber would redact whole, the same on both sides', async () => {
       // #given a repository named like a secret
       const repo = {owner: 'acme', repo: 'password-manager'}
 
@@ -1161,7 +1188,7 @@ describe('run with lifecycle tracing', () => {
 
       // #then
       const session = (document as {sessionId: string}).sessionId
-      expect(session).toMatch(/^sha256:[0-9a-f]{32}$/)
+      expect(session).toBe('acme/password-manager:issue-42')
       expect(sessionsOf(spans)).toEqual(new Set([session]))
     })
 
