@@ -13,6 +13,7 @@ import {
   createRepoSkillsStagingRoot,
   DEFAULT_REPO_SKILLS_LIMITS,
   parseCatFileBatch,
+  parseFrontmatterName,
   parseTreeListing,
   removeRepoSkillsStagingRoot,
   REPO_SKILLS_DIRECTORY_NAME,
@@ -692,6 +693,33 @@ describe('repo-skills', () => {
 
       // #then it is truncated
       expect(error).toContain('truncated')
+    })
+  })
+
+  describe('parseFrontmatterName', () => {
+    it.each([
+      ['a closing fence at end of file', '---\nname: foo\n---', 'foo'],
+      ['a closing fence followed by a newline', '---\nname: foo\n---\n\nBody\n', 'foo'],
+      ['CRLF line endings', '---\r\nname: foo\r\n---\r\n\r\nBody\r\n', 'foo'],
+      ['a line of four dashes before name', '---\ndescription: d\n----\nname: foo\n---\n\nBody\n', 'foo'],
+      ['a dashes-and-text line before name', '---\ndescription: d\n--- note\nname: foo\n---\n\nBody\n', 'foo'],
+      [
+        'a dashes-and-text line before name, closing at end of file',
+        '---\ndescription: d\n----\nname: foo\n---',
+        'foo',
+      ],
+    ])('reads the name from frontmatter with %s', (_label, content, expected) => {
+      // #given SKILL.md content whose frontmatter closes on a line that is exactly `---`
+      // #when the name is parsed
+      // #then a body or value line that merely starts with `---` does not close the block early
+      expect(parseFrontmatterName(content)).toBe(expected)
+    })
+
+    it('returns undefined when no line is exactly `---` to close the block', () => {
+      // #given an opening fence and only lines that start with `---`
+      // #when the name is parsed
+      // #then nothing is read, since the block never closes
+      expect(parseFrontmatterName('---\nname: foo\n---- not a fence\n')).toBeUndefined()
     })
   })
 

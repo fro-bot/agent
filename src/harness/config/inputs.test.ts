@@ -1097,6 +1097,59 @@ describe('parseActionInputs', () => {
       expect(!result.success && result.error.message).toContain('auto, working-dir, branch-pr')
     })
 
+    describe('expect-delivery', () => {
+      it.each([
+        ['', {kind: 'off'}],
+        ['  comment:12  ', {kind: 'comment', number: 12}],
+        ['update:7', {kind: 'update', number: 7}],
+        ['infer', {kind: 'infer'}],
+        [' infer\n', {kind: 'infer'}],
+      ])('parses %j', (raw, expected) => {
+        mockInputs({'expect-delivery': raw})
+
+        const result = parseActionInputs()
+
+        expect(result.success && result.data.expectDelivery).toEqual(expected)
+      })
+
+      it('is off when the input is unset', () => {
+        mockInputs({})
+
+        const result = parseActionInputs()
+
+        expect(result.success && result.data.expectDelivery).toEqual({kind: 'off'})
+      })
+
+      it.each([
+        'comment:',
+        'comment:0',
+        'comment:-1',
+        'comment:1.5',
+        'comment:01',
+        'pr',
+        'infer:1',
+        'Infer',
+        'comment',
+      ])('rejects %j with a value-free error naming the input', raw => {
+        mockInputs({'expect-delivery': raw})
+
+        const result = parseActionInputs()
+
+        expect(result.success).toBe(false)
+        const message = !result.success && result.error.message
+        expect(message).toContain('expect-delivery')
+        expect(message).not.toContain(`"${raw}"`)
+      })
+
+      it('rejects a number beyond the safe integer range', () => {
+        mockInputs({'expect-delivery': 'comment:99999999999999999999'})
+
+        const result = parseActionInputs()
+
+        expect(result.success).toBe(false)
+      })
+    })
+
     it('returns error for invalid response-mode value listing valid values', () => {
       mockInputs({
         'response-mode': 'post-to-slack',

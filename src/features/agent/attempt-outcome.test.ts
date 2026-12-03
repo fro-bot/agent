@@ -1,5 +1,5 @@
 /**
- * Step 1 of a 7-step restructure of `retry.ts`'s attempt-outcome logic.
+ * Tests for the attempt-outcome reducer in `attempt-outcome.ts`.
  *
  * `reduceAttemptOutcome` is pure, so these are plain table-driven unit tests —
  * no mocks, no fakes, no timers. The table below exists specifically to avoid
@@ -487,8 +487,8 @@ describe('reduceAttemptOutcome', () => {
         failures: [submission, provider],
       }
       const result = reduceAttemptOutcome(observation, null, ACCEPTED)
-      // The current code this replaces can pair a submission message with an unrelated provider
-      // classification (retry.ts:579-594). Assert all three fields trace to the *same* failure.
+      // A submission message must not pair with an unrelated provider classification. Assert all three
+      // fields trace to the *same* failure.
       expect(result.error).toBe(provider.message)
       expect(result.llmError).toEqual(provider.llmError)
       expect(result.classificationPath).toBe(provider.classificationPath)

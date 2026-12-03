@@ -23,19 +23,17 @@ import {
 import {createActivityTrackerV2, processEventStreamV2} from './streaming-v2.js'
 
 /**
- * One prompt attempt on OpenCode V2: the sibling of `runPromptAttempt` in `retry.ts`. The pre-send retry constants
- * (`MAX_LLM_RETRIES`, `RETRY_DELAYS_MS`) and the deadline are shared with V1 and live here. There is no continuation
- * prompt on V2: a turn that fails after the send is the end of the run.
+ * One prompt attempt on OpenCode V2. The pre-send retry constants (`MAX_LLM_RETRIES`, `RETRY_DELAYS_MS`) live here.
+ * There is no continuation prompt: a turn that fails after the send is the end of the run.
  *
  * Order, which is what keeps a late connection from losing events: the stream is subscribed by the caller, the event
  * processor starts, and the prompt is sent only after the stream's first `server.connected` frame was read. A stream
  * that never connects fails the attempt with nothing sent (`submit_failed`, retryable `llm_fetch_error`), so the loop
  * sends the original prompt on a fresh stream.
  *
- * Completion is raced between two producers, as on V1:
+ * Completion is raced between two producers:
  * - the session-wait route (`POST /api/experimental/session/:id/wait`, `packages/server/src/handlers/session.ts:438` →
- *   `Session.wait` → `execution.awaitIdle`, `packages/core/src/session/run-coordinator.ts:166`), the V2 analogue of
- *   V1's `v2.session.wait`. It answers 204 once no execution of the session is active, which is also what a prompt
+ *   `Session.wait` → `execution.awaitIdle`, `packages/core/src/session/run-coordinator.ts:166`). It answers 204 once no execution of the session is active, which is also what a prompt
  *   that is not admitted yet looks like (probe P1), and it says nothing about how an execution ended. So it is a hint:
  *   it counts only once the event loop recorded the root's result for the current turn, and otherwise defers to the
  *   poll watchdog.

@@ -186,6 +186,19 @@ inputs:
       Use 'none' for non-posting automation runs (e.g., LLM merge, code generation).
     required: false
     default: github
+  expect-delivery:
+    description: >-
+      Opt in to a delivery check for runs where the agent posts to GitHub itself (schedule and
+      workflow_dispatch with response-mode github). Values: comment:<number>, update:<number>, infer, or empty
+      (off, the default). The Action reads the target back after the run and fails the job when it
+      isn't delivered. comment:<n> needs a comment on issue or PR n by the run's identity since the run started.
+      update:<n> needs a body edit of issue n or a comment on it. infer has the agent list what it delivered in a
+      run-scoped receipt, and each listed item must be a real write by the run's identity since the run started.
+      A title edit proves nothing, and infer does not judge content. A failed check fails the job with
+      not-delivered, wrong-target or unverifiable. A write counts at or after the run's start, give or take clock
+      skew. The first release supports PAT credentials only. Ignored with a warning for other delivery modes.
+    required: false
+    default: ''
   review-skip-label:
     description: >-
       Label name that suppresses automatic PR-event reviews when present on a PR

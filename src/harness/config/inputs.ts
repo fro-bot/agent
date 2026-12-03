@@ -1,7 +1,14 @@
 import type {Result} from '@bfra.me/es/result'
 import type {ObjectStoreConfig} from '@fro-bot/runtime'
 import type {SecretRegistry} from '../../shared/secret-registry.js'
-import type {ActionInputs, ModelConfig, OutputMode, ResponseMode, TracingInputs} from '../../shared/types.js'
+import type {
+  ActionInputs,
+  DeliveryExpectation,
+  ModelConfig,
+  OutputMode,
+  ResponseMode,
+  TracingInputs,
+} from '../../shared/types.js'
 import {Buffer} from 'node:buffer'
 import process from 'node:process'
 import * as core from '@actions/core'
@@ -210,6 +217,8 @@ export function parseActionInputs(options: ParseActionInputsOptions = {}): Resul
     const responseModeRaw = core.getInput('response-mode').trim().toLowerCase()
     const responseMode: ResponseMode = responseModeRaw.length > 0 ? parseResponseMode(responseModeRaw) : 'github'
 
+    const expectDelivery = parseExpectDelivery(core.getInput('expect-delivery'))
+
     const reviewSkipLabelRaw = core.getInput('review-skip-label').trim()
     const reviewSkipLabel = reviewSkipLabelRaw.length > 0 ? reviewSkipLabelRaw : null
 
@@ -327,6 +336,7 @@ export function parseActionInputs(options: ParseActionInputsOptions = {}): Resul
       systemPromptAppend,
       outputMode,
       responseMode,
+      expectDelivery,
       sessionRetention,
       storeConfig,
       agent,
@@ -483,4 +493,19 @@ export function parseResponseMode(input: string): ResponseMode {
     default:
       throw new Error(`Invalid response-mode value: "${input}". Valid values: ${VALID_RESPONSE_MODES.join(', ')}`)
   }
+}
+
+const EXPECT_DELIVERY_FORM = /^(comment|update):([1-9]\d*)$/
+
+/** Parses `expect-delivery`: empty is off, `comment:<n>` / `update:<n>` name an item, `infer` is the receipt form. */
+export function parseExpectDelivery(raw: string): DeliveryExpectation {
+  const input = raw.trim()
+  if (input.length === 0) return {kind: 'off'}
+  if (input === 'infer') return {kind: 'infer'}
+  const match = EXPECT_DELIVERY_FORM.exec(input)
+  const number = match === null ? Number.NaN : Number(match[2])
+  if (match !== null && Number.isSafeInteger(number)) {
+    return {kind: match[1] === 'comment' ? 'comment' : 'update', number}
+  }
+  throw new Error('Invalid expect-delivery value. Valid values: comment:<number>, update:<number>, infer, or empty')
 }

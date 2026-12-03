@@ -8,6 +8,7 @@ import type {LifecycleSpan} from '../../shared/lifecycle-tracer.js'
 import type {Logger} from '../../shared/logger.js'
 import type {BootstrapPhaseResult} from './bootstrap.js'
 import type {CacheRestorePhaseResult} from './cache-restore.js'
+import type {DeliveryCheckResult, DeliveryFailureReason} from './delivery-check.js'
 import type {ExecutePhaseResult} from './execute.js'
 import type {RoutingPhaseResult} from './routing.js'
 import * as path from 'node:path'
@@ -26,6 +27,7 @@ import {NOOP_SPAN, withSpan} from '../../shared/lifecycle-tracer.js'
 import {createLogger} from '../../shared/logger.js'
 import {htmlParagraph, htmlText} from '../../shared/summary-html.js'
 import {setActionOutputs, setDeliveryKindOutput} from '../config/outputs.js'
+import {AGENT_ERROR_CHECK_RESULT, runDeliveryCheck} from './delivery-check.js'
 
 /**
  * Fixed, non-retryable guidance surfaced via `core.setFailed` for quota
@@ -232,6 +234,29 @@ async function postErrorComment(
 export interface FinalizeResult {
   readonly exitCode: number
   readonly deliveryKind: ResponseDeliveryKind
+  /** Set only when the `expect-delivery` check failed an otherwise clean run; the run copies it into the root's reason. */
+  readonly deliveryFailureReason?: DeliveryFailureReason
+}
+
+const DELIVERY_FAILURE_HINTS: Readonly<Record<DeliveryFailureReason, string>> = {
+  'not-delivered': 'no matching write by this run was found',
+  'wrong-target': 'a receipt item is not in this repository',
+  unverifiable: 'the read-back could not be completed',
+}
+
+/** Names the reason and the kinds of target that failed. No URLs, numbers or content. */
+function formatDeliveryFailure(check: Extract<DeliveryCheckResult, {readonly passed: false}>): string {
+  const kinds = [...new Set(check.targets.filter(target => target.result !== 'verified').map(target => target.kind))]
+  const subject = kinds.length === 0 ? 'the run ended on an agent error before it delivered' : kinds.join(', ')
+  return `Delivery check failed (${check.reason}: ${DELIVERY_FAILURE_HINTS[check.reason]}): ${subject}`
+}
+
+/** One value-free event on the root: the overall result and each checked target's kind and result. */
+function traceDeliveryCheck(root: LifecycleSpan | undefined, check: DeliveryCheckResult): void {
+  root?.addEvent('delivery.check', {
+    'fro_bot.result': check.passed ? 'verified' : check.reason,
+    'fro_bot.targets': check.targets.map(target => `${target.kind}:${target.result}`).join(','),
+  })
 }
 
 export interface FinalizePhaseOptions {
@@ -292,7 +317,39 @@ export async function runFinalizeWithResult(
     agent: bootstrap.inputs.agent ?? 'host default',
     resolvedOutputMode: execution.resolvedOutputMode,
   }
-  const finish = async (exitCode: number, deliveryKind: ResponseDeliveryKind = 'none'): Promise<FinalizeResult> => {
+  const finish = async (
+    incomingExitCode: number,
+    countedDeliveryKind: ResponseDeliveryKind = 'none',
+    endedOnRecoverableLlmError = false,
+  ): Promise<FinalizeResult> => {
+    let deliveryKind = countedDeliveryKind
+    let exitCode = incomingExitCode
+    let deliveryFailureReason: DeliveryFailureReason | undefined
+    // Only a clean run is checked: an earlier failure keeps its outcome and its reason. A run that ended on a recoverable
+    // agent error exits 0 after the Action's own error comment, which must not satisfy a declaration, so it fails
+    // without a read-back.
+    if (exitCode === 0 && bootstrap.delivery === 'model-gh' && bootstrap.expectDelivery.kind !== 'off') {
+      const check = endedOnRecoverableLlmError
+        ? AGENT_ERROR_CHECK_RESULT
+        : await runDeliveryCheck({
+            octokit: routing.githubClient,
+            repository: routing.agentContext.repo,
+            serverUrl: routing.serverUrl ?? process.env.GITHUB_SERVER_URL ?? 'https://github.com',
+            expectation: bootstrap.expectDelivery,
+            receiptPath: bootstrap.deliveryReceiptPath ?? null,
+            startTime,
+            logger,
+          })
+      traceDeliveryCheck(traceRoot, check)
+      if (!check.passed) {
+        core.setFailed(formatDeliveryFailure(check))
+        exitCode = 1
+        deliveryFailureReason = check.reason
+      } else if (bootstrap.expectDelivery.kind === 'comment' && deliveryKind === 'none') {
+        // The execution counter can miss a `gh` write, but the read-back proved this comment: report what was verified.
+        deliveryKind = 'comment'
+      }
+    }
     setDeliveryKindOutput(deliveryKind)
     if (execution.overflowRecovery?.recovered === true) {
       core.summary.addRaw(
@@ -307,7 +364,9 @@ export async function runFinalizeWithResult(
         await readRepositoryActivity(routing.githubClient, routing.agentContext.repo, routing.botLogin, startTime),
       )
     }
-    return {exitCode, deliveryKind}
+    return deliveryFailureReason === undefined
+      ? {exitCode, deliveryKind}
+      : {exitCode, deliveryKind, deliveryFailureReason}
   }
 
   // Rebuilds a safe ErrorInfo instead of trusting the incoming llmError; skips runResponsePost entirely.
@@ -586,7 +645,7 @@ export async function runFinalizeWithResult(
     }
     const errorCommentBody = formatErrorComment(execution.llmError)
     const posted = await postErrorComment(routing, commentTarget, errorCommentBody, metrics, logger)
-    return finish(0, posted ? 'comment' : 'none')
+    return finish(0, posted ? 'comment' : 'none', true)
   } else {
     logger.warning('Cannot post error comment: missing target context')
     logger.error('Agent execution failed with no delivery surface to report it', {
