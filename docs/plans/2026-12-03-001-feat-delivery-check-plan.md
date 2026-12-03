@@ -344,7 +344,7 @@ On `model-gh` runs the agent holds the token and writes to GitHub itself. Finali
 
 - Each acceptance example has a passing test. Revert-checks on the identity gate, the start-time filter and the earlier-failure precedence each fail at least one test.
 
-- [ ] **Unit 5: Docs**
+- [x] **Unit 5: Docs**
 
 **Goal:** Document the input, the receipt and the narrow `infer` guarantee.
 

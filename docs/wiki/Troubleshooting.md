@@ -3,6 +3,8 @@ type: convention
 last-updated: "2026-11-30"
 updated-by: "b4bd0a93"
 sources:
+  - src/harness/phases/delivery-check.ts
+  - src/features/agent/delivery-receipt.ts
   - src/harness/phases/sandbox-lifecycle.ts
   - src/harness/phases/log-snapshot.ts
   - src/harness/phases/key-proxy-probe.ts
@@ -190,6 +192,31 @@ A `schedule` or `workflow_dispatch` run with a prompt delivers its result throug
 ### `fro_bot.delivery.activity_seen`
 
 On a traced `model-gh` run, finalize makes one bounded call (5 seconds) to the repository's events feed and sets `fro_bot.delivery.activity_seen` on the trace root to `true`, `false` or `unknown`. It reports repository activity by the run's login since the run started (comment, issue, pull request, review or push events), not proof that this run delivered. `unknown` means the call failed or timed out, or the login could not be resolved (an App installation token falls back to a placeholder login). GitHub's events API can lag a write, and issue edits never appear in the feed, so an issue edit does not count toward `activity_seen`. The attribute never changes the outcome or exit code.
+
+## Delivery Check Failures
+
+These come from the `expect-delivery` input, which is off unless you set it. The failure annotation reads `Delivery check failed (<reason>: …): <kind>`, and the same reason is on the trace root as `fro_bot.reason`. See [[Setup and Configuration#Checking that a run delivered]] for what each form proves.
+
+### `not-delivered`
+
+The read-back worked and found no matching write. Check, in this order:
+
+- The write was made by the login that `github-token` belongs to, at or after the run's start. A comment from another login, or one made before the run, doesn't count.
+- For `update:<n>`, `n` is an issue, not a PR, and the run edited the body or commented. A title edit proves nothing, and neither does a label.
+- For `infer`, the receipt exists, holds at most 10 URLs, and lists the items by their own URLs. A bare issue URL needs a creation or a body edit, and a bare PR URL needs a PR created in this run. A comment on an old issue doesn't count unless the receipt lists the comment's own URL.
+- The run didn't end on a recoverable agent error. Those fail as `not-delivered` without a read-back.
+
+### `wrong-target`
+
+A receipt item isn't an item of this repository: another repository or host, a query string, a fragment other than `#issuecomment-<id>` or `#discussion_r<id>`, or text that isn't a URL. The Action rejects the whole receipt without calling the API. Fix what the agent lists, usually through the task prompt.
+
+### `unverifiable`
+
+The Action couldn't prove the answer either way. The usual causes:
+
+- The token is an App installation token or `GITHUB_TOKEN`. The first release supports PAT credentials only, and `viewer` can fail or name a different login, so the check can't match the writer even after a successful write.
+- A read failed (a server error, a rate limit, a permission error), or the 15 second budget for the identity lookup and all reads ran out. Re-run the job. A receipt with many items on a slow day can run out of time.
+- A target has more than 5,000 comments to page through without a match.
 
 ## Model Resolution Failures
 

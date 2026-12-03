@@ -194,8 +194,9 @@ inputs:
       isn't delivered. comment:<n> needs a comment on issue or PR n by the run's identity since the run started.
       update:<n> needs a body edit of issue n or a comment on it. infer has the agent list what it delivered in a
       run-scoped receipt, and each listed item must be a real write by the run's identity since the run started.
-      A title edit proves nothing, and infer does not judge content. The first release supports PAT credentials
-      only. Ignored with a warning for other delivery modes.
+      A title edit proves nothing, and infer does not judge content. A failed check fails the job with
+      not-delivered, wrong-target or unverifiable. A write counts at or after the run's start, give or take clock
+      skew. The first release supports PAT credentials only. Ignored with a warning for other delivery modes.
     required: false
     default: ''
   review-skip-label:

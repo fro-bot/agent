@@ -25,6 +25,8 @@ sources:
   - packages/runtime/src/agent/tracing-launcher.ts
   - packages/runtime/src/tracing/exporter.ts
   - src/shared/lifecycle-tracer.ts
+  - src/harness/phases/delivery-check.ts
+  - src/features/agent/delivery-receipt.ts
   - src/harness/phases/default-model.ts
   - src/harness/phases/repo-skills.ts
   - src/services/setup/repo-skills.ts
@@ -480,6 +482,37 @@ An acknowledged batch is the collector's HTTP answer. It is not proof that every
 - Whether a credential is available depends on the workflow's trigger and settings. A workflow that handles a fork pull request through `issue_comment` or `pull_request_target` runs in the base repository and can pass `trace-headers`. The Action does not look at fork status: it uses whatever `trace-headers` it is given, and without `isolate-agent` the agent can read any credential supplied. Decide per trigger whether to pass one. With `trace-endpoint` set and `trace-headers` empty, the Action logs a notice and sends spans with no credential, which a collector that needs one will refuse.
 - Tracing a local OpenCode session uses a settings file instead of these inputs. See the [plugin README](../../packages/opencode-plugin/README.md).
 
+## Checking that a run delivered
+
+A `schedule` or `workflow_dispatch` run with `response-mode: github` delivers through the agent's own `gh` (`model-gh` delivery). The Action only sees that the agent exited, so a run that delivered nothing can end green. `expect-delivery` opts in to a read-back: after the run, the Action reads each target with its own client and fails the job when a target doesn't verify. With the input empty (the default), nothing changes and the Action makes no extra API calls. With any other delivery (`file-convention`, brokered push or `none`) the input is ignored with one warning, because those deliveries already verify their own post or post nothing.
+
+| Value | What a pass proves |
+| --- | --- |
+| `comment:<n>` | A comment on issue or PR `n`, written by the run's identity at or after the run's start |
+| `update:<n>` | A body edit of issue `n` by the run's identity at or after the run's start (any of the issue's last 20 body edits counts), or a comment on `n` that meets the `comment:<n>` rule. A PR never satisfies it, and a title edit proves nothing: it leaves no record in the edit history, and the issue's update time also moves for comments and labels |
+| `infer` | Every item in the agent's receipt is a real write by the run's identity at or after the run's start, in this repository |
+
+Under `infer`, the agent is told to write a receipt as its last step: a JSON array of at most 10 URLs, in a run-scoped file under `RUNNER_TEMP` (`src/features/agent/delivery-receipt.ts`). The Action treats it as a claim. It parses each URL into an owner, repository, number and comment id, and queries only the run's own repository with those numbers. It never fetches a receipt URL as written. Each item is read back by its form:
+
+- A comment URL (`#issuecomment-<id>`, or `#discussion_r<id>` on a PR) verifies when the comment's author is the run's identity, it was created at or after the run's start, and its parent is the issue or PR named in the URL.
+- A bare issue URL verifies a creation (the creator is the run's identity and it was created after the start) or a body edit. A comment on that issue does not count.
+- A bare PR URL verifies a creation only. A PR edited during the run, but created earlier, fails. PR review URLs (`#pullrequestreview-…`) and any other fragment are not accepted in this release.
+
+`infer` does not judge content. It catches a run that delivered nothing, left its report as assistant text, or stopped before its write. It does not catch a run that wrote the wrong thing and listed it.
+
+A failed check ends the job with exit 1 and one message that names the reason and the kind of target, never a URL or content. The reason also lands on the trace root as `fro_bot.reason`, next to a `delivery.check` event that lists each checked target's kind and result:
+
+- `not-delivered`: the read worked and found no matching write. A missing, empty or malformed receipt is also `not-delivered`, and so is a run that ended on a recoverable agent error (the Action's own error comment doesn't count).
+- `wrong-target`: a receipt item isn't an item of this repository (another repository or host, a query string, an unsupported fragment, or text that isn't a URL). The Action makes no API call for a receipt that has one.
+- `unverifiable`: the Action couldn't prove the answer either way: the run's identity couldn't be resolved, a read failed, or the 15 second budget for the identity lookup and all reads ran out.
+
+When more than one reason applies, `wrong-target` outranks `unverifiable`, which outranks `not-delivered`. A run that already failed keeps its own outcome and reason, and the check doesn't run.
+
+Two limits to know before you adopt it:
+
+- **PAT credentials only.** The run's identity is the GraphQL `viewer` of `github-token`, which is the login that authored the comments and edits. That holds for a personal access token. With an App installation token or `GITHUB_TOKEN`, `viewer` can fail or name a different login, so the check can report `unverifiable` even after a successful write.
+- **The time boundary is the run's start, give or take clock skew.** GitHub timestamps have one-second precision, so a write counts when its timestamp is at or after the start second, and a write from the start second counts even if it came just before the run started. A runner clock that is behind GitHub's can admit a write made just before the start, and one that is ahead can reject a write made just after it. Another run using the same login can also satisfy `comment:<n>` or `update:<n>` on the same item while this run is going; use a concurrency group.
+
 ## Action Inputs
 
 The action accepts over 20 inputs defined in `action.yaml`, grouped into core, agent, S3, and configuration categories. The most important ones:
@@ -494,6 +527,7 @@ The action accepts over 20 inputs defined in `action.yaml`, grouped into core, a
 - `isolate-agent` (default `false`) runs the OpenCode server and its tools as a separate local user on GitHub-hosted Linux runners with passwordless `sudo`, from a published `fro-bot/agent@<ref>`; any other runner or install fails the run before setup. See [Withholding is not an OS boundary](#withholding-is-not-an-os-boundary).
 - `repo-skills` (default `false`, OpenCode V2 only) loads the repository's `.agents/skills` on trusted runs while project config stays disabled. Trust is an allow list, not the credential disposition: `schedule` and `workflow_dispatch`, or `pull_request`, `issue_comment` and `issues` from an `OWNER`, `MEMBER` or `COLLABORATOR`, with PR-scoped events also requiring the head repository to equal the run's repository (a maintainer commenting on a fork PR is denied, as is anything with missing facts). Every eligible run reads the default branch, fetched fresh from the base repository into a throwaway repository and written to disk as raw stored blobs with `git cat-file --batch` (never `git archive`, which would apply committed `.gitattributes` such as `export-subst` and expand a blob past the budget); the checkout, a dispatched branch and a PR head are never a source, and no ref or config in the checkout is read. The fetched tree is listed from raw `-z` bytes with a strict UTF-8 decode and refused if any path is invalid UTF-8, duplicated (case- and normalization-folded), or both a file and a directory; symlinks are never written to disk (a skill that contains one is rejected by id at admission). It is then checked against a size budget before anything is extracted, one skill (`.agents/skills/<id>/`) at a time: a skill with more than 1000 entries (files, symlinks and directories alike), more than 5 MiB of blobs, or a file more than 6 directories below its own directory is dropped, and so is any skill that would take the running total of the skills already admitted (taken in id order) past 1000 entries or 5 MiB. Each dropped skill gets one warning naming its id and the limit it broke (never a file path), and the other skills still load: one oversized generated skill no longer takes the rest down with it. A submodule or an unsafe path anywhere, a tree listing too large to read (4 MiB), or anything the blob read finds inconsistent still refuses the whole source. Only the blobs of admitted skills are read and written. An admission filter copies only real `<id>/SKILL.md` directories into a run-scoped directory under `RUNNER_TEMP`, publishing each skill by rename only once its copy is complete: symlinks reject the skill, size and file count are bounded, and a skill whose directory name collides with a bundled Systematic skill or an OpenCode built-in is skipped (OpenCode keys skills by directory name; the frontmatter `name` is display text). The copy is named in `skills.paths`, gets the bundled-skills `external_directory` allow and `edit` deny, and is removed when the run ends. See `src/services/setup/repo-skills.ts` and `src/features/agent/repo-skills-trust.ts`.
 - `model` sets the LLM model in `provider/model` format. The default is `opencode/big-pickle`, a free model that needs no credentials; supplying `auth-json` does not change it, so set `model` to run on your own provider. See [Choosing a model and restricting providers](#choosing-a-model-and-restricting-providers).
+- `expect-delivery` (default empty, off) makes the Action check that a `model-gh` run delivered what it owed. See [Checking that a run delivered](#checking-that-a-run-delivered).
 - `trace-endpoint` / `trace-headers` send an OpenTelemetry trace of the run, with prompt and tool content, to a collector you operate. Off unless `trace-endpoint` is set. See [Tracing a run](#tracing-a-run).
 - `timeout` controls the execution timeout (default: 30 minutes, 0 for no limit).
 - `s3-backup` / `s3-bucket` / `aws-region` / `s3-endpoint` / `s3-prefix` / `s3-expected-bucket-owner` / `s3-allow-insecure-endpoint` / `s3-sse-encryption` / `s3-sse-kms-key-id` enable and configure the durable S3-compatible object store (see [[Session Persistence]]). Input validation always rejects these metadata targets: `169.254.169.254`, `169.254.170.2`, `100.100.100.200`, `fd00:ec2::254`, their IPv4-mapped and translated forms, and `metadata.google.internal`. It also rejects loopback, private, link-local, unspecified, CGNAT, and documentation addresses unless `s3-allow-insecure-endpoint` is `true`. It enforces HTTPS unless that flag is set. Known limits: hostnames are not DNS-resolved, and NAT64, IPv4-compatible IPv6, the benchmarking range `198.18.0.0/15`, `.internal` and `.local` names, and the bare single-label name `metadata` are not classified.
