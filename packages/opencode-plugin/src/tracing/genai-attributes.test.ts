@@ -677,83 +677,87 @@ describe('the run link', () => {
     }
   })
 
-  it('falls back to the OpenCode root session, never a redacted value, when scrubbing would change the session id', () => {
-    // #given a session id the scrubber reads as a name and value (`password…:`), as the Action could compute for such a repository
-    const raw = 'acme/password-manager:issue-42'
-    expect(scrubber.scrub(raw)).not.toMatchObject({text: raw})
+  it.each(['marcusrbrown/tokentoilet:pr-1793', 'acme/secret-santa:issue-3', 'acme/api-key-manager:pr-2'])(
+    'exports %s verbatim, though the scrubber would redact it',
+    raw => {
+      // #given an id the scrubber reads as a name and value (`token…:`, `secret…:`, `api-key…:`)
+      expect(scrubber.scrub(raw)).not.toMatchObject({text: raw})
 
-    // #when every kind of span is exported with it
+      // #when every kind of span is exported with it
+      for (const record of [chat(), tool(), invoke(), invoke({role: 'child'})]) {
+        const span = toExportSpan(record, {identity: IDENTITY, sessionId: raw}, scrubber)
+
+        // #then the Langfuse session is the id itself, with no redaction marker
+        expect(span.attributes['langfuse.session.id']).toBe(raw)
+      }
+    },
+  )
+
+  it.each([
+    ['a space', 'acme/repo:issue 42'],
+    ['a newline', 'acme/repo:issue-42\n'],
+    ['a bracket', 'acme/tokentoilet:[REDACTED]'],
+    ['the withheld marker', '[omitted]'],
+    ['the old hashed form', 'sha256:0123456789abcdef0123456789abcdef'],
+    ['a lone surrogate', 'acme/repo:issue-\uD800'],
+    ['over 200 characters', `acme/repo:pr-${'k'.repeat(200)}`],
+  ])('keeps the OpenCode root session, and exports no launcher id, for a session id with %s', (_label, raw) => {
     for (const record of [chat(), tool(), invoke(), invoke({role: 'child'})]) {
       const span = toExportSpan(record, {identity: IDENTITY, sessionId: raw}, scrubber)
-
-      // #then the Langfuse session is the OpenCode root, and no `[REDACTED]` stands in for the id
-      expect(span.attributes['langfuse.session.id']).toBe('ses_root')
-      expect(String(span.attributes['langfuse.session.id'])).not.toContain('[REDACTED]')
-    }
-  })
-
-  it('falls back when the scrubber withholds the session id, even when the id is literally the withheld marker', () => {
-    // #given an id that is exactly the text a withheld value is replaced with, and a scrubber that cannot process that text
-    const base = createScrubber()
-    const failing = {
-      ...base,
-      scrub: (text: string) =>
-        text === '[omitted]' ? ({ok: false, reason: 'scrub-failed'} as const) : base.scrub(text),
-    }
-
-    // #when every kind of span is exported with it
-    for (const record of [chat(), tool(), invoke(), invoke({role: 'child'})]) {
-      const span = toExportSpan(record, {identity: IDENTITY, sessionId: '[omitted]'}, failing)
-
-      // #then the value equality alone would have passed (`[omitted]` is `[omitted]`); the omission status sends it to the root
       expect(span.attributes['langfuse.session.id']).toBe('ses_root')
     }
   })
 
-  it('falls back when the safety net withholds the session id', () => {
-    // #given a scrubber whose scrub leaves the text but whose safety net says a literal survived in the id
-    const base = createScrubber()
-    const net = {...base, survived: (text: string) => text === SESSION_ID}
+  it('refuses a credential in the owner of a session id, so it is never exported unscrubbed', () => {
+    // #given a session id whose owner is a GitHub token shape
+    const secret = ['ghp_', 'aB3dE5fG7hJ9kL1mN3pQ5rS7tU9vW1xY3zA5'].join('')
+    const span = toExportSpan(chat(), {identity: IDENTITY, sessionId: `${secret}/r:issue-1`}, scrubber)
 
-    // #then the id is withheld by `scrubSpan` and the span falls back to the root session
-    expect(toExportSpan(chat(), LINKED, net).attributes['langfuse.session.id']).toBe('ses_root')
+    // #then the span falls back to the root session and nothing holds the secret
+    expect(span.attributes['langfuse.session.id']).toBe('ses_root')
+    expect(JSON.stringify(span.attributes)).not.toContain(secret)
   })
 
-  it('falls back when a literal added after the span was recorded matches the session id', () => {
-    // #given a scrubber that did not know the id when it was built, and a record made before it learns it
+  it.each([
+    ['the repository', `acme/${['ghp_', 'aB3dE5fG7hJ9kL1mN3pQ5rS7tU9vW1xY3zA5'].join('')}:issue-1`],
+    ['the key', `acme/repo:${['ghp_', 'aB3dE5fG7hJ9kL1mN3pQ5rS7tU9vW1xY3zA5'].join('')}`],
+  ])('falls back to the root session for a GitHub token shape in %s of the session id', (_label, sessionId) => {
+    const span = toExportSpan(chat(), {identity: IDENTITY, sessionId}, scrubber)
+    expect(span.attributes['langfuse.session.id']).toBe('ses_root')
+    expect(JSON.stringify(span.attributes)).not.toContain('aB3dE5fG7hJ9')
+  })
+
+  it('falls back to the root session for an id holding a literal registered at creation', () => {
+    const known = createScrubber({extraSecrets: ['payments-repo']})
+    const span = toExportSpan(chat(), {identity: IDENTITY, sessionId: 'acme/payments-repo:issue-42'}, known)
+    expect(span.attributes['langfuse.session.id']).toBe('ses_root')
+    expect(JSON.stringify(span.attributes)).not.toContain('payments-repo')
+  })
+
+  it('falls back to the root session for an id holding a literal added just before export', () => {
+    // #given an id that was exportable when the scrubber was built
     const late = createScrubber()
     const record = chat()
-    expect(toExportSpan(record, LINKED, late).attributes['langfuse.session.id']).toBe(SESSION_ID)
+    const options = {identity: IDENTITY, sessionId: 'acme/payments-repo:issue-42'}
+    expect(toExportSpan(record, options, late).attributes['langfuse.session.id']).toBe(options.sessionId)
 
-    // #when a literal matching it arrives
-    late.addLiterals?.([SESSION_ID])
+    // #when a literal matching it is learned
+    late.addLiterals?.(['payments-repo'])
 
-    // #then the same record exports under the root session, not a redacted id, and the other attributes still scrub
-    const span = toExportSpan(record, LINKED, late)
-    expect(span.attributes['langfuse.session.id']).toBe('ses_root')
-    expect(span.attributes['session.id']).toBe('ses_child')
+    // #then the same record exports under the root session
+    expect(toExportSpan(record, options, late).attributes['langfuse.session.id']).toBe('ses_root')
   })
 
-  it('exports a session id the scrubber leaves alone verbatim, hashed ids included', () => {
-    // #given an id in the helper's hashed form
-    const hashed = 'sha256:0123456789abcdef0123456789abcdef'
-
-    // #then it is exported as given
-    expect(
-      toExportSpan(chat(), {identity: IDENTITY, sessionId: hashed}, scrubber).attributes['langfuse.session.id'],
-    ).toBe(hashed)
-  })
-
-  it('scrubs the session id and the invocation id like every other string attribute', () => {
-    // #given ids carrying a secret shape
+  it('scrubs the invocation id like every other string attribute', () => {
+    // #given an invocation id carrying a secret shape
     const secret = ['ghp_', 'aB3dE5fG7hJ9kL1mN3pQ5rS7tU9vW1xY3zA5'].join('')
     const span = toExportSpan(
       chat(),
-      {identity: IDENTITY, sessionId: `o/r:${secret}`, invocationId: `inv-${secret}`},
+      {identity: IDENTITY, sessionId: SESSION_ID, invocationId: `inv-${secret}`},
       scrubber,
     )
 
-    // #then neither the session, the invocation id nor its Langfuse mirror holds it
+    // #then neither the invocation id nor its Langfuse mirror holds it
     expect(JSON.stringify(span.attributes)).not.toContain(secret)
   })
 })

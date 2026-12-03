@@ -257,7 +257,7 @@ export async function executeOpenCodeV2(
     }
   }
   logger.info('Executing OpenCode agent (V2)', {
-    agent: config?.agent ?? 'build (default)',
+    agent: config?.agent ?? 'host default',
     hasModelOverride: config?.model != null,
     timeoutMs,
   })

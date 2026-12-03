@@ -80,17 +80,17 @@ if (abi === 'musl') {
 
 ## 4. Coupled multi-file version bumps need a dual-source idempotency guard
 
-**Guidance.** When a release job auto-bumps the same version into N>1 files (here: the action's `DEFAULT_OPENCODE_VERSION` and the workspace Dockerfile `ARG OPENCODE_VERSION`), the idempotency `skip` must check **all N** files — skip only when *every* coupled file already equals the new value. A one-file check is a one-way data-loss ratchet: the first time file A bumps but file B's step fails (with `continue-on-error: true`), every later run sees A current → skips → B is frozen at the old version forever, with no signal. Also give each file-update step an `id:` and gate PR-open on **all** their outcomes, so a half-bumped diff is never opened. Keep each replacement a precise literal match that fails loud on a no-op match.
+**Guidance.** Prefer one source for a version: `DEFAULT_OPENCODE_VERSION` reads `packages/runtime/src/shared/opencode-v2-pin.json`, and the workspace Dockerfile's `OPENCODE_VERSION` build arg is optional and resolves from the same pin in its `version-gate` stage, so nothing needs a coupled bump. Where a release job still auto-bumps the same version into N>1 files, the idempotency `skip` must check **all N** files — skip only when *every* coupled file already equals the new value. A one-file check is a one-way data-loss ratchet: the first time file A bumps but file B's step fails (with `continue-on-error: true`), every later run sees A current → skips → B is frozen at the old version forever, with no signal. Also give each file-update step an `id:` and gate PR-open on **all** their outcomes, so a half-bumped diff is never opened. Keep each replacement a precise literal match that fails loud on a no-op match.
 
 **Why it matters.** `continue-on-error: true` (correct for "the release already shipped") removes the safety net that would otherwise stop partial state — the dual-source idempotency *is* the replacement net. Retrying the job does not help: retries hit the same skip branch.
 
 ```yaml
 # Skip only if BOTH files already equal NEW_VERSION.
-if [ "${CURRENT_CONSTANTS}" = "${NEW_VERSION}" ] && [ "${CURRENT_DOCKERFILE}" = "${NEW_VERSION}" ]; then
+if [ "${CURRENT_FILE_A}" = "${NEW_VERSION}" ] && [ "${CURRENT_FILE_B}" = "${NEW_VERSION}" ]; then
   echo "skip=true" >> "$GITHUB_OUTPUT"
 fi
 # ...each update step gets `id:`; PR-open gates on all of them:
-# if: steps.version.outputs.skip != 'true' && steps.build.outcome == 'success' && steps.dockerfile.outcome == 'success'
+# if: steps.version.outputs.skip != 'true' && steps.file_a.outcome == 'success' && steps.file_b.outcome == 'success'
 ```
 
 ## 5. Fail-closed binary download in a Dockerfile (supporting)
@@ -112,7 +112,7 @@ The four layers reinforce each other: the fail-closed download (§5) assumes the
 
 ## Related
 
-- `docs/solutions/workflow-issues/harness-base-version-source-of-truth-2026-06-12.md` — direct predecessor on version-source drift. Its "Renovate tracks the consumed source" rule still holds generally, but the workspace `OPENCODE_VERSION` pin specifically moved *off* Renovate (build-metadata `+harness.<sha>` tags can't be ordered) onto the release-job coupled bump described in §4.
+- `docs/solutions/workflow-issues/harness-base-version-source-of-truth-2026-06-12.md` — direct predecessor on version-source drift. Its "Renovate tracks the consumed source" rule still holds generally. The workspace `OPENCODE_VERSION` now resolves from `packages/runtime/src/shared/opencode-v2-pin.json`, the single source described in §4.
 - `docs/solutions/build-errors/gateway-docker-runtime-resolution-crash-loop-2026-05-31.md` — sibling image-only packaging gap; same "verify by inspection, not host-checkout execution" pattern.
 - `docs/solutions/best-practices/workspace-opencode-provisioning-on-v2-2026-11-17.md` — the workspace Dockerfile surface these changes modify.
 - `docs/solutions/performance-issues/tool-binary-caching-ephemeral-runners.md` — verify the tools cache key includes the full `+harness.<sha>` literal so two harness builds of the same base don't collide.

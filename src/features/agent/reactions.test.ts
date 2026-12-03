@@ -23,6 +23,7 @@ function createMockReactionContext(overrides: Partial<ReactionContext> = {}): Re
     commentId: 12345,
     issueNumber: 42,
     issueType: 'issue',
+    eventType: 'issue_comment',
     botLogin: 'fro-bot[bot]',
     ...overrides,
   }
@@ -405,5 +406,168 @@ describe('completeAcknowledgment', () => {
     // #then
     expect(mockOctokit.rest.reactions.createForIssueComment).toHaveBeenCalled()
     expect(mockOctokit.rest.issues.removeLabel).toHaveBeenCalled()
+  })
+})
+
+describe('acknowledgement routing by event type', () => {
+  let mockLogger: Logger
+  let mockOctokit: Octokit
+
+  beforeEach(() => {
+    mockLogger = createMockLogger()
+    mockOctokit = createMockOctokit()
+    vi.clearAllMocks()
+  })
+
+  function expectNoIssueEndpointCalls(): void {
+    expect(mockOctokit.rest.reactions.createForIssueComment).not.toHaveBeenCalled()
+    expect(mockOctokit.rest.reactions.listForIssueComment).not.toHaveBeenCalled()
+    expect(mockOctokit.rest.reactions.deleteForIssueComment).not.toHaveBeenCalled()
+    expect(mockOctokit.rest.issues.createLabel).not.toHaveBeenCalled()
+    expect(mockOctokit.rest.issues.addLabels).not.toHaveBeenCalled()
+    expect(mockOctokit.rest.issues.removeLabel).not.toHaveBeenCalled()
+  }
+
+  describe('pull_request_review_comment', () => {
+    const reviewCtx = {eventType: 'pull_request_review_comment', issueType: 'pr', issueNumber: 7} as const
+
+    it('adds the eyes reaction through the pull request review comment endpoint', async () => {
+      // #given
+      const ctx = createMockReactionContext({...reviewCtx, commentId: 555})
+
+      // #when
+      const result = await addEyesReaction(mockOctokit, ctx, mockLogger)
+
+      // #then
+      expect(result).toBe(true)
+      expect(mockOctokit.rest.reactions.createForPullRequestReviewComment).toHaveBeenCalledWith({
+        owner: 'owner',
+        repo: 'repo',
+        comment_id: 555,
+        content: 'eyes',
+      })
+      expect(mockOctokit.rest.reactions.createForIssueComment).not.toHaveBeenCalled()
+    })
+
+    it('removes the eyes reaction and adds the terminal reaction through the pull request endpoints', async () => {
+      // #given
+      vi.mocked(mockOctokit.rest.reactions.listForPullRequestReviewComment).mockResolvedValue({
+        data: [{id: 321, content: 'eyes', user: {login: 'fro-bot[bot]'}}],
+      } as never)
+      const ctx = createMockReactionContext({...reviewCtx, commentId: 555})
+
+      // #when
+      await updateReactionOnSuccess(mockOctokit, ctx, mockLogger)
+
+      // #then
+      expect(mockOctokit.rest.reactions.listForPullRequestReviewComment).toHaveBeenCalledWith(
+        expect.objectContaining({owner: 'owner', repo: 'repo', comment_id: 555}),
+      )
+      expect(mockOctokit.rest.reactions.deleteForPullRequestComment).toHaveBeenCalledWith({
+        owner: 'owner',
+        repo: 'repo',
+        comment_id: 555,
+        reaction_id: 321,
+      })
+      expect(mockOctokit.rest.reactions.createForPullRequestReviewComment).toHaveBeenCalledWith({
+        owner: 'owner',
+        repo: 'repo',
+        comment_id: 555,
+        content: 'hooray',
+      })
+      expect(mockOctokit.rest.reactions.listForIssueComment).not.toHaveBeenCalled()
+      expect(mockOctokit.rest.reactions.deleteForIssueComment).not.toHaveBeenCalled()
+      expect(mockOctokit.rest.reactions.createForIssueComment).not.toHaveBeenCalled()
+    })
+
+    it('labels the pull request through the issue label endpoints with the pull request number', async () => {
+      // #given
+      const ctx = createMockReactionContext({...reviewCtx})
+
+      // #when
+      await addWorkingLabel(mockOctokit, ctx, mockLogger)
+
+      // #then
+      expect(mockOctokit.rest.issues.addLabels).toHaveBeenCalledWith(expect.objectContaining({issue_number: 7}))
+    })
+  })
+
+  describe('discussion_comment', () => {
+    const discussionCtx = {eventType: 'discussion_comment', issueType: null, issueNumber: 12, commentId: 12} as const
+
+    it('makes no reaction or label calls on acknowledgement', async () => {
+      // #given
+      const ctx = createMockReactionContext({...discussionCtx})
+
+      // #when
+      await acknowledgeReceipt(mockOctokit, ctx, mockLogger)
+
+      // #then
+      expectNoIssueEndpointCalls()
+      expect(mockOctokit.rest.reactions.createForPullRequestReviewComment).not.toHaveBeenCalled()
+      expect(mockLogger.debug).toHaveBeenCalledWith(expect.stringContaining('GraphQL'), expect.anything())
+    })
+
+    it('makes no reaction or label calls on completion and does not report success', async () => {
+      // #given
+      const ctx = createMockReactionContext({...discussionCtx})
+
+      // #when
+      await completeAcknowledgment(mockOctokit, ctx, true, mockLogger)
+      await applyTerminalReaction(mockOctokit, ctx, 'failed', mockLogger)
+      await applyTerminalReaction(mockOctokit, ctx, 'incomplete', mockLogger)
+
+      // #then
+      expectNoIssueEndpointCalls()
+      expect(mockOctokit.rest.reactions.createForPullRequestReviewComment).not.toHaveBeenCalled()
+      expect(mockOctokit.rest.reactions.deleteForPullRequestComment).not.toHaveBeenCalled()
+      expect(mockLogger.info).not.toHaveBeenCalled()
+    })
+  })
+
+  describe('issue_comment', () => {
+    it('keeps using the issue comment endpoints and the issue number', async () => {
+      // #given
+      const ctx = createMockReactionContext({commentId: 99, issueNumber: 42})
+
+      // #when
+      await acknowledgeReceipt(mockOctokit, ctx, mockLogger)
+
+      // #then
+      expect(mockOctokit.rest.reactions.createForIssueComment).toHaveBeenCalledWith({
+        owner: 'owner',
+        repo: 'repo',
+        comment_id: 99,
+        content: 'eyes',
+      })
+      expect(mockOctokit.rest.issues.addLabels).toHaveBeenCalledWith(expect.objectContaining({issue_number: 42}))
+      expect(mockOctokit.rest.reactions.createForPullRequestReviewComment).not.toHaveBeenCalled()
+    })
+  })
+
+  describe('success logging', () => {
+    it('does not log a success indicator when the terminal reaction failed to post', async () => {
+      // #given
+      vi.mocked(mockOctokit.rest.reactions.createForIssueComment).mockRejectedValue(new Error('boom'))
+      const ctx = createMockReactionContext()
+
+      // #when
+      await updateReactionOnSuccess(mockOctokit, ctx, mockLogger)
+
+      // #then
+      expect(mockLogger.info).not.toHaveBeenCalledWith('Updated reaction to success indicator', expect.anything())
+    })
+
+    it('does not log label removal when the label was not present', async () => {
+      // #given
+      vi.mocked(mockOctokit.rest.issues.removeLabel).mockRejectedValue(Object.assign(new Error('nf'), {status: 404}))
+      const ctx = createMockReactionContext()
+
+      // #when
+      await removeWorkingLabel(mockOctokit, ctx, mockLogger)
+
+      // #then
+      expect(mockLogger.info).not.toHaveBeenCalledWith('Removed working label', expect.anything())
+    })
   })
 })

@@ -27,23 +27,23 @@ tags:
 
 ## Problem
 
-Reconcile passes over the ownership ledger had no time bound and no signal. This applied to the Action drain (initial, periodic, cancel and confirm passes, plus child aborts) and to the gateway live path (the periodic tick and the root-idle one-shot). `createLedgerReconciler` skips a tick while a pass is in flight, so one call that never answered stopped reconciliation for good. An answer that arrived late could also mutate the ledger after a decision had been made on it.
+Reconcile passes over the ownership ledger had no time bound and no signal. This applied to the Action drain and to the gateway live path (the periodic tick and the root-idle one-shot). `createLedgerReconciler` skips a tick while a pass is in flight, so one call that never answered stopped reconciliation for good. An answer that arrived late could also mutate the ledger after a decision had been made on it.
 
 ## Symptoms
 
-- `createLedgerReconciler` at `packages/runtime/src/agent/ledger-reconcile.ts:315-318` skips every later periodic tick while a hung pass holds the `inFlight` flag. Owned background work stops being settled from status.
+- `createLedgerReconciler` (`packages/runtime/src/agent/ledger-reconcile.ts`) skips every later periodic tick while a hung pass holds its `inFlight` flag. Owned background work stops being settled from status.
 - A late answer turns an `unknown` entry into `settled`. `isPersistenceSafe()` then becomes true, and cleanup saves the cache even though drain reported ownership as unresolved.
 - A subscribe or `promptAsync` failure before the event loop leaves the reconciler interval ticking, because the loop's `finally` never runs on that path.
 
 ## What Didn't Work
 
-- **A 5 s bound on the gateway live path.** A server that answers in 6 s would time out on every pass. The child would stay `unknown`, drain would never admit it, and the run would livelock until the drain timeout. The live bound is therefore the 15 s settle budget. The Action drain keeps 5 s per call (`DRAIN_CALL_TIMEOUT_MS` in `src/harness/phases/execute.ts:554`): it runs inside a terminal budget where an `unknown` entry is cancelled at the deadline anyway.
+- **A 5 s bound on the gateway live path.** A server that answers in 6 s would time out on every pass. The child would stay `unknown`, drain would never admit it, and the run would livelock until the drain timeout. The live bound is therefore the 15 s settle budget. The Action keeps 5 s (`RECONCILE_PASS_TIMEOUT_MS` in `src/features/agent/reconcile-v2.ts`), on the whole pass rather than per call: it runs inside a terminal budget where an `unknown` entry is cancelled at the deadline anyway.
 
 ## Solution
 
 Each pass races its bound and aborts its signal when the bound expires. A timeout does exactly what a failed pass does: outstanding entries become `unknown`, and a warning is logged. The pass writes through a ledger whose `settle` and `markUnknown` become no-ops once the pass is abandoned or the owner is closed.
 
-The gateway live pass is `reconcileLivePass`, in `packages/gateway/src/execute/live-reconcile.ts:34-94`. Its bound is `LIVE_RECONCILE_TIMEOUT_MS`, defined at `packages/gateway/src/execute/live-reconcile.ts:28`. The excerpt below leaves out logging and the `catch`/`finally` that clears the timer:
+The gateway live pass is `reconcileLivePass`, in `packages/gateway/src/execute/live-reconcile.ts`. Its bound is `LIVE_RECONCILE_TIMEOUT_MS`, defined in the same file. The excerpt below leaves out logging, the injected `reconcile` pass and the `catch`/`finally` that clears the timer:
 
 ```ts
 export const LIVE_RECONCILE_TIMEOUT_MS = DEFAULT_SETTLE_TIMEOUT_MS
@@ -83,38 +83,38 @@ export async function reconcileLivePass(
 }
 ```
 
-`createLedgerReconciler` takes an injected `runPass` (`packages/runtime/src/agent/ledger-reconcile.ts:289`), so the periodic tick runs the bounded pass. In `runOpenCodeCore`:
+`createLedgerReconciler` takes an injected `runPass` (`packages/runtime/src/agent/ledger-reconcile.ts`), so the periodic tick runs the bounded pass. In `runOpenCodeCoreV2` (`packages/gateway/src/execute/run-core-v2.ts`):
 
 ```ts
-// packages/gateway/src/execute/run-core.ts:611-617
-createLedgerReconciler({
+// the session pass and the shell pass each run through reconcileLivePass, each with its own bound
+const reconciler = createLedgerReconciler({
   ...liveReconcileOptions,
-  runPass: async () => reconcileLivePass(liveReconcileOptions, () => liveReconcileClosed),
+  runPass: async () => runLivePasses(liveReconcileOptions),
 })
 
-// packages/gateway/src/execute/run-core.ts:667-672, the top of throwWithBarrier
+// the top of throwWithBarrier
 liveReconcileClosed = true
-reconciler?.dispose()
-drainCompletion?.dispose()
+reconciler.dispose()
+drain.dispose()
 ```
 
-The Action drain does the same with `boundedCall` and `reconcileBounded` (`src/harness/phases/execute.ts:597-658`). Its periodic reconciler takes `runPass: reconcilePass`.
+The Action does the same in `reconcileOwnedWorkV2` (`src/features/agent/reconcile-v2.ts`): one `RECONCILE_PASS_TIMEOUT_MS` bound races the session and shell passes together, behind the same abandon-first guard. `createOwnedWorkReconcilerV2` wraps it for the periodic reconciler.
 
 ## Why This Works
 
 - The race releases the in-flight slot, so the next tick runs. The abort tells the client to drop the request.
-- The guard makes abandonment final. Once the bound has passed, or teardown owns the ledger, no answer can change an entry. Teardown's settle has its own guard, `attemptLedger`.
+- The guard makes abandonment final. Once the bound has passed, or teardown owns the ledger, no answer can change an entry. Teardown does not reconcile: `settleOwnedSessionsV2` decides on the directory staying quiet, and the ledger is bookkeeping there.
 - Timeouts reuse the failed-pass semantics, so run completion does not change. An `unknown` entry blocks drain just as an `outstanding` one does, and a later successful pass can still settle it.
 - Disposing the reconciler and drain-completion inside `throwWithBarrier` covers exits before the event loop. The loop's `finally` never runs on those paths.
 
 ## Prevention
 
-- Live and drain passes reconcile through `reconcileLivePass` (gateway) or `reconcileBounded` (Action). Teardown's settle calls `reconcileLedgerOnce` directly, bounded by its teardown signal and guarded by `attemptLedger` (`packages/gateway/src/execute/settle-owned-sessions.ts:226`).
+- Live and drain passes reconcile through `reconcileLivePass` (gateway) or `reconcileOwnedWorkV2` (Action). Never call `reconcileLedgerOnce` unbounded against a live ledger.
 - Size a bound against the slowest server that still answers, not only against a hung one. A bound below normal latency turns slowness into a permanent `unknown`.
 - Tests:
-  - `packages/gateway/src/execute/live-reconcile.test.ts` covers the bound and the guard.
-  - `packages/gateway/src/execute/run-core.live-reconcile.test.ts` covers hung ticks, late answers and the pre-loop timer leak. It also has the livelock pin: `settles the child and completes the run when reconcile answers at 6 s, inside the bound`.
-  - The `drain` tests in `src/harness/phases/execute.test.ts` cover the Action side.
+  - `packages/gateway/src/execute/live-reconcile.test.ts` covers the bound, the abandon-first guard and a pass still in flight at close. Its first case pins that the live bound shares the settle budget.
+  - `packages/gateway/src/execute/run.quarantine.test.ts` covers a hung tick against `stop()`.
+  - `src/features/agent/reconcile-v2.test.ts` covers the Action side: the bound, late answers after the bound or after dispose, and the periodic tick.
   - `packages/runtime/src/agent/ledger-reconcile.test.ts` covers `runPass`.
 
 ## Related Issues

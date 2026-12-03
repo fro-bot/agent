@@ -1,11 +1,10 @@
 import type {Result} from '@bfra.me/es/result'
 import type {OpenCodeV2ActionTracingHost, TraceRelayHeader, TracingRunIdentity, TracingRunLink} from '@fro-bot/runtime'
-import type {Scrubber} from '@fro-bot/runtime/tracing/scrub'
 import type {LifecycleRunIdentity} from '../../shared/lifecycle-tracer.js'
 import type {TracingInputs} from '../../shared/types.js'
 import {err, ok} from '@bfra.me/es/result'
 import {ACTION_TRACING_OFF, isUsableTracingIdentity, isUsableTracingServerUrl} from '@fro-bot/runtime'
-import {scrubSafeSessionId} from '@fro-bot/runtime/tracing/session-id'
+import {isTraceSessionId} from '@fro-bot/runtime/tracing/session-id'
 
 /**
  * Turns the parsed tracing inputs and the facts of a routed run into the two things the rest of the run needs: the relay's
@@ -126,21 +125,14 @@ export function buildTracingRunLink(
 }
 
 /**
- * The one Langfuse session id for a conversation, or undefined when there is none to send. The candidate is the logical key,
- * which is repository-local (`issue-42`), qualified by the repository (`<owner>/<repo>:<logical key>`) so two repositories'
- * issue 42 never share a session. `scrubSafeSessionId` then makes it survive export: the candidate itself when the scrubber
- * leaves it byte-identical and the launcher would accept it (non-empty, at most 200 characters, no control characters), else
- * `sha256:` and 32 hex characters of its hash (so a repository named `password-manager`, or a key past 200 characters, still
- * gets a distinct session), else nothing. The lifecycle tracer and the launcher both take this exact value, and neither
- * derives or alters it, so the two traces cannot disagree about the session.
+ * The one Langfuse session id for a conversation, or undefined when there is none to send: the repository-local logical key
+ * (`issue-42`), qualified by the repository (`<owner>/<repo>:<logical key>`) so two repositories' issue 42 never share a
+ * session. It is exported as is when it matches the session id grammar (`isTraceSessionId`), else not at all: never scrubbed,
+ * never hashed. The lifecycle tracer and the launcher both take this exact value, and neither derives or alters it.
  */
-export function buildTraceSessionId(
-  owner: string,
-  repo: string,
-  logicalKey: string,
-  scrubber: Scrubber,
-): string | undefined {
-  return scrubSafeSessionId(`${owner}/${repo}:${logicalKey}`, scrubber)
+export function buildTraceSessionId(owner: string, repo: string, logicalKey: string): string | undefined {
+  const candidate = `${owner}/${repo}:${logicalKey}`
+  return isTraceSessionId(candidate) ? candidate : undefined
 }
 
 /**

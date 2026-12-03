@@ -113,7 +113,7 @@ import {
 } from '../../services/setup/tracing.js'
 import {STORAGE_VERSION} from '../../shared/constants.js'
 import {getGitHubRunAttempt, getInvocationIdentity} from '../../shared/env.js'
-import {createLifecycleTracer, createRegistryScrubber} from '../../shared/lifecycle-tracer.js'
+import {createLifecycleTracer} from '../../shared/lifecycle-tracer.js'
 import {createLogger} from '../../shared/logger.js'
 import {createSecretRegistry} from '../../shared/secret-registry.js'
 import {createMockLogger, serializeLoggerCalls, unwrapErr, unwrapOk} from '../../shared/test-helpers.js'
@@ -3385,7 +3385,7 @@ describe.skipIf(!tracingGated)('run tracing through the relay: isolated, not iso
     registry: lifecycleRegistry,
     env: {},
   })
-  const lifecycleSession = buildTraceSessionId('owner', 'repo', 'issue-42', createRegistryScrubber(lifecycleRegistry))
+  const lifecycleSession = buildTraceSessionId('marcusrbrown', 'tokentoilet', 'issue-42')
   // A re-run on a GitHub Enterprise server: the one run URL form a github.com first attempt never takes. The plugin builds it only
   // from the launcher's `serverUrl` and the run identity (`pipelineRunUrl`).
   const runAttempt = 2
@@ -3701,7 +3701,7 @@ describe.skipIf(!tracingGated)('run tracing through the relay: isolated, not iso
     // #then it carries the link, and no form of the credential or the collector
     expect(JSON.parse(document)).toMatchObject({
       rootSpan: {traceId: lifecycleTracer.ids?.traceId, spanId: lifecycleTracer.ids?.rootSpanId},
-      sessionId: 'owner/repo:issue-42',
+      sessionId: 'marcusrbrown/tokentoilet:issue-42',
       invocationId: lifecycleTracer.ids?.invocationId,
       serverUrl: gheServerUrl,
     })
@@ -3737,7 +3737,10 @@ describe.skipIf(!tracingGated)('run tracing through the relay: isolated, not iso
       expect(roots[0]?.links).toEqual([
         {traceId: lifecycleTracer.ids?.traceId, spanId: lifecycleTracer.ids?.rootSpanId},
       ])
-      expect(roots[0]?.attributes['langfuse.session.id']).toBe('owner/repo:issue-42')
+      // a repository the old scrubber rule flagged (`tokentoilet:` read as a name/value secret): the installed plugin now
+      // exports the launcher's id verbatim, never as a `sha256:` digest
+      expect(roots[0]?.attributes['langfuse.session.id']).toBe('marcusrbrown/tokentoilet:issue-42')
+      expect(String(roots[0]?.attributes['langfuse.session.id'])).not.toMatch(/^sha256:/)
       expect(roots[0]?.attributes['fro_bot.invocation.id']).toBe(lifecycleTracer.ids?.invocationId)
     }
   })

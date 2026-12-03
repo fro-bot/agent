@@ -25,7 +25,7 @@ tags:
 
 ## Problem
 
-Two security features composed into a self-block. First, the response-file delivery convention deliberately places the model's response file outside the checkout — `$RUNNER_TEMP/fro-bot-response/<runId>-<attempt>/<nonce>.md` — so a hostile checkout can never preseed or tamper with it. Second, the CI config builder injects `agent.build.permission.external_directory: 'deny'` (a hardening measure that predates the file convention) into every consumer's OpenCode config. OpenCode's shell-command scanner and write/edit tools raise an `external_directory` permission ask for any external directory a command touches, so the flat deny blocked the model from writing to the exact path the harness later reads back.
+Two security features composed into a self-block. First, the response-file delivery convention deliberately places the model's response file outside the checkout — `$RUNNER_TEMP/fro-bot-response/<runId>-<attempt>/<nonce>.md` — so a hostile checkout can never preseed or tamper with it. Second, the CI config builder injects an `external_directory` deny (a hardening measure that predates the file convention) into every consumer's OpenCode config. OpenCode's shell-command scanner and write/edit tools raise an `external_directory` permission ask for any external directory a command touches, so the flat deny blocked the model from writing to the exact path the harness later reads back.
 
 First observed live on a consumer repo's PR review run: the model correctly diagnosed the permission-layer block (OS-writable, directory exists, tool-layer deny), recorded an undelivered verdict in its transcript, and finalize failed fail-closed with `file-read-failed` ENOENT.
 
@@ -37,22 +37,23 @@ Code review of the delivery feature did not catch the collision: the review eval
 
 ## Solution
 
-The flat deny became a scoped map in the CI config builder (`src/services/setup/ci-config.ts`, `scopeExternalDirectoryPermission`):
+The flat deny became an ordered rule list: `buildCIConfigV2` (`src/services/setup/ci-config-v2.ts`) builds it through `buildPermissionRulesV2({outsideEffect: 'deny', allowedExternalDirectories, …})` (`packages/runtime/src/agent/permission-rules-v2.ts`). The outside deny comes first and each harness-owned directory adds an allow after it:
 
 ```
-{ '*': 'deny', '<RUNNER_TEMP>/fro-bot-response/*': 'allow' }
+{action: 'external_directory', resource: '*', effect: 'deny'}
+{action: 'external_directory', resource: '<RUNNER_TEMP>/fro-bot-response/<runId>-<attempt>/*', effect: 'allow'}
 ```
 
-Everything external stays denied; only the harness-owned response area is writable. Key mechanics, verified against the vendored OpenCode source:
+At the tool-permission layer everything external stays denied except the harness-owned response and attachment areas and the other configured exception directories. This is OpenCode tool permission, not filesystem write confinement: it gates what the tools ask about, not what the OS lets the process write, and `external_directory` allows are not read-only, so a shell command can write to an allowed directory. OS-level isolation is a separate layer (the sandbox account of an `isolate-agent` run). Key mechanics, verified against the vendored OpenCode source:
 
 - A config pattern's `*` compiles to regex `.*` and matches `/`, so a single pattern covers both the shell scanner's directory glob and the write tool's parent-directory glob.
-- Permission evaluation is `findLast` — the last matching rule wins — so the `'*'` deny is deliberately inserted *before* the specific allow.
-- The `fro-bot-response` path segment is a shared exported constant (`RESPONSE_FILE_DIR_SEGMENT` in `packages/runtime/src/agent/response-file.ts`) used by both the path builder and the config pattern, so the two cannot drift apart.
-- If `RUNNER_TEMP` is unset, the builder falls back to the flat deny (fail-safe).
+- Permission evaluation is last-match-wins (`rules.findLast` in `evaluatePermissionV2`, `packages/runtime/src/agent/permission-gate-v2.ts`), so the `'*'` deny is deliberately placed *before* the specific allow.
+- The `fro-bot-response` path segment is a shared exported constant (`RESPONSE_FILE_DIR_SEGMENT` in `packages/runtime/src/agent/response-file.ts`) used by both the path builder and the config builder, so the two cannot drift apart.
+- If `RUNNER_TEMP` is unset, `buildCIConfigV2` skips only the exceptions derived from it: the response-file and attachment directories, their workspace-relative `edit` shadows, and the integration workdir. The exceptions configured independently (`agentTmpDirectory`, `agentOutputDirectories` and the bundled skills directories) are still applied, and the repo skills directory is applied only when supplied; the outside deny stays first.
 
 ## Why This Works
 
-The trust argument is unchanged: the model still cannot write anywhere external except the nonce-named, run-scoped directory the harness itself created and asserted empty. The workspace-preseed defense is untouched. The fail-closed delivery assertion still catches a missing file.
+The trust argument is unchanged at the tool-permission layer: the tools still refuse every external directory except the configured exceptions, which include the nonce-named, run-scoped response directory the harness itself created and asserted empty. The workspace-preseed defense is untouched. The fail-closed delivery assertion still catches a missing file.
 
 ## Prevention
 

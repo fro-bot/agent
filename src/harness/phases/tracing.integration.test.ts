@@ -65,7 +65,7 @@ import {
   buildTracingRunLink,
   relayRequestFromInputs,
 } from '../../services/setup/tracing.js'
-import {createLifecycleTracer, createRegistryScrubber} from '../../shared/lifecycle-tracer.js'
+import {createLifecycleTracer} from '../../shared/lifecycle-tracer.js'
 import {createSecretRegistry} from '../../shared/secret-registry.js'
 import {createMockLogger, serializeLoggerCalls, unwrapOk} from '../../shared/test-helpers.js'
 import {parseTraceInputs} from '../config/trace-inputs.js'
@@ -706,7 +706,7 @@ async function linkedRun(repository: {readonly owner: string; readonly repo: str
     },
   })
   expect(tracer.enabled).toBe(true)
-  const sessionId = buildTraceSessionId(repository.owner, repository.repo, 'issue-42', createRegistryScrubber(registry))
+  const sessionId = buildTraceSessionId(repository.owner, repository.repo, 'issue-42')
   if (sessionId !== undefined) tracer.setSessionId(sessionId)
   const phase = tracer.startSpan('execution')
 
@@ -729,10 +729,10 @@ describe.skipIf(!enabled)(
   () => {
     it('give every span the same session and invocation id, and link the turn root to the lifecycle root span', async () => {
       // #given / #when one run's lifecycle trace and its turn
-      const {sessionId, tracer, turn, lifecycle} = await linkedRun({owner: 'owner', repo: 'repo'})
+      const {sessionId, tracer, turn, lifecycle} = await linkedRun({owner: 'marcusrbrown', repo: 'tokentoilet'})
 
       // #then both traces were delivered
-      expect(sessionId).toBe('owner/repo:issue-42')
+      expect(sessionId).toBe('marcusrbrown/tokentoilet:issue-42')
       expect(turn.started.success).toBe(true)
       expect(lifecycle.map(span => span.name).toSorted()).toEqual(['action.main', 'execution'])
       expect(turn.spans.length).toBeGreaterThan(0)
@@ -741,8 +741,10 @@ describe.skipIf(!enabled)(
       const root = lifecycle.find(span => span.name === 'action.main')
       expect(root?.traceId).toBe(tracer.ids?.traceId)
       expect(root?.spanId).toBe(tracer.ids?.rootSpanId)
+      // (a repository the old scrubber rule flagged: `tokentoilet:` read as a name/value secret, so the id used to be hashed)
       for (const span of [...lifecycle, ...turn.spans]) {
-        expect(span.attrs['langfuse.session.id']).toBe('owner/repo:issue-42')
+        expect(span.attrs['langfuse.session.id']).toBe('marcusrbrown/tokentoilet:issue-42')
+        expect(String(span.attrs['langfuse.session.id'])).not.toMatch(/^sha256:/)
         expect(span.attrs['fro_bot.invocation.id']).toBe(tracer.ids?.invocationId)
       }
 
@@ -753,7 +755,7 @@ describe.skipIf(!enabled)(
       expect(turnRoot?.links).toEqual([{traceId: root?.traceId, spanId: root?.spanId}])
       for (const span of turn.spans.filter(span => !isRoot(span))) expect(span.links).toEqual([])
       // #and the OpenCode session is still each turn span's own `session.id`, apart from the shared Langfuse session
-      for (const span of turn.spans) expect(span.attrs['session.id']).not.toBe('owner/repo:issue-42')
+      for (const span of turn.spans) expect(span.attrs['session.id']).not.toBe('marcusrbrown/tokentoilet:issue-42')
     }, 180_000)
 
     it('gives two repositories on the same issue number one session each, shared by that repository’s two traces, and different from each other', async () => {

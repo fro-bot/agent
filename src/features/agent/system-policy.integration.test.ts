@@ -12,14 +12,13 @@
 import type {OpenCodeV2ServerHandle} from '@fro-bot/runtime'
 import type {PromptOptions} from './types.js'
 import {execFileSync} from 'node:child_process'
-import {rmSync} from 'node:fs'
 import {afterAll, beforeAll, describe, expect, it, vi} from 'vitest'
 import {buildSystemPolicy} from '../../../packages/runtime/src/agent/system-policy.js'
 import pin from '../../../packages/runtime/src/shared/opencode-v2-pin.json'
 import {
   BINARY,
   createSandbox,
-  handles,
+  disposeSuite,
   hasBinary,
   startRealServer,
   startScriptedProvider,
@@ -166,9 +165,7 @@ describe.skipIf(!hasBinary)('the system policy against the real stock binary', (
   })
 
   afterAll(async () => {
-    for (const handle of handles) await handle.shutdown()
-    for (const provider of providers) await provider.stop()
-    for (const box of sandboxes) rmSync(box.root, {recursive: true, force: true})
+    await disposeSuite(sandboxes, providers)
   }, 60_000)
 
   it('puts the policy, then the caller text, in the root system content, and leaves both out of the user turn and out of a subagent', async () => {

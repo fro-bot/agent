@@ -24,7 +24,7 @@ import type {SandboxLifecycle} from './sandbox-lifecycle.js'
 import type {SessionPrepPhaseResult} from './session-prep.js'
 import {Buffer} from 'node:buffer'
 import {execFileSync} from 'node:child_process'
-import {existsSync, rmSync, statSync, writeFileSync} from 'node:fs'
+import {existsSync, statSync, writeFileSync} from 'node:fs'
 import http from 'node:http'
 import path from 'node:path'
 import process from 'node:process'
@@ -37,13 +37,12 @@ import {startTlsUpstream, type TlsUpstream} from '../../../packages/runtime/src/
 import pin from '../../../packages/runtime/src/shared/opencode-v2-pin.json'
 import {createActionClientV2} from '../../features/agent/execution-v2.js'
 import {checkpointDatabase} from '../../services/cache/checkpoint.js'
-import {createExecAdapter} from '../../services/setup/adapters.js'
-import {installPluginsV2, resolvePluginSpecsV2} from '../../services/setup/plugin-install-v2.js'
 import {createMockLogger, unwrapOk} from '../../shared/test-helpers.js'
 import {
   BINARY,
   CANARY,
   createSandbox,
+  disposeSuite,
   handles,
   hasBinary,
   MODEL,
@@ -442,17 +441,6 @@ async function startBrokeredServer(
   process.env.GITHUB_WORKSPACE = box.repo
   process.env.GITHUB_RUN_ID = '79'
   process.env.GITHUB_RUN_ATTEMPT = '1'
-  const specs = unwrapOk(resolvePluginSpecsV2('latest')).specs
-  unwrapOk(
-    await installPluginsV2({
-      logger: createMockLogger(),
-      execAdapter: createExecAdapter(),
-      opencodeBinaryPath: BINARY as string,
-      specs,
-      cacheHome: box.cacheHome,
-      env: box.env,
-    }),
-  )
   const server = {type: 'remote', url: `${upstream.origin}/mcp`, headers: {Authorization: MCP_AUTHORIZATION}}
   const lifecycle = createUnsandboxedLifecycle()
   const spawned = {config: '', env: ''}
@@ -564,9 +552,7 @@ describe.skipIf(!hasBinary)('runExecute on OpenCode V2 against the real stock bi
   })
 
   afterAll(async () => {
-    for (const handle of handles) await handle.shutdown()
-    for (const provider of providers) await provider.stop()
-    for (const box of sandboxes) rmSync(box.root, {recursive: true, force: true})
+    await disposeSuite(sandboxes, providers)
   }, 60_000)
 
   it('runs one prompt: the answer is captured without reasoning, the question tool is neutralized, the outside read is rejected', async () => {
@@ -582,17 +568,6 @@ describe.skipIf(!hasBinary)('runExecute on OpenCode V2 against the real stock bi
     process.env.GITHUB_RUN_ID = '77'
     process.env.GITHUB_RUN_ATTEMPT = '1'
 
-    const specs = unwrapOk(resolvePluginSpecsV2('latest')).specs
-    unwrapOk(
-      await installPluginsV2({
-        logger: createMockLogger(),
-        execAdapter: createExecAdapter(),
-        opencodeBinaryPath: BINARY as string,
-        specs,
-        cacheHome: box.cacheHome,
-        env: box.env,
-      }),
-    )
     const started = await startActionOpenCodeV2({
       binaryPath: BINARY as string,
       workspacePath: box.repo,

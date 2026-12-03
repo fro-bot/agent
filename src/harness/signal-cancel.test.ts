@@ -122,6 +122,22 @@ describe.skipIf(!hasBun)('a signal to a real process', () => {
       return false
     }
   }
+  // `kill(pid, 0)` also answers for a zombie, and the signalled command is only SIGKILLed (not waited for) by the fixture that
+  // then ends: it is reparented and reaped whenever init gets to it. Gone means not running, so a zombie counts as gone.
+  const isZombie = (pid: number): boolean =>
+    (spawnSync('ps', ['-o', 'stat=', '-p', String(pid)], {encoding: 'utf8', timeout: 500}).stdout ?? '')
+      .trim()
+      .startsWith('Z')
+  // The last `alive` recheck covers the child being reaped between the first check and the `ps` sample.
+  const gone = (pid: number): boolean => !alive(pid) || isZombie(pid) || !alive(pid)
+  const waitUntilGone = async (pid: number, deadlineMs = 1_000): Promise<boolean> => {
+    const deadline = Date.now() + deadlineMs
+    while (Date.now() < deadline) {
+      if (gone(pid)) return true
+      await tick(25)
+    }
+    return gone(pid)
+  }
 
   describe('without isolate-agent: a signal ends the run as it always did', () => {
     it('reaps the running command, ends the process by the signal at once, and sends no lifecycle trace', async () => {
@@ -138,7 +154,7 @@ describe.skipIf(!hasBun)('a signal to a real process', () => {
 
       // #then the command is gone, the process ended by the signal without waiting for anything, and nothing was exported
       const childPid = Number(fs.readFileSync(path.join(dir, 'child.pid'), 'utf8').trim())
-      expect(alive(childPid)).toBe(false)
+      expect(await waitUntilGone(childPid)).toBe(true)
       expect(result.signal).toBe('SIGINT')
       expect(result.elapsedMs).toBeLessThan(1_500)
       expect(sink.received()).toBe(0)

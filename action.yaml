@@ -71,7 +71,7 @@ inputs:
     description: "Server-side encryption: 'aws:kms' or 'AES256'. Default: aws:kms for AWS S3, AES256 for custom endpoints."
     required: false
   agent:
-    description: 'Agent to use. When unset, uses OpenCode build agent. Must be a primary agent, not subagent.'
+    description: 'Agent to use. When unset, the default agent of the host runs (Systematic orchestrator). Must be a primary agent, not subagent.'
     required: false
   model:
     description: 'Model to run (format: provider/model). If not set, the run uses opencode/big-pickle, a free model that needs no credentials; set it to run on your own provider.'

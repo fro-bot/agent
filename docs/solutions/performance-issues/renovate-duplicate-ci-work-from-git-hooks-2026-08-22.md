@@ -66,7 +66,7 @@ Two changes, either sufficient on its own, shipped together:
 
 ```diff
 -commands: ['bun install', 'bun run fix', 'bun run build'],
-+commands: ['bun install --ignore-scripts', 'bun run build'],
++commands: ['bun install --ignore-scripts', 'bun run build-release'],
 ```
 
 ```json5
@@ -75,10 +75,11 @@ platformCommit: 'enabled',
 
 `--ignore-scripts` means the hook is never installed. `platformCommit` makes Renovate commit through the GitHub Contents API rather than the git CLI, which cannot run hooks at all regardless of what installed them, and attributes commits to the App.
 
-A follow-up removed the remaining dominant cost. After the first fix, `bun run fix` at ~95s per branch was the largest step, and it is autofix-only. Update branches contain nothing ESLint reads — checking three open update PRs found only manifests, `bun.lock`, generated third-party notices, and workflow YAML. So `fix` now runs only for the tooling that can actually move lint output:
+A follow-up removed the remaining dominant cost. After the first fix, `bun run fix` at ~95s per branch was the largest step, and it is autofix-only. Update branches contain nothing ESLint reads — checking three open update PRs found only manifests, `bun.lock`, generated third-party notices, and workflow YAML. So `fix` runs in no `postUpgradeTasks` list, and the rule for lint tooling, which cannot change the Action bundle, runs only the install:
 
 ```json5
 {
+  // Lint tooling can't change the Action bundle, so skip the build; install only.
   matchPackageNames: [
     'eslint',
     'prettier',
@@ -88,24 +89,23 @@ A follow-up removed the remaining dominant cost. After the first fix, `bun run f
     'eslint-plugin-prettier',
     '@vitest/eslint-plugin',
   ],
-  // This object replaces the top-level postUpgradeTasks rather than merging
-  // with it, so the full command list is repeated here on purpose.
+  // This object replaces the top-level postUpgradeTasks rather than merging with it.
   postUpgradeTasks: {
-    commands: ['bun install --ignore-scripts', 'bun run fix', 'bun run build'],
+    commands: ['bun install --ignore-scripts'],
     executionMode: 'branch',
   },
 },
 ```
 
-`bun run build` stays unconditional — it regenerates the committed `dist/`, and a dependency bump does change bundled output.
+Every build-capable list uses `build-release` (`bun run --filter @fro-bot/action build && bun run dist:escape-hidden-unicode`), which regenerates only the committed `dist/`, never the full workspace `build`. A dependency bump does change bundled output, so the top-level list runs it unconditionally. `scripts/renovate-v2-pin-postupgrade.test.ts` asserts that no list contains `bun run build` and that the lint-tooling rule is install-only.
 
 ## Why This Works
 
-`bun install --ignore-scripts` still resolves dependencies and regenerates `bun.lock`, because lockfile resolution does not depend on lifecycle scripts. The only workspace postinstalls are the root `simple-git-hooks` and the harness's `node dist/postinstall.mjs || true`, which fetches a platform binary and is already failure-tolerant. Neither is needed by `fix` or `build`.
+`bun install --ignore-scripts` still resolves dependencies and regenerates `bun.lock`, because lockfile resolution does not depend on lifecycle scripts. The only workspace postinstalls are the root `simple-git-hooks` and the harness's `node dist/postinstall.mjs || true`, which fetches a platform binary and is already failure-tolerant. Neither is needed by `build-release`.
 
 Scans went from 22 minutes to 13 at comparable branch counts — six to five, so not a lighter workload — and per-branch time from roughly four minutes to 2m18s. The post-commit gap is gone. With `platformCommit` active the `Committing files to branch` log line no longer appears at all, confirming the API path. `bun install --ignore-scripts` now completes in 0.2s, logging `No updated lock file`, which means essentially all of that step's former cost was the postinstall.
 
-Two mechanics are worth knowing before editing this config. Renovate's `postUpgradeTasks` is not mergeable, so a matching `packageRules` entry replaces the top-level one wholesale rather than concatenating — which is why the lint-tooling rule repeats the full command list. And mixed groups fail safe: if a lint-tooling package is ever grouped with a non-tooling one, the lint rule wins for the whole branch under `executionMode: 'branch'`, so `fix` runs. The failure direction is "runs unnecessarily," never "skipped when needed."
+Two mechanics are worth knowing before editing this config. Renovate's `postUpgradeTasks` is not mergeable, so a matching `packageRules` entry replaces the top-level one wholesale rather than concatenating — which is why a rule must repeat any command it still needs. And mixed groups take the lint rule's list for the whole branch under `executionMode: 'branch'`, so a lint-tooling package grouped with one that can change bundled output skips the build.
 
 ## Prevention
 

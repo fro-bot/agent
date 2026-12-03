@@ -52,19 +52,13 @@ The durable rule is: **once terminal success or failure is accepted before the d
 
 ### Normalize provider errors at the event boundary
 
-`normalizeSessionError` in `src/features/agent/streaming.ts` retains only bounded allowlisted fields from object payloads:
+`classifyV2Error` in `src/features/agent/streaming-v2.ts` builds the failure `detail` from the error `type` and `status` only, never from the upstream message:
 
 ```ts
-const fields: string[] = []
-if (provider != null) fields.push(`provider=${provider}`)
-if (name != null) fields.push(`name=${name}`)
-if (status != null && Number.isFinite(status)) fields.push(`status=${status}`)
-if (code != null) fields.push(`code=${code}`)
-
-return fields.length > 0 ? fields.join("; ") : "Unknown session error"
+const detail = `type=${error.type}${error.status === null ? '' : `; status=${error.status}`}`
 ```
 
-Object `message` text feeds only the shared `classifyProviderFailure` (`packages/runtime/src/agent/error-format/provider-failure.ts`): the quota and `Model not found:` patterns, which stop the run, and the looser auth and model hint patterns, which only label it. It is deliberately excluded from the safe summary and fetch-retry classification. String and thrown fetch errors still follow their existing retry path.
+The message feeds only the shared `classifyProviderFailure` (`packages/runtime/src/agent/error-format/provider-failure.ts`): the quota and `Model not found:` patterns, which stop the run, and the looser auth and model hint patterns, which only label it. It is deliberately excluded from the safe summary.
 
 ### Preserve the primary failure when the response file is absent
 
@@ -81,21 +75,19 @@ The harness posts one static, action-owned comment to the target derived from tr
 
 ### Use one absolute execution deadline
 
-`createExecutionDeadline` in `src/features/agent/retry.ts` owns one deadline timestamp, abort signal, remaining-budget calculation, and timeout latch. The same object is threaded through server/session creation, event subscription, prompt submission, polling, V2 wait, retries, title operations, and artifact reads. `timeout: 0` leaves the deadline disabled.
+`createExecutionDeadline` in `src/features/agent/execution-deadline.ts` owns one deadline timestamp, abort signal, remaining-budget calculation, and timeout latch. The same object is threaded through server/session creation, event subscription, prompt submission, polling, the session wait, retries, title operations, and artifact reads. `timeout: 0` leaves the deadline disabled.
 
-Terminal acceptance uses the wall clock rather than waiting for the timer callback:
+The attempt's cause is decided once, where it is observed, and never re-derived from a later clock read. In `runPromptAttemptV2` (`src/features/agent/retry-v2.ts`) the wait and poll producers race, and whichever settles first is kept as is. A deadline settlement is the producer's own decision (`{kind: 'deadline'}`), so cleanup crossing the deadline afterwards cannot turn a completed attempt into a timeout:
 
 ```ts
-const pollResult = await Promise.race([waitPromise, pollPromise])
+const winning: AttemptObservation = await Promise.race([
+  waitObservation.then(async outcome => ('settlement' in outcome ? outcome : pollObservation)),
+  pollObservation,
+])
 
-if (deadline?.isExpired() === true) {
-  throw createDeadlineExceededError("prompt attempt")
-}
-
-await collectEventResults()
+// A result is chosen: from here a deadline is not what this attempt was waiting on.
+stopDeadlineReport?.()
 ```
-
-This establishes the authority boundary before cleanup begins.
 
 ### Bound cleanup without making it authoritative
 
@@ -105,10 +97,11 @@ SSE shutdown is idempotent and waits once for a bounded drain so prompt metadata
 let eventProcessorShutdown: Promise<void> | null = null
 
 const stopEventProcessor = async (): Promise<void> => {
-  if (eventProcessorShutdown != null) return eventProcessorShutdown
+  if (eventProcessorShutdown !== null) return eventProcessorShutdown
 
   attemptController.abort()
   waitAbortController.abort()
+  pollAbortController.abort()
   eventAbortController.abort()
   eventProcessorShutdown = waitForEventProcessorShutdown(eventProcessor)
   return eventProcessorShutdown
@@ -117,14 +110,21 @@ const stopEventProcessor = async (): Promise<void> => {
 
 If the deadline expires after terminal success, artifact reconciliation is skipped or allowed to return no enrichment; it does not throw a replacement timeout. Title reassertion is skipped when the deadline is already expired.
 
-Remote abort uses an explicit outcome latch in `src/features/agent/execution.ts`. It remains enabled while no terminal attempt result exists, is disabled when an attempt result is accepted, and is re-enabled only when a retry delay starts a new non-terminal window. The abort request itself is bounded and fail-soft.
+Root interrupt is authorized by an explicit stopping cause in `executeOpenCodeV2` (`src/features/agent/execution-v2.ts`). `stoppingCause` is selected once per decision point and never re-derived from a later clock read:
+
+- The budget is checked before each attempt: an expired deadline sets `deadline` and returns the timeout result without sending anything.
+- A tagged `DeadlineExceededError` (`createDeadlineExceededError`, raised by an attempt, subscription or send that the deadline aborted) sets `deadline` explicitly, by error name.
+- An attempt result sets `deadline` only when its settlement is `deadline`, and any other result sets `other`.
+- An untagged exception never became an attempt result: it sets `deadline` if the deadline had already expired, otherwise `other`.
+
+The finalizer interrupts the root when a session exists and the selected `stoppingCause` is `deadline`, without rereading the clock (`interruptRootSession`). A result accepted before the deadline gives teardown no interrupt authority. The interrupt request itself is bounded and fail-soft.
 
 ## Why This Works
 
 The fix separates four responsibilities that previously shared timeout state:
 
 1. **Execution** produces the authoritative success or failure.
-2. **Deadline classification** decides whether that result arrived in time using the wall clock.
+2. **Deadline classification** decides once, at the point the attempt settles, whether the run stopped on the deadline.
 3. **Cleanup and enrichment** harvest metadata and release resources within bounded budgets.
 4. **Delivery** reports the result without replacing its causal failure.
 

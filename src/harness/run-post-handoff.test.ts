@@ -231,6 +231,7 @@ async function armPhasesUpToRestore(): Promise<void> {
   const {runAcknowledge} = await import('./phases/acknowledge.js')
   vi.mocked(runAcknowledge).mockResolvedValue({
     repo: 'owner/repo',
+    eventType: 'issue_comment',
     commentId: 99,
     issueNumber: 7,
     issueType: 'issue',
