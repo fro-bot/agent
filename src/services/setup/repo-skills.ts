@@ -825,7 +825,7 @@ export interface AdmitRepoSkillsResult {
  * skills are checked by directory name.
  */
 export function parseFrontmatterName(content: string): string | undefined {
-  const block = /^---\r?\n([\s\S]*?)\r?\n---/.exec(content)?.[1]
+  const block = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(content)?.[1]
   if (block === undefined) return undefined
   const value = /^name:(.*)$/m
     .exec(block)?.[1]
