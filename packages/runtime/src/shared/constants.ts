@@ -83,7 +83,7 @@ export const FRO_BOT_PLUGIN_VERSION = '0.3.10'
 // identity.
 export const FRO_BOT_TRACING_LAUNCHER_ENV = 'OPENCODE_FROBOT_TRACING'
 
-// Retry configuration lives in the Action layer's src/features/agent/retry.ts,
+// Retry configuration lives in the Action layer's src/features/agent/retry-v2.ts,
 // colocated with the retry logic that consumes the values.
 
 // Cache key components

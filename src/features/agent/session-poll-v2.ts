@@ -8,13 +8,12 @@ import {toErrorMessage} from '../../shared/errors.js'
 import {getObservedFailureV2} from './streaming-v2.js'
 
 /**
- * Completion watchdog for a run on OpenCode V2: the sibling of `session-poll.ts`.
+ * Completion watchdog for a run on OpenCode V2.
  *
- * V1 had to infer completion from a mix of idle events, session status and message polling, so its poller is large. V2
- * says it directly: the root's turn ends with `execution.succeeded`, `.failed` or `.interrupted`. This poller therefore
- * does three small things:
+ * V2 says completion directly: the root's turn ends with `execution.succeeded`, `.failed` or `.interrupted`. This poller
+ * therefore does three small things:
  * 1. turns the root result the event loop recorded on the tracker into an attempt observation (`observeRootTerminal`);
- * 2. enforces the same initial-activity watchdog as V1;
+ * 2. enforces the initial-activity watchdog;
  * 3. when the event stream cannot be trusted (lost, replaced, or the wait route said idle with no result), reads the
  *    persisted state instead: `GET /api/session/active` and `GET /api/session/:id` (`outcome`, the persisted result of
  *    the last execution that ended). That evidence is accepted only after the root was seen running and then seen not
@@ -220,10 +219,10 @@ export async function pollForSessionCompletionObservationV2(options: PollOptions
 
 /**
  * `true` when a supplied ledger still has owned work outstanding — the gate every
- * terminal completion path in this module (and in `retry.ts`) consults before
+ * terminal completion path in this module (and in `retry-v2.ts`) consults before
  * reporting `completed: true`. Absent ledger means single-session behavior:
  * never blocks (backward-compatible no-op), matching `isOwnedSession` in
- * `streaming.ts`.
+ * `streaming-v2.ts`.
  */
 export function ledgerBlocksCompletion(ledger?: OwnershipLedger): boolean {
   return ledger !== undefined && ledger.isDrainComplete() === false
