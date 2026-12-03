@@ -53,6 +53,7 @@ import {
   stageDefaultBranchSkills,
 } from '../../services/setup/repo-skills.js'
 import {createMockLogger, unwrapErr, unwrapOk} from '../../shared/test-helpers.js'
+import {AGENT_TMP_DIR_PREFIX} from './agent-tmp-dir.js'
 import {resolveRepoSkillsSource} from './repo-skills.js'
 import {waitForV1Import} from './v1-import-wait.js'
 import {startActionOpenCodeV2} from './v2-server.js'
@@ -515,7 +516,8 @@ describe.skipIf(!hasBinary)('startActionOpenCodeV2 against the real stock binary
       expect(readFileSync(file).includes(CANARY), `${path.relative(box.root, file)} must not hold the key`).toBe(false)
     }
     // #and the key lives only in its own 0600 file under RUNNER_TEMP, outside the data directory and the cache home
-    const keyDirs = readdirSync(box.runnerTemp)
+    // (the run's own `fro-bot-agent-tmp-*` scratch directory, #2440, is a sibling and is not a key directory)
+    const keyDirs = readdirSync(box.runnerTemp).filter(entry => !entry.startsWith(AGENT_TMP_DIR_PREFIX))
     expect(keyDirs).toHaveLength(1)
     const keyFile = path.join(box.runnerTemp, keyDirs[0] as string, 'fake.key')
     const keyFd = openSync(keyFile, 'r')
