@@ -135,11 +135,13 @@ export interface ConfigContentInput {
   readonly rules: readonly PermissionRuleV2[]
 }
 
-/** The keys both surfaces set, in V2 spelling. Nested subagents stay off. */
+/**
+ * The keys both surfaces set, in V2 spelling. Nested subagents stay off. `default_agent` is left unset so the host picks
+ * it (Systematic makes its `orchestrator` the default only while it is unset); an operator value passes through.
+ */
 export function buildConfigContentV2(input: ConfigContentInput): Record<string, unknown> {
   return {
     update: 'disable',
-    default_agent: 'build',
     experimental: {subagent_depth: 1},
     plugins: [...new Set(input.plugins)],
     permissions: [...input.rules],
