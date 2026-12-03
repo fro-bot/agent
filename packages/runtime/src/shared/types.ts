@@ -76,6 +76,16 @@ export interface OutputModeMigrationState {
 export type ResponseMode = 'github' | 'none'
 
 /**
+ * The parsed `expect-delivery` input: what a `model-gh` run owes GitHub. `off` is the default and changes nothing.
+ * `comment` and `update` name an existing issue or PR by number; `infer` makes the agent list what it delivered.
+ */
+export type DeliveryExpectation =
+  | {readonly kind: 'off'}
+  | {readonly kind: 'comment'; readonly number: number}
+  | {readonly kind: 'update'; readonly number: number}
+  | {readonly kind: 'infer'}
+
+/**
  * The parsed `trace-endpoint` and `trace-headers` inputs. Off covers an empty endpoint and every input the relay's own rules
  * refuse (the parser has already warned once). On carries the collector's traces URL and its credential headers, held for the
  * relay alone: the headers are masked secrets and are never logged.
@@ -119,6 +129,8 @@ export interface ActionInputs {
   readonly dedupWindow: number
   // Response mode: controls whether the agent posts GitHub comments/reviews (default: 'github')
   readonly responseMode: ResponseMode
+  // Opt-in delivery check for `model-gh` runs (the `expect-delivery` input). `off` unless the caller declared a deliverable.
+  readonly expectDelivery: DeliveryExpectation
   // Label name that suppresses automatic PR-event reviews when present (case-insensitive at
   // comparison time). null = feature disabled (trimmed-empty input).
   readonly reviewSkipLabel: string | null

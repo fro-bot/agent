@@ -97,7 +97,9 @@ function createAgentResult(overrides: Partial<AgentResult> = {}): AgentResult {
 
 function createBootstrap(
   timeoutMs: number,
-  overrides: Partial<Pick<BootstrapPhaseResult, 'credential' | 'delivery' | 'responseFilePath'>> = {},
+  overrides: Partial<
+    Pick<BootstrapPhaseResult, 'credential' | 'delivery' | 'expectDelivery' | 'responseFilePath'>
+  > = {},
 ): BootstrapPhaseResult {
   return {
     inputs: {
@@ -120,6 +122,7 @@ function createBootstrap(
       systematicConfig: null,
       dedupWindow: 0,
       responseMode: 'github',
+      expectDelivery: {kind: 'off'},
       reviewSkipLabel: null,
       brokeredPushExtraPaths: [],
       repoSkills: false,
@@ -131,6 +134,7 @@ function createBootstrap(
     opencodeResult: {path: 'opencode', version: '1.0.0'},
     delivery: overrides.delivery ?? 'model-gh',
     credential: overrides.credential ?? 'withhold',
+    expectDelivery: overrides.expectDelivery ?? {kind: 'off'},
     responseFilePath: overrides.responseFilePath ?? null,
     responseFilePathCandidates: null,
     trustedHeadSha: '',

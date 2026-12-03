@@ -1,4 +1,9 @@
-import type {CredentialDisposition, ResponseDelivery, ResponseFilePathCandidates} from '@fro-bot/runtime'
+import type {
+  CredentialDisposition,
+  DeliveryExpectation,
+  ResponseDelivery,
+  ResponseFilePathCandidates,
+} from '@fro-bot/runtime'
 import type {EnsureOpenCodeResult} from '../../features/agent/types.js'
 import type {SandboxToolPaths} from '../../services/setup/sandbox-preflight.js'
 import type {LifecycleSpan} from '../../shared/lifecycle-tracer.js'
@@ -49,6 +54,11 @@ export interface BootstrapPhaseResult {
    * costs, after routing has said the event is worth running at all.
    */
   readonly githubAuthUnavailable?: boolean
+  /**
+   * The `expect-delivery` declaration in force: the input for a `model-gh` run, `off` for every other delivery (the
+   * declaration is ignored there, with one warning). Later phases read the effective value from here.
+   */
+  readonly expectDelivery: DeliveryExpectation
   /**
    * The exact run+attempt+nonce scoped path (outside the checkout, under
    * `RUNNER_TEMP`) the model must write its response to, generated once here
@@ -160,6 +170,14 @@ export async function runBootstrap(
     }
   }
 
+  let expectDelivery = inputs.expectDelivery
+  if (expectDelivery.kind !== 'off' && delivery !== 'model-gh') {
+    core.warning(
+      `expect-delivery is ignored for ${delivery} delivery: it applies only to runs where the agent posts to GitHub itself (model-gh)`,
+    )
+    expectDelivery = {kind: 'off'}
+  }
+
   const responseFile = await resolveResponseFilePath(delivery, logger)
 
   // Set by setup while it runs: the model's own `gh` is left without a credential although the run was to provision one.
@@ -212,6 +230,7 @@ export async function runBootstrap(
     delivery,
     credential,
     githubAuthUnavailable: ghChildAuthUnavailable,
+    expectDelivery,
     responseFilePath: responseFile?.responseFilePath ?? null,
     responseFilePathCandidates: responseFile?.responseFilePathCandidates ?? null,
     trustedHeadSha: inputs.trustedHeadSha,

@@ -77,6 +77,7 @@ function createBootstrap(overrides: Partial<BootstrapPhaseResult> = {}): Bootstr
     delivery: 'file-convention',
     credential: 'withhold',
     responseFilePath: '/fixture/fro-bot-response.md',
+    expectDelivery: {kind: 'off'},
     responseFilePathCandidates: null,
     trustedHeadSha: '',
     sandboxTools: null,
