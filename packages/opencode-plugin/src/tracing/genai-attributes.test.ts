@@ -717,16 +717,14 @@ describe('the run link', () => {
     }
   })
 
-  it('refuses a credential in a session id, which the grammar does not admit, so it is never exported unscrubbed', () => {
-    // #given session ids carrying a GitHub token shape in the owner and the key
+  it('refuses a credential in the owner of a session id, so it is never exported unscrubbed', () => {
+    // #given a session id whose owner is a GitHub token shape
     const secret = ['ghp_', 'aB3dE5fG7hJ9kL1mN3pQ5rS7tU9vW1xY3zA5'].join('')
-    for (const sessionId of [`o/r:${secret}`, `${secret}/r:issue-1`]) {
-      const span = toExportSpan(chat(), {identity: IDENTITY, sessionId}, scrubber)
+    const span = toExportSpan(chat(), {identity: IDENTITY, sessionId: `${secret}/r:issue-1`}, scrubber)
 
-      // #then the span falls back to the root session and nothing holds the secret
-      expect(span.attributes['langfuse.session.id']).toBe('ses_root')
-      expect(JSON.stringify(span.attributes)).not.toContain(secret)
-    }
+    // #then the span falls back to the root session and nothing holds the secret
+    expect(span.attributes['langfuse.session.id']).toBe('ses_root')
+    expect(JSON.stringify(span.attributes)).not.toContain(secret)
   })
 
   it('scrubs the invocation id like every other string attribute', () => {

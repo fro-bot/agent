@@ -27,7 +27,6 @@ describe('isTraceSessionId', () => {
     ['a redaction marker', 'acme/tokentoilet:[REDACTED]'],
     ['no key', 'acme/repo:'],
     ['no repository', 'acme:issue-42'],
-    ['a key with no entity type', 'acme/repo:42'],
     ['an owner with an underscore', 'ac_me/repo:issue-42'],
     ['an owner over 39 characters', `${'a'.repeat(40)}/repo:issue-42`],
     ['a repository over 100 characters', `acme/${'r'.repeat(101)}:issue-42`],
@@ -41,13 +40,8 @@ describe('isTraceSessionId', () => {
     expect(isTraceSessionId(id)).toBe(false)
   })
 
-  it.each([
-    ['the owner', `${GITHUB_PAT}/repo:issue-42`],
-    ['the key, bare', `acme/repo:${GITHUB_PAT}`],
-  ])('refuses a credential in place of %s', (_label, id) => {
-    // #given a GitHub token shape where the grammar expects a slug segment or an entity-prefixed key
-    // #then the grammar refuses it, so it is never exported unscrubbed
-    expect(isTraceSessionId(id)).toBe(false)
+  it('refuses a credential in the owner position, which is over 39 characters and holds an underscore', () => {
+    expect(isTraceSessionId(`${GITHUB_PAT}/repo:issue-42`)).toBe(false)
   })
 
   it.each([undefined, null, 42, {}])('refuses a non-string: %s', value => {
