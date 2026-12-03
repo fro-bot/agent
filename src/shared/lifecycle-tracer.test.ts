@@ -1314,6 +1314,55 @@ describe('the session attribute at flush', () => {
   )
 
   it.each([
+    ['registered before the session id is set', true],
+    ['registered after the session id is set', false],
+  ])('exports no session id that holds a secret %s', async (_label, before) => {
+    // #given a session id with a registered literal in it
+    const target = await sink()
+    const made = harness(target.url)
+    if (before) made.registry.mask('sentinel-secret-9876')
+    made.tracer.setSessionId('fro-bot/agent:issue-sentinel-secret-9876')
+    if (!before) made.registry.mask('sentinel-secret-9876')
+    made.tracer.root.end({outcome: 'succeeded'})
+
+    // #when
+    await made.tracer.flush()
+
+    // #then the span exports, with no session and no trace of the literal
+    expect(allSpans(target).length).toBeGreaterThan(0)
+    expect(sessionOf(allSpans(target))).toBeUndefined()
+    expect(
+      target
+        .accepted()
+        .map(request => request.text)
+        .join(''),
+    ).not.toContain('sentinel-secret-9876')
+  })
+
+  it.each([
+    ['the repository', `acme/${['ghp_', 'aB3dE5fG7hJ9kL1mN3pQ5rS7tU9vW1xY3zA5'].join('')}:issue-1`],
+    ['the key', `acme/repo:${['ghp_', 'aB3dE5fG7hJ9kL1mN3pQ5rS7tU9vW1xY3zA5'].join('')}`],
+  ])('exports no session id with a GitHub token shape in %s', async (_label, id) => {
+    // #given
+    const target = await sink()
+    const {tracer} = harness(target.url)
+    tracer.setSessionId(id)
+    tracer.root.end({outcome: 'succeeded'})
+
+    // #when
+    await tracer.flush()
+
+    // #then
+    expect(sessionOf(allSpans(target))).toBeUndefined()
+    expect(
+      target
+        .accepted()
+        .map(request => request.text)
+        .join(''),
+    ).not.toContain('aB3dE5fG7hJ9')
+  })
+
+  it.each([
     'acme/repo:issue 42',
     'acme/repo:issue-42\n',
     'acme/repo:issue-[42]',

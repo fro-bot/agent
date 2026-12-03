@@ -23,7 +23,7 @@
 import type {ActionIdentity, ActionRunContext} from './settings.js'
 import type {ChatRecord, InvokeRecord, SpanRecord, ToolRecord} from './turn-model.js'
 
-import {isTraceSessionId} from '@fro-bot/runtime/tracing/session-id'
+import {exportableSessionId} from '@fro-bot/runtime/tracing/session-id'
 import {
   actionIdentityAttributes,
   CONTENT_MAX_CHARS,
@@ -400,10 +400,10 @@ function withTraceIdentity(
 /**
  * Record to an exportable span: attributes, then the one scrubbing pass.
  *
- * The launcher's session id is the one attribute that skips the scrub, and only when it matches the session id grammar
- * (`isTraceSessionId`): the scrubber would read `tokentoilet:` in `acme/tokentoilet:issue-3` as a credential and redact the id,
- * merging conversations into one Langfuse session. An id that does not match is not exported: the span keeps OpenCode's root
- * session, as it does with no launcher id and in a local session. Everything else on the span is scrubbed as before.
+ * The launcher's session id skips the scrub's name/value rule only, and only when `exportableSessionId` accepts it: the rule
+ * would read `tokentoilet:` in `acme/tokentoilet:issue-3` as a credential and redact the id, merging conversations into one
+ * Langfuse session. An id outside the grammar, or one a registered literal or another scrub rule matches, is not exported:
+ * the span keeps OpenCode's root session, as it does with no launcher id and in a local session. Everything else is scrubbed.
  */
 export function toExportSpan(
   record: SpanRecord,
@@ -412,9 +412,9 @@ export function toExportSpan(
   limits?: ContentLimits,
 ): ScrubbedSpan {
   const span = scrubSpan(toPendingSpan(record, {...options, sessionId: undefined}), scrubber, limits)
-  const sessionId = options.sessionId
+  const sessionId = exportableSessionId(options.sessionId, scrubber)
   return withTraceIdentity(
-    isTraceSessionId(sessionId) ? {...span, attributes: {...span.attributes, [SESSION_ATTRIBUTE]: sessionId}} : span,
+    sessionId === undefined ? span : {...span, attributes: {...span.attributes, [SESSION_ATTRIBUTE]: sessionId}},
     record,
     options,
     scrubber,

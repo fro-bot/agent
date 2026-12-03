@@ -693,15 +693,6 @@ describe('the run link', () => {
     },
   )
 
-  it('exports a session id past the scrubber’s late-added literals verbatim, as it never goes through the scrubber', () => {
-    // #given a scrubber that learns the id as a literal after the span was recorded
-    const late = createScrubber()
-    late.addLiterals?.([SESSION_ID])
-
-    // #then the id is still exported as given
-    expect(toExportSpan(chat(), LINKED, late).attributes['langfuse.session.id']).toBe(SESSION_ID)
-  })
-
   it.each([
     ['a space', 'acme/repo:issue 42'],
     ['a newline', 'acme/repo:issue-42\n'],
@@ -725,6 +716,36 @@ describe('the run link', () => {
     // #then the span falls back to the root session and nothing holds the secret
     expect(span.attributes['langfuse.session.id']).toBe('ses_root')
     expect(JSON.stringify(span.attributes)).not.toContain(secret)
+  })
+
+  it.each([
+    ['the repository', `acme/${['ghp_', 'aB3dE5fG7hJ9kL1mN3pQ5rS7tU9vW1xY3zA5'].join('')}:issue-1`],
+    ['the key', `acme/repo:${['ghp_', 'aB3dE5fG7hJ9kL1mN3pQ5rS7tU9vW1xY3zA5'].join('')}`],
+  ])('falls back to the root session for a GitHub token shape in %s of the session id', (_label, sessionId) => {
+    const span = toExportSpan(chat(), {identity: IDENTITY, sessionId}, scrubber)
+    expect(span.attributes['langfuse.session.id']).toBe('ses_root')
+    expect(JSON.stringify(span.attributes)).not.toContain('aB3dE5fG7hJ9')
+  })
+
+  it('falls back to the root session for an id holding a literal registered at creation', () => {
+    const known = createScrubber({extraSecrets: ['payments-repo']})
+    const span = toExportSpan(chat(), {identity: IDENTITY, sessionId: 'acme/payments-repo:issue-42'}, known)
+    expect(span.attributes['langfuse.session.id']).toBe('ses_root')
+    expect(JSON.stringify(span.attributes)).not.toContain('payments-repo')
+  })
+
+  it('falls back to the root session for an id holding a literal added just before export', () => {
+    // #given an id that was exportable when the scrubber was built
+    const late = createScrubber()
+    const record = chat()
+    const options = {identity: IDENTITY, sessionId: 'acme/payments-repo:issue-42'}
+    expect(toExportSpan(record, options, late).attributes['langfuse.session.id']).toBe(options.sessionId)
+
+    // #when a literal matching it is learned
+    late.addLiterals?.(['payments-repo'])
+
+    // #then the same record exports under the root session
+    expect(toExportSpan(record, options, late).attributes['langfuse.session.id']).toBe('ses_root')
   })
 
   it('scrubs the invocation id like every other string attribute', () => {

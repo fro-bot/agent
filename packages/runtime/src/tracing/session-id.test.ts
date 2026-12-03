@@ -1,6 +1,7 @@
 import {describe, expect, it} from 'vitest'
 
-import {isTraceSessionId} from './session-id.js'
+import {createScrubber} from './scrub.js'
+import {exportableSessionId, isTraceSessionId} from './session-id.js'
 
 const GITHUB_PAT = ['ghp_', 'aB3dE5fG7hJ9kL1mN3pQ5rS7tU9vW1xY3zA5'].join('')
 
@@ -46,5 +47,41 @@ describe('isTraceSessionId', () => {
 
   it.each([undefined, null, 42, {}])('refuses a non-string: %s', value => {
     expect(isTraceSessionId(value)).toBe(false)
+  })
+})
+
+describe('exportableSessionId', () => {
+  it.each(['marcusrbrown/tokentoilet:pr-1793', 'acme/secret-santa:issue-3', 'acme/api-key-manager:pr-2'])(
+    'returns %s whole, though the name/value rule would redact it',
+    id => {
+      const scrubber = createScrubber({env: {}})
+      expect(scrubber.scrub(id)).not.toMatchObject({text: id})
+      expect(exportableSessionId(id, scrubber)).toBe(id)
+    },
+  )
+
+  it.each([
+    ['the repository', `acme/${GITHUB_PAT}:issue-1`],
+    ['the key', `acme/repo:${GITHUB_PAT}`],
+  ])('drops an id with a GitHub token shape in %s', (_label, id) => {
+    expect(isTraceSessionId(id)).toBe(true)
+    expect(exportableSessionId(id, createScrubber({env: {}}))).toBeUndefined()
+  })
+
+  it('drops an id holding a literal registered at creation', () => {
+    const scrubber = createScrubber({env: {}, extraSecrets: ['post-entry-password-0002']})
+    expect(exportableSessionId('fro-bot/agent:issue-post-entry-password-0002', scrubber)).toBeUndefined()
+  })
+
+  it('drops an id holding a literal added after creation', () => {
+    const id = 'fro-bot/agent:issue-post-entry-password-0002'
+    const scrubber = createScrubber({env: {}})
+    expect(exportableSessionId(id, scrubber)).toBe(id)
+    scrubber.addLiterals?.(['post-entry-password-0002'])
+    expect(exportableSessionId(id, scrubber)).toBeUndefined()
+  })
+
+  it('drops an id outside the grammar, whatever the scrubber says', () => {
+    expect(exportableSessionId('acme/repo:issue 42', createScrubber({env: {}}))).toBeUndefined()
   })
 })

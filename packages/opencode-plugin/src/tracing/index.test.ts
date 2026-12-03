@@ -570,6 +570,29 @@ describe('startTracing', () => {
       for (const span of spans) expect(attribute(span, 'langfuse.session.id')).toBe(SES)
       expect(text).not.toContain('REDACTED')
     })
+
+    it.each([
+      ['registered at creation', () => createScrubber({extraSecrets: ['payments-repo']})],
+      [
+        'added after the scrubber was built',
+        () => {
+          const scrubber = createScrubber()
+          scrubber.addLiterals?.(['payments-repo'])
+          return scrubber
+        },
+      ],
+    ])('exports the OpenCode root session for an id holding a literal %s', async (_label, makeScrubber) => {
+      // #given a scrubber that knows the id's repository as a secret
+      const scrubber = makeScrubber()
+
+      // #when the turn is exported
+      const {spans, text} = await exportTurn(launched('acme/payments-repo:issue-42'), scrubber)
+
+      // #then every span falls back to the root session, and the literal is nowhere in the payload
+      expect(spans.length).toBeGreaterThan(1)
+      for (const span of spans) expect(attribute(span, 'langfuse.session.id')).toBe(SES)
+      expect(text).not.toContain('payments-repo')
+    })
   })
 
   it('closes spans still open at stop as interrupted and incomplete', async () => {

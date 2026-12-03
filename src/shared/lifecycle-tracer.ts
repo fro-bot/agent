@@ -11,7 +11,7 @@ import {isUsableTracingServerUrl, parseTraceRelayConfig} from '@fro-bot/runtime'
 import {createSpanExporter} from '@fro-bot/runtime/tracing/exporter'
 import {pipelineRunUrl} from '@fro-bot/runtime/tracing/run-url'
 import {createScrubber, MAX_LITERAL_CHARS, MIN_LITERAL_CHARS, scrubSpan} from '@fro-bot/runtime/tracing/scrub'
-import {isTraceSessionId} from '@fro-bot/runtime/tracing/session-id'
+import {exportableSessionId} from '@fro-bot/runtime/tracing/session-id'
 import {parseActionVersion, readActionVersion} from './action-version.js'
 
 /**
@@ -586,8 +586,9 @@ export const TRACE_NAME = 'fro-bot action'
  * `post` span is a child and the main step's `action.main` alone names the trace.
  *
  * Added after the scrub, never through it. The name is fixed text, and a scrubber that rewrote or withheld it (a registered
- * value that happens to match it) would leave the trace unnamed or named by a redaction. The session id matched the session id
- * grammar (`isTraceSessionId`), and the scrubber would read `tokentoilet:` in `acme/tokentoilet:issue-3` as a credential.
+ * value that happens to match it) would leave the trace unnamed or named by a redaction. The session id is checked by
+ * `exportableSessionId`, which leaves out the name/value rule that would read `tokentoilet:` in `acme/tokentoilet:issue-3` as a
+ * credential; it was kept only if no registered literal or other rule matched it.
  */
 function withTraceName(span: ScrubbedSpan, session: string | undefined): ScrubbedSpan {
   const added: Record<string, string> = {}
@@ -1021,9 +1022,10 @@ export function createLifecycleTracer(options: CreateLifecycleTracerOptions): Li
       const scrubber = await buildScrubber(literals)
       let prepared = 0
       if (scrubber !== undefined) {
-        // Exported whole or not at all, and never through the scrubber, whose name/value rule would redact
-        // `acme/password-manager:issue-42` and merge every conversation of that repository into one session.
-        const session = isTraceSessionId(sessionCandidate) ? sessionCandidate : undefined
+        // Exported whole or not at all: the scrubber's name/value rule would redact `acme/password-manager:issue-42` and merge
+        // every conversation of that repository into one session, so it is left out of this check; the other rules and the
+        // registered literals still apply, and an id one of them matches is dropped.
+        const session = exportableSessionId(sessionCandidate, scrubber)
         const preparation: Preparation = {scrubber, matchable, endFallbackMs}
         for (const record of records) {
           if (preparationExpired()) break
