@@ -1287,41 +1287,50 @@ describe('the session attribute at flush', () => {
     expect(sessionOf(allSpans(target))).toBe('fro-bot/agent:issue-42')
   })
 
-  it('exports no session id at all when scrubbing would change it, never a redacted one', async () => {
-    // #given a repository whose name trips the scrubber's name/value rule
+  it.each(['acme/password-manager:issue-42', 'marcusrbrown/tokentoilet:pr-1793', 'acme/secret-santa:issue-3'])(
+    'exports %s verbatim, though the scrubber would redact it',
+    async id => {
+      // #given a repository whose name trips the scrubber's name/value rule
+      const target = await sink()
+      const {tracer} = harness(target.url)
+      tracer.setSessionId(id)
+      tracer.startSpan('bootstrap').end({outcome: 'succeeded'})
+      tracer.root.end({outcome: 'succeeded'})
+
+      // #when
+      await tracer.flush()
+
+      // #then every span carries the id as given, and nothing was redacted in its place
+      const spans = allSpans(target)
+      expect(spans.length).toBeGreaterThan(1)
+      for (const span of spans) expect(attr(span, 'langfuse.session.id')).toBe(id)
+      expect(
+        target
+          .accepted()
+          .map(request => request.text)
+          .join(''),
+      ).not.toContain('REDACTED')
+    },
+  )
+
+  it.each([
+    'acme/repo:issue 42',
+    'acme/repo:issue-42\n',
+    'acme/repo:issue-[42]',
+    'sha256:0123456789abcdef0123456789abcdef',
+  ])('exports no session id at all for %j, which is outside the session id grammar', async id => {
+    // #given
     const target = await sink()
     const {tracer} = harness(target.url)
-    tracer.setSessionId('acme/password-manager:issue-42')
+    tracer.setSessionId(id)
     tracer.startSpan('bootstrap').end({outcome: 'succeeded'})
     tracer.root.end({outcome: 'succeeded'})
 
     // #when
     await tracer.flush()
 
-    // #then no span carries the attribute, and nothing was sent in its place
-    const spans = allSpans(target)
-    for (const span of spans) expect(attr(span, 'langfuse.session.id')).toBeUndefined()
-    expect(
-      target
-        .accepted()
-        .map(request => request.text)
-        .join(''),
-    ).not.toContain('REDACTED')
-  })
-
-  it('exports no session id that holds a registered secret', async () => {
-    // #given a session id with a registered literal in it
-    const target = await sink()
-    const made = harness(target.url)
-    made.registry.mask('sentinel-secret-9876')
-    made.tracer.setSessionId('fro-bot/agent:sentinel-secret-9876')
-    made.tracer.root.end({outcome: 'succeeded'})
-
-    // #when
-    await made.tracer.flush()
-
-    // #then
-    expect(sessionOf(allSpans(target))).toBeUndefined()
+    // #then no span carries the attribute
+    for (const span of allSpans(target)) expect(attr(span, 'langfuse.session.id')).toBeUndefined()
   })
 })
 

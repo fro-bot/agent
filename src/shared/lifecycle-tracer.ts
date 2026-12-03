@@ -11,6 +11,7 @@ import {isUsableTracingServerUrl, parseTraceRelayConfig} from '@fro-bot/runtime'
 import {createSpanExporter} from '@fro-bot/runtime/tracing/exporter'
 import {pipelineRunUrl} from '@fro-bot/runtime/tracing/run-url'
 import {createScrubber, MAX_LITERAL_CHARS, MIN_LITERAL_CHARS, scrubSpan} from '@fro-bot/runtime/tracing/scrub'
+import {isTraceSessionId} from '@fro-bot/runtime/tracing/session-id'
 import {parseActionVersion, readActionVersion} from './action-version.js'
 
 /**
@@ -378,17 +379,6 @@ function scrubsUnchanged(scrubber: Scrubber, text: string): boolean {
   return scrubber.survived?.(result.text) !== true
 }
 
-/**
- * A scrubber that knows everything the registry knows right now: the one the lifecycle tracer exports with, and the one the
- * session id is checked against. Nothing is captured from the environment (the registry already holds the secret-named values),
- * and no cap drops a literal. Built on each call, so a later registration is seen by the next scrubber, not by an earlier one.
- */
-export function createRegistryScrubber(registry: Pick<SecretRegistry, 'literals'>): Scrubber {
-  const scrubber = createScrubber({env: {}})
-  scrubber.addLiterals?.(registry.literals())
-  return scrubber
-}
-
 /** Scrubs FIRST, then caps, so a cut cannot leave part of a secret. What cannot be scrubbed is omitted. */
 function scrubThenCap(scrubber: Scrubber, text: string, cap: number): BoundedText {
   const result = scrubber.scrub(text)
@@ -532,8 +522,6 @@ interface SpanRecord {
 interface Preparation {
   readonly scrubber: Scrubber
   readonly matchable: boolean
-  /** The session id when it is exportable whole (see `toPending`), else undefined. */
-  readonly session: string | undefined
   readonly endFallbackMs: number
 }
 
@@ -593,16 +581,19 @@ export const TRACE_NAME_ATTRIBUTE = 'langfuse.trace.name'
 export const TRACE_NAME = 'fro-bot action'
 
 /**
- * Names the trace on its root span and on no other. The root is the one span with no parent: every span started through the
- * tracer has one, the saved root of the main step's trace included, so the post step's `post` span is a child and the main
- * step's `action.main` alone names the trace.
+ * Names the trace on its root span and on no other, and adds the session id to every span. The root is the one span with no
+ * parent: every span started through the tracer has one, the saved root of the main step's trace included, so the post step's
+ * `post` span is a child and the main step's `action.main` alone names the trace.
  *
- * Added after the scrub, never through it: the string is fixed text, and a scrubber that rewrote or withheld it (a registered
- * value that happens to match it) would leave the trace unnamed or named by a redaction.
+ * Added after the scrub, never through it. The name is fixed text, and a scrubber that rewrote or withheld it (a registered
+ * value that happens to match it) would leave the trace unnamed or named by a redaction. The session id matched the session id
+ * grammar (`isTraceSessionId`), and the scrubber would read `tokentoilet:` in `acme/tokentoilet:issue-3` as a credential.
  */
-function withTraceName(span: ScrubbedSpan): ScrubbedSpan {
-  if (span.parentSpanId !== undefined) return span
-  return {...span, attributes: {...span.attributes, [TRACE_NAME_ATTRIBUTE]: TRACE_NAME}}
+function withTraceName(span: ScrubbedSpan, session: string | undefined): ScrubbedSpan {
+  const added: Record<string, string> = {}
+  if (session !== undefined) added[LIFECYCLE_ATTRIBUTE.session] = session
+  if (span.parentSpanId === undefined) added[TRACE_NAME_ATTRIBUTE] = TRACE_NAME
+  return Object.keys(added).length === 0 ? span : {...span, attributes: {...span.attributes, ...added}}
 }
 
 export function createLifecycleTracer(options: CreateLifecycleTracerOptions): LifecycleTracer {
@@ -896,7 +887,6 @@ export function createLifecycleTracer(options: CreateLifecycleTracerOptions): Li
     if (record.result?.outcome !== undefined) attributes[LIFECYCLE_ATTRIBUTE.outcome] = record.result.outcome
     if (reason !== undefined) attributes[LIFECYCLE_ATTRIBUTE.reason] = reason
     else if (record.endMs === undefined) attributes[LIFECYCLE_ATTRIBUTE.reason] = 'unfinished'
-    if (preparation.session !== undefined) attributes[LIFECYCLE_ATTRIBUTE.session] = preparation.session
     if (record === rootRecord) Object.assign(attributes, summarizeRoot(record, preparation, spanText, reason))
 
     const events = record.events.map(event => ({
@@ -1031,19 +1021,14 @@ export function createLifecycleTracer(options: CreateLifecycleTracerOptions): Li
       const scrubber = await buildScrubber(literals)
       let prepared = 0
       if (scrubber !== undefined) {
-        // Never a redacted session id: a value the scrubber would change (a name like `acme/password-manager:issue-42` trips its
-        // name/value rule) would collapse every conversation of that repository into one session. It is exported whole or not at all.
-        const session =
-          sessionCandidate !== undefined &&
-          sessionCandidate.length <= PLAIN_MAX_CHARS &&
-          scrubsUnchanged(scrubber, sessionCandidate)
-            ? sessionCandidate
-            : undefined
-        const preparation: Preparation = {scrubber, matchable, session, endFallbackMs}
+        // Exported whole or not at all, and never through the scrubber, whose name/value rule would redact
+        // `acme/password-manager:issue-42` and merge every conversation of that repository into one session.
+        const session = isTraceSessionId(sessionCandidate) ? sessionCandidate : undefined
+        const preparation: Preparation = {scrubber, matchable, endFallbackMs}
         for (const record of records) {
           if (preparationExpired()) break
           try {
-            exporter.export(withTraceName(scrubSpan(toPending(record, preparation), scrubber)))
+            exporter.export(withTraceName(scrubSpan(toPending(record, preparation), scrubber), session))
           } catch {
             exporter.drop()
           }

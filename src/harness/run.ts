@@ -40,7 +40,7 @@ import {
 import {createRunCancelledError, isRunCancelled} from '../shared/cancellation.js'
 import {getGitHubRunAttempt, getInvocationIdentity, getOpenCodeLogPath} from '../shared/env.js'
 import {toErrorMessage} from '../shared/errors.js'
-import {createLifecycleTracer, createRegistryScrubber, freeText, withSpan} from '../shared/lifecycle-tracer.js'
+import {createLifecycleTracer, freeText, withSpan} from '../shared/lifecycle-tracer.js'
 import {createLogger} from '../shared/logger.js'
 import {createSecretRegistry} from '../shared/secret-registry.js'
 import {isIsolationRequested} from './config/inputs.js'
@@ -201,7 +201,7 @@ async function runWithTrace(trace: RunTrace, startTime: number, bootstrapLogger:
   /**
    * The one session id of the conversation, computed once right after routing (a skipped event included) and never again:
    * the lifecycle tracer's `langfuse.session.id`, the post step's, and the launcher's `sessionId` (so the turn spans) all take
-   * this value. Undefined until routing has named the conversation, and for good when no scrub-safe id exists; neither trace
+   * this value. Undefined until routing has named the conversation, and for good when the id does not match the session id grammar; neither trace
    * then sends a session.
    */
   let traceSessionId: string | undefined
@@ -212,12 +212,7 @@ async function runWithTrace(trace: RunTrace, startTime: number, bootstrapLogger:
       const logicalKey = buildLogicalKey(context, getInvocationIdentity())
       if (logicalKey == null) return
       tracer.root.setAttribute('fro_bot.logical_key', logicalKey.key)
-      const sessionId = buildTraceSessionId(
-        context.repo.owner,
-        context.repo.repo,
-        logicalKey.key,
-        createRegistryScrubber(registry),
-      )
+      const sessionId = buildTraceSessionId(context.repo.owner, context.repo.repo, logicalKey.key)
       if (sessionId === undefined) return
       traceSessionId = sessionId
       tracer.setSessionId(sessionId)

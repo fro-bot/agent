@@ -1,4 +1,3 @@
-import {createHash} from 'node:crypto'
 import {
   buildTracingLauncherValue,
   encodeTraceRelayConfig,
@@ -6,10 +5,7 @@ import {
   TRACE_RELAY_PATH,
   TRACING_IDENTITY_FIELD_MAX_CHARS,
 } from '@fro-bot/runtime'
-import {createScrubber} from '@fro-bot/runtime/tracing/scrub'
 import {describe, expect, it, vi} from 'vitest'
-import {createRegistryScrubber} from '../../shared/lifecycle-tracer.js'
-import {createSecretRegistry} from '../../shared/secret-registry.js'
 import {unwrapErr, unwrapOk} from '../../shared/test-helpers.js'
 import {
   buildActionTracingHost,
@@ -182,65 +178,39 @@ describe('resolveActionTracing', () => {
 })
 
 describe('buildTraceSessionId', () => {
-  const hashed = (candidate: string): string =>
-    `sha256:${createHash('sha256').update(candidate, 'utf8').digest('hex').slice(0, 32)}`
-
   it('qualifies the repository-local logical key with the repository', () => {
-    expect(buildTraceSessionId('fro-bot', 'agent', 'issue-42', createScrubber())).toBe('fro-bot/agent:issue-42')
+    expect(buildTraceSessionId('fro-bot', 'agent', 'issue-42')).toBe('fro-bot/agent:issue-42')
   })
 
   it('differs between two repositories on the same issue number', () => {
-    const scrubber = createScrubber()
-    expect(buildTraceSessionId('fro-bot', 'agent', 'issue-42', scrubber)).not.toBe(
-      buildTraceSessionId('fro-bot', 'other', 'issue-42', scrubber),
+    expect(buildTraceSessionId('fro-bot', 'agent', 'issue-42')).not.toBe(
+      buildTraceSessionId('fro-bot', 'other', 'issue-42'),
     )
   })
 
-  it('is bounded to the launcher’s 200 characters by the shared helper’s hashed form, and keeps long keys apart', () => {
-    // #given two keys that agree for the first 300 characters
-    const scrubber = createScrubber()
-    const prefix = 'x'.repeat(300)
-    const a = buildTraceSessionId('fro-bot', 'agent', `${prefix}-a`, scrubber)
-    const b = buildTraceSessionId('fro-bot', 'agent', `${prefix}-b`, scrubber)
+  it.each([
+    ['marcusrbrown', 'tokentoilet', 'pr-1793'],
+    ['acme', 'secret-santa', 'issue-3'],
+    ['acme', 'api-key-manager', 'pr-2'],
+    ['acme', 'password-manager', 'issue-42'],
+  ])('keeps %s/%s:%s whole, though the scrubber would redact it', (owner, repo, key) => {
+    expect(buildTraceSessionId(owner, repo, key)).toBe(`${owner}/${repo}:${key}`)
+  })
 
-    // #then both are the hashed form (39 characters), differ, and are the same every time
-    expect(a).toBe(hashed(`fro-bot/agent:${prefix}-a`))
-    expect(b).toBe(hashed(`fro-bot/agent:${prefix}-b`))
-    expect(a).not.toBe(b)
-    expect(a).toHaveLength(39)
-    expect(buildTraceSessionId('fro-bot', 'agent', `${prefix}-a`, scrubber)).toBe(a)
+  it('returns nothing, and never a hash, for a key past the launcher’s 200 characters', () => {
+    const key = `dispatch-77-${'j'.repeat(TRACING_IDENTITY_FIELD_MAX_CHARS)}`
+    expect(buildTraceSessionId('fro-bot', 'agent', key)).toBeUndefined()
   })
 
   it('leaves a key that fits exactly at the limit untouched', () => {
-    const key = 'k'.repeat(TRACING_IDENTITY_FIELD_MAX_CHARS - 'fro-bot/agent:'.length)
-    expect(buildTraceSessionId('fro-bot', 'agent', key, createScrubber())).toBe(`fro-bot/agent:${key}`)
-  })
-
-  it('hashes a repository name the Action’s scrubber would redact, with the registry’s literals in it', () => {
-    // #given a registry that holds the candidate's repository as a secret, as a masked input could
-    const registry = createSecretRegistry(vi.fn())
-    registry.add('payments-secret-repo')
-    const scrubber = createRegistryScrubber(registry)
-
-    // #when
-    const id = buildTraceSessionId('acme', 'payments-secret-repo', 'issue-42', scrubber)
-
-    // #then no id holds the literal: the hashed form stands in
-    expect(id).toBe(hashed('acme/payments-secret-repo:issue-42'))
-    expect(id).not.toContain('payments-secret-repo')
-  })
-
-  it('returns nothing when the scrubber would change both the candidate and its hash', () => {
-    const candidate = 'acme/repo:issue-42'
-    const scrubber = createScrubber({extraSecrets: [candidate, hashed(candidate)]})
-    expect(buildTraceSessionId('acme', 'repo', 'issue-42', scrubber)).toBeUndefined()
+    const key = `pr-${'k'.repeat(TRACING_IDENTITY_FIELD_MAX_CHARS - 'fro-bot/agent:pr-'.length)}`
+    expect(buildTraceSessionId('fro-bot', 'agent', key)).toBe(`fro-bot/agent:${key}`)
   })
 
   it('returns nothing for a key with a lone surrogate, rather than one id for two keys', () => {
-    const scrubber = createScrubber()
     expect([
-      buildTraceSessionId('acme', 'repo', 'issue-\uD800', scrubber),
-      buildTraceSessionId('acme', 'repo', 'issue-\uD801', scrubber),
+      buildTraceSessionId('acme', 'repo', 'issue-\uD800'),
+      buildTraceSessionId('acme', 'repo', 'issue-\uD801'),
     ]).toEqual([undefined, undefined])
   })
 })

@@ -23,6 +23,7 @@
 import type {ActionIdentity, ActionRunContext} from './settings.js'
 import type {ChatRecord, InvokeRecord, SpanRecord, ToolRecord} from './turn-model.js'
 
+import {isTraceSessionId} from '@fro-bot/runtime/tracing/session-id'
 import {
   actionIdentityAttributes,
   CONTENT_MAX_CHARS,
@@ -34,7 +35,6 @@ import {
   extractToolArguments,
   extractToolDefinitions,
   extractToolResult,
-  MARKER,
   scrubSpan,
   type ContentLimits,
   type PendingAttributeValue,
@@ -398,26 +398,12 @@ function withTraceIdentity(
 }
 
 /**
- * Whether the span carries the launcher's session id exactly as given. Equal text is not enough: a value the scrubber withheld
- * is exported as the fixed marker `[omitted]`, so an id that is literally `[omitted]` would equal its own withheld form. The
- * omission status the scrub wrote (`<attribute>:<reason>`) is what says whether it was withheld.
- */
-function sessionIdExportedAsGiven(span: ScrubbedSpan, sessionId: string): boolean {
-  if (span.attributes[SESSION_ATTRIBUTE] !== sessionId) return false
-  const omitted = span.attributes[MARKER.omitted]
-  return !(
-    Array.isArray(omitted) &&
-    omitted.some((entry: unknown) => typeof entry === 'string' && entry.startsWith(`${SESSION_ATTRIBUTE}:`))
-  )
-}
-
-/**
  * Record to an exportable span: attributes, then the one scrubbing pass.
  *
- * The launcher's session id is the one value exported as given or not at all. The exporter scrubs every string, and a redacted
- * session id (`acme/password-manager:[REDACTED]`) would merge conversations into one Langfuse session. So when the scrub changed
- * it, or withheld or cut it, the span is built again with OpenCode's root session in its place. Everything else on the span is
- * scrubbed as before.
+ * The launcher's session id is the one attribute that skips the scrub, and only when it matches the session id grammar
+ * (`isTraceSessionId`): the scrubber would read `tokentoilet:` in `acme/tokentoilet:issue-3` as a credential and redact the id,
+ * merging conversations into one Langfuse session. An id that does not match is not exported: the span keeps OpenCode's root
+ * session, as it does with no launcher id and in a local session. Everything else on the span is scrubbed as before.
  */
 export function toExportSpan(
   record: SpanRecord,
@@ -425,12 +411,10 @@ export function toExportSpan(
   scrubber: Scrubber,
   limits?: ContentLimits,
 ): ScrubbedSpan {
-  const span = scrubSpan(toPendingSpan(record, options), scrubber, limits)
-  if (options.sessionId === undefined || sessionIdExportedAsGiven(span, options.sessionId)) {
-    return withTraceIdentity(span, record, options, scrubber)
-  }
+  const span = scrubSpan(toPendingSpan(record, {...options, sessionId: undefined}), scrubber, limits)
+  const sessionId = options.sessionId
   return withTraceIdentity(
-    scrubSpan(toPendingSpan(record, {...options, sessionId: undefined}), scrubber, limits),
+    isTraceSessionId(sessionId) ? {...span, attributes: {...span.attributes, [SESSION_ATTRIBUTE]: sessionId}} : span,
     record,
     options,
     scrubber,

@@ -113,7 +113,7 @@ import {
 } from '../../services/setup/tracing.js'
 import {STORAGE_VERSION} from '../../shared/constants.js'
 import {getGitHubRunAttempt, getInvocationIdentity} from '../../shared/env.js'
-import {createLifecycleTracer, createRegistryScrubber} from '../../shared/lifecycle-tracer.js'
+import {createLifecycleTracer} from '../../shared/lifecycle-tracer.js'
 import {createLogger} from '../../shared/logger.js'
 import {createSecretRegistry} from '../../shared/secret-registry.js'
 import {createMockLogger, serializeLoggerCalls, unwrapErr, unwrapOk} from '../../shared/test-helpers.js'
@@ -3385,7 +3385,7 @@ describe.skipIf(!tracingGated)('run tracing through the relay: isolated, not iso
     registry: lifecycleRegistry,
     env: {},
   })
-  const lifecycleSession = buildTraceSessionId('owner', 'repo', 'issue-42', createRegistryScrubber(lifecycleRegistry))
+  const lifecycleSession = buildTraceSessionId('owner', 'repo', 'issue-42')
   // A re-run on a GitHub Enterprise server: the one run URL form a github.com first attempt never takes. The plugin builds it only
   // from the launcher's `serverUrl` and the run identity (`pipelineRunUrl`).
   const runAttempt = 2
