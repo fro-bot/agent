@@ -1144,6 +1144,40 @@ describe('run with lifecycle tracing', () => {
       expect(sessionsOf(spans)).toEqual(new Set([undefined]))
     })
 
+    it('sends no session on either side when a registered secret is in the logical key, and saves none', async () => {
+      // #given a dispatched run whose job id holds a secret the Action's registry knows (a secret-named variable)
+      vi.stubEnv('FRO_TEST_ONE_SECRET', 'sentinel-secret-9876')
+      vi.stubEnv('GITHUB_JOB', 'job-sentinel-secret-9876')
+
+      // #when
+      const {spans} = await execute({relay: 'live', dispatch: true})
+      const {document} = await launcherOf()
+      const core = await import('@actions/core')
+
+      // #then the launcher document, the saved state and the lifecycle spans carry no session
+      expect(document).not.toHaveProperty('sessionId')
+      expect(vi.mocked(core.saveState).mock.calls.filter(call => call[0] === 'lifecycleSession')).toEqual([])
+      expect(sessionsOf(spans)).toEqual(new Set([undefined]))
+    })
+
+    it('still passes a repository named like a secret through and saves it, when no registered secret overlaps', async () => {
+      // #given a secret in the registry that the id does not hold
+      vi.stubEnv('FRO_TEST_ONE_SECRET', 'sentinel-secret-9876')
+      const repo = {owner: 'marcusrbrown', repo: 'tokentoilet'}
+
+      // #when
+      const {spans} = await execute({relay: 'live', repo})
+      const {document} = await launcherOf()
+      const core = await import('@actions/core')
+
+      // #then both sides and the state carry the readable id
+      expect((document as {sessionId: string}).sessionId).toBe('marcusrbrown/tokentoilet:issue-42')
+      expect(vi.mocked(core.saveState).mock.calls.filter(call => call[0] === 'lifecycleSession')).toEqual([
+        ['lifecycleSession', 'marcusrbrown/tokentoilet:issue-42'],
+      ])
+      expect(sessionsOf(spans)).toEqual(new Set(['marcusrbrown/tokentoilet:issue-42']))
+    })
+
     it('sends a session id the scrubber would redact whole, the same on both sides', async () => {
       // #given a repository named like a secret
       const repo = {owner: 'acme', repo: 'password-manager'}

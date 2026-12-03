@@ -22,6 +22,8 @@ import type {SandboxLifecycle, SandboxReleaseResult, SandboxSignalTrace} from '.
 import process from 'node:process'
 import * as core from '@actions/core'
 import {buildLogicalKey} from '@fro-bot/runtime'
+import {createScrubber} from '@fro-bot/runtime/tracing/scrub'
+import {exportableSessionId} from '@fro-bot/runtime/tracing/session-id'
 import {applyTerminalReaction} from '../features/agent/index.js'
 import {createMetricsCollector, writeInvocationOutcomeSummary} from '../features/observability/index.js'
 import {resolveReviewedHeadSha} from '../features/reviews/reviewed-head.js'
@@ -201,8 +203,8 @@ async function runWithTrace(trace: RunTrace, startTime: number, bootstrapLogger:
   /**
    * The one session id of the conversation, computed once right after routing (a skipped event included) and never again:
    * the lifecycle tracer's `langfuse.session.id`, the post step's, and the launcher's `sessionId` (so the turn spans) all take
-   * this value. Undefined until routing has named the conversation, and for good when the id does not match the session id grammar; neither trace
-   * then sends a session.
+   * this value. Undefined until routing has named the conversation, and for good when the id does not match the session id grammar or holds a registered secret;
+   * neither trace then sends a session.
    */
   let traceSessionId: string | undefined
   const bindTraceSession = (context: TriggerContext | undefined): void => {
@@ -212,7 +214,13 @@ async function runWithTrace(trace: RunTrace, startTime: number, bootstrapLogger:
       const logicalKey = buildLogicalKey(context, getInvocationIdentity())
       if (logicalKey == null) return
       tracer.root.setAttribute('fro_bot.logical_key', logicalKey.key)
-      const sessionId = buildTraceSessionId(context.repo.owner, context.repo.repo, logicalKey.key)
+      // Checked against the registry before the id is saved or forwarded: the plugin's scrubber does not know the Action's secrets.
+      const registryScrubber = createScrubber({env: {}})
+      registryScrubber.addLiterals?.(registry.literals())
+      const sessionId = exportableSessionId(
+        buildTraceSessionId(context.repo.owner, context.repo.repo, logicalKey.key),
+        registryScrubber,
+      )
       if (sessionId === undefined) return
       traceSessionId = sessionId
       tracer.setSessionId(sessionId)
