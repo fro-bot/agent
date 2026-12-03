@@ -155,7 +155,7 @@ The fix was an ordering change, not a redesign. In #1792 the mint step runs imme
 This ordering closes the escalation to the App private key. It deliberately leaves these open:
 
 - The minted token is written to the runner's `$GITHUB_OUTPUT` file and handed to the agent step, so the agent can use it. Masking only keeps it out of logs, and the token's owner-wide reach lasts until it expires.
-- The agent step still receives its model credential through `auth-json` from the broker mint.
+- The agent step still receives its model credential through `auth-json`, supplied from `secrets.OPENCODE_AUTH_JSON`.
 - A malicious integration candidate can still ship.
 
 The removed push-only flow also ran checked-out code (`packages/harness/src/cli.ts`) with its token in the trusted push step.

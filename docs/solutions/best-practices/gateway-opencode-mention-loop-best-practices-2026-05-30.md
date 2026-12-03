@@ -203,11 +203,12 @@ unrelated errors whose payload happens to contain those tokens.
 The root's `session.execution.succeeded` starts the drain; it is not completion on its own. Success
 is admitted by the drain-completion gate (`execute/drain-completion-v2.ts`), which waits for directory
 quiescence: no active session, running shell or queued inbox item in the run's directory across
-repeated readings. See "Drain-completion gate" in [ARCHITECTURE.md](../../../ARCHITECTURE.md).
+repeated readings. An unsolicited EOF before the gate admits success is `stream-ended`, even if the
+root already succeeded. See "Drain-completion gate" in [ARCHITECTURE.md](../../../ARCHITECTURE.md).
 
 ```ts
 // packages/gateway/src/execute/run-core-v2.ts
-// signal aborted → 'timeout'; stream ended before the root's session.execution.succeeded → 'stream-ended' (both throw)
+// signal aborted → 'timeout'; stream ended before drain admission → 'stream-ended' (both throw)
 // auth detection: trust response.status === 401 || response.status === 403 only
 ```
 
@@ -216,7 +217,7 @@ repeated readings. See "Drain-completion gate" in [ARCHITECTURE.md](../../../ARC
 - **Transport clarity** — knowing remote attach is just a `baseUrl` swap (with a fetch-based
   `GET /api/event` stream that honors headers) is what makes the bearer-proxy boundary viable
   instead of a rebuild.
-- **The proxy is the trust boundary** because the server's Basic password is per-spawn and never leaves the workspace.
+- **The proxy is the trust boundary for sandbox-network callers** because the server's Basic password is per-spawn and never leaves the workspace. The route allowlist limits what a bearer holder can reach; it does not isolate the server from tools already running inside the workspace, which share its loopback.
 - **No lock deletion in recovery + corroborated takeover** prevents an expired-but-still-writing
   holder from being displaced on a clock fact alone — a silent concurrency-corruption P0 that no
   happy-path test catches.
@@ -253,5 +254,5 @@ never let a flush failure hide the real error.
 **Lifecycle** — `AbortSignal.timeout(runTimeoutMs)`; inner finally = heartbeat stop + lock
 release; outer finally = concurrency slot release.
 
-**Stream correctness** — the root's `session.execution.succeeded` starts the drain and success waits for directory quiescence (drain-completion gate, see `ARCHITECTURE.md`); EOF before it = `stream-ended` (throw);
+**Stream correctness** — the root's `session.execution.succeeded` starts the drain and success waits for directory quiescence (drain-completion gate, see `ARCHITECTURE.md`); EOF before drain admission = `stream-ended` (throw);
 auth detection by `401/403` status, not message text.
