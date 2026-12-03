@@ -145,10 +145,10 @@ On `model-gh` runs the agent holds the token and writes to GitHub itself. Finali
 ## Key Technical Decisions
 
 - **One input, a small grammar.** `expect-delivery` accepts `comment:<n>`, `update:<n>` or `infer`. An empty value means off, and anything else fails at input parsing, the same way `response-mode` does. It is one input because the three forms are mutually exclusive.
-- **Identity comes from the shared token through GraphQL `viewer`.** The Action's Octokit and the agent's `gh` use the same `github-token`, so the run's identity is that token's login. It is resolved once at finalize, and only when a declaration is active. If the lookup fails, every target fails as `unverifiable`, and the `fro-bot` sentinel is never used. Unit 1 confirms, with `FRO_BOT_PAT`, that `viewer` names the login that authors comments and edits. App and `GITHUB_TOKEN` callers aren't probed. They work if `viewer` matches, and otherwise fail closed as `unverifiable` until a caller needs them.
-- **Body edits use GraphQL `editor` and `lastEditedAt`.** Comments and creations use REST or GraphQL author and created time. A null `lastEditedAt` means the issue was never edited, so the edit doesn't count, and `update:<n>` passes only if a comment matches; otherwise it is `not-delivered`. A non-null `lastEditedAt` with a null or unreadable `editor` means `unverifiable`. Unit 1 confirms both fields.
+- **Identity comes from the shared token through GraphQL `viewer`.** The Action's Octokit and the agent's `gh` use the same `github-token`, so the run's identity is that token's login. It is resolved once at finalize, and only when a declaration is active. If the lookup fails, every target fails as `unverifiable`, and the `fro-bot` sentinel is never used. Unit 1 confirms, with `FRO_BOT_PAT`, that `viewer` names the login that authors comments and edits. The first release supports PAT credentials only. App installation tokens and `GITHUB_TOKEN` are not probed, and with those credentials the check can report `unverifiable` even after a successful write. The caller docs say so (Unit 5).
+- **Body edits use GraphQL `editor` and `lastEditedAt`.** Comments and creations use REST or GraphQL author and created time. A null `lastEditedAt` means the issue was never edited, so the edit doesn't count. `update:<n>` on an issue then passes only if a comment on that issue matches, and otherwise it is `not-delivered`. The comment fallback applies only to `update:<n>` on an issue, never to a PR, and never to a bare issue URL in a receipt. A non-null `lastEditedAt` with a null or unreadable `editor` means `unverifiable`. Unit 1 confirms both fields.
 - **The receipt reuses the response-file mechanics.** It gets a separate nonce file in the same run-scoped directory, created only when the declaration is `infer`. It has a strict schema (a bounded list of URL strings) and is read with the same no-follow, size-capped read. URLs are parsed into owner, repository, kind, number and optional comment id with a fixed pattern. The only fragments accepted are GitHub's own comment anchors, `#issuecomment-<id>` and `#discussion_r<id>`. Host, owner and repo are compared case-insensitively with the run's server URL and repository. Queries are built only from the run's own repository and the parsed integers, and receipt URLs are never fetched as written. A missing, empty, unreadable, invalid or over-cap receipt is `not-delivered` (origin R6).
-- **Run start time.** The existing pre-bootstrap `Date.now()`, rounded down to the second, minus 5 s. GitHub timestamps have one-second precision, and runner clocks drift slightly.
+- **Run start time.** This is the existing pre-bootstrap `Date.now()`, rounded down to the second. A write counts only when its GitHub timestamp is at or after that second. There is no lookback slack, so a write before the run started never counts. A write in the same second as the start can't be told apart from one just before it, so it counts. Any skew between the runner clock and GitHub's clock moves this boundary by the same amount. A runner clock that is behind could admit a write made just before the start, and one that is ahead could reject a write made just after it. Hosted runners keep their clocks synchronized, so the docs state the boundary as the run's start, give or take clock skew.
 - **The check runs in `finish()`, and only when the incoming exit code is 0.** An earlier failure keeps its outcome and reason (origin R13). The recoverable-LLM-error branch exits 0 after the Action posts its own error comment under the same login. With a declaration active, that branch fails as `not-delivered` without a read-back, so the error comment can't satisfy `comment:<n>`.
 - **Outcome channel.** `FinalizeResult` gains an optional reason, and `run.ts` copies it into `failureReason`, so the root `fro_bot.reason` carries it and no infra keep-list change is needed. The root also gets one `delivery.check` event listing the checked target kinds and their results. Incomplete-verification reasons still outrank it.
 - **Agent instruction.** The selector gains `expected_delivery` and, under `infer`, `delivery_receipt` (an absolute path). The static policy gets one rule keyed on those fields. The Response Protocol is not used, because it applies only when an issue number is present.
@@ -200,7 +200,9 @@ On `model-gh` runs the agent holds the token and writes to GitHub itself. Finali
 
 **Approach:**
 
-- Use a throwaway branch in fro-bot/.github with a dispatch workflow using `FRO_BOT_PAT`. The job edits a scratch issue body, comments on it, opens a scratch issue, then queries the fields. It also queries a never-edited issue to confirm that `lastEditedAt` is null. It prints logins and timestamps only, never token values.
+- Use a throwaway branch in fro-bot/.github that replaces the body of an existing default-branch `workflow_dispatch` workflow (`draft-solutions.yaml`, as in the #2348 probe). Dispatch it with `--ref` set to the branch, because a workflow that exists only on a branch can't be dispatched. The job runs with `FRO_BOT_PAT`. It edits a scratch issue body, comments on it, opens a scratch issue, and then queries the fields.
+- It also covers three more cases. A never-edited issue confirms that `lastEditedAt` is null. A title-only edit shows whether `lastEditedAt` and `editor` change. A body edit made by a different login than the creator shows which change the fields represent.
+- It prints logins and timestamps only, never token values.
 - Record which login each field reports and whether `viewer` matches it. Delete the branch, the scratch issues and the caches afterwards.
 
 **Test scenarios:**
@@ -254,14 +256,14 @@ On `model-gh` runs the agent holds the token and writes to GitHub itself. Finali
 
 **Files:**
 
-- Modify: `src/harness/phases/bootstrap.ts`, `src/harness/phases/sandbox-lifecycle.ts` (directory handover), `packages/runtime/src/agent/response-file.ts`, `packages/runtime/src/agent/prompt.ts`, `packages/runtime/src/agent/system-policy.ts`
+- Modify: `src/harness/phases/bootstrap.ts`, `src/harness/phases/sandbox-lifecycle.ts` (directory handover), `src/harness/phases/execute.ts` (passes the declaration and receipt path into `PromptOptions`), `packages/runtime/src/agent/response-file.ts`, `packages/runtime/src/agent/prompt.ts`, `packages/runtime/src/agent/system-policy.ts`
 - Create: `src/features/agent/delivery-receipt.ts`
-- Test: `src/features/agent/delivery-receipt.test.ts`, `packages/runtime/src/agent/prompt.test.ts`, `packages/runtime/src/agent/system-policy.test.ts`, `src/harness/phases/bootstrap.test.ts`
+- Test: `src/features/agent/delivery-receipt.test.ts`, `packages/runtime/src/agent/prompt.test.ts`, `packages/runtime/src/agent/system-policy.test.ts`, `src/harness/phases/bootstrap.test.ts`, `src/harness/phases/execute.test.ts`
 
 **Approach:**
 
 - Bootstrap creates a run-scoped directory and a receipt nonce path only for `model-gh` with `infer`, independently of the response file, and reuses its preseed guard. In an isolated run, that directory is passed to `createRunSandbox` as the handed-over directory. Today the handover is derived only from the response path.
-- The selector gains `expected_delivery` (always present when a declaration is active) and `delivery_receipt` (`infer` only). The static policy rule tells the agent to deliver the declared target. Under `infer`, it also says to write the receipt as the last step, listing every GitHub item delivered.
+- The selector gains `expected_delivery` (always present when a declaration is active) and `delivery_receipt` (`infer` only). `execute.ts` builds `PromptOptions` explicitly, so it forwards both values from bootstrap. The static policy rule tells the agent to deliver the declared target. Under `infer`, it also says to write the receipt as the last step, listing every GitHub item delivered.
 - The reader applies the no-follow, size-capped read and a strict schema (a bounded array of strings), then parses each URL with a fixed pattern for issue, PR, issue-comment and PR-comment URLs on `https://<server>/<owner>/<repo>/…`.
 
 **Execution note:** Test first for the reader and the URL parser. They take untrusted input.
@@ -275,7 +277,7 @@ On `model-gh` runs the agent holds the token and writes to GitHub itself. Finali
 - Happy path: a receipt with one issue-comment URL (`#issuecomment-<id>`), one PR review-comment URL (`#discussion_r<id>`) and one issue URL parses into three typed targets. Owner and repo in a different case still match.
 - Edge case: an empty array or a missing file means `not-delivered` (AE2), and an item count over the cap is rejected.
 - Error path: a symlink receipt, an oversized file, invalid JSON and non-string items each give `not-delivered`. A URL on another repository (AE3), a different host, a query string or any other fragment each give `wrong-target`.
-- Integration: the selector carries an absolute receipt path that bootstrap created and that doesn't yet exist. An isolated `infer` run hands that directory to the sandbox user, and a non-`infer` run hands over nothing new. A run with no declaration has neither selector field, and the policy rule is inert without them.
+- Integration: the selector carries an absolute receipt path that bootstrap created and that doesn't yet exist. An isolated `infer` run hands that directory to the sandbox user, and a non-`infer` run hands over nothing new. A run with no declaration has neither selector field, and the policy rule is inert without them. The prompt `execute.ts` renders for an `infer` run contains both fields, and one for a run with no declaration contains neither.
 
 **Verification:**
 
@@ -292,13 +294,22 @@ On `model-gh` runs the agent holds the token and writes to GitHub itself. Finali
 **Files:**
 
 - Create: `src/harness/phases/delivery-check.ts`
-- Modify: `src/harness/phases/finalize.ts`, `src/harness/run.ts`, `src/shared/lifecycle-tracer.ts` (event only, if needed)
+- Modify: `src/harness/phases/finalize.ts`, `src/harness/run.ts`, `src/shared/lifecycle-tracer.ts` (event only, if needed), `dist/` (rebuilt, because `action.yaml` runs the bundle)
 - Test: `src/harness/phases/delivery-check.test.ts`, `src/harness/phases/finalize.test.ts`, `src/harness/run-lifecycle.test.ts`
 
 **Approach:**
 
 - `finish()` runs the check only when a declaration is active on `model-gh` and the incoming exit code is 0. The recoverable-LLM-error branch short-circuits to `not-delivered`.
-- The check resolves `viewer` once, then reads each target within the 15 s total budget. Comments are matched by author and created time, and creations by creator and created time. A body edit is matched by editor and last-edit time, or by a matching comment. A null `lastEditedAt` means no edit. A read error, a timeout, or an edit time with an unreadable editor means `unverifiable`.
+- The receipt is parsed and validated first. An invalid receipt makes zero verifier API calls, not even the `viewer` lookup. After that, the check resolves `viewer` once and reads every target under one shared 15 s deadline.
+- Every read is scoped to its parent.
+  - A receipt comment is fetched by its id, and its parent issue or PR must equal the number in the URL.
+  - `comment:<n>` lists comments on #n itself, paging until a match turns up or the deadline expires.
+  - A bare issue or PR URL in a receipt proves only a creation or a body edit. A comment must be listed by its own permalink.
+- Match rules:
+  - comments by author and created time;
+  - creations by creator and created time;
+  - a body edit by editor and last-edit time, or, for `update:<n>` on an issue only, by a matching comment on that issue.
+- A null `lastEditedAt` means no edit. A read error, an edit time with an unreadable editor, or a deadline that expires before the evidence is complete (for example, before paging finishes) means `unverifiable`.
 - Reason precedence across targets: `wrong-target` before `unverifiable` before `not-delivered`.
 - On failure, finalize returns exit 1 with the reason. It logs one `core.setFailed` message naming the target kind and the reason, with no URLs or content. `run.ts` copies the reason into `failureReason`. The root gets a `delivery.check` event.
 
@@ -311,8 +322,13 @@ On `model-gh` runs the agent holds the token and writes to GitHub itself. Finali
 **Test scenarios:**
 
 - Happy path: `comment:12` with a comment by the identity after start passes (AE1 inverse). `update:4` with a body edit by the identity after start passes. `infer` listing an existing issue whose body the identity edited after start passes (AE4). `infer` with two valid items passes.
-- Edge case: a comment by the identity 3 s before start falls inside the 5 s slack and passes. One 10 s before start fails. An old issue that was only labelled during the run fails as `not-delivered` (AE5). `update:4` on a never-edited issue (null `lastEditedAt`) with no matching comment fails as `not-delivered`. With a matching comment, it passes. An edit time with a null editor gives `unverifiable`. A receipt with a `not-delivered` item listed before a `wrong-target` item reports `wrong-target`.
-- Error path: no matching comment means `not-delivered` (AE1). Identity lookup failure means `unverifiable` (AE6). One read returning 500 or timing out makes that target `unverifiable`. A receipt mixing a valid item with a foreign URL fails as `wrong-target`.
+- Edge case: a comment by the identity in the start second passes. One a second earlier fails. A qualifying comment on page 3 of #n's comments passes. An old issue that was only labelled during the run fails as `not-delivered` (AE5). `update:4` on a never-edited issue (null `lastEditedAt`) with no matching comment fails as `not-delivered`. With a matching comment, it passes. An edit time with a null editor gives `unverifiable`. A receipt with a `not-delivered` item listed before a `wrong-target` item reports `wrong-target`.
+- Error path: no matching comment means `not-delivered` (AE1). Identity lookup failure means `unverifiable` (AE6). One read returning 500 or timing out makes that target `unverifiable`. A deadline that expires while paging, before a match turns up, gives `unverifiable`, not `not-delivered`. A receipt mixing a valid item with a foreign URL fails as `wrong-target`.
+- Error path, wrong object:
+  - A same-repository comment whose parent differs from the URL's number fails.
+  - A comment on PR #4 doesn't satisfy `update:4`.
+  - An old issue with only a new comment fails when the receipt lists its bare URL.
+  - An invalid receipt makes zero API calls, `viewer` included.
 - Integration: incoming exit 1 from execution plus no delivery keeps the original failure and reason (AE9). The recoverable-LLM-error branch with a declaration fails as `not-delivered`, with no read-back calls. No declaration means zero new API calls (AE7). The root `fro_bot.reason` and invocation outcome reflect the delivery failure.
 
 **Verification:**
@@ -334,7 +350,9 @@ On `model-gh` runs the agent holds the token and writes to GitHub itself. Finali
 
 **Approach:**
 
-- State what each form proves. Say that `infer` doesn't judge content. List the three reasons, and give one Troubleshooting entry per reason.
+- State what each form proves, and say that `infer` doesn't judge content. List the three reasons, with one Troubleshooting entry for each.
+- State that the first release supports PAT credentials only. With an App installation token or `GITHUB_TOKEN`, the check can report `unverifiable` even after a successful write.
+- State the time boundary: the run's start, give or take clock skew.
 
 **Test scenarios:**
 
@@ -358,7 +376,7 @@ On `model-gh` runs the agent holds the token and writes to GitHub itself. Finali
 | `viewer` doesn't name the writing login | Unit 1 probe with `FRO_BOT_PAT` before Unit 4; other token kinds fail closed as `unverifiable` |
 | An agent forgets the receipt on a run that delivered | Fails red by design (origin Key Decisions); the policy rule and selector make the duty explicit |
 | A just-written item isn't visible yet to the read | Reads query the item itself, not the events feed. Lag on those reads isn't established, so there is no retry. One is added if false `not-delivered` results show up after adoption |
-| Another run with the same login writes to the declared target | Accepted limit. For `comment:<n>` and `update:<n>`, any same-login comment or edit on that item during this run's whole duration (plus the 5 s slack) satisfies the check. Under `infer` the receipt names exact items, so this applies only if the agent lists another run's item. The first adopter's daily jobs are concurrency-grouped |
+| Another run with the same login writes to the declared target | Accepted limit. For `comment:<n>` and `update:<n>`, any same-login comment or edit on that item during this run's whole duration satisfies the check. Under `infer` the receipt names exact items, so this applies only if the agent lists another run's item. The first adopter's daily jobs are concurrency-grouped |
 
 ## Documentation / Operational Notes
 
