@@ -36,7 +36,7 @@ export type RunCoreErrorKind =
  *
  * `quarantined` is `true` only when this failure passed through the
  * termination barrier (`throwWithBarrier`, see below) and the barrier could
- * NOT confirm that this run's owned background sessions actually stopped.
+ * NOT confirm that the run's directory stayed quiet, so work it owns may still be running.
  * `kind` and `message` are never altered by quarantine — they always
  * describe the ORIGINAL causal failure; quarantine is additional safety
  * evidence layered on top, never a replacement explanation. `run.ts` must

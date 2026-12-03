@@ -1415,8 +1415,8 @@ export async function runOpenCodeCoreV2(params: RunCoreV2Params): Promise<void> 
   // Stream exhausted (loop exited normally or via break). Distinguish timeout from premature close.
   if (combinedSignal.aborted) {
     if (draining) {
-      // The run's own deadline covers execution AND drain. Cancelling and confirming every unsettled entry (outstanding
-      // AND unknown) lives in `throwWithBarrier`, which cancels per entry rather than with a tree-cancel.
+      // The run's own deadline covers execution AND drain. `throwWithBarrier` stops the run's directory (kills running
+      // shells, interrupts active sessions) and waits for it to stay quiet, whatever the ledger says is unsettled.
       logger.warn(
         {
           sessionId,
