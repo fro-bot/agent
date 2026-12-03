@@ -405,6 +405,26 @@ describe('update:<n>', () => {
     expect((await check(client, {kind: 'update', number: 4})).passed).toBe(true)
   })
 
+  it('is unverifiable when a nested issue field is NOT_FOUND, and still falls back to a matching comment', async () => {
+    // #given a NOT_FOUND on a field under the issue, and a bot comment on issue 4 made during the run
+    const nested = (): Error =>
+      Object.assign(new Error('nope'), {
+        errors: [{type: 'NOT_FOUND', path: ['repository', 'issue', 'userContentEdits']}],
+      })
+    const client = createClient({comments: () => [comment(VIEWER, DURING_RUN)]})
+    client.graphql.mockImplementation(async (query: string) => {
+      if (!query.includes('repository')) return {viewer: {login: VIEWER}}
+      throw nested()
+    })
+
+    // #when
+    const result = await check(client, {kind: 'update', number: 4})
+
+    // #then the comment independently proves delivery
+    expect(result.passed).toBe(true)
+    expect(client.listComments).toHaveBeenCalled()
+  })
+
   it('is unverifiable when the edit history cannot be read and no comment matches', async () => {
     const client = createClient()
     client.graphql.mockImplementation(async (query: string) => {
@@ -502,6 +522,24 @@ describe('infer', () => {
     })
 
     expect(await check(client, {kind: 'infer'})).toMatchObject({passed: false, reason: 'unverifiable'})
+  })
+
+  it('is unverifiable, not not-delivered, for a bare issue URL when a nested issue field is NOT_FOUND', async () => {
+    // #given a NOT_FOUND on a field under the issue, which does not prove the issue is missing
+    await writeReceipt([`${BASE}/issues/9`])
+    const client = createClient()
+    client.graphql.mockImplementation(async (query: string) => {
+      if (!query.includes('repository')) return {viewer: {login: VIEWER}}
+      throw Object.assign(new Error('Could not resolve to a UserContentEdit'), {
+        errors: [{type: 'NOT_FOUND', path: ['repository', 'issue', 'userContentEdits']}],
+      })
+    })
+
+    // #when
+    const result = await check(client, {kind: 'infer'})
+
+    // #then
+    expect(result).toMatchObject({passed: false, reason: 'unverifiable'})
   })
 
   it('fails an old issue that was only labelled or commented on in the run (AE5)', async () => {
