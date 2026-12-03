@@ -2970,6 +2970,64 @@ describe('delivery and surface parity', () => {
         expect(result.policy).toBe(buildSystemPolicy())
         expect(result.text).not.toContain('## Delivery Check')
       })
+
+      describe('the delivery declaration against the one-post rule', () => {
+        const section = (): string => {
+          const policy = buildSystemPolicy()
+          const start = policy.indexOf('## Delivery Check')
+          return policy.slice(start, policy.indexOf('## Harness Rules', start))
+        }
+        const bullet = (prefix: string): string => {
+          const line = section()
+            .split('\n')
+            .find(entry => entry.startsWith(prefix))
+          expect(line).toBeDefined()
+          return line ?? ''
+        }
+
+        it('lets the declaration govern what to post when the selector carries expected_delivery', () => {
+          const policy = buildSystemPolicy()
+
+          expect(section()).toContain('this section decides what you post')
+          expect(section()).toContain('Without `expected_delivery`, that limit is unchanged.')
+          // the general rule points at the declaration instead of contradicting it, in every place it is stated
+          expect(policy).toContain('When the selector carries `expected_delivery`, the Delivery Check section decides')
+          expect(policy).toContain('and the selector carries no `expected_delivery`')
+          expect(policy).toContain('When a `model-gh` selector carries `expected_delivery`')
+          // and the one-post rule itself is still there for every other run
+          expect(policy).toContain('You MUST post exactly ONE comment or review per invocation.')
+        })
+
+        it('says a body edit alone satisfies update:<n>, so no extra post is owed', () => {
+          const update = bullet('- `expected_delivery: update:<n>`')
+
+          expect(update).toContain('A body edit alone satisfies it: post no extra comment for it.')
+        })
+
+        it('lets infer deliver several items, and says a PR review cannot be proven', () => {
+          const infer = bullet('- `expected_delivery: infer`')
+
+          expect(infer).toContain('several comments, issues or PRs')
+          expect(infer).toContain('does not cap them')
+          expect(infer).toContain('A PR review cannot be listed in the receipt and is not checked')
+          expect(infer).toContain('a comment, an issue or PR you created, or an issue body you edited')
+        })
+
+        it('instructs a receipt write under infer only', () => {
+          const lines = section()
+            .split('\n')
+            .filter(entry => entry.startsWith('- '))
+          const writers = lines.filter(entry => entry.includes('`delivery_receipt`'))
+
+          expect(writers).toHaveLength(1)
+          expect(writers[0]).toMatch(/^- `expected_delivery: infer`/u)
+          expect(bullet('- `expected_delivery: comment:<n>`')).not.toContain('receipt')
+          expect(bullet('- `expected_delivery: update:<n>`')).not.toContain('receipt')
+          expect(section()).toContain('Write a receipt only under `expected_delivery: infer`.')
+          // the policy stays static: no run value reaches it
+          expect(buildSystemPolicy).toHaveLength(0)
+        })
+      })
     })
 
     it('names a non-posting selector for response-mode none, and the user turn posts nothing', () => {

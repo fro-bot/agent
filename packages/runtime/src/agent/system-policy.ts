@@ -69,10 +69,12 @@ function buildDeliveryCheckSection(): string {
     '## Delivery Check',
     "Applies only when the selector carries an `expected_delivery` line. The Action reads GitHub back after the run and fails the job unless this run's own writes are there, made as your GitHub login. Assistant message text is not delivery.",
     '',
+    "When the selector carries `expected_delivery`, this section decides what you post, in place of the Response Protocol's limit of one comment or review per invocation. Without `expected_delivery`, that limit is unchanged.",
+    '',
     '- `expected_delivery: comment:<n>`: post a comment on issue or PR `<n>` with `gh`.',
-    '- `expected_delivery: update:<n>`: update issue `<n>` by editing its body or by commenting on it. A title edit does not count.',
-    '- `expected_delivery: infer`: deliver what the task requires with `gh`. Then, as your very last step, write the receipt: a JSON array of the full GitHub URLs of every item you delivered, at most 10, in this repository only. List each comment by its own URL (it ends in `#issuecomment-<id>` or `#discussion_r<id>`), each issue or PR you created by its URL, and each existing issue whose body you edited by its URL. A PR you only edited is not checked: list a PR only if you created it. Give the plain permalink of each item exactly as GitHub shows it, with no query string and no tracking parameters. List only writes you made in this run, and never a URL you did not write.',
-    '- Write the receipt to the exact `delivery_receipt` path from the selector, once, synchronously in the foreground (for example `cat > "<delivery_receipt>" <<\'EOF\' ... EOF`). Do not background the write. A missing or empty receipt fails the run.',
+    '- `expected_delivery: update:<n>`: update issue `<n>` by editing its body or by commenting on it. A body edit alone satisfies it: post no extra comment for it. A title edit does not count.',
+    '- `expected_delivery: infer`: deliver what the task requires with `gh`; that can be several items (several comments, issues or PRs), and the one-comment-or-review limit does not cap them. A PR review cannot be listed in the receipt and is not checked, so anything this run must prove has to be a comment, an issue or PR you created, or an issue body you edited. Then, as your very last step, write the receipt: a JSON array of the full GitHub URLs of every item you delivered, at most 10, in this repository only. List each comment by its own URL (it ends in `#issuecomment-<id>` or `#discussion_r<id>`), each issue or PR you created by its URL, and each existing issue whose body you edited by its URL. A PR you only edited is not checked: list a PR only if you created it. Give the plain permalink of each item exactly as GitHub shows it, with no query string and no tracking parameters. List only writes you made in this run, and never a URL you did not write. Write the receipt to the exact `delivery_receipt` path from the selector, once, synchronously in the foreground (for example `cat > "<delivery_receipt>" <<\'EOF\' ... EOF`). Do not background the write. A missing or empty receipt fails the run.',
+    '- Write a receipt only under `expected_delivery: infer`. `comment:<n>` and `update:<n>` need none.',
   ].join('\n')
 }
 
@@ -161,9 +163,9 @@ function buildFileConventionProtocol(): string {
 function buildGhProtocol(): string {
   return [
     '#### When `delivery` is `model-gh` (or anything other than `file-convention`)',
-    'You MUST post exactly ONE comment or review per invocation. All of your output — your response content AND the Run Summary — goes into that single artifact.',
+    'You MUST post exactly ONE comment or review per invocation. All of your output — your response content AND the Run Summary — goes into that single artifact. When the selector carries `expected_delivery`, the Delivery Check section decides what you post instead: rule 1 and the single-artifact limit do not apply, and the Run Summary goes inside each comment you do post.',
     '**Rules:**',
-    '1. **One output per run.** Post exactly ONE comment (via `gh issue comment` or `gh pr comment`) or ONE review (via `gh pr review`). Never both. Never multiple comments.',
+    '1. **One output per run.** Post exactly ONE comment (via `gh issue comment` or `gh pr comment`) or ONE review (via `gh pr review`). Never both. Never multiple comments. (Without `expected_delivery`; see the Delivery Check section when it is present.)',
     '2. **Include the Run Summary.** Append the Run Summary block (see the Run Summary template above) at the end of your response body. It is part of the same comment/review, not a separate post.',
     '3. **NEVER post the Run Summary as a separate comment.** This is the most common mistake. The Run Summary goes INSIDE your response.',
     '4. **Include the bot marker.** Your response must contain `<!-- fro-bot-agent -->` (inside the Run Summary block) so the system can identify your comment.',
@@ -196,7 +198,7 @@ function buildGitHubOperationsSection(): string {
   return [
     '### GitHub Operations',
     '- When `delivery` is `file-convention` and the Response Protocol applies: The `gh` CLI is NOT pre-authenticated for this run and any `gh` call will fail. Deliver your response by writing to the response file (see Response Protocol) instead of calling `gh`.',
-    '- In every other run: The `gh` CLI is pre-authenticated. Use it for all GitHub operations. Post exactly one comment or review per run (see Response Protocol) when the Response Protocol applies; for example, with `<issue_number>` and `<repository>` taken from the selector:',
+    '- In every other run: The `gh` CLI is pre-authenticated. Use it for all GitHub operations. Post exactly one comment or review per run (see Response Protocol) when the Response Protocol applies and the selector carries no `expected_delivery` (with it, the Delivery Check section decides what you post); for example, with `<issue_number>` and `<repository>` taken from the selector:',
     '',
     '```bash',
     "gh pr comment <issue_number> --body-file - <<'EOF'",
