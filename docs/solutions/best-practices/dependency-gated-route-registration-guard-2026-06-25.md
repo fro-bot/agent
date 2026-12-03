@@ -33,7 +33,10 @@ mounts each route behind a runtime **dependency-presence gate**:
 
 - `GET /operator/repos` mounts only if `deps.listBindings !== undefined`
 - `POST /operator/runs` mounts only if `deps.getBindingByRepo !== undefined && deps.launchWorkDeps !== undefined`
-- `GET /operator/runs` mounts only if `deps.runIndex !== undefined && deps.listBindings !== undefined`
+- `GET /operator/runs` mounts only if the browser guard deps are present (`allowlist`, `csrfSecret`,
+  `auditLogger`, `sessionStore`, which must be supplied all together or not at all) **and**
+  `deps.sessionStore`, `denylistCache`, `listBindings`, `allowlist`, `auditLogger`, `runIndex`,
+  `approvalRegistry` and `questionRegistry` are all defined
 - `POST /operator/runs/:runId/approvals/:requestId/decision` and
   `GET /operator/runs/:runId/approvals` mount only if `deps.approvalRegistry !== undefined`
 

@@ -33,7 +33,7 @@ Treat a pinned clone as authoritative for exactly one thing: what the currently 
 
 `AGENTS.md` already carries the rule:
 
-> Both are pinned to the `base_version` in `packages/harness/harness.config.json`, so what you read is what the harness ships. Re-pin them when that base moves — a source check against a stale clone can be confidently wrong.
+> The clone is pinned to the OpenCode V2 version in `packages/runtime/src/shared/opencode-v2-pin.json`, so what you read is what the Action runs. Re-pin it when that pin moves — a source check against a stale clone can be confidently wrong.
 
 Before concluding that upstream has not addressed something, check upstream's commit log on its actual default branch. For `anomalyco/opencode` that was `dev`, not `main` — a `main`-oriented check sees nothing even when the fix has landed. Since 2026-10-10 `dev` carries OpenCode 2 and the v1 line the harness ships lives on `v1`, so check `origin/v1` for fixes to the pinned base.
 

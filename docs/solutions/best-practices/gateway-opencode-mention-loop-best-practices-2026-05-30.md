@@ -75,18 +75,21 @@ const client = createOpencodeClient({baseUrl, headers})
 return {client, server: {url: baseUrl, close: () => {}}, shutdown: () => {}}
 ```
 ```ts
-// packages/gateway/src/execute/opencode-attach.ts — header injected here, never logged
-export function attachOpencode(baseURL: string, token: string): OpenCodeServerHandle {
-  return createRemoteOpenCodeHandle(baseURL, {Authorization: `Bearer ${token}`})
+// packages/gateway/src/execute/opencode-attach-v2.ts — header injected here, never logged
+export function attachOpencodeV2(baseURL: string, token: string): RemoteOpenCodeV2Client {
+  return createRemoteOpenCodeV2Client({baseUrl: baseURL, headers: workspaceAuthHeaders(token)})
 }
 ```
 
 ### 2. Bearer-token reverse proxy fronting a loopback-bound server
 
-OpenCode's SDK server has **no native auth**. So bind it to `127.0.0.1` only and make a
-bearer-token reverse proxy the sole sandbox-net-reachable surface. The proxy validates with
-`timingSafeEqual` (length pre-check, then constant-time compare) and rejects with a fixed 401
-body. Network isolation + proxy auth together are the trust model; neither alone is.
+The pinned OpenCode V2 server demands HTTP Basic auth with a per-spawn password, which the
+gateway never holds. So bind the server to `127.0.0.1` only and make a bearer-token reverse proxy
+the sole sandbox-net-reachable surface. The proxy validates the gateway's bearer with
+`timingSafeEqual` (length pre-check, then constant-time compare), rejects with a fixed 401
+body, and swaps the bearer for the current server's Basic credential, read from the holder on
+every request because a respawn changes the password. Network isolation + proxy auth together
+are the trust model; neither alone is.
 
 ```ts
 // apps/workspace-agent/src/main.ts
@@ -95,7 +98,7 @@ const OPENCODE_HOSTNAME = '127.0.0.1' // loopback only — never sandbox-net
 const PROXY_PORT = 9200               // the only reachable surface
 ```
 ```ts
-// apps/workspace-agent/src/opencode-proxy.ts
+// apps/workspace-agent/src/opencode-proxy-v2.ts
 let authorized = false
 if (presentedBuf.length === expectedBuf.length) authorized = timingSafeEqual(presentedBuf, expectedBuf)
 if (authorized === false) { res.writeHead(401, {'Content-Type': 'text/plain'}); res.end(UNAUTHORIZED_BODY); return }
@@ -195,7 +198,7 @@ evidence), current-generation root idle, and REST corroboration of the parent's 
 "Drain-completion gate" in [ARCHITECTURE.md](../../../ARCHITECTURE.md).
 
 ```ts
-// packages/gateway/src/execute/run-core.ts
+// packages/gateway/src/execute/run-core-v2.ts
 // signal aborted → 'timeout'; stream ended without session.idle → 'stream-ended' (both throw)
 // auth detection: trust response.status === 401 || response.status === 403 only
 ```
@@ -204,7 +207,7 @@ evidence), current-generation root idle, and REST corroboration of the parent's 
 
 - **Transport clarity** — knowing remote attach is just a `baseUrl` swap (with fetch-based SSE
   that honors headers) is what makes the bearer-proxy boundary viable instead of a rebuild.
-- **The proxy is the trust boundary** because the server has no auth of its own.
+- **The proxy is the trust boundary** because the server's Basic password is per-spawn and never leaves the workspace.
 - **No lock deletion in recovery + corroborated takeover** prevents an expired-but-still-writing
   holder from being displaced on a clock fact alone — a silent concurrency-corruption P0 that no
   happy-path test catches.
@@ -218,7 +221,7 @@ evidence), current-generation root idle, and REST corroboration of the parent's 
 ## When to Apply
 
 - Attaching OpenCode (or any SDK server) across containers/hosts over HTTP+SSE.
-- Fronting a no-auth local server with a bearer-token boundary.
+- Fronting a loopback-only local server with a bearer-token boundary.
 - Recovering stale runs at startup where another holder may have taken over (never delete the lock; corroborate first).
 - Streaming output to a user-visible sink during long-running async work.
 - Any long-running orchestration with concurrency caps and a per-resource lock.

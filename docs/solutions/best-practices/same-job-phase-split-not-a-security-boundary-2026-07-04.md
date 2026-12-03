@@ -121,7 +121,7 @@ The fix was an ordering change, not a redesign. In #1792 the mint step runs imme
 
 - In a job that runs untrusted or agent code, exchange any long-lived secret for a short-lived, narrowly scoped token **before** the untrusted step.
 - Pass only that token downstream, through a masked step output. Never use `GITHUB_ENV` or job-level `env` for it.
-- The token now has to outlive the agent run. Cap the agent step (`timeout-minutes: 40`) so the roughly 1-hour token leaves headroom for the trusted push. A finalization that runs past expiry fails closed at the push.
+- The token now has to outlive the agent run. The job cap is `timeout-minutes: 75` in `.github/workflows/fro-bot.yaml`; the `Run Fro Bot` step has no `timeout-minutes` of its own. The action's deadline is its `timeout:` input, which the `budget` step derives from the job cap minus a teardown reserve and the elapsed pre-action time, at most 3600000 ms. The App token lasts about an hour, so a run that spends its full budget can reach or pass its expiry. A finalization that runs past expiry fails closed at the push.
 
 ```yaml
 - name: Mint scoped App token for trusted finalization
@@ -133,7 +133,8 @@ The fix was an ordering change, not a redesign. In #1792 the mint step runs imme
 
 - name: Run Fro Bot
   uses: ./
-  timeout-minutes: 40
+  with:
+    timeout: ${{ github.event.inputs.correlation-id != '' && steps.budget.outputs.narration-timeout-ms || steps.budget.outputs.timeout-ms }}
 ```
 
 `scripts/fro-bot-workflow.test.ts` pins the ordering:
@@ -143,7 +144,7 @@ The fix was an ordering change, not a redesign. In #1792 the mint step runs imme
 - the job-level `env` carries neither;
 - the token reaches the push step only through the step output;
 - the mint is a plain `run:` of the checked-in script with no `uses:`, and its `env` is exactly the two secrets;
-- the agent's `timeout-minutes` is at most 45.
+- the `budget` step's `job_cap_ms` equals the job's `timeout-minutes`, and the action's `timeout` input is wired to that step's outputs.
 
 This ordering closes the escalation to the App private key. It deliberately leaves these open:
 
