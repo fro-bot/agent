@@ -21,37 +21,34 @@ tags:
 
 Two modules each held an identical copy of a small mapping function. They agreed, but duplicated rules drift, and this one decided whether a failed attempt could be retried — not somewhere drift is acceptable.
 
-The obvious home is the module that owns the type the helper operates on. That is the wrong answer here, and the reason is invisible unless you check how the two modules already import each other.
+The obvious home is the module that owns the type the helper operates on. That is right only when the module is a runtime leaf; the reason is invisible unless you check how the two modules already import each other.
 
 ## Guidance
 
 Before extracting, classify each existing edge between the two modules as **type-only** or **value**:
 
 ```ts
-// retry.ts
-import type {AttemptOutcome, AttemptResult} from "./prompt-sender.js"
-
-// prompt-sender.ts
-import {runPromptAttempt, type ExecutionDeadline} from "./retry.js"
+// prompt-sender-v2.ts
+import type {AttemptOutcome, AttemptResult} from './attempt-outcome.js' // erased
+import type {RunPromptAttemptV2Options} from './retry-v2.js' // erased
+import {runPromptAttemptV2} from './retry-v2.js' // real
 ```
 
-These are not symmetric. The first is erased at compile time and creates no runtime edge. The second is a real import. So the only runtime dependency runs `prompt-sender → retry`, even though each file names the other.
+A type-only import is erased at compile time and creates no runtime edge; a value import is real. The source graph names more edges than the runtime graph has, so the only way to know where a helper can live is to classify them.
 
-Moving the helper to `prompt-sender.ts` — the module that declares `AttemptOutcome`, and the intuitive owner — would force `retry.ts` to import it as a _value_. That converts the erased edge into a real one and closes the runtime cycle.
-
-Extracting toward `retry.ts` instead follows the existing runtime edge and adds nothing:
+The helper belongs in the module at the bottom of the runtime graph: `shouldRetryFromOutcome` lives in `src/features/agent/attempt-outcome.ts`, a pure leaf that must not import `retry-v2.ts` (the orchestrator, which already imports `reduceAttemptOutcome` from it). Both `retry-v2.ts` and `prompt-sender-v2.ts` import it from there, which follows edges they already have and adds none:
 
 ```ts
-// retry.ts — single source of truth
+// attempt-outcome.ts — single source of truth
 export function shouldRetryFromOutcome(outcome: AttemptOutcome): boolean {
   return outcome === 'turn_failed_retryable'
 }
 
-// prompt-sender.ts — already depends on retry at runtime
-import {runPromptAttempt, shouldRetryFromOutcome, …} from './retry.js'
+// retry-v2.ts and prompt-sender-v2.ts
+import {shouldRetryFromOutcome} from './attempt-outcome.js'
 ```
 
-Leave a comment recording _why_ the helper lives away from its type, or the next reader will move it back.
+Leave a comment recording _why_ the helper lives in the leaf and the leaf must not import the orchestrator, or the next reader will move it back.
 
 ## Why This Matters
 
