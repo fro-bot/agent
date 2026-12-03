@@ -104,8 +104,9 @@ function isNotFound(error: unknown): boolean {
 
 /**
  * A definite "no such issue" from the GraphQL issue query: every error is `NOT_FOUND` and located at
- * `repository.issue`. A `NOT_FOUND` on `repository` (or one with no path) says nothing about the issue: the repository
- * may be unreadable to this token, so it proves no absence.
+ * exactly `repository.issue`. A `NOT_FOUND` on `repository`, on a field nested under the issue such as
+ * `repository.issue.userContentEdits`, or with no path says nothing about the issue: the repository may be unreadable
+ * to this token, so it proves no absence.
  */
 function isIssueNotFound(error: unknown): boolean {
   if (!isNotFound(error)) return false
@@ -114,7 +115,7 @@ function isIssueNotFound(error: unknown): boolean {
     Array.isArray(errors) &&
     errors.every(entry => {
       const path = (entry as {path?: unknown} | null)?.path
-      return Array.isArray(path) && path[0] === 'repository' && path[1] === 'issue'
+      return Array.isArray(path) && path.length === 2 && path[0] === 'repository' && path[1] === 'issue'
     })
   )
 }
