@@ -489,14 +489,14 @@ A `schedule` or `workflow_dispatch` run with `response-mode: github` delivers th
 | Value | What a pass proves |
 | --- | --- |
 | `comment:<n>` | A comment on issue or PR `n`, written by the run's identity at or after the run's start |
-| `update:<n>` | A body edit of issue `n` by the run's identity at or after the run's start (any of the issue's last 20 body edits counts), or a comment on `n` that meets the `comment:<n>` rule. A PR never satisfies it, and a title edit proves nothing: it leaves no record in the edit history, and the issue's update time also moves for comments and labels |
+| `update:<n>` | A body edit of issue `n` by the run's identity at or after the run's start (any of the issue's last 20 body edits counts; the creation entry GitHub lists in that history is not an edit), or a comment on `n` that meets the `comment:<n>` rule. A PR never satisfies it, and a title edit proves nothing: it leaves no record in the edit history, and the issue's update time also moves for comments and labels |
 | `infer` | Every item in the agent's receipt is a real write by the run's identity at or after the run's start, in this repository |
 
 Under `infer`, the agent is told to write a receipt as its last step: a JSON array of at most 10 URLs, in a run-scoped file under `RUNNER_TEMP` (`src/features/agent/delivery-receipt.ts`). The Action treats it as a claim. It parses each URL into an owner, repository, number and comment id, and queries only the run's own repository with those numbers. It never fetches a receipt URL as written. The agent is told to list each item's plain permalink, with no query string or tracking parameters (a URL with a query string is `wrong-target`), and an item listed twice is read once. Each item is read back by its form:
 
-- A comment URL (`#issuecomment-<id>`, or `#discussion_r<id>` on a PR) verifies when the comment's author is the run's identity, it was created at or after the run's start, and its parent is the issue or PR named in the URL.
+- A comment URL (`#issuecomment-<id>`, or `#discussion_r<id>` on a PR) verifies when the comment's author is the run's identity, it was created at or after the run's start, and its parent is the issue or PR named in the URL. The path kind counts: a `/pull/<n>` URL needs a comment on a PR, and an `/issues/<n>` URL a comment on an issue.
 - A bare issue URL verifies a creation (the creator is the run's identity and it was created after the start) or a body edit. A comment on that issue does not count.
-- A bare PR URL verifies a creation only. A PR edited during the run, but created earlier, fails. PR review URLs (`#pullrequestreview-…`) and any other fragment are not accepted in this release.
+- A bare PR URL verifies a creation only. A PR edited during the run, but created earlier, fails. PR review URLs (`#pullrequestreview-…`) and any other fragment are not accepted in this release, so a PR review can't be proven under `infer`: the agent is told that what the run must prove has to be a comment, a created issue or PR, or an issue-body edit.
 
 `infer` does not judge content. It catches a run that delivered nothing, left its report as assistant text, or stopped before its write. It does not catch a run that wrote the wrong thing and listed it.
 
@@ -504,9 +504,11 @@ A failed check ends the job with exit 1 and one message that names the reason an
 
 - `not-delivered`: the read worked and found no matching write. A missing, empty or malformed receipt is also `not-delivered`, and so is a run that ended on a recoverable agent error (the Action's own error comment doesn't count).
 - `wrong-target`: a receipt item isn't an item of this repository (another repository or host, a query string, an unsupported fragment, or text that isn't a URL). The Action makes no API call for a receipt that has one.
-- `unverifiable`: the Action couldn't prove the answer either way: the run's identity couldn't be resolved, a read failed, or the 15 second budget for the identity lookup and all reads ran out.
+- `unverifiable`: the Action couldn't prove the answer either way: the run's identity couldn't be resolved, a read failed (including a repository-level `NOT_FOUND`, which says nothing about one issue), or the 15 second budget for the identity lookup and all reads ran out.
 
 When more than one reason applies, `wrong-target` outranks `unverifiable`, which outranks `not-delivered`. A run that already failed keeps its own outcome and reason, and the check doesn't run.
+
+When a run passes `comment:<n>`, the `delivery-kind` output reports `comment` even if the Action's own count of the run's posts missed the write. For every other form it is the Action's count of posted comments and reviews, so it can say `none` for a verified `update:<n>` body edit or an `infer` run: treat it as a heuristic and use the job result to judge delivery.
 
 Two limits to know before you adopt it:
 

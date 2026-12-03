@@ -12,8 +12,8 @@ describe('parseReceiptUrl', () => {
   it.each([
     [`${BASE}/issues/12`, {kind: 'issue', number: 12}],
     [`${BASE}/pull/7`, {kind: 'pull', number: 7}],
-    [`${BASE}/issues/12#issuecomment-345`, {kind: 'issue-comment', number: 12, commentId: 345}],
-    [`${BASE}/pull/7#issuecomment-345`, {kind: 'issue-comment', number: 7, commentId: 345}],
+    [`${BASE}/issues/12#issuecomment-345`, {kind: 'issue-comment', number: 12, commentId: 345, parent: 'issue'}],
+    [`${BASE}/pull/7#issuecomment-345`, {kind: 'issue-comment', number: 7, commentId: 345, parent: 'pull'}],
     [`${BASE}/pull/7#discussion_r987`, {kind: 'review-comment', number: 7, commentId: 987}],
     ['https://GitHub.com/FRO-BOT/Agent/issues/3', {kind: 'issue', number: 3}],
   ])('parses %s', (url, expected) => {
@@ -91,7 +91,7 @@ describe('readDeliveryReceipt', () => {
     expect(receipt).toEqual({
       status: 'targets',
       targets: [
-        {kind: 'issue-comment', number: 12, commentId: 345},
+        {kind: 'issue-comment', number: 12, commentId: 345, parent: 'issue'},
         {kind: 'review-comment', number: 7, commentId: 987},
         {kind: 'issue', number: 4},
       ],

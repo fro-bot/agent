@@ -45,7 +45,9 @@ function httpError(status: number): Error {
 }
 
 function notFoundGraphqlError(): Error {
-  return Object.assign(new Error('Could not resolve to an Issue'), {errors: [{type: 'NOT_FOUND'}]})
+  return Object.assign(new Error('Could not resolve to an Issue'), {
+    errors: [{type: 'NOT_FOUND', path: ['repository', 'issue']}],
+  })
 }
 
 /** A stubbed client. `issues` maps an issue number to its GraphQL evidence; a number it lacks is not an issue. */
@@ -281,6 +283,38 @@ describe('update:<n>', () => {
     expect(result).toMatchObject({passed: false, reason: 'not-delivered'})
   })
 
+  it('does not let the issue creation entry in the edit history satisfy update:<n>', async () => {
+    // #given an issue the identity created in the run: GitHub lists its creation as a node whose editedAt is createdAt
+    const client = createClient({
+      issues: {4: {author: VIEWER, createdAt: DURING_RUN, edits: [edit(VIEWER, DURING_RUN)]}},
+    })
+
+    // #when / #then no edit happened, so nothing is delivered
+    expect(await check(client, {kind: 'update', number: 4})).toMatchObject({passed: false, reason: 'not-delivered'})
+  })
+
+  it('still counts a real edit made in the same second as the creation', async () => {
+    const client = createClient({
+      issues: {4: {author: VIEWER, createdAt: DURING_RUN, edits: [edit(VIEWER, DURING_RUN), edit(VIEWER, DURING_RUN)]}},
+    })
+
+    expect((await check(client, {kind: 'update', number: 4})).passed).toBe(true)
+  })
+
+  it('counts a later edit by the identity next to the creation entry', async () => {
+    const client = createClient({
+      issues: {
+        4: {
+          author: VIEWER,
+          createdAt: A_SECOND_EARLIER,
+          edits: [edit(VIEWER, DURING_RUN), edit(VIEWER, A_SECOND_EARLIER)],
+        },
+      },
+    })
+
+    expect((await check(client, {kind: 'update', number: 4})).passed).toBe(true)
+  })
+
   it('counts an edit made in the start second', async () => {
     const result = await check(createClient({issues: {4: {edits: [edit(VIEWER, IN_START_SECOND)]}}}), {
       kind: 'update',
@@ -342,6 +376,35 @@ describe('update:<n>', () => {
     expect(client.listComments).not.toHaveBeenCalled()
   })
 
+  it('is unverifiable, not not-delivered, when the repository itself is NOT_FOUND', async () => {
+    // #given a repository-level NOT_FOUND (an unreadable repository says nothing about issue #4), and no comments
+    const client = createClient()
+    client.graphql.mockImplementation(async (query: string) => {
+      if (!query.includes('repository')) return {viewer: {login: VIEWER}}
+      throw Object.assign(new Error('Could not resolve to a Repository'), {
+        errors: [{type: 'NOT_FOUND', path: ['repository']}],
+      })
+    })
+
+    // #when
+    const result = await check(client, {kind: 'update', number: 4})
+
+    // #then
+    expect(result).toMatchObject({passed: false, reason: 'unverifiable'})
+    expect(client.getIssue).toHaveBeenCalled()
+  })
+
+  it('is unverifiable when a NOT_FOUND carries no path, and still falls back to a matching comment', async () => {
+    const ambiguous = (): Error => Object.assign(new Error('nope'), {errors: [{type: 'NOT_FOUND'}]})
+    const client = createClient({comments: () => [comment(VIEWER, DURING_RUN)]})
+    client.graphql.mockImplementation(async (query: string) => {
+      if (!query.includes('repository')) return {viewer: {login: VIEWER}}
+      throw ambiguous()
+    })
+
+    expect((await check(client, {kind: 'update', number: 4})).passed).toBe(true)
+  })
+
   it('is unverifiable when the edit history cannot be read and no comment matches', async () => {
     const client = createClient()
     client.graphql.mockImplementation(async (query: string) => {
@@ -358,7 +421,11 @@ describe('infer', () => {
     await writeReceipt([`${BASE}/issues/12#issuecomment-345`, `${BASE}/pull/7#discussion_r987`])
     const client = createClient()
     client.getComment.mockResolvedValue({
-      data: {issue_url: `https://api.github.com/repos/${REPOSITORY}/issues/12`, ...comment(VIEWER, DURING_RUN)},
+      data: {
+        issue_url: `https://api.github.com/repos/${REPOSITORY}/issues/12`,
+        html_url: `${BASE}/issues/12#issuecomment-345`,
+        ...comment(VIEWER, DURING_RUN),
+      },
     })
     client.getReviewComment.mockResolvedValue({
       data: {pull_request_url: `https://api.github.com/repos/${REPOSITORY}/pulls/7`, ...comment(VIEWER, DURING_RUN)},
@@ -383,7 +450,11 @@ describe('infer', () => {
     await writeReceipt([`${BASE}/issues/12#issuecomment-345`, `${BASE}/issues/12#issuecomment-345`])
     const client = createClient()
     client.getComment.mockResolvedValue({
-      data: {issue_url: `https://api.github.com/repos/${REPOSITORY}/issues/12`, ...comment(VIEWER, DURING_RUN)},
+      data: {
+        issue_url: `https://api.github.com/repos/${REPOSITORY}/issues/12`,
+        html_url: `${BASE}/issues/12#issuecomment-345`,
+        ...comment(VIEWER, DURING_RUN),
+      },
     })
 
     const result = await check(client, {kind: 'infer'})
@@ -408,6 +479,29 @@ describe('infer', () => {
     })
 
     expect((await check(client, {kind: 'infer'})).passed).toBe(true)
+  })
+
+  it('passes a bare issue URL on creation alone, with no edit in the history', async () => {
+    await writeReceipt([`${BASE}/issues/9`])
+    const client = createClient({issues: {9: {author: VIEWER, createdAt: DURING_RUN}}})
+
+    expect(await check(client, {kind: 'infer'})).toEqual({
+      passed: true,
+      targets: [{kind: 'issue', result: 'verified'}],
+    })
+  })
+
+  it('is unverifiable, not not-delivered, for a bare issue URL when the repository is NOT_FOUND', async () => {
+    await writeReceipt([`${BASE}/issues/9`])
+    const client = createClient()
+    client.graphql.mockImplementation(async (query: string) => {
+      if (!query.includes('repository')) return {viewer: {login: VIEWER}}
+      throw Object.assign(new Error('Could not resolve to a Repository'), {
+        errors: [{type: 'NOT_FOUND', path: ['repository']}],
+      })
+    })
+
+    expect(await check(client, {kind: 'infer'})).toMatchObject({passed: false, reason: 'unverifiable'})
   })
 
   it('fails an old issue that was only labelled or commented on in the run (AE5)', async () => {
@@ -442,10 +536,83 @@ describe('infer', () => {
     await writeReceipt([`${BASE}/issues/12#issuecomment-345`])
     const client = createClient()
     client.getComment.mockResolvedValue({
-      data: {issue_url: `https://api.github.com/repos/${REPOSITORY}/issues/99`, ...comment(VIEWER, DURING_RUN)},
+      data: {
+        issue_url: `https://api.github.com/repos/${REPOSITORY}/issues/99`,
+        html_url: `${BASE}/issues/99#issuecomment-345`,
+        ...comment(VIEWER, DURING_RUN),
+      },
     })
 
     expect(await check(client, {kind: 'infer'})).toMatchObject({passed: false, reason: 'not-delivered'})
+  })
+
+  it('fails a /pull/<n> comment URL when the comment sits on an issue with that number', async () => {
+    await writeReceipt([`${BASE}/pull/12#issuecomment-345`])
+    const client = createClient()
+    client.getComment.mockResolvedValue({
+      data: {
+        issue_url: `https://api.github.com/repos/${REPOSITORY}/issues/12`,
+        html_url: `${BASE}/issues/12#issuecomment-345`,
+        ...comment(VIEWER, DURING_RUN),
+      },
+    })
+
+    expect(await check(client, {kind: 'infer'})).toMatchObject({passed: false, reason: 'not-delivered'})
+  })
+
+  it('fails an /issues/<n> comment URL when the comment sits on a PR with that number', async () => {
+    await writeReceipt([`${BASE}/issues/12#issuecomment-345`])
+    const client = createClient()
+    client.getComment.mockResolvedValue({
+      data: {
+        issue_url: `https://api.github.com/repos/${REPOSITORY}/issues/12`,
+        html_url: `${BASE}/pull/12#issuecomment-345`,
+        ...comment(VIEWER, DURING_RUN),
+      },
+    })
+
+    expect(await check(client, {kind: 'infer'})).toMatchObject({passed: false, reason: 'not-delivered'})
+  })
+
+  it('passes a /pull/<n> comment URL for a comment on that PR', async () => {
+    await writeReceipt([`${BASE}/pull/12#issuecomment-345`])
+    const client = createClient()
+    client.getComment.mockResolvedValue({
+      data: {
+        issue_url: `https://api.github.com/repos/${REPOSITORY}/issues/12`,
+        html_url: `${BASE}/pull/12#issuecomment-345`,
+        ...comment(VIEWER, DURING_RUN),
+      },
+    })
+
+    expect((await check(client, {kind: 'infer'})).passed).toBe(true)
+  })
+
+  it('does not let the correct URL mask the wrong one for the same comment id', async () => {
+    // #given the comment is on issue #12; the receipt lists it under both path kinds
+    await writeReceipt([`${BASE}/issues/12#issuecomment-345`, `${BASE}/pull/12#issuecomment-345`])
+    const client = createClient()
+    client.getComment.mockResolvedValue({
+      data: {
+        issue_url: `https://api.github.com/repos/${REPOSITORY}/issues/12`,
+        html_url: `${BASE}/issues/12#issuecomment-345`,
+        ...comment(VIEWER, DURING_RUN),
+      },
+    })
+
+    // #when
+    const result = await check(client, {kind: 'infer'})
+
+    // #then both claims are read, and the wrong one fails the run
+    expect(result).toEqual({
+      passed: false,
+      reason: 'not-delivered',
+      targets: [
+        {kind: 'issue-comment', result: 'verified'},
+        {kind: 'issue-comment', result: 'not-delivered'},
+      ],
+    })
+    expect(client.getComment).toHaveBeenCalledTimes(2)
   })
 
   it('fails a review comment whose PR differs from the URL number', async () => {
@@ -465,7 +632,11 @@ describe('infer', () => {
     await writeReceipt([`${BASE}/issues/12#issuecomment-345`])
     const client = createClient()
     client.getComment.mockResolvedValue({
-      data: {issue_url: `https://api.github.com/repos/${REPOSITORY}/issues/12`, ...written},
+      data: {
+        issue_url: `https://api.github.com/repos/${REPOSITORY}/issues/12`,
+        html_url: `${BASE}/issues/12#issuecomment-345`,
+        ...written,
+      },
     })
 
     expect(await check(client, {kind: 'infer'})).toMatchObject({passed: false, reason: 'not-delivered'})
@@ -587,6 +758,7 @@ describe('the shared deadline', () => {
               resolve({
                 data: {
                   issue_url: `https://api.github.com/repos/${REPOSITORY}/issues/${request.comment_id}`,
+                  html_url: `${BASE}/issues/${request.comment_id}#issuecomment-${request.comment_id}`,
                   ...comment(VIEWER, DURING_RUN),
                 },
               }),

@@ -102,6 +102,23 @@ function isNotFound(error: unknown): boolean {
   )
 }
 
+/**
+ * A definite "no such issue" from the GraphQL issue query: every error is `NOT_FOUND` and located at
+ * `repository.issue`. A `NOT_FOUND` on `repository` (or one with no path) says nothing about the issue: the repository
+ * may be unreadable to this token, so it proves no absence.
+ */
+function isIssueNotFound(error: unknown): boolean {
+  if (!isNotFound(error)) return false
+  const errors = (error as {errors?: unknown}).errors
+  return (
+    Array.isArray(errors) &&
+    errors.every(entry => {
+      const path = (entry as {path?: unknown} | null)?.path
+      return Array.isArray(path) && path[0] === 'repository' && path[1] === 'issue'
+    })
+  )
+}
+
 /** Whole-second boundary: GitHub timestamps have one-second precision, so the start second itself counts. */
 function atOrAfter(timestamp: string | null | undefined, startSecondMs: number): boolean {
   if (timestamp == null) return false
@@ -168,15 +185,32 @@ function createVerifier(params: {
       if (response.repository == null) throw new Error('repository is not readable')
       return response.repository.issue ?? null
     } catch (error) {
-      if (isNotFound(error)) return null
+      if (isIssueNotFound(error)) return null
+      // A repository-level or unlocated NOT_FOUND must stay unproven. `settle` reads any all-NOT_FOUND error as absence,
+      // so it is rethrown as a plain error.
+      if (isNotFound(error)) throw new Error('issue could not be resolved', {cause: error})
       throw error
     }
   }
 
+  /**
+   * The issue's body edits, without its creation entry. GitHub lists the creation as an `userContentEdits` node whose
+   * `editedAt` is the issue's `createdAt` (probe, #2414), so counting it would let a creation stand in for an edit.
+   * Matching the timestamp rather than "the oldest node" holds when the history is cut at the window, and only one node
+   * is dropped so a real edit in the same second as the creation is kept (the creation is the one by the author).
+   */
+  const bodyEdits = (issue: IssueEvidence): readonly EditNode[] => {
+    const nodes = (issue.userContentEdits?.nodes ?? []).filter((node): node is EditNode => node != null)
+    const created = issue.createdAt == null ? Number.NaN : Date.parse(issue.createdAt)
+    const atCreation = (node: EditNode): boolean => Date.parse(node.editedAt ?? '') === created
+    const creation =
+      nodes.find(node => atCreation(node) && isLogin(node.editor?.login, issue.author?.login ?? '')) ??
+      nodes.find(atCreation)
+    return nodes.filter(node => node !== creation)
+  }
+
   const editedByViewer = (issue: IssueEvidence): boolean =>
-    (issue.userContentEdits?.nodes ?? []).some(
-      node => node != null && isLogin(node.editor?.login, viewer) && atOrAfter(node.editedAt, startSecondMs),
-    )
+    bodyEdits(issue).some(node => isLogin(node.editor?.login, viewer) && atOrAfter(node.editedAt, startSecondMs))
 
   async function checkComments(number: number): Promise<TargetResult> {
     try {
@@ -239,6 +273,16 @@ function createVerifier(params: {
     return match !== null && Number(match[1]) === number
   }
 
+  /**
+   * The kind of parent a conversation comment sits on, from its `html_url`: GitHub shows a PR's comments under `/pull/<n>`
+   * and an issue's under `/issues/<n>`, while `issue_url` is `/issues/<n>` for both. Anything else is `unknown`.
+   */
+  const htmlParentKind = (url: string | undefined): 'issue' | 'pull' | 'unknown' => {
+    const section = /\/(issues|pull)\/\d+#issuecomment-\d+$/u.exec(url ?? '')?.[1]
+    if (section === 'issues') return 'issue'
+    return section === 'pull' ? 'pull' : 'unknown'
+  }
+
   async function checkTarget(target: ReceiptTarget): Promise<TargetResult> {
     try {
       switch (target.kind) {
@@ -247,6 +291,7 @@ function createVerifier(params: {
             octokit.rest.issues.getComment({owner, repo, comment_id: target.commentId, request}),
           )
           return parentIs(data.issue_url, 'issues', target.number) &&
+            htmlParentKind(data.html_url) === target.parent &&
             isLogin(data.user?.login, viewer) &&
             atOrAfter(data.created_at, startSecondMs)
             ? 'verified'
@@ -291,7 +336,14 @@ function createVerifier(params: {
 function uniqueTargets(targets: readonly ReceiptTarget[]): readonly ReceiptTarget[] {
   const seen = new Set<string>()
   return targets.filter(target => {
-    const key = `${target.kind}:${target.number}:${'commentId' in target ? target.commentId : ''}`
+    // The parent kind is part of the identity: `/issues/12#issuecomment-1` and `/pull/12#issuecomment-1` are different
+    // claims, and merging them would let the correct one mask the wrong one.
+    const key = [
+      target.kind,
+      target.number,
+      'commentId' in target ? target.commentId : '',
+      target.kind === 'issue-comment' ? target.parent : '',
+    ].join(':')
     if (seen.has(key)) return false
     seen.add(key)
     return true

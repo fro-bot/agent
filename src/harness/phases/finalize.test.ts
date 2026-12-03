@@ -2569,7 +2569,8 @@ describe('runFinalize expect-delivery check', () => {
 
     const result = await run()
 
-    expect(result).toEqual({exitCode: 0, deliveryKind: 'none'})
+    // The read-back proved the comment even though the execution counter saw no write, so the output says `comment`.
+    expect(result).toEqual({exitCode: 0, deliveryKind: 'comment'})
     expect(mocks.setFailed).not.toHaveBeenCalled()
     expect(mocks.runDeliveryCheck).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -2581,6 +2582,12 @@ describe('runFinalize expect-delivery check', () => {
         startTime,
       }),
     )
+  })
+
+  it('keeps delivery-kind none for a verified update, which is not a comment', async () => {
+    const {run} = arrange({bootstrap: {expectDelivery: {kind: 'update', number: 12}}})
+
+    expect(await run()).toEqual({exitCode: 0, deliveryKind: 'none'})
   })
 
   it('records one delivery.check event with the result and each target', async () => {

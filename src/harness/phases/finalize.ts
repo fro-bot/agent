@@ -319,9 +319,10 @@ export async function runFinalizeWithResult(
   }
   const finish = async (
     incomingExitCode: number,
-    deliveryKind: ResponseDeliveryKind = 'none',
+    countedDeliveryKind: ResponseDeliveryKind = 'none',
     endedOnRecoverableLlmError = false,
   ): Promise<FinalizeResult> => {
+    let deliveryKind = countedDeliveryKind
     let exitCode = incomingExitCode
     let deliveryFailureReason: DeliveryFailureReason | undefined
     // Only a clean run is checked: an earlier failure keeps its outcome and its reason. A run that ended on a recoverable
@@ -344,6 +345,9 @@ export async function runFinalizeWithResult(
         core.setFailed(formatDeliveryFailure(check))
         exitCode = 1
         deliveryFailureReason = check.reason
+      } else if (bootstrap.expectDelivery.kind === 'comment' && deliveryKind === 'none') {
+        // The execution counter can miss a `gh` write, but the read-back proved this comment: report what was verified.
+        deliveryKind = 'comment'
       }
     }
     setDeliveryKindOutput(deliveryKind)

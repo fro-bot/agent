@@ -18,8 +18,17 @@ export type ReceiptTarget =
   | {readonly kind: 'issue'; readonly number: number}
   /** `/pull/<n>`: a creation only. */
   | {readonly kind: 'pull'; readonly number: number}
-  /** `#issuecomment-<id>`: a comment on an issue or on a PR's conversation, whose parent is `number`. */
-  | {readonly kind: 'issue-comment'; readonly number: number; readonly commentId: number}
+  /**
+   * `#issuecomment-<id>`: a conversation comment whose parent is `number`. `parent` is the path kind the URL claimed
+   * (`issues` or `pull`); the read-back must find the comment on that kind of parent, so a `/pull/12` URL cannot vouch
+   * for a comment on issue #12.
+   */
+  | {
+      readonly kind: 'issue-comment'
+      readonly number: number
+      readonly commentId: number
+      readonly parent: 'issue' | 'pull'
+    }
   /** `#discussion_r<id>`: a PR review comment on PR `number`. */
   | {readonly kind: 'review-comment'; readonly number: number; readonly commentId: number}
 
@@ -84,7 +93,7 @@ export function parseReceiptUrl(raw: string, scope: ReceiptScope): ReceiptTarget
   const issueComment = ISSUE_COMMENT_FRAGMENT.exec(fragment)
   if (issueComment !== null) {
     const commentId = toSafeInteger(issueComment[1] ?? '')
-    return commentId === null ? null : {kind: 'issue-comment', number, commentId}
+    return commentId === null ? null : {kind: 'issue-comment', number, commentId, parent: isPull ? 'pull' : 'issue'}
   }
 
   const reviewComment = REVIEW_COMMENT_FRAGMENT.exec(fragment)
