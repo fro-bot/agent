@@ -54,8 +54,9 @@ Existing signals don't close the gap:
 - R8. After the run, the Action reads back each declared target or receipt item. Each kind verifies differently:
   - A comment verifies when its author is the run's identity and it was created after the run started.
   - A new issue or PR listed in a receipt verifies when its creator is the run's identity and it was created after the run started. An older item edited during the run does not count as new.
-  - An issue body edit verifies when the issue's last editor is the run's identity and the last edit time is after the run started. If the edit metadata is missing or unreadable, the edit fails as `unverifiable`.
-- R9. The run's identity is resolved for each kind of token the Action can hold. If it can't be resolved, every target fails as `unverifiable`, and the check never falls back to a guessed login.
+  - An issue body edit verifies when the issue's last editor is the run's identity and the last edit time is after the run started. If the edit metadata is missing or unreadable, the edit fails as `unverifiable`. Edits to existing PRs don't count.
+  - "After the run started" means at or after the run's start, rounded down to whole seconds, because GitHub timestamps have one-second precision. Clock skew between the runner and GitHub moves this boundary by the size of the skew.
+- R9. The run's identity is resolved from the token the run holds. The first release verifies this for PATs. If it can't be resolved, every target fails as `unverifiable`, and the check never falls back to a guessed login.
 - R10. Read-back has a bounded total time. An API error or a timeout fails the target as `unverifiable`.
 
 **Outcome**
@@ -106,7 +107,7 @@ Existing signals don't close the gap:
 - **Verify the deliverable instead of intercepting writes.** While the agent holds its own token, any interception point can be bypassed. A read-back of a named or listed target can't pass without a real write by the run's identity.
 - **Two explicit forms plus `infer`.** Explicit declarations name a target that already exists, either a comment on it or an update to it, so the read-back always has something concrete to read. Creations have no URL before the run, so they come through the receipt.
 - **`infer`'s guarantee is stated narrowly.** It verifies that the agent's claimed writes are real. That catches the confirmed #2414 failures, all of which delivered nothing. It doesn't judge whether the claimed writes were the right ones.
-- **Body edits use edit metadata, not activity time.** REST shows an issue's creator and its last activity, which can't prove who edited the body or when. GraphQL exposes an issue's last editor and last edit time. Planning starts by checking those fields with real PAT and App tokens. A check that can't read them fails closed.
+- **Body edits use edit metadata, not activity time.** REST shows an issue's creator and its last activity, which can't prove who edited the body or when. GraphQL exposes an issue's last editor and last edit time. Planning starts by checking those fields with a real PAT. A check that can't read them fails closed.
 - **Fail closed when uncertain.** An unresolved identity, missing edit metadata, an API error or a timeout all fail the run as `unverifiable`. The caller opted in to a red check, so an unproven delivery doesn't pass.
 - **The caller opts in, and a failed check fails the job.** A caller who opts in wants a red check when delivery is missing. Callers who don't opt in see nothing new.
 - **Prior work:** #2428 made a lost GitHub login fail fast for `model-gh`. #2438 shipped `activity_seen` as an informational read-back after a shell-text guard was rejected. This design replaces neither. It adds the check those two couldn't make.
@@ -117,7 +118,7 @@ Existing signals don't close the gap:
 
 - How the declaration is expressed: one input with a small grammar, or separate inputs.
 - Where the receipt lives, how the agent learns its path, and whether the agent can pre-seed or replace it before the Action reads it.
-- How the run's identity is resolved for a PAT, for `GITHUB_TOKEN` and for an App installation token. The current `GET /user` lookup fails for installation tokens.
+- How the run's identity is resolved for `GITHUB_TOKEN` and for an App installation token. The first release covers PATs only, and the current `GET /user` lookup fails for installation tokens.
 - Whether a declared target is also passed to the agent's prompt, so the agent knows what it owes without `infer`.
 - How the run-start boundary handles GitHub's one-second timestamps and runner clock skew.
 
