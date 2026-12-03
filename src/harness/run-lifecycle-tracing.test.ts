@@ -192,6 +192,8 @@ interface RunPlan {
   readonly lock?: 'held-by-other' | 'error'
   readonly cacheRestore?: 'null'
   readonly execute?: 'timeout' | 'throw-with-secret' | 'throws-in-session-prep'
+  /** `expect-delivery` failed an otherwise clean run: finalize hands the run a delivery reason. */
+  readonly deliveryCheck?: 'not-delivered'
   readonly sandboxRestore?: 'unsafe' | 'never-started'
   readonly cleanup?: 'throws'
   readonly cacheSaveOutcome?: 'persisted'
@@ -479,10 +481,11 @@ async function arrange(plan: RunPlan): Promise<void> {
     })
   } else vi.mocked(runExecute).mockResolvedValue(executed)
   vi.mocked(runReviewReconciliation).mockResolvedValue({reconciled: false, reason: 'not-applicable'})
-  vi.mocked(runFinalizeWithResult).mockResolvedValue({
-    exitCode: plan.execute === 'timeout' ? 1 : 0,
-    deliveryKind: 'none',
-  })
+  vi.mocked(runFinalizeWithResult).mockResolvedValue(
+    plan.deliveryCheck === undefined
+      ? {exitCode: plan.execute === 'timeout' ? 1 : 0, deliveryKind: 'none'}
+      : {exitCode: 1, deliveryKind: 'none', deliveryFailureReason: plan.deliveryCheck},
+  )
   if (plan.cleanup === 'throws') vi.mocked(runCleanup).mockRejectedValue(new Error('cleanup boom'))
   else {
     vi.mocked(runCleanup).mockResolvedValue({
@@ -764,6 +767,19 @@ describe('run with lifecycle tracing', () => {
       expect(attr(rootOf(spans), 'fro_bot.exit_code')).toBe(1)
       expect(attr(byName(spans, 'bootstrap'), 'fro_bot.reason')).toBe('bootstrap-failed')
       expect(attr(rootOf(spans), 'fro_bot.reason')).toBeUndefined()
+    })
+
+    it('a clean run whose expect-delivery check failed ends failed, with the delivery reason on the root', async () => {
+      // #given finalize hands back not-delivered for an otherwise clean run
+      const {exitCode, spans} = await execute({deliveryCheck: 'not-delivered'})
+
+      // #then the root, the exit code and the final outcome say so
+      expect(exitCode).toBe(1)
+      expect(attr(rootOf(spans), 'fro_bot.outcome')).toBe('failed')
+      expect(attr(rootOf(spans), 'fro_bot.reason')).toBe('not-delivered')
+      expect(attr(rootOf(spans), 'fro_bot.exit_code')).toBe(1)
+      const core = await import('@actions/core')
+      expect(vi.mocked(core.setOutput)).toHaveBeenCalledWith('invocation-outcome', 'failed')
     })
 
     it('a run whose model cannot reach GitHub stops after routing, before dedup: the root says github-auth-unavailable; exit 1', async () => {

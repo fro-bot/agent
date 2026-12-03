@@ -290,7 +290,7 @@ On `model-gh` runs the agent holds the token and writes to GitHub itself. Finali
 
 - The reader rejects every malformed case with a typed reason, and the prompt and policy tests pin the new fields and rule.
 
-- [ ] **Unit 4: Read-back at finalize and outcome**
+- [x] **Unit 4: Read-back at finalize and outcome**
 
 **Goal:** Verify each target, fail the job with a reason, and record the result on the root.
 

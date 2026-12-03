@@ -29,6 +29,7 @@ const mocks = vi.hoisted(() => ({
   readAndParseResponseFile: vi.fn(),
   postComment: vi.fn(),
   runBrokeredPush: vi.fn<RunBrokeredPushMock>(),
+  runDeliveryCheck: vi.fn(),
   createExecAdapter: vi.fn().mockReturnValue({exec: vi.fn(), getExecOutput: vi.fn()}),
 }))
 
@@ -53,6 +54,11 @@ vi.mock('../../features/agent/response-post.js', () => ({
 vi.mock('../../features/comments/index.js', async () => {
   const actual: object = await vi.importActual('../../features/comments/index.js')
   return {...actual, postComment: mocks.postComment}
+})
+
+vi.mock('./delivery-check.js', async () => {
+  const actual = await vi.importActual<typeof import('./delivery-check.js')>('./delivery-check.js')
+  return {...actual, runDeliveryCheck: mocks.runDeliveryCheck}
 })
 
 vi.mock('../../features/delegated/brokered-push.js', () => ({
@@ -2505,5 +2511,148 @@ describe('runFinalize repository activity read-back', () => {
     // #then the feed is never read and nothing is set
     expect(listRepoEvents).not.toHaveBeenCalled()
     expect(t.traceRoot.setAttribute).not.toHaveBeenCalled()
+  })
+})
+
+describe('runFinalize expect-delivery check', () => {
+  const startTime = Date.parse('2026-12-03T04:11:37.500Z')
+  const receiptPath = '/runner/temp/fro-bot-response/55-1/nonce.receipt.json'
+  const passed = {passed: true, targets: [{kind: 'comment', result: 'verified'}]}
+  const failed = {passed: false, reason: 'not-delivered', targets: [{kind: 'comment', result: 'not-delivered'}]}
+
+  function arrange(
+    overrides: {
+      readonly bootstrap?: Partial<BootstrapPhaseResult>
+      readonly execution?: Partial<ExecutePhaseResult>
+    } = {},
+  ) {
+    const addEvent = vi.fn()
+    const traceRoot = {setAttribute: vi.fn(), addEvent} as unknown as LifecycleSpan
+    const routing = createRouting({githubClient: {} as Octokit, serverUrl: 'https://ghes.example.test'})
+    const run = async () =>
+      runFinalizeWithResult(
+        createBootstrap({
+          delivery: 'model-gh',
+          responseFilePath: null,
+          expectDelivery: {kind: 'comment', number: 12},
+          deliveryReceiptPath: receiptPath,
+          ...overrides.bootstrap,
+        }),
+        routing,
+        cacheRestore,
+        createExecution(overrides.execution),
+        createMetrics(),
+        startTime,
+        createMockLogger(),
+        {traceRoot},
+      )
+    return {addEvent, run, routing}
+  }
+
+  beforeEach(() => {
+    vi.clearAllMocks()
+    mocks.runDeliveryCheck.mockResolvedValue(passed)
+  })
+
+  it('does nothing for a run with no declaration (AE7)', async () => {
+    const {run, addEvent} = arrange({bootstrap: {expectDelivery: {kind: 'off'}}})
+
+    const result = await run()
+
+    expect(result).toEqual({exitCode: 0, deliveryKind: 'none'})
+    expect(mocks.runDeliveryCheck).not.toHaveBeenCalled()
+    expect(addEvent).not.toHaveBeenCalled()
+  })
+
+  it('checks a clean model-gh run with the declaration, the run start, the receipt and the run server', async () => {
+    const {run, routing} = arrange()
+
+    const result = await run()
+
+    expect(result).toEqual({exitCode: 0, deliveryKind: 'none'})
+    expect(mocks.setFailed).not.toHaveBeenCalled()
+    expect(mocks.runDeliveryCheck).toHaveBeenCalledWith(
+      expect.objectContaining({
+        octokit: routing.githubClient,
+        repository: 'owner/repo',
+        serverUrl: 'https://ghes.example.test',
+        expectation: {kind: 'comment', number: 12},
+        receiptPath,
+        startTime,
+      }),
+    )
+  })
+
+  it('records one delivery.check event with the result and each target', async () => {
+    const {run, addEvent} = arrange()
+
+    await run()
+
+    expect(addEvent).toHaveBeenCalledExactlyOnceWith('delivery.check', {
+      'fro_bot.result': 'verified',
+      'fro_bot.targets': 'comment:verified',
+    })
+  })
+
+  it('fails the job with the reason, a value-free message and the reason on the result', async () => {
+    mocks.runDeliveryCheck.mockResolvedValue(failed)
+    const {run, addEvent} = arrange()
+
+    const result = await run()
+
+    expect(result).toEqual({exitCode: 1, deliveryKind: 'none', deliveryFailureReason: 'not-delivered'})
+    expect(mocks.setFailed).toHaveBeenCalledOnce()
+    const message = String(mocks.setFailed.mock.calls[0]?.[0])
+    expect(message).toContain('not-delivered')
+    expect(message).toContain('comment')
+    expect(message).not.toMatch(/\d/u)
+    expect(message).not.toContain(receiptPath)
+    expect(addEvent).toHaveBeenCalledWith('delivery.check', {
+      'fro_bot.result': 'not-delivered',
+      'fro_bot.targets': 'comment:not-delivered',
+    })
+  })
+
+  it.each([
+    ['an execution that failed (AE9)', {success: false, exitCode: 7, llmError: null}],
+    ['a provider auth error', {success: false, exitCode: 1, llmError: createProviderAuthError()}],
+  ])('keeps the original failure and reads nothing back after %s', async (_label, execution) => {
+    const {run, addEvent} = arrange({execution})
+
+    const result = await run()
+
+    expect(result.exitCode).not.toBe(0)
+    expect(result).not.toHaveProperty('deliveryFailureReason')
+    expect(mocks.runDeliveryCheck).not.toHaveBeenCalled()
+    expect(addEvent).not.toHaveBeenCalled()
+    expect(mocks.setFailed).not.toHaveBeenCalledWith(expect.stringContaining('Delivery check'))
+  })
+
+  it('fails a recoverable agent error as not-delivered without a read-back, whatever the error comment says', async () => {
+    // #given the Action posts its own error comment under the same login and exits 0
+    mocks.postComment.mockResolvedValue({url: 'https://example.test/c/1'})
+    const {run, addEvent} = arrange({
+      execution: {
+        success: false,
+        exitCode: 1,
+        llmError: {type: 'llm_fetch_error', message: 'boom', retryable: true},
+      },
+    })
+
+    // #when
+    const result = await run()
+
+    // #then
+    expect(result).toEqual({exitCode: 1, deliveryKind: 'comment', deliveryFailureReason: 'not-delivered'})
+    expect(mocks.runDeliveryCheck).not.toHaveBeenCalled()
+    expect(addEvent).toHaveBeenCalledWith('delivery.check', {'fro_bot.result': 'not-delivered', 'fro_bot.targets': ''})
+  })
+
+  it('never checks a run whose delivery is not model-gh', async () => {
+    const {run} = arrange({bootstrap: {delivery: 'none'}})
+
+    await run()
+
+    expect(mocks.runDeliveryCheck).not.toHaveBeenCalled()
   })
 })

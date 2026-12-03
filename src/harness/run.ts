@@ -902,6 +902,8 @@ async function runWithTrace(trace: RunTrace, startTime: number, bootstrapLogger:
       finalized => (finalized.exitCode === 0 ? {outcome: 'succeeded'} : {outcome: 'failed', reason: 'delivery-failed'}),
     )
     exitCode = finalization.exitCode
+    // An opted-in run that delivered nothing says why on the root, unless it failed for an earlier reason.
+    if (finalization.deliveryFailureReason !== undefined) failureReason = finalization.deliveryFailureReason
 
     // Dedup marker and the terminal reaction both moved out of this try block -- they now
     // happen in the `finally` block below, strictly after `runCleanup` returns and the
