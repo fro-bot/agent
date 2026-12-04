@@ -1,5 +1,7 @@
 /**
- * The operator routes the gateway serves, as part of the contract.
+ * The full inventory of operator routes the gateway supports, as part of the contract. A given deployment may not
+ * serve all of them: the optional routes (dispatch and push among them) are mounted only when their dependencies are
+ * configured.
  *
  * A route that exists must be listed here, so the contract cannot silently lag the surface (the dispatch route was
  * served for several releases before the contract named it). `routes.test.ts` pins this list to the gateway's own

@@ -5,7 +5,8 @@
  * makes the dispatch request; the run it starts holds the target workflow's own credentials. The gateway sends only
  * `prompt`, so the target workflow's default `output-mode` applies.
  *
- * Status map:
+ * Status map (the handler only; the shared middleware can also answer 413 for a body over 64 KiB and 503 while the
+ *   gateway is shutting down):
  *   - 200 {@link OperatorDispatchResponse}: every dispatcher outcome, including the ones that did not start a run.
  *     A refused dispatch is data, not an HTTP error: branch on `outcome.outcome`.
  *   - 400, 404, 429, 500 {@link OperatorDispatchErrorBody}: the uniform operator error envelope (`{error: string}`,
@@ -14,8 +15,8 @@
  *   - The browser guard in front of the route adds its own coarse statuses (unauthenticated, forbidden, CSRF), as on
  *     every other write route; they are not dispatch-specific and are not modelled here.
  *
- * Every string in a response is untrusted text: render it inertly. `installUrl` is a link to GitHub's App
- * installation page; treat it as a link target, never as markup.
+ * Every string in a response is untrusted text: render it inertly. `installUrl` comes from gateway configuration
+ * (`GATEWAY_GITHUB_APP_INSTALL_URL`, not validated); check that it is an HTTPS URL before making it a link.
  */
 
 /** Request body of `POST /operator/dispatch`. */
@@ -25,9 +26,12 @@ export interface OperatorDispatchRequest {
   /** The task text. Must contain a non-whitespace character. The gateway sends it to the workflow as `prompt`. */
   readonly task: string
   /**
-   * Optional client-chosen key, scoped to the operator. A repeat with the same repo and task replays the first
-   * accepted outcome; a repeat with a different repo or task is a 400. At most 256 UTF-16 code units; an empty string
-   * is the same as omitting it.
+   * Optional client-chosen key, scoped to the operator. While the gateway still holds the key, a repeat with the same
+   * resolved repo and trimmed task replays the first accepted outcome, and a repeat with a different repo or task is
+   * a 400. The gateway holds it in process memory for 10 minutes after the first accepted dispatch and forgets it on
+   * eviction (10,000 entries) or restart; after that the same key can start a second run. Only an accepted outcome
+   * is held; any other outcome releases the key. At most 256 UTF-16 code units; an empty string is the same as
+   * omitting it.
    */
   readonly idempotencyKey?: string
 }
@@ -44,7 +48,9 @@ export interface OperatorDispatchRequest {
  *   `installUrl` is where an owner can fix it.
  * - `repo-not-found`, `workflow-not-found`: GitHub could not find the repository or the Fro Bot workflow.
  * - `dispatch-rejected`: GitHub refused the dispatch.
- * - `github-unavailable`: GitHub could not be reached or answered with a server error.
+ * - `github-unavailable`: GitHub could not be reached or answered with a server error. The dispatch request may have
+ *   reached GitHub, which may have started the run even though the response was lost, and the key is released. Check
+ *   the repo's workflow runs before retrying.
  */
 export type OperatorDispatchOutcome =
   | {
