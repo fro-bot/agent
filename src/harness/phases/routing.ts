@@ -6,6 +6,7 @@ import * as core from '@actions/core'
 import {collectAgentContext} from '../../features/agent/index.js'
 import {routeEvent} from '../../features/triggers/index.js'
 import {getRepositoryPermission} from '../../services/github/api.js'
+import {BOT_LOGIN_FALLBACK} from '../../services/github/client.js'
 import {createClient, getBotLogin, parseGitHubContext} from '../../services/github/index.js'
 import {createLogger} from '../../shared/logger.js'
 
@@ -66,6 +67,8 @@ export async function runRouting(
   const triggerLogger = createLogger({phase: 'trigger'})
   const triggerResult = routeEvent(githubContext, triggerLogger, {
     botLogin,
+    // getBotLogin returns BOT_LOGIN_FALLBACK when GET /user fails; that default is not a resolved identity.
+    botLoginVerified: botLogin !== BOT_LOGIN_FALLBACK,
     requireMention: true,
     promptInput: bootstrap.inputs.prompt,
     senderAssociation,

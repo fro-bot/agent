@@ -46,6 +46,13 @@ function readHeadRepoFullName(head: unknown): string | null {
   return typeof fullName === 'string' && fullName.length > 0 ? fullName : null
 }
 
+/** `pull_request.user.login` as a non-empty string, or null when the payload omits or malforms it. */
+function readAuthorLogin(user: unknown): string | null {
+  if (typeof user !== 'object' || user === null) return null
+  const login: unknown = (user as {readonly login?: unknown}).login
+  return typeof login === 'string' && login.length > 0 ? login : null
+}
+
 export function normalizeEvent(eventType: EventType, payload: unknown): NormalizedEvent {
   switch (eventType) {
     case 'issue_comment': {
@@ -151,6 +158,7 @@ export function normalizeEvent(eventType: EventType, payload: unknown): Normaliz
           headSha: p.pull_request.head.sha,
           beforeSha: p.action === 'synchronize' && typeof p.before === 'string' ? p.before : null,
           headRepoFullName: readHeadRepoFullName(p.pull_request.head),
+          authorLogin: readAuthorLogin(p.pull_request.user),
           authorAssociation: p.pull_request.author_association ?? 'NONE',
           requestedReviewers,
           labels,

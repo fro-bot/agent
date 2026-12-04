@@ -180,6 +180,8 @@ export interface TriggerTarget {
   readonly body: string | null
   readonly locked: boolean
   readonly isDraft?: boolean
+  /** Login of the PR author, distinct from the event sender (pull_request only). */
+  readonly authorLogin?: string
   readonly requestedReviewerLogin?: string
   readonly requestedTeamSlug?: string
   readonly requestedReviewerLogins?: readonly string[]

@@ -96,6 +96,8 @@ A skipped run reports its reason in two places besides the log: a `core.notice` 
 
 The review must also be requested from the bot, or the event is skipped with `bot_not_requested`. For `review_requested` the requested reviewer must match the bot's login; for `ready_for_review` the bot must already be among the PR's requested reviewers. Matching is case-insensitive and ignores a trailing `[bot]`, so `fro-bot` and `fro-bot[bot]` are equivalent.
 
+**The bot's own PRs.** GitHub never lets a PR author be requested as its own reviewer, so for a PR the bot's account authored, `ready_for_review` is reviewed without a review request. This applies only when the PR author matches the bot's full login (case-insensitive, `[bot]` suffix kept) and the action resolved that login from the token's `GET /user` lookup. Your workflow must subscribe to `ready_for_review` and must not filter out PRs authored by the bot account before the action runs. This repository's own `ci.yaml` review job and `docs/examples/fro-bot.yaml` do filter bot-authored PRs, so those workflows never reach the action for them.
+
 **Recipe.** To have the bot review a PR from an author the guard skips, such as a first-party App:
 
 1. Add `review_requested` to `on.pull_request.types`.

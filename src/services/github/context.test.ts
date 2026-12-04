@@ -593,3 +593,54 @@ describe('normalizeEvent for pull_request head repository', () => {
     expect(normalizeHeadRepoFullName({repo: {full_name: 42}})).toBeNull()
   })
 })
+
+describe('normalizeEvent for pull_request author', () => {
+  it('carries the PR author login separately from the event sender', () => {
+    // #given a pull_request payload authored by the bot but sent by a maintainer
+    const payload = pullRequestPayload({})
+    const event = normalizeEvent('pull_request', {
+      ...payload,
+      pull_request: {...(payload.pull_request as Record<string, unknown>), user: {login: 'fro-bot[bot]'}},
+      sender: {login: 'marcusrbrown'},
+    })
+
+    // #when reading the normalized event
+    if (event.type !== 'pull_request') {
+      throw new Error('Expected pull_request event')
+    }
+
+    // #then the author and the sender stay distinct
+    expect(event.pullRequest.authorLogin).toBe('fro-bot[bot]')
+    expect(event.sender.login).toBe('marcusrbrown')
+  })
+
+  it.each([[42], [null], [''], [{}]])('reports a null author when pull_request.user.login is %j', login => {
+    // #given a pull_request payload whose user.login is not a usable string
+    const payload = pullRequestPayload({})
+    const event = normalizeEvent('pull_request', {
+      ...payload,
+      pull_request: {...(payload.pull_request as Record<string, unknown>), user: {login}},
+    })
+
+    // #when reading the normalized event
+    if (event.type !== 'pull_request') {
+      throw new Error('Expected pull_request event')
+    }
+
+    // #then the author is unknown instead of a non-string reaching login comparison
+    expect(event.pullRequest.authorLogin).toBeNull()
+  })
+
+  it('reports a null author when the payload has no pull_request.user', () => {
+    // #given a pull_request payload without a user
+    const event = normalizeEvent('pull_request', pullRequestPayload({}))
+
+    // #when reading the normalized event
+    if (event.type !== 'pull_request') {
+      throw new Error('Expected pull_request event')
+    }
+
+    // #then the author is unknown rather than defaulted to the sender
+    expect(event.pullRequest.authorLogin).toBeNull()
+  })
+})

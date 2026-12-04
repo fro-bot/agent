@@ -928,7 +928,7 @@ describe('fro-bot workflow — #1598 runtime-verification sweep prompt', () => {
 })
 
 // The collector step gathers #1598 runtime-verification evidence across all four owners the roster
-// spans, using FRO_BOT_PAT because the minted App token above it is scoped to a single owner. These
+// spans, using FRO_BOT_PAT because the minted App token is scoped to a single owner. These
 // tests pin the daily-only gate and the credential isolation so the PAT never leaks job-wide.
 describe('fro-bot workflow — #1598 runtime-verification collector step', () => {
   const COLLECTOR_STEP_NAME = 'Gather #1598 runtime-verification evidence'
@@ -979,7 +979,7 @@ describe('fro-bot workflow — #1598 runtime-verification collector step', () =>
 
 // The action's execution deadline used to be a fixed literal ('3600000', 60 minutes) set
 // against a 75-minute job cap -- a fixed 15-minute gap that silently assumed pre-action work
-// (PR-head resolution, checkout, setup, App token mint, and on the daily schedule the #1598
+// (PR-head resolution, checkout, setup, and on the daily schedule the #1598
 // collector's cross-owner network calls) was always negligible. If pre-action ever exceeded 15
 // minutes, the job cap fired before the action's own deadline, killing the run with none of the
 // deadline's drain/cancel/report behavior. These tests pin the fix: the budget is now derived
@@ -994,7 +994,7 @@ function budgetRunScript(): string {
 }
 
 function extractIntLiteral(script: string, name: string): number {
-  const match = new RegExp(String.raw`${name}=(\d+)\b`).exec(script)
+  const match = new RegExp(String.raw`(?<![\w])${name}=(\d+)\b`).exec(script)
   if (match?.[1] === undefined) throw new TypeError(`could not find integer literal for ${name}`)
   return Number.parseInt(match[1], 10)
 }
@@ -1032,10 +1032,49 @@ describe('fro-bot workflow — action execution budget derivation', () => {
     // collector, the one most likely to run long -- happens before the budget is computed,
     // and the budget is computed immediately before the action runs
     expect(jobStart).toBeLessThan(prehead)
-    expect(prehead).toBeLessThan(mintAppToken)
-    expect(mintAppToken).toBeLessThan(collector)
+    expect(prehead).toBeLessThan(collector)
     expect(collector).toBeLessThan(budget)
-    expect(budget).toBeLessThan(runFroBot)
+    expect(budget).toBeLessThan(mintAppToken)
+    expect(mintAppToken).toBeLessThan(runFroBot)
+  })
+
+  it('mints the App token immediately before the agent, with a budget cap that fits its 60-minute lifetime', () => {
+    // #given the ordered job steps and the budget step's ceiling
+    const job = loadFroBotJob()
+    const mintAppToken = stepIndex(job, step => step.id === 'mint-app-token')
+    const runFroBot = stepIndex(job, step => step.uses === './')
+    const appTokenMaxBudgetMs = extractIntLiteral(budgetRunScript(), 'app_token_max_budget_ms')
+
+    // #then no step sits between the mint and the agent, so the token clock starts as late as possible
+    expect(runFroBot - mintAppToken).toBe(1)
+    // #then the App-token ceiling leaves room for action setup and reporting inside the 60-minute token lifetime
+    expect(appTokenMaxBudgetMs).toBeLessThanOrEqual(45 * 60 * 1000)
+  })
+
+  it('authorizes the credential-bearing mint from GitHub event and workflow metadata only', () => {
+    // #given the mint step's condition with string literals removed
+    const job = loadFroBotJob()
+    const mint = findStep(job, step => step.id === 'mint-app-token')
+    const condition = expressionFrom(mint.if, 'mint condition').replaceAll(/'[^']*'/g, "''")
+
+    // #then every context it reads is `github`: no `env`, `steps`, `secrets` or `vars`, which an
+    // earlier step running checked-out code could influence
+    const contexts = new Set([...condition.matchAll(/(?<![\w.])([A-Z_]+)\.[A-Z_]/gi)].map(match => match[1]))
+    expect([...contexts]).toEqual(['github'])
+  })
+
+  it("uses the mint step's own condition for the budget step's App-token flag", () => {
+    // #given the mint step and the budget step
+    const job = loadFroBotJob()
+    const mint = findStep(job, step => step.id === 'mint-app-token')
+    const budget = findStep(job, step => step.id === 'budget')
+
+    // #then the flag is the same condition, by equality, since the two steps cannot share a variable safely
+    const normalize = (expression: string): string => expression.replaceAll(/\s+/g, ' ')
+    expect(normalize(expressionFrom(budget.env?.MINT_APP_TOKEN, 'budget flag'))).toBe(
+      normalize(expressionFrom(mint.if, 'mint condition')),
+    )
+    expect(budgetRunScript()).toContain(`"\${MINT_APP_TOKEN}" = 'true'`)
   })
 
   it("derives job_cap_ms from the job's own timeout-minutes, not a re-typed literal", () => {
@@ -1117,7 +1156,7 @@ interface BudgetScriptResult {
   readonly outputs: Record<string, string>
 }
 
-function runBudgetScript(elapsedMs: number): BudgetScriptResult {
+function runBudgetScript(elapsedMs: number, mintAppToken = false): BudgetScriptResult {
   const script = budgetRunScript()
   const nowMs = 10_000_000_000_000
   const startMs = nowMs - elapsedMs
@@ -1136,7 +1175,12 @@ function runBudgetScript(elapsedMs: number): BudgetScriptResult {
     let stderr = ''
     try {
       execFileSync('bash', ['-c', fixedScript], {
-        env: {...process.env, GITHUB_OUTPUT: outputPath, JOB_START_EPOCH_MS: String(startMs)},
+        env: {
+          ...process.env,
+          GITHUB_OUTPUT: outputPath,
+          JOB_START_EPOCH_MS: String(startMs),
+          MINT_APP_TOKEN: String(mintAppToken),
+        },
       })
     } catch (error) {
       const execError = error as {status?: number | null; stderr?: Buffer}
@@ -1157,8 +1201,8 @@ function runBudgetScript(elapsedMs: number): BudgetScriptResult {
 }
 
 describe('fro-bot workflow — action execution budget: boundary execution', () => {
-  it('at 0 minutes elapsed, admits the run at the full 60-minute ceiling and 10-minute narration ceiling', () => {
-    // #given no pre-action time spent
+  it('at 0 minutes elapsed, admits the run at the 60-minute ceiling and 10-minute narration ceiling', () => {
+    // #given no pre-action time spent and no App token
     const result = runBudgetScript(0)
 
     // #then the run is admitted and both ceilings apply unclipped by elapsed time
@@ -1167,11 +1211,67 @@ describe('fro-bot workflow — action execution budget: boundary execution', () 
     expect(result.outputs['narration-timeout-ms']).toBe('600000')
   })
 
+  it('at 0 minutes elapsed, caps an App-token run at 45 minutes and leaves the narration ceiling alone', () => {
+    // #given no pre-action time spent and a minted App token
+    const result = runBudgetScript(0, true)
+
+    // #then only the execution ceiling drops
+    expect(result.exitCode).toBe(0)
+    expect(result.outputs['timeout-ms']).toBe('2700000')
+    expect(result.outputs['narration-timeout-ms']).toBe('600000')
+  })
+
+  it.each([
+    {
+      name: 'an App-backed scheduled run (45 minutes)',
+      input: scenario({eventName: 'schedule'}),
+      expected: '2700000',
+    },
+    {
+      name: 'an App-backed run with 16 minutes elapsed (44 minutes: 75 - 15 reserve - 16)',
+      input: scenario({eventName: 'schedule'}),
+      elapsedMinutes: 16,
+      expected: '2640000',
+    },
+    {
+      name: 'an App-backed dispatch run (45 minutes)',
+      input: scenario({eventName: 'workflow_dispatch'}),
+      expected: '2700000',
+    },
+    {
+      name: 'a PAT-backed issue-comment run (60 minutes)',
+      input: scenario({eventName: 'issue_comment'}),
+      expected: '3600000',
+    },
+    {
+      name: 'a PAT-backed reusable caller dispatch (60 minutes)',
+      input: scenario({eventName: 'workflow_dispatch', workflowRef: CALLER_WORKFLOW_REF}),
+      expected: '3600000',
+    },
+    {
+      name: 'release narration (10 minutes)',
+      input: scenario({eventName: 'workflow_dispatch', releaseTag: 'v1.2.3', correlationId: 'corr-1'}),
+      expected: '600000',
+    },
+  ])('passes the action $name', ({input, expected, elapsedMinutes = 0}) => {
+    // #given the scenario's real mint gate decides whether the budget script sees an App token
+    const job = loadFroBotJob()
+    const mintEnabled = resolveRouting(job, input).mint
+    const outputs = runBudgetScript(elapsedMinutes * 60 * 1000, mintEnabled).outputs
+    const runFroBot = findStep(job, step => step.uses === './')
+    const timeoutExpression = expressionFrom(runFroBot.with?.timeout, 'action timeout')
+      .replace('steps.budget.outputs.narration-timeout-ms', `'${outputs['narration-timeout-ms']}'`)
+      .replace('steps.budget.outputs.timeout-ms', `'${outputs['timeout-ms']}'`)
+
+    // #then the timeout the action receives is the one that run's ceiling allows
+    expect(evaluateExpression(timeoutExpression, input, '')).toBe(expected)
+  })
+
   it('at 54 minutes elapsed, admits the run with 6 minutes of budget left (below both ceilings)', () => {
     // #given 54 minutes of pre-action time, one minute inside the admission boundary
     const result = runBudgetScript(54 * 60 * 1000)
 
-    // #then available_ms = 75 - 15 - 54 = 6 minutes, under both the 60- and 10-minute ceilings,
+    // #then available_ms = 75 - 15 - 54 = 6 minutes, under both the 45- and 10-minute ceilings,
     // so both outputs equal the raw available budget rather than either ceiling
     expect(result.exitCode).toBe(0)
     expect(result.outputs['timeout-ms']).toBe('360000')
