@@ -928,7 +928,7 @@ describe('fro-bot workflow — #1598 runtime-verification sweep prompt', () => {
 })
 
 // The collector step gathers #1598 runtime-verification evidence across all four owners the roster
-// spans, using FRO_BOT_PAT because the minted App token above it is scoped to a single owner. These
+// spans, using FRO_BOT_PAT because the minted App token is scoped to a single owner. These
 // tests pin the daily-only gate and the credential isolation so the PAT never leaks job-wide.
 describe('fro-bot workflow — #1598 runtime-verification collector step', () => {
   const COLLECTOR_STEP_NAME = 'Gather #1598 runtime-verification evidence'
@@ -979,7 +979,7 @@ describe('fro-bot workflow — #1598 runtime-verification collector step', () =>
 
 // The action's execution deadline used to be a fixed literal ('3600000', 60 minutes) set
 // against a 75-minute job cap -- a fixed 15-minute gap that silently assumed pre-action work
-// (PR-head resolution, checkout, setup, App token mint, and on the daily schedule the #1598
+// (PR-head resolution, checkout, setup, and on the daily schedule the #1598
 // collector's cross-owner network calls) was always negligible. If pre-action ever exceeded 15
 // minutes, the job cap fired before the action's own deadline, killing the run with none of the
 // deadline's drain/cancel/report behavior. These tests pin the fix: the budget is now derived
@@ -1032,10 +1032,23 @@ describe('fro-bot workflow — action execution budget derivation', () => {
     // collector, the one most likely to run long -- happens before the budget is computed,
     // and the budget is computed immediately before the action runs
     expect(jobStart).toBeLessThan(prehead)
-    expect(prehead).toBeLessThan(mintAppToken)
-    expect(mintAppToken).toBeLessThan(collector)
+    expect(prehead).toBeLessThan(collector)
     expect(collector).toBeLessThan(budget)
-    expect(budget).toBeLessThan(runFroBot)
+    expect(budget).toBeLessThan(mintAppToken)
+    expect(mintAppToken).toBeLessThan(runFroBot)
+  })
+
+  it('mints the App token immediately before the agent, with a budget cap that fits its 60-minute lifetime', () => {
+    // #given the ordered job steps and the budget step's ceiling
+    const job = loadFroBotJob()
+    const mintAppToken = stepIndex(job, step => step.id === 'mint-app-token')
+    const runFroBot = stepIndex(job, step => step.uses === './')
+    const maxBudgetMs = extractIntLiteral(budgetRunScript(), 'max_budget_ms')
+
+    // #then no step sits between the mint and the agent, so the token clock starts as late as possible
+    expect(runFroBot - mintAppToken).toBe(1)
+    // #then the execution ceiling leaves room for action setup and reporting inside the 60-minute token lifetime
+    expect(maxBudgetMs).toBeLessThanOrEqual(45 * 60 * 1000)
   })
 
   it("derives job_cap_ms from the job's own timeout-minutes, not a re-typed literal", () => {
@@ -1157,13 +1170,13 @@ function runBudgetScript(elapsedMs: number): BudgetScriptResult {
 }
 
 describe('fro-bot workflow — action execution budget: boundary execution', () => {
-  it('at 0 minutes elapsed, admits the run at the full 60-minute ceiling and 10-minute narration ceiling', () => {
+  it('at 0 minutes elapsed, admits the run at the 45-minute ceiling and 10-minute narration ceiling', () => {
     // #given no pre-action time spent
     const result = runBudgetScript(0)
 
     // #then the run is admitted and both ceilings apply unclipped by elapsed time
     expect(result.exitCode).toBe(0)
-    expect(result.outputs['timeout-ms']).toBe('3600000')
+    expect(result.outputs['timeout-ms']).toBe('2700000')
     expect(result.outputs['narration-timeout-ms']).toBe('600000')
   })
 
@@ -1171,7 +1184,7 @@ describe('fro-bot workflow — action execution budget: boundary execution', () 
     // #given 54 minutes of pre-action time, one minute inside the admission boundary
     const result = runBudgetScript(54 * 60 * 1000)
 
-    // #then available_ms = 75 - 15 - 54 = 6 minutes, under both the 60- and 10-minute ceilings,
+    // #then available_ms = 75 - 15 - 54 = 6 minutes, under both the 45- and 10-minute ceilings,
     // so both outputs equal the raw available budget rather than either ceiling
     expect(result.exitCode).toBe(0)
     expect(result.outputs['timeout-ms']).toBe('360000')

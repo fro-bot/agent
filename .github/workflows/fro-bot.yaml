@@ -328,7 +328,7 @@ jobs:
         id: job-start
         # First step, before checkout, so "Compute action execution budget" below can measure
         # everything this job did before the action ran -- the PR-head resolution, checkout,
-        # setup, App token mint, and (daily-schedule only) the #1598 runtime-verification
+        # setup, and (daily-schedule only) the #1598 runtime-verification
         # collector, which makes real network calls across every roster owner and is the one
         # most likely to run long.
         run: echo "epoch-ms=$(date +%s%3N)" >> "$GITHUB_OUTPUT"
@@ -385,25 +385,8 @@ jobs:
       - name: Setup Node.js and Bun
         uses: ./.github/actions/setup
 
-      # Direct autonomous schedule/dispatch runs mint a short-lived owner-wide
-      # App token after checkout. App credentials are scoped to this plain run
-      # step only; release narration and reusable callers retain their existing
-      # token paths.
-      - name: Mint owner-wide workflow App token
-        id: mint-app-token
-        if: >-
-          ${{
-            github.workflow_ref == format('{0}/.github/workflows/fro-bot.yaml@{1}', github.repository, github.ref) &&
-            ((github.event_name == 'schedule' && github.event.inputs.release-tag == '') ||
-             (github.event_name == 'workflow_dispatch' && github.event.inputs.release-tag == ''))
-          }}
-        run: node --experimental-strip-types scripts/harness/mint-app-token.ts
-        env:
-          APPLICATION_ID: ${{ secrets.APPLICATION_ID }}
-          APPLICATION_PRIVATE_KEY: ${{ secrets.APPLICATION_PRIVATE_KEY }}
-
       # Gathers #1598 runtime-verification evidence across the four owners the
-      # roster spans. Daily-schedule only: the minted App token above is scoped
+      # roster spans. Daily-schedule only: the App token minted below is scoped
       # to a single owner, so this step uses FRO_BOT_PAT instead -- confined to
       # this step's own env, never job- or workflow-level. Fail-soft: a
       # collector failure must never block the daily report.
@@ -430,8 +413,8 @@ jobs:
         # Derives the action's execution deadline from the job-wide 75-minute cap minus an
         # explicit 15-minute reserve for the action's own teardown (drain owned background
         # work, cancel what will not settle, write a job summary, publish a response) --
-        # instead of a fixed 60-minute constant that assumes negligible pre-action time.
-        # Everything above this step (PR-head resolution, checkout, setup, App token mint,
+        # instead of a fixed constant that assumes negligible pre-action time.
+        # Everything above this step (PR-head resolution, checkout, setup,
         # and on the daily schedule the #1598 collector's cross-owner network calls) runs
         # BEFORE the action's `timeout:` clock starts, so an overrun there must shrink the
         # execution budget, not eat into the reserve -- otherwise the job cap can still fire
@@ -451,8 +434,12 @@ jobs:
         # elapsed pre-action time rather than overstating it -- treat it as an approximation
         # the reserve below is sized to comfortably absorb, not an exact clock.
         #
+        # The execution ceiling is 45 minutes, not the 75 - 15 = 60 the arithmetic allows: the
+        # App token minted right after this step expires about 60 minutes after the mint, and
+        # the action still needs setup before and reporting after the execution deadline.
+        #
         # Release-notes narration keeps its own tighter ceiling (600000ms / 10 minutes,
-        # unrelated to this 60-minute one -- it exists so an unroutable model or provider
+        # unrelated to this 45-minute one -- it exists so an unroutable model or provider
         # stall fails fast) but is now bounded by the same remaining-job-lifetime check below
         # instead of being handed that fixed value regardless of how much job time is left.
         run: |
@@ -462,7 +449,7 @@ jobs:
           elapsed_ms=$(( now_ms - start_ms ))
           job_cap_ms=$(( 75 * 60 * 1000 ))
           reserve_ms=$(( 15 * 60 * 1000 ))
-          max_budget_ms=3600000
+          max_budget_ms=2700000
           narration_max_budget_ms=600000
           min_budget_ms=300000
           available_ms=$(( job_cap_ms - reserve_ms - elapsed_ms ))
@@ -479,6 +466,25 @@ jobs:
           if [ "${narration_budget_ms}" -gt "${narration_max_budget_ms}" ]; then narration_budget_ms=${narration_max_budget_ms}; fi
           echo "timeout-ms=${budget_ms}" >> "$GITHUB_OUTPUT"
           echo "narration-timeout-ms=${narration_budget_ms}" >> "$GITHUB_OUTPUT"
+
+      # Direct autonomous schedule/dispatch runs mint a short-lived owner-wide
+      # App token. The token expires about 60 minutes after the mint, so this step
+      # runs immediately before the agent: the 45-minute budget cap in "Compute
+      # action execution budget" plus action setup and reporting stays inside that
+      # lifetime. App credentials are scoped to this plain run step only; release
+      # narration and reusable callers retain their existing token paths.
+      - name: Mint owner-wide workflow App token
+        id: mint-app-token
+        if: >-
+          ${{
+            github.workflow_ref == format('{0}/.github/workflows/fro-bot.yaml@{1}', github.repository, github.ref) &&
+            ((github.event_name == 'schedule' && github.event.inputs.release-tag == '') ||
+             (github.event_name == 'workflow_dispatch' && github.event.inputs.release-tag == ''))
+          }}
+        run: node --experimental-strip-types scripts/harness/mint-app-token.ts
+        env:
+          APPLICATION_ID: ${{ secrets.APPLICATION_ID }}
+          APPLICATION_PRIVATE_KEY: ${{ secrets.APPLICATION_PRIVATE_KEY }}
 
       - name: Run Fro Bot
         uses: ./
@@ -553,7 +559,7 @@ jobs:
           # spent before this step, ceilinged there and never floored upward past what remains.
           #
           # This branch used to be a fixed `'3600000'` (60 minutes). Fixed was wrong: it
-          # assumed pre-action time (PR-head resolution, checkout, setup, App token mint, and
+          # assumed pre-action time (PR-head resolution, checkout, setup, and
           # on the daily schedule the #1598 collector's cross-owner network calls) was always
           # negligible. If it ever exceeded 15 minutes, the 75-minute job cap fired before
           # this deadline did, killing the run with none of the deadline's drain/cancel/report
