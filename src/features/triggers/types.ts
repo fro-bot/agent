@@ -157,6 +157,8 @@ export interface TriggerResultSkip extends TriggerResultBase {
 export interface TriggerConfig {
   /** Bot login for mention detection and self-comment filtering */
   readonly botLogin: string | null
+  /** Whether `botLogin` came from a successful `GET /user` rather than the fallback default */
+  readonly botLoginVerified: boolean
   /** Whether to require bot mention for issue_comment events */
   readonly requireMention: boolean
   /** Allowed author associations for processing */
@@ -176,6 +178,7 @@ export interface TriggerConfig {
  */
 export const DEFAULT_TRIGGER_CONFIG: TriggerConfig = {
   botLogin: null,
+  botLoginVerified: false,
   requireMention: true,
   allowedAssociations: ALLOWED_ASSOCIATIONS,
   skipDraftPRs: true,

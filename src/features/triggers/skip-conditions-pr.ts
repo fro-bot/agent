@@ -65,10 +65,13 @@ export function checkPullRequestSkipConditions(context: TriggerContext, config: 
   // GitHub never lets a PR author be requested as its own reviewer, so a PR the bot
   // opened as a draft can never carry a bot review request. Marking it ready is the
   // only signal it will get; waive bot_not_requested for ready_for_review only, and
-  // only when the PR *author* (not the event sender) is the bot. review_requested
+  // only when the PR *author* (not the event sender) is the bot account, compared by full
+  // login so a User and an App sharing a stem stay distinct, and only when that identity was
+  // resolved by GET /user (the fallback login is a guess, not an identity). review_requested
   // keeps the gate: it fires only when somebody actually requests a reviewer.
   const isBotAuthoredReadyForReview =
     context.action === 'ready_for_review' &&
+    config.botLoginVerified &&
     config.botLogin != null &&
     isSameBotLogin(context.target?.authorLogin, config.botLogin)
   if (

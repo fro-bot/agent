@@ -614,6 +614,23 @@ describe('normalizeEvent for pull_request author', () => {
     expect(event.sender.login).toBe('marcusrbrown')
   })
 
+  it.each([[42], [null], [''], [{}]])('reports a null author when pull_request.user.login is %j', login => {
+    // #given a pull_request payload whose user.login is not a usable string
+    const payload = pullRequestPayload({})
+    const event = normalizeEvent('pull_request', {
+      ...payload,
+      pull_request: {...(payload.pull_request as Record<string, unknown>), user: {login}},
+    })
+
+    // #when reading the normalized event
+    if (event.type !== 'pull_request') {
+      throw new Error('Expected pull_request event')
+    }
+
+    // #then the author is unknown instead of a non-string reaching login comparison
+    expect(event.pullRequest.authorLogin).toBeNull()
+  })
+
   it('reports a null author when the payload has no pull_request.user', () => {
     // #given a pull_request payload without a user
     const event = normalizeEvent('pull_request', pullRequestPayload({}))

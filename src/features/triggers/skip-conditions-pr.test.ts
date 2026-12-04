@@ -422,6 +422,8 @@ function readyPayload(options: {
   readonly action?: string
   readonly prAuthor: string
   readonly sender: string
+  readonly draft?: boolean
+  readonly locked?: boolean
   readonly requestedReviewers?: readonly {login: string; type: string}[]
 }): Record<string, unknown> {
   return {
@@ -431,8 +433,8 @@ function readyPayload(options: {
       number: 2499,
       title: 'feat: drafted by the bot',
       body: 'Ready for review',
-      locked: false,
-      draft: false,
+      locked: options.locked ?? false,
+      draft: options.draft ?? false,
       user: {login: options.prAuthor},
       author_association: 'MEMBER',
       requested_reviewers: options.requestedReviewers ?? [],
@@ -449,47 +451,104 @@ describe('self-authored PR marked ready for review', () => {
     logger = createMockLogger()
   })
 
-  it('processes ready_for_review on a bot-authored PR with no review request', () => {
-    // #given a PR the bot account opened as a draft, marked ready by a maintainer (the bot cannot request itself)
+  // A PAT for the fro-bot User resolves botLogin 'fro-bot' via GET /user; routing marks it verified.
+  const verifiedPat = {botLogin: 'fro-bot', botLoginVerified: true, senderAssociation: 'OWNER'} as const
+
+  it('processes ready_for_review on a PR authored by the verified bot account (PAT User)', () => {
+    // #given a PR the bot's User account opened as a draft, marked ready by a maintainer (the bot cannot request itself)
+    const ghContext = createMockGitHubContext(
+      'pull_request',
+      readyPayload({prAuthor: 'fro-bot', sender: 'marcusrbrown'}),
+    )
+
+    // #when routing the event
+    const result = routeEvent(ghContext, logger, verifiedPat)
+
+    // #then the bot_not_requested gate is waived and the PR is reviewed
+    expect(result.shouldProcess).toBe(true)
+    expect(result.context.target?.authorLogin).toBe('fro-bot')
+  })
+
+  it('processes ready_for_review when a verified App bot login authored the PR', () => {
+    // #given an App installation whose resolved bot login and the PR author are both '<app>[bot]'
+    const ghContext = createMockGitHubContext(
+      'pull_request',
+      readyPayload({prAuthor: 'release-helper[bot]', sender: 'marcusrbrown'}),
+    )
+
+    // #when routing the event
+    const result = routeEvent(ghContext, logger, {...verifiedPat, botLogin: 'release-helper[bot]'})
+
+    // #then the full-login match waives the gate
+    expect(result.shouldProcess).toBe(true)
+  })
+
+  it('matches the full bot login case-insensitively', () => {
+    // #given the PR author differs from the verified bot login by case only
+    const ghContext = createMockGitHubContext(
+      'pull_request',
+      readyPayload({prAuthor: 'Fro-Bot', sender: 'marcusrbrown'}),
+    )
+
+    // #when routing the event
+    const result = routeEvent(ghContext, logger, verifiedPat)
+
+    // #then it is still the bot's own PR
+    expect(result.shouldProcess).toBe(true)
+  })
+
+  it('does not treat a User and an App that share a login stem as the same account', () => {
+    // #given the verified bot is the 'release-helper' User and an App named 'release-helper[bot]' authored the PR
+    const userBot = {...verifiedPat, botLogin: 'release-helper'}
+    const appAuthored = createMockGitHubContext(
+      'pull_request',
+      readyPayload({prAuthor: 'release-helper[bot]', sender: 'marcusrbrown'}),
+    )
+    // #and the verified bot is the App while the User 'release-helper' authored the PR
+    const appBot = {...verifiedPat, botLogin: 'release-helper[bot]'}
+    const userAuthored = createMockGitHubContext(
+      'pull_request',
+      readyPayload({prAuthor: 'release-helper', sender: 'marcusrbrown'}),
+    )
+
+    // #when routing both events
+    const first = routeEvent(appAuthored, logger, userBot)
+    const second = routeEvent(userAuthored, logger, appBot)
+
+    // #then neither waives the gate
+    expect(first.shouldProcess === false && first.skipReason).toBe('bot_not_requested')
+    expect(second.shouldProcess === false && second.skipReason).toBe('bot_not_requested')
+  })
+
+  it('keeps requiring a review request when the bot identity was not resolved', () => {
+    // #given GET /user failed, so botLogin is the fallback default and is not verified
     const ghContext = createMockGitHubContext(
       'pull_request',
       readyPayload({prAuthor: 'fro-bot[bot]', sender: 'marcusrbrown'}),
     )
 
-    // #when routing the event
-    const result = routeEvent(ghContext, logger, {botLogin: 'fro-bot', senderAssociation: 'OWNER'})
+    // #when routing with the unverified fallback login that equals the PR author
+    const result = routeEvent(ghContext, logger, {
+      botLogin: 'fro-bot[bot]',
+      botLoginVerified: false,
+      senderAssociation: 'OWNER',
+    })
 
-    // #then the bot_not_requested gate is waived and the PR is reviewed
-    expect(result.shouldProcess).toBe(true)
-    expect(result.context.target?.authorLogin).toBe('fro-bot[bot]')
-  })
-
-  it('matches the PR author to the bot login regardless of case and the [bot] suffix', () => {
-    // #given a bot-authored PR whose author login differs from the configured bot login by case and suffix
-    const ghContext = createMockGitHubContext(
-      'pull_request',
-      readyPayload({prAuthor: 'Fro-Bot[bot]', sender: 'marcusrbrown'}),
-    )
-
-    // #when routing the event
-    const result = routeEvent(ghContext, logger, {botLogin: 'fro-bot', senderAssociation: 'OWNER'})
-
-    // #then it is still treated as the bot's own PR
-    expect(result.shouldProcess).toBe(true)
+    // #then the waiver does not apply
+    expect(result.shouldProcess === false && result.skipReason).toBe('bot_not_requested')
   })
 
   it("still skips when the bot marks another user's PR ready without a request", () => {
     // #given the bot is the sender but a human authored the PR
     const ghContext = createMockGitHubContext(
       'pull_request',
-      readyPayload({prAuthor: 'contributor', sender: 'fro-bot[bot]'}),
+      readyPayload({prAuthor: 'contributor', sender: 'fro-bot'}),
     )
 
     // #when routing the event
-    const result = routeEvent(ghContext, logger, {botLogin: 'fro-bot', senderAssociation: 'OWNER'})
+    const result = routeEvent(ghContext, logger, verifiedPat)
 
     // #then the sender identity does not waive the gate
-    expect(result.shouldProcess).toBe(false)
     expect(result.shouldProcess === false && result.skipReason).toBe('bot_not_requested')
   })
 
@@ -501,46 +560,68 @@ describe('self-authored PR marked ready for review', () => {
     )
 
     // #when routing the event
-    const result = routeEvent(ghContext, logger, {botLogin: 'fro-bot'})
+    const result = routeEvent(ghContext, logger, verifiedPat)
 
     // #then it is skipped
-    expect(result.shouldProcess).toBe(false)
     expect(result.shouldProcess === false && result.skipReason).toBe('bot_not_requested')
   })
 
   it('still skips review_requested on a bot-authored PR when the bot is not the requested reviewer', () => {
     // #given a review request for another user on a bot-authored PR
     const payload = {
-      ...readyPayload({action: 'review_requested', prAuthor: 'fro-bot[bot]', sender: 'marcusrbrown'}),
+      ...readyPayload({action: 'review_requested', prAuthor: 'fro-bot', sender: 'marcusrbrown'}),
       requested_reviewer: {login: 'someone-else', type: 'User'},
     }
     const ghContext = createMockGitHubContext('pull_request', payload)
 
     // #when routing the event
-    const result = routeEvent(ghContext, logger, {botLogin: 'fro-bot', senderAssociation: 'OWNER'})
+    const result = routeEvent(ghContext, logger, verifiedPat)
 
     // #then the waiver does not apply to review_requested
-    expect(result.shouldProcess).toBe(false)
     expect(result.shouldProcess === false && result.skipReason).toBe('bot_not_requested')
   })
 
-  it('keeps the opt-out label, authorization and draft gates on a bot-authored ready PR', () => {
+  it('still skips a bot-authored ready PR that is a draft', () => {
+    // #given a bot-authored PR payload that still reports draft: true
+    const ghContext = createMockGitHubContext(
+      'pull_request',
+      readyPayload({prAuthor: 'fro-bot', sender: 'marcusrbrown', draft: true}),
+    )
+
+    // #when routing the event
+    const result = routeEvent(ghContext, logger, verifiedPat)
+
+    // #then the draft gate still applies
+    expect(result.shouldProcess === false && result.skipReason).toBe('draft_pr')
+  })
+
+  it('still skips a bot-authored ready PR that is locked', () => {
+    // #given a locked bot-authored PR
+    const ghContext = createMockGitHubContext(
+      'pull_request',
+      readyPayload({prAuthor: 'fro-bot', sender: 'marcusrbrown', locked: true}),
+    )
+
+    // #when routing the event
+    const result = routeEvent(ghContext, logger, verifiedPat)
+
+    // #then the lock gate still applies
+    expect(result.shouldProcess === false && result.skipReason).toBe('issue_locked')
+  })
+
+  it('keeps the opt-out label and authorization gates on a bot-authored ready PR', () => {
     // #given a bot-authored PR that carries the opt-out label
-    const payload = readyPayload({prAuthor: 'fro-bot[bot]', sender: 'marcusrbrown'})
+    const payload = readyPayload({prAuthor: 'fro-bot', sender: 'marcusrbrown'})
     const labeled = {
       ...payload,
       pull_request: {...(payload.pull_request as Record<string, unknown>), labels: [{name: 'no-review'}]},
     }
     const ghContext = createMockGitHubContext('pull_request', labeled)
 
-    // #when routing the event with an unauthorized sender association
-    const unauthorized = routeEvent(ghContext, logger, {botLogin: 'fro-bot', senderAssociation: 'NONE'})
+    // #when routing with an unauthorized sender association
+    const unauthorized = routeEvent(ghContext, logger, {...verifiedPat, senderAssociation: 'NONE'})
     // #and with an authorized sender but the opt-out label configured
-    const optedOut = routeEvent(ghContext, logger, {
-      botLogin: 'fro-bot',
-      senderAssociation: 'OWNER',
-      reviewSkipLabel: 'no-review',
-    })
+    const optedOut = routeEvent(ghContext, logger, {...verifiedPat, reviewSkipLabel: 'no-review'})
 
     // #then authorization and the opt-out label still skip it
     expect(unauthorized.shouldProcess === false && unauthorized.skipReason).toBe('unauthorized_author')
