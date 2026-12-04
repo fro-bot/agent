@@ -323,6 +323,16 @@ jobs:
     # instead, the run is killed with none of that reported. Sized against real run
     # history: the longest genuine run observed is 43 minutes, nearly all are under ten.
     timeout-minutes: 75
+    env:
+      # 'true' only for direct autonomous schedule/dispatch runs: the one condition that
+      # decides both whether the App token is minted and whether the budget is capped to
+      # fit its lifetime.
+      MINT_APP_TOKEN: >-
+        ${{
+          github.workflow_ref == format('{0}/.github/workflows/fro-bot.yaml@{1}', github.repository, github.ref) &&
+          ((github.event_name == 'schedule' && github.event.inputs.release-tag == '') ||
+           (github.event_name == 'workflow_dispatch' && github.event.inputs.release-tag == ''))
+        }}
     steps:
       - name: Record job start time
         id: job-start
@@ -434,12 +444,13 @@ jobs:
         # elapsed pre-action time rather than overstating it -- treat it as an approximation
         # the reserve below is sized to comfortably absorb, not an exact clock.
         #
-        # The execution ceiling is 45 minutes, not the 75 - 15 = 60 the arithmetic allows: the
-        # App token minted right after this step expires about 60 minutes after the mint, and
-        # the action still needs setup before and reporting after the execution deadline.
+        # App-token runs (MINT_APP_TOKEN) get a 45-minute ceiling, not the 60 the arithmetic
+        # allows: the token minted right after this step expires about 60 minutes later, and the
+        # action still needs setup before and reporting after the execution deadline. Mint time
+        # comes out of the reserve. Other runs keep the 60-minute ceiling.
         #
         # Release-notes narration keeps its own tighter ceiling (600000ms / 10 minutes,
-        # unrelated to this 45-minute one -- it exists so an unroutable model or provider
+        # unrelated to the 45- and 60-minute ones -- it exists so an unroutable model or provider
         # stall fails fast) but is now bounded by the same remaining-job-lifetime check below
         # instead of being handed that fixed value regardless of how much job time is left.
         run: |
@@ -449,7 +460,8 @@ jobs:
           elapsed_ms=$(( now_ms - start_ms ))
           job_cap_ms=$(( 75 * 60 * 1000 ))
           reserve_ms=$(( 15 * 60 * 1000 ))
-          max_budget_ms=2700000
+          max_budget_ms=3600000
+          app_token_max_budget_ms=2700000
           narration_max_budget_ms=600000
           min_budget_ms=300000
           available_ms=$(( job_cap_ms - reserve_ms - elapsed_ms ))
@@ -460,6 +472,7 @@ jobs:
             echo "::error::Refusing to launch the action: ${elapsed_min}m already elapsed against a ${cap_min}m job cap with a ${reserve_min}m teardown reserve, leaving too little of the job budget to admit a run safely. Failing before launch beats handing the action a deadline it cannot honor." >&2
             exit 1
           fi
+          if [ "${MINT_APP_TOKEN}" = 'true' ]; then max_budget_ms=${app_token_max_budget_ms}; fi
           budget_ms=${available_ms}
           if [ "${budget_ms}" -gt "${max_budget_ms}" ]; then budget_ms=${max_budget_ms}; fi
           narration_budget_ms=${available_ms}
@@ -475,12 +488,7 @@ jobs:
       # narration and reusable callers retain their existing token paths.
       - name: Mint owner-wide workflow App token
         id: mint-app-token
-        if: >-
-          ${{
-            github.workflow_ref == format('{0}/.github/workflows/fro-bot.yaml@{1}', github.repository, github.ref) &&
-            ((github.event_name == 'schedule' && github.event.inputs.release-tag == '') ||
-             (github.event_name == 'workflow_dispatch' && github.event.inputs.release-tag == ''))
-          }}
+        if: ${{ env.MINT_APP_TOKEN == 'true' }}
         run: node --experimental-strip-types scripts/harness/mint-app-token.ts
         env:
           APPLICATION_ID: ${{ secrets.APPLICATION_ID }}
