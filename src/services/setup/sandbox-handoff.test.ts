@@ -8,6 +8,7 @@ import process from 'node:process'
 import {afterEach, beforeEach, describe, expect, it} from 'vitest'
 import {createMockLogger} from '../../shared/test-helpers.js'
 import {grantsSandboxWrite, handOff, planLocks, takeBack, verifyRoots} from './sandbox-handoff.js'
+import {resolveToolRoots} from './sandbox-tool-roots.js'
 
 const SANDBOX_UID = 998
 const SANDBOX_GID = 997
@@ -1267,6 +1268,58 @@ describe('install roots as read grants (bun and pnpm)', () => {
       // #then the global directory fails the ancestor check and aborts the handoff; bun's bin directory alone passes
       expect(!refused.success && refused.error).toContain(`ancestor ${bunInstall()} is world-writable`)
       expect(accepted).toBeNull()
+    })
+
+    describe('with the roots the resolver admits (the manifest the lifecycle would build)', () => {
+      /** The manifest with the tool roots the resolver grants on this disk, bun's and pnpm's agent PATH entries named. */
+      const withResolvedRoots = async (): Promise<{manifest: HandoffManifest; granted: readonly string[]}> => {
+        const home = fx.manifest.runnerHome
+        const {granted} = await resolveToolRoots({
+          runnerHome: home,
+          runnerUid: fx.manifest.ids.runnerUid,
+          agentPath: [bunBin, path.join(pnpm, 'node_modules', '.bin'), '/usr/bin'].join(':'),
+          runnerTemp: fx.manifest.runnerTemp,
+          actionsDir: path.join(home, 'work', '_actions'),
+          workspace: fx.manifest.workspace,
+          writableRoots: fx.manifest.handedOver,
+        })
+        const others = fx.manifest.readable.filter(root => ![bunBin, bunGlobal, pnpm].includes(root))
+        return {manifest: {...fx.manifest, readable: [...others, ...granted]}, granted}
+      }
+
+      it('hands off with bun’s bin directory and pnpm when only ~/.bun/install is unsafe', async () => {
+        // #given ~/.bun/install writable by everyone without the sticky bit
+        fs.chmodSync(bunInstall(), 0o777)
+
+        // #when the resolver's roots go through handoff
+        const {manifest, granted} = await withResolvedRoots()
+        const result = await handOff(manifest, fx.deps)
+
+        // #then global is left out, bin and pnpm are in, and handoff proceeds
+        expect(granted).toEqual([bunBin, pnpm])
+        expect(result.success).toBe(true)
+        expect(lines()).toContain(`${TOOLS.setfacl} -R -P -m u:${SANDBOX_UID}:rX ${bunBin}`)
+        expect(lines().some(line => line.includes(bunGlobal))).toBe(false)
+      })
+
+      it('hands off with pnpm alone when ~/.bun is unsafe, where bun’s bin directory alone would abort the run', async () => {
+        // #given ~/.bun writable by everyone without the sticky bit, with global installs and bin on the PATH
+        fs.chmodSync(bun, 0o777)
+
+        // #when the resolver's roots go through handoff
+        const {manifest, granted} = await withResolvedRoots()
+        const result = await handOff(manifest, fx.deps)
+
+        // #then neither bun root is admitted and handoff proceeds with pnpm
+        expect(granted).toEqual([pnpm])
+        expect(result.success).toBe(true)
+        expect(lines()).toContain(`${TOOLS.setfacl} -R -P -m u:${SANDBOX_UID}:rX ${pnpm}`)
+        expect(lines().some(line => line.includes(bunBin) || line.includes(bunGlobal))).toBe(false)
+
+        // #and the same manifest with bun's bin directory named is what handoff refuses
+        const refused = await verifyRoots({...manifest, readable: [...manifest.readable, bunBin]}, fx.deps, 'handoff')
+        expect(refused).toContain(`ancestor ${bun} is world-writable`)
+      })
     })
 
     it('leaves every lock in place when take-back is refused before it reverts them', async () => {

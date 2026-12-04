@@ -11,10 +11,10 @@ import {entryProblem, type EntryStats} from './sandbox-handoff.js'
  * take-back would walk it for nothing.
  *
  * A root is granted only when it is a plain runner-owned directory reached without a symlink. A root on the agent's `PATH`
- * also needs a directory of that `PATH` inside it. A root off the `PATH` (`~/.bun/install/global`) is optional: handoff
- * refuses the whole sandbox for a root whose parent it distrusts (a world-writable one, say), so such a root is skipped here
- * instead, with the same checks handoff applies to ancestors, and the tool's `PATH` root still works. It is granted only when
- * its tool's `PATH` root is: `bun add -g` links each global bin into `~/.bun/bin` as a symlink to
+ * also needs a directory of that `PATH` inside it. Every root also needs the directories between the runner home and it to
+ * pass handoff's own ancestor check: handoff refuses the whole sandbox for a root whose parent it distrusts (a world-writable
+ * one without the sticky bit, say), so such a root is skipped here instead, with a reason, and the run goes on without it.
+ * A root off the `PATH` (`~/.bun/install/global`) is granted only when its tool's `PATH` root is: `bun add -g` links each global bin into `~/.bun/bin` as a symlink to
  * `../install/global/node_modules/...`, and the physical walk gives a symlink no ACL, so a global bin runs for the agent
  * only while its target is granted too.
  *
@@ -66,9 +66,9 @@ function overlaps(a: string, b: string): boolean {
 }
 
 /**
- * Why handoff would refuse an ancestor of an optional root, or null. Walks every directory between the runner home and the
- * root (the ones above the home are common to every root, and a problem there fails the tool's `PATH` root too) with
- * handoff's own predicate.
+ * Why handoff would refuse an ancestor of a root, or null. Walks every directory between the runner home and the root with
+ * handoff's own predicate. The ones above the home are common to every root and to everything else the sandbox is given, so
+ * they are not this resolver's to judge.
  */
 async function ancestorProblem(root: string, input: ToolRootInput, deps: ToolRootDeps): Promise<string | null> {
   const allowed = new Set([input.runnerUid, 0])
@@ -148,16 +148,14 @@ export async function resolveToolRoots(input: ToolRootInput, deps: ToolRootDeps 
       skip(problem)
       continue
     }
+    const unsafeParent = await ancestorProblem(root, input, deps)
+    if (unsafeParent !== null) {
+      skip(`handoff would refuse its parent: ${unsafeParent}`)
+      continue
+    }
     if (!onPath && !grantedTools.has(tool)) {
       skip('its tool has no granted PATH root')
       continue
-    }
-    if (!onPath) {
-      const unsafeParent = await ancestorProblem(root, input, deps)
-      if (unsafeParent !== null) {
-        skip(`handoff would refuse its parent: ${unsafeParent}`)
-        continue
-      }
     }
     granted.push(root)
     if (onPath) grantedTools.add(tool)

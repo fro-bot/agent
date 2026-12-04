@@ -212,12 +212,10 @@ describe('resolveToolRoots', () => {
       })
     })
 
-    it.each([
-      ['~/.bun/install is world-writable without the sticky bit', () => path.dirname(bunGlobal()), 0o777],
-      ['~/.bun is world-writable without the sticky bit', () => bunRoot(), 0o757],
-    ])('skips them, and still grants bun’s bin directory, when %s', async (_label, parent, mode) => {
+    it('skips them, and still grants bun’s bin directory, when ~/.bun/install is world-writable without the sticky bit', async () => {
       // #given a parent that handoff's ancestor check refuses, and bin on the PATH
-      fs.chmodSync(parent(), mode)
+      const install = path.dirname(bunGlobal())
+      fs.chmodSync(install, 0o777)
 
       // #when resolved
       const result = await resolveToolRoots({...input, agentPath: agentPath(bunBin())})
@@ -227,7 +225,7 @@ describe('resolveToolRoots', () => {
       expect(result.skipped).toContainEqual({
         tool: 'bun',
         root: bunGlobal(),
-        reason: `handoff would refuse its parent: ancestor ${parent()} is world-writable without the sticky bit`,
+        reason: `handoff would refuse its parent: ancestor ${install} is world-writable without the sticky bit`,
       })
     })
 
@@ -309,6 +307,39 @@ describe('resolveToolRoots', () => {
       'does not exist',
       'no PATH entry lies inside it',
     ])
+  })
+
+  it('skips every bun root, and still grants pnpm, when ~/.bun is world-writable without the sticky bit', async () => {
+    // #given bun's parent directory writable by everyone, with global installs on disk and bin on the PATH
+    fs.mkdirSync(bunGlobal(), {recursive: true})
+    fs.chmodSync(bunRoot(), 0o777)
+
+    // #when resolved
+    const result = await resolveToolRoots(input)
+
+    // #then neither bun root is admitted (handoff would refuse ~/.bun as their ancestor), each with its reason, and pnpm is not
+    const reason = `handoff would refuse its parent: ancestor ${bunRoot()} is world-writable without the sticky bit`
+    expect(result.granted).toEqual([pnpmRoot()])
+    expect(result.skipped).toEqual([
+      {tool: 'bun', root: bunBin(), reason},
+      {tool: 'bun', root: bunGlobal(), reason},
+    ])
+  })
+
+  it('checks the directories between the home and a root, whichever root it is: a parent owned by another user', async () => {
+    // #given ~/.bun reporting another owner
+    const deps = depsReporting(bunRoot(), {uid: RUNNER_UID + 1})
+
+    // #when resolved
+    const result = await resolveToolRoots(input, deps)
+
+    // #then bun's bin directory is skipped for it, and pnpm (whose parent is the home itself) is granted
+    expect(result.granted).toEqual([pnpmRoot()])
+    expect(result.skipped).toContainEqual({
+      tool: 'bun',
+      root: bunBin(),
+      reason: `handoff would refuse its parent: ancestor ${bunRoot()} is owned by uid ${RUNNER_UID + 1}`,
+    })
   })
 
   it('refuses a root that is a symlink, so a link cannot redirect a grant', async () => {
