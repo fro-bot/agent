@@ -23,7 +23,7 @@ tags:
 
 ## Context
 
-This repo keeps read-only dependency clones under `.slim/clonedeps/repos/`, pinned to `base_version` in `packages/harness/harness.config.json`. During the [OpenCode ID-space wrap investigation](../logic-errors/opencode-id-space-wrap-silently-froze-sessions-2026-08-14.md), the clone sat at `v1.18.14`. Searching it — and searching upstream by symptom text — turned up no report and no fix, which was reported as "this is unreported, we are first to the diagnosis."
+This repo keeps read-only dependency clones under `.slim/clonedeps/repos/`. The OpenCode clone is pinned to the V2 version in `packages/runtime/src/shared/opencode-v2-pin.json`. The investigation below was against the V1 line, whose source sits at a `v1.x` tag of the same repository (`base_version` in `packages/harness/harness.config.json`). During the [OpenCode ID-space wrap investigation](../logic-errors/opencode-id-space-wrap-silently-froze-sessions-2026-08-14.md), the clone sat at `v1.18.14`. Searching it — and searching upstream by symptom text — turned up no report and no fix, which was reported as "this is unreported, we are first to the diagnosis."
 
 That was wrong. Upstream had diagnosed and fixed it a week earlier, before the bug ever triggered in the wild.
 
@@ -33,9 +33,9 @@ Treat a pinned clone as authoritative for exactly one thing: what the currently 
 
 `AGENTS.md` already carries the rule:
 
-> Both are pinned to the `base_version` in `packages/harness/harness.config.json`, so what you read is what the harness ships. Re-pin them when that base moves — a source check against a stale clone can be confidently wrong.
+> The clone is pinned to the OpenCode V2 version in `packages/runtime/src/shared/opencode-v2-pin.json`, so what you read is what the Action runs. Re-pin it when that pin moves — a source check against a stale clone can be confidently wrong.
 
-Before concluding that upstream has not addressed something, check upstream's commit log on its actual default branch. For `anomalyco/opencode` that was `dev`, not `main` — a `main`-oriented check sees nothing even when the fix has landed. Since 2026-10-10 `dev` carries OpenCode 2 and the v1 line the harness ships lives on `v1`, so check `origin/v1` for fixes to the pinned base.
+Before concluding that upstream has not addressed something, check upstream's commit log on its actual default branch. For `anomalyco/opencode` that was `dev`, not `main` — a `main`-oriented check sees nothing even when the fix has landed. Since 2026-10-10 `dev` carries OpenCode 2 and the v1 line lives on `v1`. For the V1 investigation here, `origin/v1` was the branch to check; for the V2 pin the Action runs, check `dev` and the pinned tag instead.
 
 ## Why This Matters
 
@@ -66,6 +66,7 @@ gh search issues --repo anomalyco/opencode "session not responding"
 Direct, against the branch that actually receives fixes:
 
 ```sh
+# V1 investigation only: V1 keeps its source under packages/opencode/, which V2 does not have
 git -C <clone> log --oneline origin/v1 -- packages/opencode/src/session/   # origin/dev before 2026-10-10
 git merge-base --is-ancestor <commit> <tag> && echo "contained in tag"
 ```

@@ -46,13 +46,14 @@ sub.closingReason = 'terminal'
 if (sub.maxDurationTimer !== undefined) { deps.clearTimeout(sub.maxDurationTimer); sub.maxDurationTimer = undefined }
 if (sub.heartbeatTimer !== undefined) { deps.clearInterval(sub.heartbeatTimer); sub.heartbeatTimer = undefined }
 
+// startOrFinalizeTerminalDrain(sub): close now only when the queue is empty AND no writer is active
+if (sub.writerRunning === true) return        // a frame may be in flight — the writer finalizes after its last write
 if (sub.queue.length === 0) {
-  finalizeTerminalSubscriber(sub)            // nothing queued — close now
-} else if (sub.writerRunning === false) {
-  sub.writerRunning = true
-  drainQueue(sub).catch(() => {})            // queued frames pending — let the writer deliver them, then close
+  finalizeTerminalSubscriber(sub)            // nothing queued, no writer — close now
+  return
 }
-// (writer already running → trust it to finalize when the queue empties)
+sub.writerRunning = true
+drainQueue(sub).catch(() => {})              // queued frames pending — let the writer deliver them, then close
 
 // --- drainQueue --- finalizes on empty *only* in terminal mode:
 if (sub.queue.length === 0 && sub.closingReason === 'terminal') {
@@ -195,8 +196,9 @@ Any time you fan out **ordered content plus a terminal signal** over a bounded-q
 
 ```ts
 sub.closingReason = 'terminal'
+if (sub.writerRunning === true) return        // the active writer finalizes after its last write settles
 if (sub.queue.length === 0) finalizeTerminalSubscriber(sub)
-else if (sub.writerRunning === false) { sub.writerRunning = true; drainQueue(sub).catch(() => {}) }
+else { sub.writerRunning = true; drainQueue(sub).catch(() => {}) }
 ```
 
 **Ordering fix** — flush the final content, *then* notify terminal:

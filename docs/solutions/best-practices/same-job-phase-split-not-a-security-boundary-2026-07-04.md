@@ -121,7 +121,9 @@ The fix was an ordering change, not a redesign. In #1792 the mint step runs imme
 
 - In a job that runs untrusted or agent code, exchange any long-lived secret for a short-lived, narrowly scoped token **before** the untrusted step.
 - Pass only that token downstream, through a masked step output. Never use `GITHUB_ENV` or job-level `env` for it.
-- The token now has to outlive the agent run. Cap the agent step (`timeout-minutes: 40`) so the roughly 1-hour token leaves headroom for the trusted push. A finalization that runs past expiry fails closed at the push.
+- The token has to outlive every operation that uses it. It expires after about an hour, and a GitHub call made with it after expiry fails. The job cap is `timeout-minutes: 75` in `.github/workflows/fro-bot.yaml`; the `Run Fro Bot` step has no `timeout-minutes` of its own. The action's `timeout:` input comes from the `budget` step (job cap minus a teardown reserve minus the elapsed pre-action time, at most 3600000 ms). It covers execution, not Action-internal setup (bootstrap, cache restore, session prep), which runs before that deadline starts.
+
+**Historical example (the removed push-only flow).** The mint exchanged the App secrets for a scoped token that only a trusted push step after the agent received:
 
 ```yaml
 - name: Mint scoped App token for trusted finalization
@@ -130,27 +132,33 @@ The fix was an ordering change, not a redesign. In #1792 the mint step runs imme
   env:
     APPLICATION_ID: ${{ secrets.APPLICATION_ID }}
     APPLICATION_PRIVATE_KEY: ${{ secrets.APPLICATION_PRIVATE_KEY }}
-
-- name: Run Fro Bot
-  uses: ./
-  timeout-minutes: 40
 ```
 
-`scripts/fro-bot-workflow.test.ts` pins the ordering:
+**Current flow.** On direct autonomous `schedule` and `workflow_dispatch` runs (not release narration, not reusable callers) the mint step produces an owner-wide token, and `Run Fro Bot` receives it directly as `github-token`:
 
-- the mint runs before the agent;
-- no step from the agent onward references `APPLICATION_ID` or `APPLICATION_PRIVATE_KEY`;
-- the job-level `env` carries neither;
-- the token reaches the push step only through the step output;
+```yaml
+- name: Run Fro Bot
+  uses: ./
+  with:
+    github-token: ${{ steps.mint-app-token.outputs.github-token || (github.event.inputs.release-tag != '' && github.token) || secrets.FRO_BOT_PAT }}
+    timeout: ${{ github.event.inputs.correlation-id != '' && steps.budget.outputs.narration-timeout-ms || steps.budget.outputs.timeout-ms }}
+```
+
+`scripts/fro-bot-workflow.test.ts` pins the ordering and the credential ownership:
+
+- the mint runs after checkout and before the agent;
 - the mint is a plain `run:` of the checked-in script with no `uses:`, and its `env` is exactly the two secrets;
-- the agent's `timeout-minutes` is at most 45.
+- the mint is the only step whose `env` carries `APPLICATION_ID` or `APPLICATION_PRIVATE_KEY`;
+- the checkout token cannot depend on the mint's output, and checkout persists no credentials;
+- the `budget` step's `job_cap_ms` equals the job's `timeout-minutes`, and the action's `timeout` input is wired to that step's outputs.
 
 This ordering closes the escalation to the App private key. It deliberately leaves these open:
 
-- The scoped push token is written to the runner's `$GITHUB_OUTPUT` file, so a same-runner agent can read it. Masking only keeps it out of logs.
-- The agent step still receives its model credential through `auth-json` from the broker mint.
-- The trusted push step still runs checked-out code (`packages/harness/src/cli.ts`) with the token.
+- The minted token is written to the runner's `$GITHUB_OUTPUT` file and handed to the agent step, so the agent can use it. Masking only keeps it out of logs, and the token's owner-wide reach lasts until it expires.
+- The agent step still receives its model credential through `auth-json`, supplied from `secrets.OPENCODE_AUTH_JSON`.
 - A malicious integration candidate can still ship.
+
+The removed push-only flow also ran checked-out code (`packages/harness/src/cli.ts`) with its token in the trusted push step.
 
 ## Related
 
