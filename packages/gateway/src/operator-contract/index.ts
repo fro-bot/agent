@@ -18,6 +18,12 @@ export type {PendingApprovalDTO} from '../approvals/registry.js'
 export type {ApprovalFrameData, ApprovalRequestDetail} from './approval-frame.js'
 export type {DecisionInput, OperatorDecisionState, PermissionReply} from './approval.js'
 export {toOperatorDecisionState} from './approval.js'
+export type {
+  OperatorDispatchErrorBody,
+  OperatorDispatchOutcome,
+  OperatorDispatchRequest,
+  OperatorDispatchResponse,
+} from './dispatch.js'
 export type {OperatorIdentity} from './identity.js'
 export {
   OPERATOR_LAUNCH_PROMPT_MAX_LENGTH,
@@ -97,6 +103,8 @@ export type {
   OperatorSessionInfo,
 } from './responses.js'
 export {OPERATOR_PUSH_HEALTH_STATUSES} from './responses.js'
+export {OPERATOR_CONTRACT_ROUTES} from './routes.js'
+export type {OperatorContractRoute} from './routes.js'
 export type {
   OperatorFailureKind,
   OperatorRunStatus,
