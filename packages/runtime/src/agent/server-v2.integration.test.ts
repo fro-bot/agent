@@ -625,8 +625,7 @@ describe.skipIf(!hasBinary)('GET /api/event against the real stock binary (fro-b
       // #and an interrupt takes effect
       expect(await json(handle, `/api/session/${sessionId}/interrupt`, {method: 'POST'})).toEqual({interrupted: true})
     }
-    // About 1.6 s alone, but the default 5 s is too tight once other real-binary files run beside it (it timed out under that load).
-  }, 30_000)
+  })
 
   it('a7: the stream is not scoped by the directory it is opened with: a subscriber for A sees a session created in B', async () => {
     // #given a stream opened for directory A, and a second directory B on the same server

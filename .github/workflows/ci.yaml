@@ -203,13 +203,13 @@ jobs:
           FRO_BOT_OPENCODE_V2_BIN: ${{ steps.opencode.outputs.binary }}
         run: bunx vitest run src/features/agent/system-policy.integration.test.ts
       # Every other suite that skips unless FRO_BOT_OPENCODE_V2_BIN names a binary. The `test` job runs without the
-      # variable, so these skip there. scripts/ci-real-binary-coverage.test.ts fails when a suite is in neither list.
+      # variable, so these skip there. The 30 s test timeout covers eight files running side by side on a hosted runner.
       - name: Run the remaining real-binary suites
         if: ${{ !cancelled() }}
         env:
           FRO_BOT_OPENCODE_V2_BIN: ${{ steps.opencode.outputs.binary }}
         run: |
-          bunx vitest run \
+          bunx vitest run --testTimeout=30000 \
             apps/workspace-agent/src/opencode-server-v2.integration.test.ts \
             packages/gateway/src/execute/run-core-v2.e2e.test.ts \
             packages/runtime/src/agent/server-v2.integration.test.ts \

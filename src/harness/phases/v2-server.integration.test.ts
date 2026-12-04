@@ -516,9 +516,18 @@ describe.skipIf(!hasBinary)('startActionOpenCodeV2 against the real stock binary
       expect(readFileSync(file).includes(CANARY), `${path.relative(box.root, file)} must not hold the key`).toBe(false)
     }
     // #and the key lives only in its own 0600 file under RUNNER_TEMP, outside the data directory and the cache home
-    // (the run's own `fro-bot-agent-tmp-*` scratch directory, #2440, is a sibling and is not a key directory)
-    const keyDirs = readdirSync(box.runnerTemp).filter(entry => !entry.startsWith(AGENT_TMP_DIR_PREFIX))
+    // (the run's own `fro-bot-agent-tmp-*` scratch directory, #2440, is a sibling and is not a key directory, but it must
+    // not hold a copy of the key either)
+    const runnerTempEntries = readdirSync(box.runnerTemp)
+    const keyDirs = runnerTempEntries.filter(entry => !entry.startsWith(AGENT_TMP_DIR_PREFIX))
     expect(keyDirs).toHaveLength(1)
+    for (const scratch of runnerTempEntries.filter(entry => entry.startsWith(AGENT_TMP_DIR_PREFIX))) {
+      for (const file of filesUnder(path.join(box.runnerTemp, scratch))) {
+        expect(readFileSync(file).includes(CANARY), `${path.relative(box.root, file)} must not hold the key`).toBe(
+          false,
+        )
+      }
+    }
     const keyFile = path.join(box.runnerTemp, keyDirs[0] as string, 'fake.key')
     const keyFd = openSync(keyFile, 'r')
     try {
