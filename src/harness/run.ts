@@ -17,6 +17,7 @@ import type {LifecycleSpan, LifecycleTracer, SpanResult} from '../shared/lifecyc
 import type {Logger} from '../shared/logger.js'
 import type {SecretRegistry} from '../shared/secret-registry.js'
 import type {TracingInputs} from '../shared/types.js'
+import type {RunUsageSnapshot} from './config/outputs.js'
 import type {InvocationOutcome, InvocationVerificationFacts} from './outcome.js'
 import type {SandboxLifecycle, SandboxReleaseResult, SandboxSignalTrace} from './phases/sandbox-lifecycle.js'
 import process from 'node:process'
@@ -46,7 +47,7 @@ import {createLifecycleTracer, freeText, withSpan} from '../shared/lifecycle-tra
 import {createLogger} from '../shared/logger.js'
 import {createSecretRegistry} from '../shared/secret-registry.js'
 import {isIsolationRequested} from './config/inputs.js'
-import {setActionOutputs, setInvocationOutcomeOutput} from './config/outputs.js'
+import {setActionOutputs, setInvocationOutcomeOutput, setUsageOutputs} from './config/outputs.js'
 import {STATE_KEYS} from './config/state-keys.js'
 import {readTraceInputs} from './config/trace-inputs.js'
 import {assessInvocationOutcome} from './outcome.js'
@@ -378,7 +379,12 @@ async function runWithTrace(trace: RunTrace, startTime: number, bootstrapLogger:
     resolved: null,
   })
 
+  // The usage the run knew once its execution returned (and again after the release merged the observed turns), kept
+  // outside the `try` so an error after the agent ran still reports what it spent.
+  let usageSnapshot: RunUsageSnapshot | null = null
+
   const setUnavailableActionOutputs = (duration: number): void => {
+    setUsageOutputs(usageSnapshot)
     setActionOutputs({
       sessionId: null,
       resolvedOutputMode: null,
@@ -725,6 +731,7 @@ async function runWithTrace(trace: RunTrace, startTime: number, bootstrapLogger:
     // Sticky, invocation-scoped facts -- feed the invocation-outcome assessment
     // (src/harness/outcome.ts), never `execution.success` itself.
     observationGap = execution.observationGap === true
+    usageSnapshot = execution
 
     // Release: owned background work settles before anything below this point publishes, persists, or releases
     // (Unit 10). The server is released by its directory, not by the ledger (probe P2: root idle is not terminal):
@@ -816,6 +823,7 @@ async function runWithTrace(trace: RunTrace, startTime: number, bootstrapLogger:
       recordObservedTurn(execution, merged, metrics)
       execution = merged
       observationGap = execution.observationGap === true
+      usageSnapshot = execution
     }
     if (release.persistenceDeclineReason !== undefined) {
       skipSessionPersistence = true

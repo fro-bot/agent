@@ -4,7 +4,7 @@ import type {BootstrapPhaseResult} from './phases/bootstrap.js'
 import type {RoutingPhaseResult} from './phases/routing.js'
 import {beforeEach, describe, expect, it, vi} from 'vitest'
 import {createLogger} from '../shared/logger.js'
-import {setActionOutputs} from './config/outputs.js'
+import {setActionOutputs, setUsageOutputs} from './config/outputs.js'
 import {run} from './run.js'
 
 vi.mock('@actions/core', () => ({
@@ -38,6 +38,7 @@ vi.mock('../shared/logger.js', () => ({
 vi.mock('./config/outputs.js', () => ({
   setActionOutputs: vi.fn(),
   setInvocationOutcomeOutput: vi.fn(),
+  setUsageOutputs: vi.fn(),
 }))
 
 vi.mock('./config/state-keys.js', () => ({
@@ -268,6 +269,8 @@ describe('run', () => {
       duration: expect.any(Number),
     })
     expect(vi.mocked(setActionOutputs)).toHaveBeenCalledTimes(1)
+    // No turn ran, so there is no usage to report.
+    expect(vi.mocked(setUsageOutputs)).toHaveBeenCalledWith(null)
   }
 
   it('emits empty resolved-output-mode when bootstrap fails', async () => {

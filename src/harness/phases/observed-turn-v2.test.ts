@@ -3,6 +3,7 @@ import type {EventStreamResult} from '../../features/agent/streaming-v2.js'
 import type {MetricsCollector} from '../../features/observability/index.js'
 import type {ExecutePhaseResult} from './execute.js'
 import {describe, expect, it, vi} from 'vitest'
+import {formatUsageOutputs} from '../config/outputs.js'
 import {mergeObservedTurn, recordObservedTurn, type ObservedTurnV2} from './observed-turn-v2.js'
 
 function execution(overrides: Partial<ExecutePhaseResult> = {}): ExecutePhaseResult {
@@ -107,6 +108,31 @@ describe('mergeObservedTurn', () => {
 
     // #then the earlier failure stands, and the gap is recorded
     expect(merged).toMatchObject({success: false, error: 'first failure', observationGap: true})
+  })
+
+  it('replaces the attempt usage with the final snapshot, so outputs never carry a stale cost', () => {
+    // #given an attempt that knew its cost, and a refreshed read after the background work settled that does not
+    const before = execution({
+      tokenUsage: {input: 1, output: 1, reasoning: 0, cache: {read: 0, write: 0}},
+      cost: 0.1,
+      model: 'p/m',
+    })
+    const turn = observed({
+      usage: {tokens: {input: 9, output: 8, reasoning: 0, cache: {read: 3, write: 2}}, cost: null, model: 'p/m'},
+    })
+
+    // #when
+    const merged = mergeObservedTurn(before, turn)
+
+    // #then the outputs come from the refreshed totals, with the unknown cost empty rather than the earlier 0.1
+    expect(formatUsageOutputs(merged)).toEqual({
+      model: 'p/m',
+      tokensInput: '9',
+      tokensOutput: '8',
+      tokensCacheRead: '3',
+      tokensCacheWrite: '2',
+      costUsd: '',
+    })
   })
 
   it('leaves usage alone when it could not be re-read', () => {

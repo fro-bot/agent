@@ -5,11 +5,12 @@ import * as core from '@actions/core'
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest'
 import {parse} from 'yaml'
 import {CACHE_SAVE_STATE_VALUES} from '../../shared/cache-save-result.js'
-import {setActionOutputs, setCacheSaveResultOutput} from './outputs.js'
+import {formatUsageOutputs, setActionOutputs, setCacheSaveResultOutput, setUsageOutputs} from './outputs.js'
 
 // Mock @actions/core
 vi.mock('@actions/core', () => ({
   setOutput: vi.fn(),
+  info: vi.fn(),
 }))
 
 describe('setActionOutputs', () => {
@@ -183,6 +184,138 @@ describe('setCacheSaveResultOutput', () => {
     setCacheSaveResultOutput(value)
 
     expect(mockSetOutput).toHaveBeenCalledWith('cache-save-result', value)
+  })
+})
+
+function outputsSet(): Record<string, unknown> {
+  return Object.fromEntries(vi.mocked(core.setOutput).mock.calls)
+}
+
+describe('setUsageOutputs', () => {
+  const tokenUsage = {input: 1200, output: 340, reasoning: 90, cache: {read: 5000, write: 77}}
+
+  beforeEach(() => {
+    vi.clearAllMocks()
+  })
+
+  it('sets the six outputs and one fixed log line for a known cost', () => {
+    // #given / #when
+    setUsageOutputs({tokenUsage, cost: 0.0421, model: 'anthropic/claude-sonnet-4-5'})
+
+    // #then
+    expect(outputsSet()).toEqual({
+      model: 'anthropic/claude-sonnet-4-5',
+      'tokens-input': '1200',
+      'tokens-output': '340',
+      'tokens-cache-read': '5000',
+      'tokens-cache-write': '77',
+      'cost-usd': '0.0421',
+    })
+    expect(vi.mocked(core.info).mock.calls).toEqual([
+      [
+        'fro-bot usage: model=anthropic/claude-sonnet-4-5 tokens-input=1200 tokens-output=340 tokens-cache-read=5000 tokens-cache-write=77 cost-usd=0.0421 scope=invocation',
+      ],
+    ])
+  })
+
+  it('leaves cost-usd empty when the cost is unknown, so a missing price never reads as $0', () => {
+    // #given tokens were read but no cost was
+    setUsageOutputs({tokenUsage, cost: null, model: 'p/m'})
+
+    // #then
+    expect(outputsSet()['cost-usd']).toBe('')
+    expect(vi.mocked(core.info)).toHaveBeenCalledWith(expect.stringContaining('cost-usd= scope=invocation'))
+  })
+
+  it('sets cost-usd to 0 only when the cost is a known zero', () => {
+    // #given / #when
+    setUsageOutputs({tokenUsage, cost: 0, model: 'p/m'})
+
+    // #then
+    expect(outputsSet()['cost-usd']).toBe('0')
+    expect(vi.mocked(core.info)).toHaveBeenCalledWith(expect.stringContaining('cost-usd=0 scope=invocation'))
+  })
+
+  it('writes the totals it is given, which already include delegated subagents', () => {
+    // #given a snapshot whose totals are root + child (see collectRunUsageV2), on a root model
+    const totals = {input: 100 + 40, output: 50 + 20, reasoning: 1, cache: {read: 10 + 3, write: 5 + 2}}
+
+    // #when
+    setUsageOutputs({tokenUsage: totals, cost: 0.3 + 0.05, model: 'root/model'})
+
+    // #then the child's tokens are in the numbers, and the model stays the root's
+    expect(outputsSet()).toMatchObject({
+      model: 'root/model',
+      'tokens-input': '140',
+      'tokens-output': '70',
+      'tokens-cache-read': '13',
+      'tokens-cache-write': '7',
+    })
+  })
+
+  it('sets every output to empty and logs no line when no turn usage is known', () => {
+    // #given / #when
+    setUsageOutputs({tokenUsage: null, cost: null, model: null})
+    setUsageOutputs(null)
+
+    // #then
+    expect(vi.mocked(core.setOutput).mock.calls.slice(0, 6)).toEqual([
+      ['model', ''],
+      ['tokens-input', ''],
+      ['tokens-output', ''],
+      ['tokens-cache-read', ''],
+      ['tokens-cache-write', ''],
+      ['cost-usd', ''],
+    ])
+    expect(vi.mocked(core.info)).not.toHaveBeenCalled()
+  })
+
+  it('derives the outputs and the log line from the same snapshot', () => {
+    // #given
+    const snapshot = {tokenUsage, cost: 1.5, model: 'p/m'}
+
+    // #when
+    setUsageOutputs(snapshot)
+
+    // #then every value in the line is the value of its output
+    const values = outputsSet()
+    expect(vi.mocked(core.info).mock.calls).toEqual([
+      [
+        `fro-bot usage: model=${String(values.model)} tokens-input=${String(values['tokens-input'])} tokens-output=${String(values['tokens-output'])} tokens-cache-read=${String(values['tokens-cache-read'])} tokens-cache-write=${String(values['tokens-cache-write'])} cost-usd=${String(values['cost-usd'])} scope=invocation`,
+      ],
+    ])
+  })
+
+  it('keeps an unknown model empty while the tokens stay known', () => {
+    // #given / #when
+    setUsageOutputs({tokenUsage, cost: 0.1, model: null})
+
+    // #then
+    expect(outputsSet().model).toBe('')
+    expect(vi.mocked(core.info)).toHaveBeenCalledWith(
+      expect.stringContaining('fro-bot usage: model= tokens-input=1200'),
+    )
+  })
+})
+
+describe('formatUsageOutputs cost', () => {
+  const tokenUsage = {input: 1, output: 1, reasoning: 0, cache: {read: 0, write: 0}}
+
+  it.each([
+    [0.5, '0.5'],
+    [12, '12'],
+    [0.000001234, '0.000001234'],
+    [5e-7, '0.0000005'],
+    [1.5e-9, '0.0000000015'],
+    [1.5e21, '1500000000000000000000'],
+  ])('prints cost %s as the plain decimal %s, with no exponent', (cost, expected) => {
+    // #given / #when / #then
+    expect(formatUsageOutputs({tokenUsage, cost, model: null})?.costUsd).toBe(expected)
+  })
+
+  it('treats a non-finite cost as unknown', () => {
+    // #given / #when / #then
+    expect(formatUsageOutputs({tokenUsage, cost: Number.NaN, model: null})?.costUsd).toBe('')
   })
 })
 

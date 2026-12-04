@@ -21,7 +21,8 @@ const READ_TIMEOUT_MS = 5_000
 
 export interface SessionUsageV2 {
   readonly tokens: TokenUsage
-  readonly cost: number
+  /** USD spent, or `null` when the record carries no readable cost. Unknown is never `0`: only a reported zero is. */
+  readonly cost: number | null
   /** `<providerID>/<modelID>` of the session's model, when it has one. */
   readonly model: string | null
 }
@@ -36,7 +37,10 @@ function record(value: unknown): Record<string, unknown> | null {
     : null
 }
 
-/** The usage a session record carries, or `null` when the record has none in a shape this can read. */
+/**
+ * The usage a session record carries, or `null` when the record has no readable tokens. A missing or non-numeric cost
+ * does not drop the tokens: it leaves `cost` `null` (unknown), which stays distinct from a reported `0`.
+ */
 export function parseSessionUsageV2(payload: unknown): SessionUsageV2 | null {
   const info = record(record(payload)?.data)
   const tokens = record(info?.tokens)
@@ -53,8 +57,7 @@ export function parseSessionUsageV2(payload: unknown): SessionUsageV2 | null {
     output === null ||
     reasoning === null ||
     cacheRead === null ||
-    cacheWrite === null ||
-    cost === null
+    cacheWrite === null
   ) {
     return null
   }
@@ -93,7 +96,7 @@ function subtract(total: SessionUsageV2, baseline: SessionUsageV2 | null): Sessi
   if (baseline === null) return total
   return {
     model: total.model,
-    cost: Math.max(0, total.cost - baseline.cost),
+    cost: total.cost === null || baseline.cost === null ? null : Math.max(0, total.cost - baseline.cost),
     tokens: {
       input: Math.max(0, total.tokens.input - baseline.tokens.input),
       output: Math.max(0, total.tokens.output - baseline.tokens.output),
@@ -115,6 +118,10 @@ export interface RunUsageV2 {
 /**
  * The usage of this run: the root's growth since `baseline` plus every background child the ledger tracked. `null`
  * figures when the root cannot be read: a child's usage without the root's would be a misleading partial.
+ *
+ * `cost` is `null` (unknown) when any contributing figure is: a session whose cost is unreadable, a baseline without
+ * one, or a tracked child that could not be read at all. A partial sum would look like a smaller bill, so none is given.
+ * `model` is the root's, as of the read: the last model the root session ran, whatever its children used.
  */
 export async function collectRunUsageV2(options: {
   readonly fetchRoute: FetchRoute
@@ -135,14 +142,17 @@ export async function collectRunUsageV2(options: {
 
   let {tokens, cost} = subtract(root, baseline)
   for (const child of children) {
-    if (child === null) continue
+    if (child === null) {
+      cost = null
+      continue
+    }
     tokens = {
       input: tokens.input + child.tokens.input,
       output: tokens.output + child.tokens.output,
       reasoning: tokens.reasoning + child.tokens.reasoning,
       cache: {read: tokens.cache.read + child.tokens.cache.read, write: tokens.cache.write + child.tokens.cache.write},
     }
-    cost += child.cost
+    cost = cost === null || child.cost === null ? null : cost + child.cost
   }
   return {tokens, cost, model: root.model}
 }

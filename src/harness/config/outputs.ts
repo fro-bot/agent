@@ -1,4 +1,4 @@
-import type {OutputModeMigrationState} from '@fro-bot/runtime'
+import type {OutputModeMigrationState, TokenUsage} from '@fro-bot/runtime'
 import type {CacheSaveStateValue} from '../../shared/cache-save-result.js'
 import type {ActionOutputs} from '../../shared/types.js'
 import type {InvocationOutcome} from '../outcome.js'
@@ -63,4 +63,86 @@ export function setInvocationOutcomeOutput(outcome: InvocationOutcome): void {
  */
 export function setCacheSaveResultOutput(value: CacheSaveStateValue): void {
   core.setOutput('cache-save-result', value)
+}
+
+/**
+ * What the run knows of its own usage, in the shape `ExecutePhaseResult` already carries it. `tokenUsage: null` means no
+ * turn's usage could be read; `cost` and `model` are `null` when unknown, independently of the tokens.
+ */
+export interface RunUsageSnapshot {
+  readonly tokenUsage: TokenUsage | null
+  readonly cost: number | null
+  readonly model: string | null
+}
+
+/** The usage outputs as strings, in the order the log line prints them. Unknown is `''`, never `0`. */
+export interface UsageOutputValues {
+  readonly model: string
+  readonly tokensInput: string
+  readonly tokensOutput: string
+  readonly tokensCacheRead: string
+  readonly tokensCacheWrite: string
+  readonly costUsd: string
+}
+
+/** `String(cost)` switches to exponent notation below 1e-6; an output must stay a plain decimal. */
+function formatCostUsd(cost: number): string {
+  const text = String(cost)
+  const match = /^(\d+)(?:\.(\d+))?e([+-]\d+)$/.exec(text)
+  if (match === null) return text
+  const [, whole = '', fraction = '', exponent = '0'] = match
+  const digits = `${whole}${fraction}`
+  // The decimal point sits `whole.length` digits in; the exponent moves it.
+  const point = whole.length + Number(exponent)
+  if (point <= 0) return `0.${'0'.repeat(-point)}${digits}`
+  return point >= digits.length
+    ? `${digits}${'0'.repeat(point - digits.length)}`
+    : `${digits.slice(0, point)}.${digits.slice(point)}`
+}
+
+/**
+ * The usage outputs of a run, or `null` when none of it is known (no turn's usage was read).
+ *
+ * Unreported cost is `''`, so a missing price never reads as $0; `0` only when the run reported zero. Token counts are
+ * this invocation's, including delegated subagents; `model` is the root session's, whichever models its children used.
+ */
+export function formatUsageOutputs(usage: RunUsageSnapshot | null): UsageOutputValues | null {
+  if (usage === null || usage.tokenUsage === null) return null
+  const {input, output, cache} = usage.tokenUsage
+  return {
+    model: usage.model ?? '',
+    tokensInput: String(input),
+    tokensOutput: String(output),
+    tokensCacheRead: String(cache.read),
+    tokensCacheWrite: String(cache.write),
+    costUsd: usage.cost === null || !Number.isFinite(usage.cost) ? '' : formatCostUsd(usage.cost),
+  }
+}
+
+/** The one greppable log line: `gh run view --log | grep 'fro-bot usage:'`. The format is a contract; do not reorder. */
+export function formatUsageLogLine(values: UsageOutputValues): string {
+  return (
+    `fro-bot usage: model=${values.model} tokens-input=${values.tokensInput} tokens-output=${values.tokensOutput} ` +
+    `tokens-cache-read=${values.tokensCacheRead} tokens-cache-write=${values.tokensCacheWrite} ` +
+    `cost-usd=${values.costUsd} scope=invocation`
+  )
+}
+
+/**
+ * Sets the usage outputs and logs the usage line, both from the one snapshot passed in.
+ *
+ * Standalone, like `setInvocationOutcomeOutput`: `ActionOutputs` comes from `@fro-bot/runtime`, and the usage is the
+ * run's final one (after background work settled), so it is passed in rather than read from a collector. With no usage
+ * known every output is `''` (as `session-id` is when unknown) and no line is logged. The line goes through
+ * `core.info`, not the injected JSON logger, so it reaches the step log as plain text.
+ */
+export function setUsageOutputs(usage: RunUsageSnapshot | null): void {
+  const values = formatUsageOutputs(usage)
+  core.setOutput('model', values?.model ?? '')
+  core.setOutput('tokens-input', values?.tokensInput ?? '')
+  core.setOutput('tokens-output', values?.tokensOutput ?? '')
+  core.setOutput('tokens-cache-read', values?.tokensCacheRead ?? '')
+  core.setOutput('tokens-cache-write', values?.tokensCacheWrite ?? '')
+  core.setOutput('cost-usd', values?.costUsd ?? '')
+  if (values !== null) core.info(formatUsageLogLine(values))
 }

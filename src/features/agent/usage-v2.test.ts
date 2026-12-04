@@ -41,6 +41,80 @@ describe('parseSessionUsageV2', () => {
   })
 })
 
+describe('unknown cost', () => {
+  const noCost = {data: {id: 'ses', tokens: {input: 10, output: 5, reasoning: 0, cache: {read: 1, write: 2}}}}
+
+  it('keeps the tokens of a record with no cost and reports the cost as unknown, not zero', () => {
+    // #given / #when
+    const usage = parseSessionUsageV2(noCost)
+
+    // #then
+    expect(usage?.cost).toBeNull()
+    expect(usage?.tokens.input).toBe(10)
+    expect(parseSessionUsageV2(sessionRecord(1, 0))?.cost).toBe(0)
+  })
+
+  it('reports the run cost as unknown when the root has none, and tokens are still known', async () => {
+    // #given
+    const usage = await collectRunUsageV2({
+      fetchRoute: routeOf({ses_root: noCost}),
+      rootSessionId: 'ses_root',
+      baseline: null,
+    })
+
+    // #then
+    expect(usage.cost).toBeNull()
+    expect(usage.tokens?.input).toBe(10)
+  })
+
+  it('reports the run cost as unknown when the baseline has none', async () => {
+    // #given
+    const usage = await collectRunUsageV2({
+      fetchRoute: routeOf({ses_root: sessionRecord(300, 0.4)}),
+      rootSessionId: 'ses_root',
+      baseline: parseSessionUsageV2(noCost),
+    })
+
+    // #then
+    expect(usage.cost).toBeNull()
+  })
+
+  it('reports the run cost as unknown when a child has none or cannot be read, never a smaller sum', async () => {
+    // #given
+    const ledger = createOwnershipLedger()
+    ledger.adopt('ses_child', 'child')
+    const withCostlessChild = await collectRunUsageV2({
+      fetchRoute: routeOf({ses_root: sessionRecord(300, 0.4), ses_child: noCost}),
+      rootSessionId: 'ses_root',
+      baseline: null,
+      ledger,
+    })
+    const withUnreadableChild = await collectRunUsageV2({
+      fetchRoute: routeOf({ses_root: sessionRecord(300, 0.4)}),
+      rootSessionId: 'ses_root',
+      baseline: null,
+      ledger,
+    })
+
+    // #then
+    expect(withCostlessChild.cost).toBeNull()
+    expect(withUnreadableChild.cost).toBeNull()
+    expect(withUnreadableChild.tokens?.input).toBe(300)
+  })
+
+  it('keeps a known zero cost as zero', async () => {
+    // #given
+    const usage = await collectRunUsageV2({
+      fetchRoute: routeOf({ses_root: sessionRecord(300, 0)}),
+      rootSessionId: 'ses_root',
+      baseline: null,
+    })
+
+    // #then
+    expect(usage.cost).toBe(0)
+  })
+})
+
 describe('readSessionUsageV2', () => {
   it('is null when the session cannot be read, rather than throwing', async () => {
     // #given / #when / #then

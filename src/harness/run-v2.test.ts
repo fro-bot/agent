@@ -38,6 +38,7 @@ vi.mock('../shared/logger.js', () => ({
 vi.mock('./config/outputs.js', () => ({
   setActionOutputs: vi.fn(),
   setInvocationOutcomeOutput: vi.fn(),
+  setUsageOutputs: vi.fn(),
 }))
 
 vi.mock('./config/state-keys.js', () => ({
