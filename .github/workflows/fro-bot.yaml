@@ -323,16 +323,6 @@ jobs:
     # instead, the run is killed with none of that reported. Sized against real run
     # history: the longest genuine run observed is 43 minutes, nearly all are under ten.
     timeout-minutes: 75
-    env:
-      # 'true' only for direct autonomous schedule/dispatch runs: the one condition that
-      # decides both whether the App token is minted and whether the budget is capped to
-      # fit its lifetime.
-      MINT_APP_TOKEN: >-
-        ${{
-          github.workflow_ref == format('{0}/.github/workflows/fro-bot.yaml@{1}', github.repository, github.ref) &&
-          ((github.event_name == 'schedule' && github.event.inputs.release-tag == '') ||
-           (github.event_name == 'workflow_dispatch' && github.event.inputs.release-tag == ''))
-        }}
     steps:
       - name: Record job start time
         id: job-start
@@ -420,6 +410,14 @@ jobs:
         id: budget
         env:
           JOB_START_EPOCH_MS: ${{ steps.job-start.outputs.epoch-ms }}
+          # Same condition as the mint step's `if:` below, from event metadata only. Step env
+          # outranks an earlier $GITHUB_ENV write; it only picks a timeout, never a credential.
+          MINT_APP_TOKEN: >-
+            ${{
+              github.workflow_ref == format('{0}/.github/workflows/fro-bot.yaml@{1}', github.repository, github.ref) &&
+              ((github.event_name == 'schedule' && github.event.inputs.release-tag == '') ||
+               (github.event_name == 'workflow_dispatch' && github.event.inputs.release-tag == ''))
+            }}
         # Derives the action's execution deadline from the job-wide 75-minute cap minus an
         # explicit 15-minute reserve for the action's own teardown (drain owned background
         # work, cancel what will not settle, write a job summary, publish a response) --
@@ -488,7 +486,12 @@ jobs:
       # narration and reusable callers retain their existing token paths.
       - name: Mint owner-wide workflow App token
         id: mint-app-token
-        if: ${{ env.MINT_APP_TOKEN == 'true' }}
+        if: >-
+          ${{
+            github.workflow_ref == format('{0}/.github/workflows/fro-bot.yaml@{1}', github.repository, github.ref) &&
+            ((github.event_name == 'schedule' && github.event.inputs.release-tag == '') ||
+             (github.event_name == 'workflow_dispatch' && github.event.inputs.release-tag == ''))
+          }}
         run: node --experimental-strip-types scripts/harness/mint-app-token.ts
         env:
           APPLICATION_ID: ${{ secrets.APPLICATION_ID }}

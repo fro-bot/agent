@@ -17,7 +17,6 @@ interface WorkflowStep {
 }
 
 interface WorkflowJob {
-  readonly env?: Record<string, unknown>
   readonly steps: readonly WorkflowStep[]
 }
 
@@ -296,23 +295,12 @@ function evaluateExpression(expression: string, scenario: RoutingScenario, mintO
   return evaluateAtom(normalized, scenario, mintOutput)
 }
 
-// The mint step and the budget step share one gate: the job-level MINT_APP_TOKEN flag. When the
-// mint step reads that flag, resolve it to the job env expression so the bounded evaluator runs
-// the real condition; otherwise (an in-memory override) use the step's own condition.
-function mintGateExpression(job: WorkflowJob, mint: WorkflowStep): string {
-  const condition = expressionFrom(mint.if, 'mint condition')
-  if (condition === "env.MINT_APP_TOKEN == 'true'") {
-    return expressionFrom(job.env?.MINT_APP_TOKEN, 'MINT_APP_TOKEN')
-  }
-  return condition
-}
-
 function resolveRouting(job: WorkflowJob, scenario: RoutingScenario): RoutingResult {
   const checkout = findStep(job, step => step.uses?.startsWith('actions/checkout@') === true)
   const mint = findStep(job, step => step.id === 'mint-app-token')
   const runFroBot = findStep(job, step => step.uses === './')
   const checkoutExpression = expressionFrom(checkout.with?.token, 'checkout token')
-  const mintExpression = mintGateExpression(job, mint)
+  const mintExpression = expressionFrom(mint.if, 'mint condition')
   const actionExpression = expressionFrom(runFroBot.with?.['github-token'], 'action token')
   const mintEnabled = isTruthy(evaluateExpression(mintExpression, scenario, ''))
   const actionMintOutput = mintEnabled ? MINTED_TOKEN : ''
@@ -1063,13 +1051,29 @@ describe('fro-bot workflow — action execution budget derivation', () => {
     expect(appTokenMaxBudgetMs).toBeLessThanOrEqual(45 * 60 * 1000)
   })
 
-  it('gates the mint and the budget ceiling on the same job-level flag', () => {
-    // #given the mint step and the budget script
+  it('authorizes the credential-bearing mint from GitHub event and workflow metadata only', () => {
+    // #given the mint step's condition with string literals removed
     const job = loadFroBotJob()
     const mint = findStep(job, step => step.id === 'mint-app-token')
+    const condition = expressionFrom(mint.if, 'mint condition').replaceAll(/'[^']*'/g, "''")
 
-    // #then both read MINT_APP_TOKEN, so there is one condition to keep in sync
-    expect(mint.if).toBe(`\${{ env.MINT_APP_TOKEN == 'true' }}`)
+    // #then every context it reads is `github`: no `env`, `steps`, `secrets` or `vars`, which an
+    // earlier step running checked-out code could influence
+    const contexts = new Set([...condition.matchAll(/(?<![\w.])([A-Z_]+)\.[A-Z_]/gi)].map(match => match[1]))
+    expect([...contexts]).toEqual(['github'])
+  })
+
+  it("uses the mint step's own condition for the budget step's App-token flag", () => {
+    // #given the mint step and the budget step
+    const job = loadFroBotJob()
+    const mint = findStep(job, step => step.id === 'mint-app-token')
+    const budget = findStep(job, step => step.id === 'budget')
+
+    // #then the flag is the same condition, by equality, since the two steps cannot share a variable safely
+    const normalize = (expression: string): string => expression.replaceAll(/\s+/g, ' ')
+    expect(normalize(expressionFrom(budget.env?.MINT_APP_TOKEN, 'budget flag'))).toBe(
+      normalize(expressionFrom(mint.if, 'mint condition')),
+    )
     expect(budgetRunScript()).toContain(`"\${MINT_APP_TOKEN}" = 'true'`)
   })
 
@@ -1224,6 +1228,12 @@ describe('fro-bot workflow — action execution budget: boundary execution', () 
       expected: '2700000',
     },
     {
+      name: 'an App-backed run with 16 minutes elapsed (44 minutes: 75 - 15 reserve - 16)',
+      input: scenario({eventName: 'schedule'}),
+      elapsedMinutes: 16,
+      expected: '2640000',
+    },
+    {
       name: 'an App-backed dispatch run (45 minutes)',
       input: scenario({eventName: 'workflow_dispatch'}),
       expected: '2700000',
@@ -1243,11 +1253,11 @@ describe('fro-bot workflow — action execution budget: boundary execution', () 
       input: scenario({eventName: 'workflow_dispatch', releaseTag: 'v1.2.3', correlationId: 'corr-1'}),
       expected: '600000',
     },
-  ])('passes the action $name when job time does not constrain it', ({input, expected}) => {
+  ])('passes the action $name', ({input, expected, elapsedMinutes = 0}) => {
     // #given the scenario's real mint gate decides whether the budget script sees an App token
     const job = loadFroBotJob()
     const mintEnabled = resolveRouting(job, input).mint
-    const outputs = runBudgetScript(0, mintEnabled).outputs
+    const outputs = runBudgetScript(elapsedMinutes * 60 * 1000, mintEnabled).outputs
     const runFroBot = findStep(job, step => step.uses === './')
     const timeoutExpression = expressionFrom(runFroBot.with?.timeout, 'action timeout')
       .replace('steps.budget.outputs.narration-timeout-ms', `'${outputs['narration-timeout-ms']}'`)
