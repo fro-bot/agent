@@ -529,6 +529,7 @@ describe('POST /operator/dispatch — gate ordering and errors', () => {
 
     // #then
     expect(response.status).toBe(400)
+    expect(await response.json()).toEqual({error: 'idempotency key reuse with different request'})
     expect(dispatchWorkflow).toHaveBeenCalledOnce()
   })
 
@@ -586,6 +587,34 @@ describe('POST /operator/dispatch — gate ordering and errors', () => {
     expect(dispatchWorkflow).toHaveBeenCalledOnce()
   })
 
+  it('replays the same key before the 10-minute window ends and dispatches again after it', async () => {
+    // #given — one injected clock drives both the route and the idempotency guard
+    let nowMs = 0
+    const now = () => nowMs
+    const dispatchWorkflow: DispatchWorkflow = vi.fn(async () => ({
+      outcome: 'accepted' as const,
+      owner: 'acme',
+      repo: 'widget',
+    }))
+    const app = buildApp(makeDeps({dispatchWorkflow, now, idempotencyGuard: createIdempotencyGuard({now})}))
+    const request = {repo: 'acme/widget', task: 'do work', idempotencyKey: 'window-key'}
+
+    // #when — first dispatch, then a repeat one millisecond before the window ends, then one at its end
+    const first = await postDispatch(app, request)
+    nowMs = 10 * 60_000 - 1
+    const beforeExpiry = await postDispatch(app, request)
+    const callsInsideWindow = vi.mocked(dispatchWorkflow).mock.calls.length
+    nowMs = 10 * 60_000
+    const atExpiry = await postDispatch(app, request)
+
+    // #then — the repeat inside the window replays; the one after it starts a second dispatch
+    expect(first.status).toBe(200)
+    expect(beforeExpiry.status).toBe(200)
+    expect(callsInsideWindow).toBe(1)
+    expect(atExpiry.status).toBe(200)
+    expect(dispatchWorkflow).toHaveBeenCalledTimes(2)
+  })
+
   it('rolls back when dispatch throws so an immediate retry dispatches again', async () => {
     // #given
     const dispatchWorkflow: DispatchWorkflow = vi
@@ -603,6 +632,7 @@ describe('POST /operator/dispatch — gate ordering and errors', () => {
 
     // #then
     expect(firstResponse.status).toBe(500)
+    expect(await firstResponse.json()).toEqual({error: 'internal error'})
     expect(secondResponse.status).toBe(200)
     expect(dispatchWorkflow).toHaveBeenCalledTimes(2)
     expect(rollbackSpy).toHaveBeenCalledOnce()
@@ -659,6 +689,7 @@ describe('POST /operator/dispatch — gate ordering and errors', () => {
 
     // #then
     expect(response.status).toBe(429)
+    expect(await response.json()).toEqual({error: 'rate limited'})
     expect(sessionStore.get).not.toHaveBeenCalled()
   })
 
@@ -673,6 +704,7 @@ describe('POST /operator/dispatch — gate ordering and errors', () => {
 
     // #then
     expect(response.status).toBe(429)
+    expect(await response.json()).toEqual({error: 'rate limited'})
     expect(perHrRateLimiter.allow).toHaveBeenCalledWith('1001')
   })
 
@@ -688,6 +720,7 @@ describe('POST /operator/dispatch — gate ordering and errors', () => {
 
     // #then
     expect(response.status).toBe(429)
+    expect(await response.json()).toEqual({error: 'rate limited'})
     expect(perMinRateLimiter.allow).toHaveBeenCalledOnce()
     expect(perHrRateLimiter.allow).not.toHaveBeenCalled()
   })
@@ -704,6 +737,7 @@ describe('POST /operator/dispatch — malformed bodies', () => {
 
     // #then
     expect(response.status).toBe(400)
+    expect(await response.json()).toEqual({error: 'bad request'})
   })
 
   it('returns 400 for a malformed repo name', async () => {
@@ -716,6 +750,7 @@ describe('POST /operator/dispatch — malformed bodies', () => {
 
     // #then
     expect(response.status).toBe(400)
+    expect(await response.json()).toEqual({error: 'bad request'})
   })
 
   it('accepts the shared idempotency-key length boundary and rejects one character over', async () => {
@@ -738,6 +773,7 @@ describe('POST /operator/dispatch — malformed bodies', () => {
     // #then
     expect(boundaryResponse.status).toBe(200)
     expect(overLimitResponse.status).toBe(400)
+    expect(await overLimitResponse.json()).toEqual({error: 'bad request'})
   })
 })
 
