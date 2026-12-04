@@ -1205,10 +1205,70 @@ describe('install roots as read grants (bun and pnpm)', () => {
       )
     }
     // #and take-back never walks ~/.bun or its cache
-    expect(lines().some(line => line.includes(bunCache) && /-R|find/.test(line))).toBe(false)
+    expect(
+      lines().some(line => line.includes(bunCache) && (line.startsWith(`${TOOLS.find} `) || line.includes(' -R '))),
+    ).toBe(false)
     expect(lines()).not.toContain(`${TOOLS.setfacl} -R -P -n -x u:${SANDBOX_UID} ${bun}`)
     // #and the home's traverse entry is reverted by restoring the ACL recorded before the run
     expect(lines().some(line => line.includes(fx.manifest.runnerHome) && /--set-file=|-b /.test(line))).toBe(true)
+  })
+
+  describe('the locks on bun’s parent directories and its cache', () => {
+    const bunInstall = (): string => path.join(bun, 'install')
+    const clearedAndRestored = (target: string): boolean => {
+      const clear = lines().indexOf(`${TOOLS.setfacl} -P -b ${target}`)
+      const restore = lines().findIndex(line => line.startsWith(`${TOOLS.chmod} `) && line.endsWith(` ${target}`))
+      return clear !== -1 && restore > clear
+    }
+
+    it('takes back the traverse entry on ~/.bun and ~/.bun/install and the deny entry on ~/.bun/install/cache', async () => {
+      // #given a handoff that traverses ~/.bun and ~/.bun/install (the way to the granted directories) and denies the cache
+      const handed = await handOff(fx.manifest, fx.deps)
+      if (!handed.success) throw new Error(handed.error)
+      expect(lines()).toContain(`${TOOLS.setfacl} -P -m u:${SANDBOX_UID}:--x ${bun}`)
+      expect(lines()).toContain(`${TOOLS.setfacl} -P -m u:${SANDBOX_UID}:--x ${bunInstall()}`)
+      expect(lines()).toContain(`${TOOLS.setfacl} -P -m u:${SANDBOX_UID}:--- ${bunCache}`)
+      fx.calls.length = 0
+
+      // #when taken back
+      const outcome = await takeBack(fx.manifest, handed.data, fx.deps)
+
+      // #then each is cleared, then its recorded mode is put back
+      expect(outcome.status).toBe('restored')
+      for (const target of [bun, bunInstall(), bunCache]) expect(clearedAndRestored(target)).toBe(true)
+    })
+
+    it('puts back the ACL the lock recorded, so an entry for the sandbox uid that was already there stays', async () => {
+      // #given an earlier release that ended unsafe and returned before it reverted any lock: ~/.bun already names the uid
+      fx.aclFor.set(bun, `# file: x\nuser::rwx\nuser:${SANDBOX_UID}:--x\ngroup::r-x\nmask::r-x\nother::r-x\n`)
+      const handed = await handOff(fx.manifest, fx.deps)
+      if (!handed.success) throw new Error(handed.error)
+      const recorded = handed.data.touched.find(entry => entry.path === bun)
+      expect(recorded?.extended).toBe(true)
+      fx.calls.length = 0
+
+      // #when taken back
+      await takeBack(fx.manifest, handed.data, fx.deps)
+
+      // #then take-back restores that recorded ACL (leftover included) rather than stripping the uid: what it removes is what
+      // this run added, and a pre-existing entry is not this run's to remove
+      expect(lines()).toContain(`${TOOLS.setfacl} -P --set-file=${recorded?.aclFile} ${bun}`)
+    })
+
+    it('leaves every lock in place when take-back is refused before it reverts them', async () => {
+      // #given a planted .git/commondir that makes the first check refuse (the commondir suite ends this way on purpose)
+      const handed = await handOff(fx.manifest, fx.deps)
+      if (!handed.success) throw new Error(handed.error)
+      fs.writeFileSync(path.join(fx.manifest.workspace, '.git', 'commondir'), '../elsewhere\n')
+      fx.calls.length = 0
+
+      // #when taken back
+      const outcome = await takeBack(fx.manifest, handed.data, fx.deps)
+
+      // #then it is unsafe and nothing is reverted: ~/.bun and ~/.bun/install keep the sandbox's entries
+      expect(outcome.status).toBe('unsafe')
+      expect(lines().some(line => line.includes(`-b ${bun}`) || line.includes(`-b ${bunInstall()}`))).toBe(false)
+    })
   })
 
   describe('refuses a grant that is broader than a tool install root', () => {

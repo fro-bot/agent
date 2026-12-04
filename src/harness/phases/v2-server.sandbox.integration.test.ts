@@ -2831,7 +2831,18 @@ describe.skipIf(!gated)('isolate-agent runs bun and pnpm from their install root
   const cacheCanary = path.join(bunCache, `fro-bot-it-cache-${tag}`)
   const marker = path.join(scratch, 'marker')
   const aclBefore = new Map<string, string[]>()
-  const sharedAclTargets = (): string[] => [runnerHome, path.dirname(runnerTemp), runnerTemp, path.dirname(workspace)]
+  // `~/.bun` and `~/.bun/install` are shared like the home: they are only traversed (or denied) on the way to the granted
+  // directories, so take-back puts back what the lock recorded, and an earlier suite that ended `unsafe` (the commondir one,
+  // whose take-back returns before it reverts any lock) has left its own entries for the sandbox uid there. They are judged
+  // by what this run changes, not by what they held.
+  const sharedAclTargets = (): string[] => [
+    runnerHome,
+    path.dirname(runnerTemp),
+    runnerTemp,
+    path.dirname(workspace),
+    toolRoots.bun,
+    path.dirname(bunCache),
+  ]
 
   let result: IsolatedRunResult | undefined
   let sandboxUid = -1
@@ -3038,16 +3049,18 @@ describe.skipIf(!gated)('isolate-agent runs bun and pnpm from their install root
     }
     // Nothing a tool wrote to its XDG directories reached the runner's own XDG roots.
     facts.otherToolInRunnerXdg.push(...findPaths([xdgRoot, '-name', 'othertool'], 'the runner XDG roots'))
-    // Paths this suite alone touches must carry no entry for the account at all.
+    // Paths this suite alone touches must carry no entry for the account at all: the granted roots (walked), and the files it
+    // created beside them, which the lock denied and take-back restored.
     const uidEntry = new RegExp(`^(default:)?user:(${sandboxUid}|fro-bot-sandbox):`)
-    for (const target of [toolRoots.bun, toolRoots.pnpm]) {
+    for (const target of [binaryDirs.bun, toolRoots.pnpm]) {
       facts.aclAfter.push(
         ...aclLines(target, true)
           .filter(line => uidEntry.test(line))
           .map(line => `${target}: ${line}`),
       )
     }
-    for (const target of [canary, canaryDir]) {
+    const suiteFiles = [canary, canaryDir, cacheCanary, ...matrixSentinels(toolRoots.bun, tag)]
+    for (const target of suiteFiles.filter(entry => fs.existsSync(entry))) {
       facts.aclAfter.push(
         ...aclLines(target, false)
           .filter(line => uidEntry.test(line))
