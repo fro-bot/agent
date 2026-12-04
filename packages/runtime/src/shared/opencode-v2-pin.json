@@ -1,11 +1,11 @@
 {
-  "version": "2.4.3",
+  "version": "2.4.4",
   "assets": {
-    "opencode-linux-x64.tar.gz": "1bf509e8055b00693bf14d1623fd74712a7c6c107565e2acf38044944e7535d7",
-    "opencode-linux-arm64.tar.gz": "6c7390a391917b0c241a1530b2efb40ac7255d9a2c49dd363f5c7dc8178adaeb",
-    "opencode-darwin-x64.zip": "59b31589021b96f6817e04c6e4d0ca5ee929233a39e11aec35f1fb89b8277aac",
-    "opencode-darwin-arm64.zip": "81a7abcf4587e2d48ff814206a41ae9ff3937efec155eb4e74d4ba034e678233",
-    "opencode-linux-x64-musl.tar.gz": "c20fcaac71aec0b6d34c474f5679406862e4cd6dd307a10a2fc8f59b229ac09f",
-    "opencode-linux-arm64-musl.tar.gz": "25523be398c27925efb7265a1834e8544eec9f95ebbf33583ed268f81f726979"
+    "opencode-linux-x64.tar.gz": "c70a43cb2fbbf9724aaba2c7fa47124f5af434f382083fab01508e08ed51c93c",
+    "opencode-linux-arm64.tar.gz": "dabc62db332545a43a8fa176fefd99294527ddf44d882772a6a9b527430a2e9a",
+    "opencode-darwin-x64.zip": "388128cce52ff78f4f28ec72a3d3e99b237c8c474b16bb7e406939d42035644b",
+    "opencode-darwin-arm64.zip": "c625fe4af6a9351b80f11eecb3932a58484bd3c83dd71dfe4428fbe327317b7b",
+    "opencode-linux-x64-musl.tar.gz": "c7c28b97a13c04e6c17580cb1c315ba651d0848fa90038e4513c8727e42b1645",
+    "opencode-linux-arm64-musl.tar.gz": "3ef28ed19de51dacf6011cf5af668b73f589f7515a2e647e947abecf28670c3f"
   }
 }
