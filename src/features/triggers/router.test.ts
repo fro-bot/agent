@@ -193,6 +193,7 @@ describe('checkSkipConditions', () => {
     logger = createMockLogger()
     config = {
       botLogin: 'fro-bot',
+      botLoginVerified: false,
       requireMention: true,
       allowedAssociations: ALLOWED_ASSOCIATIONS,
       skipDraftPRs: true,

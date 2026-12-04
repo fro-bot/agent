@@ -61,6 +61,7 @@ function pullRequest(headRepoFullName: string | null, association = 'MEMBER'): N
       headSha: 'h',
       beforeSha: null,
       headRepoFullName,
+      authorLogin: null,
       authorAssociation: association,
       requestedReviewers: [],
       labels: [],

@@ -64,6 +64,8 @@ export interface TriggerTarget {
   readonly locked: boolean
   /** Whether the PR is a draft (pull_request only) */
   readonly isDraft?: boolean
+  /** Login of the PR author, distinct from the event sender (pull_request only) */
+  readonly authorLogin?: string
   /** Reviewer assigned in this event (pull_request.review_requested only) */
   readonly requestedReviewerLogin?: string
   /** Team assigned in this event (pull_request.review_requested team path) */
@@ -155,6 +157,8 @@ export interface TriggerResultSkip extends TriggerResultBase {
 export interface TriggerConfig {
   /** Bot login for mention detection and self-comment filtering */
   readonly botLogin: string | null
+  /** Whether `botLogin` came from a successful `GET /user` rather than the fallback default */
+  readonly botLoginVerified: boolean
   /** Whether to require bot mention for issue_comment events */
   readonly requireMention: boolean
   /** Allowed author associations for processing */
@@ -174,6 +178,7 @@ export interface TriggerConfig {
  */
 export const DEFAULT_TRIGGER_CONFIG: TriggerConfig = {
   botLogin: null,
+  botLoginVerified: false,
   requireMention: true,
   allowedAssociations: ALLOWED_ASSOCIATIONS,
   skipDraftPRs: true,
