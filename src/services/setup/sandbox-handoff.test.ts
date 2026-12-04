@@ -1072,21 +1072,32 @@ describe('sandbox take-back', () => {
 describe('install roots as read grants (bun and pnpm)', () => {
   let fx: Fixture
   let bun: string
+  let bunBin: string
+  let bunGlobal: string
+  let bunCache: string
   let pnpm: string
 
   beforeEach(() => {
     fx = buildFixture()
     const home = fx.manifest.runnerHome
     bun = path.join(home, '.bun')
+    bunBin = path.join(bun, 'bin')
+    bunGlobal = path.join(bun, 'install', 'global')
+    bunCache = path.join(bun, 'install', 'cache')
     pnpm = path.join(home, 'setup-pnpm')
-    fs.mkdirSync(path.join(bun, 'bin'), {recursive: true})
-    fs.writeFileSync(path.join(bun, 'bin', 'bun'), 'bun', {mode: 0o755})
-    fs.symlinkSync('bun', path.join(bun, 'bin', 'bunx'))
+    fs.mkdirSync(bunBin, {recursive: true})
+    fs.writeFileSync(path.join(bunBin, 'bun'), 'bun', {mode: 0o755})
+    fs.symlinkSync('bun', path.join(bunBin, 'bunx'))
+    // A global install with its bin linked into bun's bin directory, and the runner's download cache beside it.
+    fs.mkdirSync(path.join(bunGlobal, 'node_modules', 'tool'), {recursive: true})
+    fs.symlinkSync('../install/global/node_modules/tool/cli', path.join(bunBin, 'tool'))
+    fs.mkdirSync(bunCache, {recursive: true})
+    fs.writeFileSync(path.join(bunCache, 'pkg@1.0.0'), 'cached')
     fs.mkdirSync(path.join(pnpm, 'node_modules', '.bin'), {recursive: true})
     // A link out of the root to a runner-private directory, and a hardlink-free control file beside the roots.
     fs.symlinkSync(path.join(home, '.docker'), path.join(pnpm, 'to-docker'))
     fs.writeFileSync(path.join(home, '.canary'), 'secret', {mode: 0o644})
-    fx.manifest = {...fx.manifest, readable: [...fx.manifest.readable, bun, pnpm]}
+    fx.manifest = {...fx.manifest, readable: [...fx.manifest.readable, bunBin, bunGlobal, pnpm]}
   })
   afterEach(() => {
     fs.rmSync(fx.root, {recursive: true, force: true})
@@ -1100,17 +1111,45 @@ describe('install roots as read grants (bun and pnpm)', () => {
 
     // #then each root gets rX through a physical walk, and a default entry for files written later
     expect(result.success).toBe(true)
-    for (const root of [bun, pnpm]) {
+    for (const root of [bunBin, bunGlobal, pnpm]) {
       expect(lines()).toContain(`${TOOLS.setfacl} -R -P -m u:${SANDBOX_UID}:rX ${root}`)
       expect(lines()).toContain(
         `${TOOLS.find} -P ${root} -xdev -type d -exec ${TOOLS.setfacl} -P -d -m u:${SANDBOX_UID}:rX {} +`,
       )
     }
     // #and nothing the sandbox is given on those roots includes write, and no walk follows a link
-    const onRoots = lines().filter(line => line.includes(bun) || line.includes(pnpm))
+    const onRoots = lines().filter(line => [bunBin, bunGlobal, pnpm].some(root => line.includes(root)))
     expect(onRoots.some(line => /u:\d+:[r-]w/.test(line))).toBe(false)
     expect(onRoots.some(line => / -[a-zA-Z]*[LH]\b/.test(line))).toBe(false)
     expect(onRoots.some(line => line.includes(' -L ') || line.includes(' -H '))).toBe(false)
+  })
+
+  it('never walks bun’s download cache, and denies the cache and the rest of ~/.bun beside the granted directories', async () => {
+    // #given bun's bin and global directories granted, and a cache that holds a file
+    fs.writeFileSync(path.join(bun, 'bunfig-secret'), 'x', {mode: 0o644})
+    const result = await handOff(fx.manifest, fx.deps)
+
+    // #then no grant, default entry or walk names the cache or anything in it, and nothing grants the whole of ~/.bun
+    expect(result.success).toBe(true)
+    expect(lines().filter(line => line.includes(bunCache))).toEqual([
+      `${TOOLS.setfacl} -P -m u:${SANDBOX_UID}:--- ${bunCache}`,
+    ])
+    expect(lines()).not.toContain(`${TOOLS.setfacl} -R -P -m u:${SANDBOX_UID}:rX ${bun}`)
+    expect(lines().some(line => line.startsWith(`${TOOLS.find} -P ${bun} `))).toBe(false)
+    // #and ~/.bun and ~/.bun/install are traverse-only, so the agent reaches the granted directories and nothing else
+    expect(lines()).toContain(`${TOOLS.setfacl} -P -m u:${SANDBOX_UID}:--x ${bun}`)
+    expect(lines()).toContain(`${TOOLS.setfacl} -P -m u:${SANDBOX_UID}:--x ${path.join(bun, 'install')}`)
+    expect(lines()).toContain(`${TOOLS.setfacl} -P -m u:${SANDBOX_UID}:--- ${path.join(bun, 'bunfig-secret')}`)
+  })
+
+  it('grants a global bin’s target through the global directory, since the walk gives the link in bin no ACL', async () => {
+    // #given bin/tool is a symlink into ../install/global
+    const result = await handOff(fx.manifest, fx.deps)
+
+    // #then the link itself is never named by a grant or a denial, and its target's directory is granted
+    expect(result.success).toBe(true)
+    expect(lines().some(line => line.includes(path.join(bunBin, 'tool')))).toBe(false)
+    expect(lines()).toContain(`${TOOLS.setfacl} -R -P -m u:${SANDBOX_UID}:rX ${bunGlobal}`)
   })
 
   it('opens the way to the roots with traverse-only on the home, and keeps every other home entry denied', async () => {
@@ -1126,7 +1165,14 @@ describe('install roots as read grants (bun and pnpm)', () => {
       expect(lines()).toContain(`${TOOLS.setfacl} -P -m u:${SANDBOX_UID}:--- ${home}/${name}`)
     }
     // #and the roots and their contents are never denied, and neither is the link inside the root
-    for (const name of ['.bun', 'setup-pnpm', '.bun/bin/bun', 'setup-pnpm/to-docker']) {
+    for (const name of [
+      '.bun',
+      '.bun/bin',
+      '.bun/install/global',
+      'setup-pnpm',
+      '.bun/bin/bun',
+      'setup-pnpm/to-docker',
+    ]) {
       expect(lines()).not.toContain(`${TOOLS.setfacl} -P -m u:${SANDBOX_UID}:--- ${home}/${name}`)
     }
   })
@@ -1152,12 +1198,15 @@ describe('install roots as read grants (bun and pnpm)', () => {
 
     // #then
     expect(outcome.status).toBe('restored')
-    for (const root of [bun, pnpm]) {
+    for (const root of [bunBin, bunGlobal, pnpm]) {
       expect(lines()).toContain(`${TOOLS.setfacl} -R -P -n -x u:${SANDBOX_UID} ${root}`)
       expect(lines()).toContain(
         `${TOOLS.find} -P ${root} -xdev -type d -exec ${TOOLS.setfacl} -P -d -n -x u:${SANDBOX_UID} {} +`,
       )
     }
+    // #and take-back never walks ~/.bun or its cache
+    expect(lines().some(line => line.includes(bunCache) && /-R|find/.test(line))).toBe(false)
+    expect(lines()).not.toContain(`${TOOLS.setfacl} -R -P -n -x u:${SANDBOX_UID} ${bun}`)
     // #and the home's traverse entry is reverted by restoring the ACL recorded before the run
     expect(lines().some(line => line.includes(fx.manifest.runnerHome) && /--set-file=|-b /.test(line))).toBe(true)
   })

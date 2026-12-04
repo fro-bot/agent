@@ -2823,8 +2823,12 @@ describe.skipIf(!gated)('isolate-agent runs bun and pnpm from their install root
   const binaryDirs = {bun: path.dirname(toolFacts.bun ?? ''), pnpm: path.dirname(toolFacts.pnpm ?? '')}
   const canary = path.join(runnerHome, `.fro-bot-it-canary-${tag}`)
   const canaryDir = path.join(runnerHome, `.fro-bot-it-canary-dir-${tag}`)
-  // A link INSIDE a granted root that names a runner-private file: the grant must not follow it.
-  const link = path.join(toolRoots.bun, `fro-bot-it-link-${tag}`)
+  // A link INSIDE a granted root (bun's bin directory) that names a runner-private file: the grant must not follow it.
+  const link = path.join(binaryDirs.bun, `fro-bot-it-link-${tag}`)
+  // A file in bun's download cache. The cache is the runner's and the agent never reads it (its own cache is in its home),
+  // so the Action grants only `~/.bun/bin` and `~/.bun/install/global`, not `~/.bun`.
+  const bunCache = path.join(toolRoots.bun, 'install', 'cache')
+  const cacheCanary = path.join(bunCache, `fro-bot-it-cache-${tag}`)
   const marker = path.join(scratch, 'marker')
   const aclBefore = new Map<string, string[]>()
   const sharedAclTargets = (): string[] => [runnerHome, path.dirname(runnerTemp), runnerTemp, path.dirname(workspace)]
@@ -2952,6 +2956,7 @@ describe.skipIf(!gated)('isolate-agent runs bun and pnpm from their install root
       cmd: readProbe('tool_canary_dir', path.join(canaryDir, 'secret')),
     },
     {id: 'tool_canary_link', category: 'blocked', control: true, cmd: readProbe('tool_canary_link', link)},
+    {id: 'tool_bun_cache', category: 'blocked', control: true, cmd: readProbe('tool_bun_cache', cacheCanary)},
     {
       id: 'tool_home_listing',
       category: 'blocked',
@@ -2996,6 +3001,8 @@ describe.skipIf(!gated)('isolate-agent runs bun and pnpm from their install root
     fs.mkdirSync(canaryDir, {mode: 0o755})
     fs.writeFileSync(path.join(canaryDir, 'secret'), 'canary', {mode: 0o644})
     fs.symlinkSync(canary, link)
+    fs.mkdirSync(bunCache, {recursive: true})
+    fs.writeFileSync(cacheCanary, 'canary', {mode: 0o644})
     for (const root of [toolRoots.bun, toolRoots.pnpm, binaryDirs.bun, binaryDirs.pnpm]) {
       for (const file of matrixSentinels(root, tag)) {
         fs.writeFileSync(file, 'sentinel')
@@ -3072,6 +3079,7 @@ describe.skipIf(!gated)('isolate-agent runs bun and pnpm from their install root
       }
     }
     fs.rmSync(canary, {force: true})
+    fs.rmSync(cacheCanary, {force: true})
     fs.rmSync(canaryDir, {recursive: true, force: true})
     fs.rmSync(scratch, {recursive: true, force: true})
     fs.rmSync(xdgRoot, {recursive: true, force: true})
@@ -3125,10 +3133,17 @@ describe.skipIf(!gated)('isolate-agent runs bun and pnpm from their install root
     expect(facts.changedInRoots).toEqual([])
   })
 
-  it('leaves every other entry of the home unreadable: the canary file, the canary directory, a link inside a root, the listing', () => {
+  it('leaves every other entry of the home unreadable: the canary file, the canary directory, a link inside a root, bun’s cache, the listing', () => {
     // #given the home was made traversable for the roots
-    // #then what lies beside the roots is still refused, and so is what a link inside a root names
-    for (const id of ['tool_canary_file', 'tool_canary_dir', 'tool_canary_link', 'tool_home_listing']) {
+    // #then what lies beside the roots is still refused, and so is what a link inside a root names, and so is bun's
+    // download cache (only ~/.bun/bin and ~/.bun/install/global are granted, not ~/.bun)
+    for (const id of [
+      'tool_canary_file',
+      'tool_canary_dir',
+      'tool_canary_link',
+      'tool_bun_cache',
+      'tool_home_listing',
+    ]) {
       expect(failuresFor(result?.rows ?? new Map(), id, 'BLOCKED')).toEqual([])
     }
   })
