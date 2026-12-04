@@ -49,7 +49,7 @@ Almost all of the fixes are in the launch environment that `createSandboxLifecyc
 
   An entry it cannot enter (`~/.cargo/bin`, `~/.dotnet/tools`) makes a missing command fail with EACCES and exit 126, where tests expect ENOENT and 127.
 
-**2. Tools under the runner home get a narrow read grant.** `resolveToolRoots` in `src/services/setup/sandbox-tool-roots.ts` grants read and execute on `~/.bun` and `~/setup-pnpm` only, and only when the root is a plain runner-owned directory with a `PATH` directory inside it. The home itself gets traverse only. Never open the home.
+**2. Tools under the runner home get a narrow read grant.** `resolveToolRoots` in `src/services/setup/sandbox-tool-roots.ts` grants read and execute on `~/.bun/bin`, `~/.bun/install/global` and `~/setup-pnpm` only, and only when the root is a plain runner-owned directory (a root on the `PATH` also needs a `PATH` directory inside it; bun's global directory is granted only beside its bin directory). `~/.bun/install/cache` is never granted: the agent's cache is in its own home, and granting it made every grant and take-back walk the whole dependency cache. The home itself gets traverse only. Never open the home.
 
 **3. Give the agent its own XDG roots.** The agent gets `~/.local/share`, `~/.config`, `~/.cache`, `~/.local/state` and `~/.run` (as `XDG_RUNTIME_DIR`) in its own home. The `opencode` entry in each of the first four links to the handed-over runner directory, so session state still lands where the Action saves it. Every other tool's caches and state stay in the agent's home.
 

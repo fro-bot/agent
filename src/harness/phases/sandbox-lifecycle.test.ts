@@ -2416,10 +2416,11 @@ describe('createSandboxLifecycle', () => {
 
   describe('tool install roots (bun, pnpm)', () => {
     const prepareInput = {keyFilePaths: [], ghConfigDir: null, repoSkills: null}
-    const BUN = '/home/runner/.bun'
+    const BUN = '/home/runner/.bun/bin'
+    const BUN_GLOBAL = '/home/runner/.bun/install/global'
     const PNPM = '/home/runner/setup-pnpm'
 
-    async function prepared(granted: readonly string[], runnerPath = `${BUN}/bin:/usr/bin`) {
+    async function prepared(granted: readonly string[], runnerPath = `${BUN}:/usr/bin`) {
       const harness = createHarness()
       harness.mocks.resolveToolRoots.mockResolvedValue({granted, skipped: []})
       const logger = createMockLogger()
@@ -2461,6 +2462,19 @@ describe('createSandboxLifecycle', () => {
 
       // #then they join `readable`, so the handoff treats them like the other read grants
       expect(manifest.readable).toEqual(expect.arrayContaining([BUN, PNPM]))
+    })
+
+    it('hands the handoff bun’s global directory too, and names bun’s cache once for the pair', async () => {
+      // #given bun's bin and global directories granted
+      const {manifest, result} = await prepared([BUN, BUN_GLOBAL])
+
+      // #then both are readable roots, never ~/.bun itself, and the cache variable is set
+      expect(manifest.readable).toEqual(expect.arrayContaining([BUN, BUN_GLOBAL]))
+      expect(manifest.readable).not.toContain('/home/runner/.bun')
+      expect(result.extraEnv).toEqual({
+        ...TRUSTED_CHECKOUT_ENV,
+        BUN_INSTALL_CACHE_DIR: '/home/fro-bot-sandbox/.bun/install/cache',
+      })
     })
 
     it('grants nothing when the resolver grants nothing', async () => {

@@ -103,13 +103,14 @@ const systematicVersion = systematicVersionRaw.length > 0 ? systematicVersionRaw
 specs: [`${SYSTEMATIC_PACKAGE}@${systematicVersion}`, `${FRO_BOT_PLUGIN_PACKAGE}@${FRO_BOT_PLUGIN_VERSION}`]
 
 // src/services/setup/ci-config-v2.ts — buildCIConfigV2, after the operator opencode-config is read
-plugins: [...new Set([...inputs.plugins, ...operatorPlugins])],
+plugins: orderPlugins(inputs.plugins, operatorPlugins, inputs.tracing === true, logger),
 ```
 
 Design decisions:
 
 - `inputs.plugins` carries the specs from `resolvePluginSpecsV2`, and the `plugins` key is written after the operator `opencode-config` is spread, so the specs are always present
-- Dedup is by exact spec string (`new Set`), not by package-name prefix: an operator spec with a different version is a separate entry, not a replacement
+- Without tracing, dedup is by exact spec string (`new Set`), not by package-name prefix: an operator spec with a different version is a separate entry, not a replacement
+- With tracing on, `orderPlugins` drops any operator entry that names the Fro Bot plugin (bare package name or any `@version`) and lists that plugin last, at the version the Action installed, so the tracing plugin sees the request as the other plugins left it
 - Explicit `unknown[]` annotation avoids `@typescript-eslint/no-unsafe-assignment` lint error
 
 ### 5. Renovate Tracking (npm datasource)
