@@ -1,6 +1,7 @@
 import * as fs from 'node:fs/promises'
 import * as path from 'node:path'
 import {isWithin} from '@fro-bot/runtime'
+import {entryProblem, type EntryStats} from './sandbox-handoff.js'
 
 /**
  * Directories under the runner home that the isolated agent may read and execute: bun's `~/.bun/bin` (where `setup-bun`
@@ -10,7 +11,9 @@ import {isWithin} from '@fro-bot/runtime'
  * take-back would walk it for nothing.
  *
  * A root is granted only when it is a plain runner-owned directory reached without a symlink. A root on the agent's `PATH`
- * also needs a directory of that `PATH` inside it. A root off the `PATH` (`~/.bun/install/global`) is granted only when
+ * also needs a directory of that `PATH` inside it. A root off the `PATH` (`~/.bun/install/global`) is optional: handoff
+ * refuses the whole sandbox for a root whose parent it distrusts (a world-writable one, say), so such a root is skipped here
+ * instead, with the same checks handoff applies to ancestors, and the tool's `PATH` root still works. It is granted only when
  * its tool's `PATH` root is: `bun add -g` links each global bin into `~/.bun/bin` as a symlink to
  * `../install/global/node_modules/...`, and the physical walk gives a symlink no ACL, so a global bin runs for the agent
  * only while its target is granted too.
@@ -52,11 +55,7 @@ export interface ToolRootResult {
 }
 
 export interface ToolRootDeps {
-  readonly lstat: (target: string) => Promise<{
-    readonly isDirectory: () => boolean
-    readonly isSymbolicLink: () => boolean
-    readonly uid: number
-  }>
+  readonly lstat: (target: string) => Promise<EntryStats>
   readonly realpath: (target: string) => Promise<string>
 }
 
@@ -64,6 +63,27 @@ const realDeps: ToolRootDeps = {lstat: async target => fs.lstat(target), realpat
 
 function overlaps(a: string, b: string): boolean {
   return isWithin(a, b) || isWithin(b, a)
+}
+
+/**
+ * Why handoff would refuse an ancestor of an optional root, or null. Walks every directory between the runner home and the
+ * root (the ones above the home are common to every root, and a problem there fails the tool's `PATH` root too) with
+ * handoff's own predicate.
+ */
+async function ancestorProblem(root: string, input: ToolRootInput, deps: ToolRootDeps): Promise<string | null> {
+  const allowed = new Set([input.runnerUid, 0])
+  for (let current = path.dirname(root); current !== input.runnerHome; current = path.dirname(current)) {
+    if (!isWithin(input.runnerHome, current)) return null
+    let stats
+    try {
+      stats = await deps.lstat(current)
+    } catch {
+      return `ancestor ${current} is missing`
+    }
+    const problem = entryProblem('ancestor', current, stats, allowed)
+    if (problem !== null) return problem
+  }
+  return null
 }
 
 /** What the root may not equal, contain or lie inside, by name. */
@@ -131,6 +151,13 @@ export async function resolveToolRoots(input: ToolRootInput, deps: ToolRootDeps 
     if (!onPath && !grantedTools.has(tool)) {
       skip('its tool has no granted PATH root')
       continue
+    }
+    if (!onPath) {
+      const unsafeParent = await ancestorProblem(root, input, deps)
+      if (unsafeParent !== null) {
+        skip(`handoff would refuse its parent: ${unsafeParent}`)
+        continue
+      }
     }
     granted.push(root)
     if (onPath) grantedTools.add(tool)

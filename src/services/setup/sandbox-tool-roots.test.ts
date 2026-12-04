@@ -27,6 +27,22 @@ describe('resolveToolRoots', () => {
   /** A PATH as the runner has it after `setup-bun` and `pnpm/action-setup`, as the agent's mirrored PATH would hold it. */
   const agentPath = (...entries: string[]): string => [...entries, '/usr/local/bin', '/usr/bin', '/bin'].join(':')
 
+  /** The real disk, except that `target` reports the given `uid` (and nothing else about any path changes). */
+  const depsReporting = (target: string, report: {readonly uid: number}): ToolRootDeps => ({
+    lstat: async candidate => {
+      const stats = await fs.promises.lstat(candidate)
+      return candidate === target
+        ? {
+            isDirectory: () => stats.isDirectory(),
+            isSymbolicLink: () => stats.isSymbolicLink(),
+            mode: stats.mode,
+            uid: report.uid,
+          }
+        : stats
+    },
+    realpath: async candidate => fs.promises.realpath(candidate),
+  })
+
   beforeEach(() => {
     base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'tool-roots-')))
     home = path.join(base, 'home', 'runner')
@@ -156,19 +172,7 @@ describe('resolveToolRoots', () => {
 
     it('refuses them when the runner does not own them', async () => {
       // #given the same disk, but the global directory reports another owner
-      const deps: ToolRootDeps = {
-        lstat: async target => {
-          const stats = await fs.promises.lstat(target)
-          return target === bunGlobal()
-            ? {
-                isDirectory: () => stats.isDirectory(),
-                isSymbolicLink: () => stats.isSymbolicLink(),
-                uid: RUNNER_UID + 1,
-              }
-            : stats
-        },
-        realpath: async target => fs.promises.realpath(target),
-      }
+      const deps = depsReporting(bunGlobal(), {uid: RUNNER_UID + 1})
 
       // #when resolved
       const result = await resolveToolRoots({...input, agentPath: agentPath(bunBin())}, deps)
@@ -191,12 +195,67 @@ describe('resolveToolRoots', () => {
       })
     })
 
-    it('does not grant them when bun’s bin directory is refused', async () => {
-      // #given every root owned by someone else
-      const result = await resolveToolRoots({...input, runnerUid: RUNNER_UID + 1})
+    it('does not grant them when only bun’s bin directory is refused', async () => {
+      // #given bun's bin directory reports another owner, and nothing else changes: the global directory is valid on its own
+      const deps = depsReporting(bunBin(), {uid: RUNNER_UID + 1})
 
-      // #then the global directory is not granted either
+      // #when resolved with bin on the PATH
+      const result = await resolveToolRoots({...input, agentPath: agentPath(bunBin())}, deps)
+
+      // #then bin is refused for its owner, and the global directory is skipped because bun has no granted PATH root
       expect(result.granted).toEqual([])
+      expect(result.skipped).toContainEqual({tool: 'bun', root: bunBin(), reason: 'is not owned by the runner'})
+      expect(result.skipped).toContainEqual({
+        tool: 'bun',
+        root: bunGlobal(),
+        reason: 'its tool has no granted PATH root',
+      })
+    })
+
+    it.each([
+      ['~/.bun/install is world-writable without the sticky bit', () => path.dirname(bunGlobal()), 0o777],
+      ['~/.bun is world-writable without the sticky bit', () => bunRoot(), 0o757],
+    ])('skips them, and still grants bun’s bin directory, when %s', async (_label, parent, mode) => {
+      // #given a parent that handoff's ancestor check refuses, and bin on the PATH
+      fs.chmodSync(parent(), mode)
+
+      // #when resolved
+      const result = await resolveToolRoots({...input, agentPath: agentPath(bunBin())})
+
+      // #then the global directory is skipped, naming the parent and why, and bin is granted: no refusal reaches handoff
+      expect(result.granted).toEqual([bunBin()])
+      expect(result.skipped).toContainEqual({
+        tool: 'bun',
+        root: bunGlobal(),
+        reason: `handoff would refuse its parent: ancestor ${parent()} is world-writable without the sticky bit`,
+      })
+    })
+
+    it('grants them when the parent is world-writable with the sticky bit, as handoff accepts', async () => {
+      // #given ~/.bun/install like /tmp
+      fs.chmodSync(path.dirname(bunGlobal()), 0o1777)
+
+      // #when resolved
+      const result = await resolveToolRoots({...input, agentPath: agentPath(bunBin())})
+
+      // #then
+      expect(result.granted).toEqual([bunBin(), bunGlobal()])
+    })
+
+    it('skips them when a parent is owned by someone else', async () => {
+      // #given ~/.bun/install owned by another user
+      const deps = depsReporting(path.dirname(bunGlobal()), {uid: RUNNER_UID + 1})
+
+      // #when resolved
+      const result = await resolveToolRoots({...input, agentPath: agentPath(bunBin())}, deps)
+
+      // #then
+      expect(result.granted).toEqual([bunBin()])
+      expect(result.skipped).toContainEqual({
+        tool: 'bun',
+        root: bunGlobal(),
+        reason: `handoff would refuse its parent: ancestor ${path.dirname(bunGlobal())} is owned by uid ${RUNNER_UID + 1}`,
+      })
     })
   })
 

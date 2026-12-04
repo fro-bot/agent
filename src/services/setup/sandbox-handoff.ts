@@ -234,6 +234,36 @@ function everyExplicitRoot(manifest: HandoffManifest): string[] {
   return [manifest.workspace, ...new Set(manifest.handedOver), ...manifest.readable]
 }
 
+/** The `lstat` fields the root and ancestor checks read. */
+export interface EntryStats {
+  readonly isDirectory: () => boolean
+  readonly isSymbolicLink: () => boolean
+  readonly uid: number
+  readonly mode: number
+}
+
+/**
+ * Why a root or an ancestor is not usable, or null: it must be a real directory (not a link) owned by one of `allowed`, and
+ * an ancestor must not be world-writable without the sticky bit (unless it is handed-over content, which the sandbox owns).
+ * Handoff applies it to every root and ancestor; the tool-root resolver applies it to the optional roots it would otherwise
+ * grant, so a root that handoff would refuse is never offered to it.
+ */
+export function entryProblem(
+  kind: 'ancestor' | 'root',
+  target: string,
+  stats: EntryStats,
+  allowed: ReadonlySet<number>,
+  insideHandedOver = false,
+): string | null {
+  if (stats.isSymbolicLink()) return `${kind} ${target} is a symlink`
+  if (!stats.isDirectory()) return `${kind} ${target} is not a directory`
+  if (!allowed.has(stats.uid)) return `${kind} ${target} is owned by uid ${stats.uid}`
+  if (kind === 'ancestor' && !insideHandedOver && (stats.mode & 0o002) !== 0 && (stats.mode & 0o1000) === 0) {
+    return `ancestor ${target} is world-writable without the sticky bit`
+  }
+  return null
+}
+
 /**
  * Root and ancestor safety, checked before handoff and again before take-back. A root must be a real directory owned by
  * the runner (or, for a handed-over one at take-back, the sandbox). Every ancestor must be a real directory owned by the
@@ -264,13 +294,7 @@ export async function verifyRoots(
     } catch {
       return `${kind} ${target} is missing`
     }
-    if (stats.isSymbolicLink()) return `${kind} ${target} is a symlink`
-    if (!stats.isDirectory()) return `${kind} ${target} is not a directory`
-    if (!allowed.has(stats.uid)) return `${kind} ${target} is owned by uid ${stats.uid}`
-    if (kind === 'ancestor' && !insideHandedOver && (stats.mode & 0o002) !== 0 && (stats.mode & 0o1000) === 0) {
-      return `ancestor ${target} is world-writable without the sticky bit`
-    }
-    return null
+    return entryProblem(kind, target, stats, allowed, insideHandedOver)
   }
 
   // Every explicit root is verified, a nested handed-over one included: the outer walk moves it, but nothing else tells the

@@ -1255,6 +1255,20 @@ describe('install roots as read grants (bun and pnpm)', () => {
       expect(lines()).toContain(`${TOOLS.setfacl} -P --set-file=${recorded?.aclFile} ${bun}`)
     })
 
+    it('refuses the whole handoff for a global directory whose parent is world-writable, which is why the resolver skips it', async () => {
+      // #given ~/.bun/install writable by everyone without the sticky bit
+      fs.chmodSync(bunInstall(), 0o777)
+      const withoutGlobal = {...fx.manifest, readable: fx.manifest.readable.filter(root => root !== bunGlobal)}
+
+      // #when verified and handed off with and without the global directory
+      const refused = await handOff(fx.manifest, fx.deps)
+      const accepted = await verifyRoots(withoutGlobal, fx.deps, 'handoff')
+
+      // #then the global directory fails the ancestor check and aborts the handoff; bun's bin directory alone passes
+      expect(!refused.success && refused.error).toContain(`ancestor ${bunInstall()} is world-writable`)
+      expect(accepted).toBeNull()
+    })
+
     it('leaves every lock in place when take-back is refused before it reverts them', async () => {
       // #given a planted .git/commondir that makes the first check refuse (the commondir suite ends this way on purpose)
       const handed = await handOff(fx.manifest, fx.deps)
