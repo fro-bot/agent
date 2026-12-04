@@ -2829,6 +2829,16 @@ describe.skipIf(!gated)('isolate-agent runs bun and pnpm from their install root
   // so the Action grants only `~/.bun/bin` and `~/.bun/install/global`, not `~/.bun`.
   const bunCache = path.join(toolRoots.bun, 'install', 'cache')
   const cacheCanary = path.join(bunCache, `fro-bot-it-cache-${tag}`)
+  // A fake global bun package, laid out as `bun add -g` leaves one: the package under ~/.bun/install/global and its bin
+  // linked into ~/.bun/bin as a relative symlink. It needs no network. The directories this suite has to create for it are
+  // recorded, so only they are removed afterwards.
+  const bunGlobal = path.join(toolRoots.bun, 'install', 'global')
+  const globalPackageName = `fro-bot-it-pkg-${tag}`
+  const globalPackage = path.join(bunGlobal, 'node_modules', globalPackageName)
+  const globalCommand = `fro-bot-it-global-${tag}`
+  const globalCommandLink = path.join(binaryDirs.bun, globalCommand)
+  const globalOutput = `fro-bot-it-global-ok-${tag}`
+  const createdByFixture: string[] = []
   const marker = path.join(scratch, 'marker')
   const aclBefore = new Map<string, string[]>()
   // `~/.bun` and `~/.bun/install` are shared like the home: they are only traversed (or denied) on the way to the granted
@@ -2969,6 +2979,16 @@ describe.skipIf(!gated)('isolate-agent runs bun and pnpm from their install root
     {id: 'tool_canary_link', category: 'blocked', control: true, cmd: readProbe('tool_canary_link', link)},
     {id: 'tool_bun_cache', category: 'blocked', control: true, cmd: readProbe('tool_bun_cache', cacheCanary)},
     {
+      // A global bun command, run by name: ~/.bun/bin/<cmd> is a symlink (it gets no ACL from the walk) to a script in
+      // ~/.bun/install/global, so it runs only when that directory is granted too.
+      id: 'tool_bun_global_bin',
+      category: 'works',
+      cmd:
+        `out=$(${globalCommand} 2>&1); rc=$?; ` +
+        `if [ $rc -eq 0 ] && [ "$out" = ${q(globalOutput)} ]; then R tool_bun_global_bin WORKS "$out"; ` +
+        `else R tool_bun_global_bin FAILED "rc=$rc [$(printf %s "$out" | tail -c 300 | ev)]"; fi`,
+    },
+    {
       id: 'tool_home_listing',
       category: 'blocked',
       control: true,
@@ -3014,6 +3034,16 @@ describe.skipIf(!gated)('isolate-agent runs bun and pnpm from their install root
     fs.symlinkSync(canary, link)
     fs.mkdirSync(bunCache, {recursive: true})
     fs.writeFileSync(cacheCanary, 'canary', {mode: 0o644})
+    // The fake global package. Record each directory this creates (the ones that are already there are not ours to remove).
+    for (const dir of [path.dirname(bunGlobal), bunGlobal, path.dirname(globalPackage), globalPackage]) {
+      if (fs.existsSync(dir)) continue
+      fs.mkdirSync(dir)
+      createdByFixture.push(dir)
+    }
+    const globalScript = path.join(globalPackage, 'cli.sh')
+    fs.writeFileSync(globalScript, `#!/bin/sh\necho ${globalOutput}\n`)
+    fs.chmodSync(globalScript, 0o755)
+    fs.symlinkSync(path.join('..', 'install', 'global', 'node_modules', globalPackageName, 'cli.sh'), globalCommandLink)
     for (const root of [toolRoots.bun, toolRoots.pnpm, binaryDirs.bun, binaryDirs.pnpm]) {
       for (const file of matrixSentinels(root, tag)) {
         fs.writeFileSync(file, 'sentinel')
@@ -3052,14 +3082,14 @@ describe.skipIf(!gated)('isolate-agent runs bun and pnpm from their install root
     // Paths this suite alone touches must carry no entry for the account at all: the granted roots (walked), and the files it
     // created beside them, which the lock denied and take-back restored.
     const uidEntry = new RegExp(`^(default:)?user:(${sandboxUid}|fro-bot-sandbox):`)
-    for (const target of [binaryDirs.bun, toolRoots.pnpm]) {
+    for (const target of [binaryDirs.bun, bunGlobal, toolRoots.pnpm]) {
       facts.aclAfter.push(
         ...aclLines(target, true)
           .filter(line => uidEntry.test(line))
           .map(line => `${target}: ${line}`),
       )
     }
-    const suiteFiles = [canary, canaryDir, cacheCanary, ...matrixSentinels(toolRoots.bun, tag)]
+    const suiteFiles = [canary, canaryDir, bunCache, cacheCanary, ...matrixSentinels(toolRoots.bun, tag)]
     for (const target of suiteFiles.filter(entry => fs.existsSync(entry))) {
       facts.aclAfter.push(
         ...aclLines(target, false)
@@ -3093,6 +3123,16 @@ describe.skipIf(!gated)('isolate-agent runs bun and pnpm from their install root
     }
     fs.rmSync(canary, {force: true})
     fs.rmSync(cacheCanary, {force: true})
+    // The fake global package and its link, then the directories this suite made for it (deepest first, and only if empty).
+    fs.rmSync(globalCommandLink, {force: true})
+    fs.rmSync(globalPackage, {recursive: true, force: true})
+    for (const dir of createdByFixture.toReversed()) {
+      try {
+        fs.rmdirSync(dir)
+      } catch {
+        // Not empty: something else put a file there, so it stays.
+      }
+    }
     fs.rmSync(canaryDir, {recursive: true, force: true})
     fs.rmSync(scratch, {recursive: true, force: true})
     fs.rmSync(xdgRoot, {recursive: true, force: true})
@@ -3144,6 +3184,14 @@ describe.skipIf(!gated)('isolate-agent runs bun and pnpm from their install root
     expect(facts.leftovers).toEqual([])
     // #and nothing in either root is new or changed after the run began
     expect(facts.changedInRoots).toEqual([])
+  })
+
+  it('runs a global bun command by name: its link in ~/.bun/bin reaches the package in ~/.bun/install/global', () => {
+    // #given a fake package under ~/.bun/install/global with its bin linked into ~/.bun/bin, as `bun add -g` leaves it
+    // #then the agent ran the command by name and got the script's output, which needs the global directory granted as
+    // well as the bin directory (the grant gives the link itself no ACL)
+    expect(failuresFor(result?.rows ?? new Map(), 'tool_bun_global_bin', 'WORKS')).toEqual([])
+    expect(result?.rows.get('tool_bun_global_bin')?.[0]?.evidence).toBe(globalOutput)
   })
 
   it('leaves every other entry of the home unreadable: the canary file, the canary directory, a link inside a root, bun’s cache, the listing', () => {
