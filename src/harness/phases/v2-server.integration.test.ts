@@ -517,12 +517,18 @@ describe.skipIf(!hasBinary)('startActionOpenCodeV2 against the real stock binary
     }
     // #and the key lives only in its own 0600 file under RUNNER_TEMP, outside the data directory and the cache home
     // (the run's own `fro-bot-agent-tmp-*` scratch directory, #2440, is a sibling and is not a key directory, but it must
-    // not hold a copy of the key either)
+    // not hold a copy of the key either; neither may the fixture's own TMPDIR, which the server gets if that directory is not made)
     const runnerTempEntries = readdirSync(box.runnerTemp)
     const keyDirs = runnerTempEntries.filter(entry => !entry.startsWith(AGENT_TMP_DIR_PREFIX))
     expect(keyDirs).toHaveLength(1)
-    for (const scratch of runnerTempEntries.filter(entry => entry.startsWith(AGENT_TMP_DIR_PREFIX))) {
-      for (const file of filesUnder(path.join(box.runnerTemp, scratch))) {
+    const scratchDirs = [
+      box.env.TMPDIR,
+      ...runnerTempEntries
+        .filter(entry => entry.startsWith(AGENT_TMP_DIR_PREFIX))
+        .map(entry => path.join(box.runnerTemp, entry)),
+    ].filter((dir): dir is string => dir !== undefined)
+    for (const scratch of scratchDirs) {
+      for (const file of filesUnder(scratch)) {
         expect(readFileSync(file).includes(CANARY), `${path.relative(box.root, file)} must not hold the key`).toBe(
           false,
         )
