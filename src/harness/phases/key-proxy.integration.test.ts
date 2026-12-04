@@ -229,8 +229,13 @@ describe.skipIf(!enabled)('the key proxy against the real OpenCode V2 binary', (
   }, 180_000)
 
   it('serves the openai Responses protocol past the WebSocket upgrade probe', async () => {
-    // The built-in provider: a custom `npm` package would be installed from the registry at start.
-    const requests = await requestsFor({model: 'openai/gpt-5', providerId: 'openai'})
+    // The built-in provider: a custom `npm` package would be installed from the registry at start. `openai/gpt-5` is not in
+    // the pinned binary's catalog, so the test defines its own model like the other cases.
+    const requests = await requestsFor({
+      model: 'openai/key-proxy-probe-model',
+      providerId: 'openai',
+      modelId: 'key-proxy-probe-model',
+    })
 
     // The client may try a WebSocket upgrade first; the proxy answers that locally, so only the POST reaches the upstream.
     for (const request of requests) {

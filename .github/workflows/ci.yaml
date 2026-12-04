@@ -143,7 +143,8 @@ jobs:
       matrix:
         os: [ubuntu-24.04, ubuntu-26.04]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    # The remaining real-binary suites add about 7 to 9 minutes to a job that took 8 to 11.
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -152,7 +153,7 @@ jobs:
         uses: ./.github/actions/setup
       # A second tool-cache toolchain on PATH, so the suite can check that the agent's PATH mirrors the runner's.
       - name: Setup uv
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: false
       # pnpm under the runner home (~/setup-pnpm), next to the Bun the setup action installs (~/.bun): the suite checks that
@@ -201,6 +202,22 @@ jobs:
         env:
           FRO_BOT_OPENCODE_V2_BIN: ${{ steps.opencode.outputs.binary }}
         run: bunx vitest run src/features/agent/system-policy.integration.test.ts
+      # Every other suite that skips unless FRO_BOT_OPENCODE_V2_BIN names a binary. The `test` job runs without the
+      # variable, so these skip there. The 30 s test timeout covers eight files running side by side on a hosted runner.
+      - name: Run the remaining real-binary suites
+        if: ${{ !cancelled() }}
+        env:
+          FRO_BOT_OPENCODE_V2_BIN: ${{ steps.opencode.outputs.binary }}
+        run: |
+          bunx vitest run --testTimeout=30000 \
+            apps/workspace-agent/src/opencode-server-v2.integration.test.ts \
+            packages/gateway/src/execute/run-core-v2.e2e.test.ts \
+            packages/runtime/src/agent/server-v2.integration.test.ts \
+            src/harness/phases/execute-v2.integration.test.ts \
+            src/harness/phases/key-proxy.integration.test.ts \
+            src/harness/phases/tracing.integration.test.ts \
+            src/harness/phases/v2-server.integration.test.ts \
+            src/services/setup/ci-config-v2.integration.test.ts
 
   test-action:
     if: >-

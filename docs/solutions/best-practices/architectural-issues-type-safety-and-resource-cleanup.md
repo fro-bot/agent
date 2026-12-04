@@ -380,7 +380,7 @@ All fixes verified with:
 
 ## See Also
 
-- `packages/runtime/src/session/backend.ts`: session backend discriminated union
+- `packages/runtime/src/session/backend.ts`: the `SessionClient` type alias, the OpenCode SDK client that `pruneSessions` and the session storage helpers take
 - `packages/runtime/src/session/prune.ts`: session retention and cleanup logic
 - `packages/runtime/src/session/storage.ts`: OpenCode storage access utilities
 - `src/harness/phases/cleanup.ts`: cleanup phase, covering server shutdown, cache save and lock release
