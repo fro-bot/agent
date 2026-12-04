@@ -2841,10 +2841,11 @@ describe.skipIf(!gated)('isolate-agent runs bun and pnpm from their install root
   const createdByFixture: string[] = []
   const marker = path.join(scratch, 'marker')
   const aclBefore = new Map<string, string[]>()
-  // `~/.bun` and `~/.bun/install` are shared like the home: they are only traversed (or denied) on the way to the granted
-  // directories, so take-back puts back what the lock recorded, and an earlier suite that ended `unsafe` (the commondir one,
-  // whose take-back returns before it reverts any lock) has left its own entries for the sandbox uid there. They are judged
-  // by what this run changes, not by what they held.
+  // `~/.bun`, `~/.bun/install` and the cache directory below it are shared like the home: they are only traversed (or
+  // denied) on the way to the granted directories, so take-back puts back what the lock recorded, and an earlier suite that
+  // ended `unsafe` (the commondir one, whose take-back returns before it reverts any lock) can have left its own entries for
+  // the sandbox uid there. They are judged by what this run changes, not by what they held. The cache canary file, which only
+  // this suite creates, stays in the strict set, and its read is denied by its own probe.
   const sharedAclTargets = (): string[] => [
     runnerHome,
     path.dirname(runnerTemp),
@@ -2852,6 +2853,7 @@ describe.skipIf(!gated)('isolate-agent runs bun and pnpm from their install root
     path.dirname(workspace),
     toolRoots.bun,
     path.dirname(bunCache),
+    bunCache,
   ]
 
   let result: IsolatedRunResult | undefined
@@ -3042,7 +3044,9 @@ describe.skipIf(!gated)('isolate-agent runs bun and pnpm from their install root
     }
     const globalScript = path.join(globalPackage, 'cli.sh')
     fs.writeFileSync(globalScript, `#!/bin/sh\necho ${globalOutput}\n`)
-    fs.chmodSync(globalScript, 0o755)
+    // Runner-only (0700): the agent can run it only through the recursive `rX` grant on ~/.bun/install/global, not through
+    // any bit the file carries for others.
+    fs.chmodSync(globalScript, 0o700)
     fs.symlinkSync(path.join('..', 'install', 'global', 'node_modules', globalPackageName, 'cli.sh'), globalCommandLink)
     for (const root of [toolRoots.bun, toolRoots.pnpm, binaryDirs.bun, binaryDirs.pnpm]) {
       for (const file of matrixSentinels(root, tag)) {
@@ -3089,7 +3093,7 @@ describe.skipIf(!gated)('isolate-agent runs bun and pnpm from their install root
           .map(line => `${target}: ${line}`),
       )
     }
-    const suiteFiles = [canary, canaryDir, bunCache, cacheCanary, ...matrixSentinels(toolRoots.bun, tag)]
+    const suiteFiles = [canary, canaryDir, cacheCanary, ...matrixSentinels(toolRoots.bun, tag)]
     for (const target of suiteFiles.filter(entry => fs.existsSync(entry))) {
       facts.aclAfter.push(
         ...aclLines(target, false)
