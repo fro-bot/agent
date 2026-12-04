@@ -1,6 +1,6 @@
 import type {SkipCheckResult} from './skip-conditions-types.js'
 import type {TriggerConfig, TriggerContext} from './types.js'
-import {isActionPostedComment, isAuthorizedAssociation} from './author-utils.js'
+import {isActionPostedComment, isAuthorizedAssociation, isSameBotLogin} from './author-utils.js'
 
 const PR_SUPPORTED_ACTIONS = ['opened', 'synchronize', 'reopened', 'ready_for_review', 'review_requested'] as const
 
@@ -62,11 +62,21 @@ export function checkPullRequestSkipConditions(context: TriggerContext, config: 
       message: 'Pull request is locked',
     }
   }
+  // GitHub never lets a PR author be requested as its own reviewer, so a PR the bot
+  // opened as a draft can never carry a bot review request. Marking it ready is the
+  // only signal it will get; waive bot_not_requested for ready_for_review only, and
+  // only when the PR *author* (not the event sender) is the bot. review_requested
+  // keeps the gate: it fires only when somebody actually requests a reviewer.
+  const isBotAuthoredReadyForReview =
+    context.action === 'ready_for_review' &&
+    config.botLogin != null &&
+    isSameBotLogin(context.target?.authorLogin, config.botLogin)
   if (
     config.botLogin != null &&
     config.botLogin !== '' &&
     (context.action === 'ready_for_review' || context.action === 'review_requested') &&
-    context.isBotReviewRequested !== true
+    context.isBotReviewRequested !== true &&
+    !isBotAuthoredReadyForReview
   ) {
     return {
       shouldSkip: true,

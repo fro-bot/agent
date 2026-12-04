@@ -151,6 +151,7 @@ export function normalizeEvent(eventType: EventType, payload: unknown): Normaliz
           headSha: p.pull_request.head.sha,
           beforeSha: p.action === 'synchronize' && typeof p.before === 'string' ? p.before : null,
           headRepoFullName: readHeadRepoFullName(p.pull_request.head),
+          authorLogin: p.pull_request.user?.login ?? null,
           authorAssociation: p.pull_request.author_association ?? 'NONE',
           requestedReviewers,
           labels,

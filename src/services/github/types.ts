@@ -107,6 +107,8 @@ export interface NormalizedPullRequestEvent {
     readonly beforeSha: string | null
     /** `pull_request.head.repo.full_name`; null when the head repository is deleted or the payload omits it. */
     readonly headRepoFullName: string | null
+    /** `pull_request.user.login` -- the PR author, which differs from `sender` when someone else triggers the action. */
+    readonly authorLogin: string | null
     readonly authorAssociation: string
     readonly requestedReviewers: readonly {readonly login: string; readonly type: string}[]
     readonly labels: readonly string[]

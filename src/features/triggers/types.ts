@@ -64,6 +64,8 @@ export interface TriggerTarget {
   readonly locked: boolean
   /** Whether the PR is a draft (pull_request only) */
   readonly isDraft?: boolean
+  /** Login of the PR author, distinct from the event sender (pull_request only) */
+  readonly authorLogin?: string
   /** Reviewer assigned in this event (pull_request.review_requested only) */
   readonly requestedReviewerLogin?: string
   /** Team assigned in this event (pull_request.review_requested team path) */
