@@ -885,6 +885,7 @@ function pullRequestFrom(headRepoFullName: string): NormalizedEvent {
       headSha: 'h',
       beforeSha: null,
       headRepoFullName,
+      authorLogin: null,
       authorAssociation: 'MEMBER',
       requestedReviewers: [],
       labels: [],

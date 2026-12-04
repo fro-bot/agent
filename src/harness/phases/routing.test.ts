@@ -195,6 +195,51 @@ describe('runRouting', () => {
     expect(vi.mocked(collectAgentContext)).not.toHaveBeenCalled()
   })
 
+  it.each([
+    {resolved: 'fro-bot', verified: true},
+    {resolved: 'fro-bot[bot]', verified: false},
+  ])(
+    'passes botLoginVerified=$verified to routeEvent when getBotLogin returns $resolved',
+    async ({resolved, verified}) => {
+      // #given GET /user either resolved the account or fell back to the default login
+      const bootstrap = {
+        inputs: {githubToken: 'ghp_test123', prompt: 'test prompt'},
+        logger: createMockLogger(),
+        opencodeResult: {path: '/tmp/opencode', version: '1.0.0'},
+      } as BootstrapPhaseResult
+      vi.mocked(parseGitHubContext).mockReturnValue({
+        eventName: 'workflow_dispatch',
+        eventType: 'workflow_dispatch',
+        repo: {owner: 'fro-bot', repo: 'agent'},
+        ref: 'refs/heads/main',
+        sha: 'abc123',
+        runId: 123,
+        serverUrl: 'https://github.com',
+        actor: 'mrbrown',
+        payload: {},
+        event: {type: 'workflow_dispatch', inputs: {}},
+      })
+      vi.mocked(createClient).mockReturnValue({} as never)
+      vi.mocked(getBotLogin).mockResolvedValue(resolved)
+      vi.mocked(routeEvent).mockReturnValue({
+        shouldProcess: false,
+        skipReason: 'bot_not_requested',
+        skipMessage: 'skipped',
+        context: {eventType: 'workflow_dispatch'},
+      } as never)
+
+      // #when routing runs
+      await runRouting(bootstrap, 100)
+
+      // #then the verified flag reflects whether the identity was resolved rather than defaulted
+      expect(vi.mocked(routeEvent)).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.anything(),
+        expect.objectContaining({botLogin: resolved, botLoginVerified: verified}),
+      )
+    },
+  )
+
   it('emits exactly one notice carrying the skip reason and no other annotation', async () => {
     // #given routing declines an unauthorized pull request author
     const bootstrap = {
