@@ -25,6 +25,7 @@ The OpenCode plugin exported the answer on the final GENERATION span, not on the
 - Retain only settled primary text whose chat belongs to the active invoke. The `settleInvokeOutput` helper in `packages/opencode-plugin/src/tracing/turn-model.ts:1628` gives retained answers a separate bounded pool so they do not consume the existing chat capture budget.
 - Use the server's execution-end time to dismiss stale candidates: `onExecutionEnded` in `packages/opencode-plugin/src/tracing/turn-model.ts:1256` checks for later primary hooks from that execution, including time-only hooks recorded after a loss. A hook for the next execution can arrive before the end event and must not replace the previous answer.
 - Export no answer for an invoke if any primary step ended with `length`: a continuation after the output limit would otherwise publish only its tail as the whole answer.
+- Known gap: when the next execution's hook arrives before the previous execution ends and nothing keeps the previous trace open (no pending title or child), that request closes with the previous trace, so the next invoke exports no answer. This fails closed: nothing is misattributed.
 - The `invokeSpan` builder in `packages/opencode-plugin/src/tracing/genai-attributes.ts:298` puts text-only assistant messages in `langfuse.observation.output` via `contentAttribute(output, CONTENT_MAX_CHARS.outputMessages)`. That path scrubs and caps the content before serialization for export. Oversized raw parts are omitted whole; serialized content can instead be marked truncated.
 
 ## Prevention
