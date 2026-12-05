@@ -3,7 +3,7 @@ import type {ChatRecord, InvokeRecord, SpanRecord, ToolRecord, TurnModelLimits} 
 
 import {describe, expect, it} from 'vitest'
 
-import {createScrubber} from './content.js'
+import {CONTENT_MAX_CHARS, createScrubber} from './content.js'
 import {toExportSpan} from './genai-attributes.js'
 import {observeEvent} from './record-observations.js'
 import {recordedFixtures} from './turn-model.fixtures.js'
@@ -328,6 +328,215 @@ describe('recorded fixtures', () => {
     expect(child?.start).toBeLessThan(dispatch?.end ?? 0)
     expect(child?.end).toBeGreaterThan(dispatch?.end ?? Number.POSITIVE_INFINITY)
     expect(chats(records).filter(chat => chat.sessionId === child?.sessionId)).toHaveLength(1)
+  })
+
+  it('exports each invoke’s own final answer, scrubbed like its generation output', () => {
+    // #given a child and a parent with different final answers and a configured literal secret
+    const secret = '[REDACTED]'
+    const observations = fixture('subagent-quick').map(observation =>
+      observation.kind === 'output' && observation.part === 'text'
+        ? {...observation, text: `${observation.messageId}: ${secret}`}
+        : observation,
+    )
+    const scrubber = createScrubber({extraSecrets: [REDACTED]})
+
+    // #when the trace is replayed and exported
+    const {records} = replay(observations, {flush: false})
+
+    // #then each invoke gets the scrubbed text of its own final primary chat
+    expect(invokes(records)).toHaveLength(2)
+    for (const invoke of invokes(records)) {
+      const chat = chats(records).findLast(
+        record => record.parentSpanId === invoke.spanId && record.requestKind === 'primary',
+      )
+      if (chat === undefined) throw new Error('missing primary chat')
+      const generation = toExportSpan(chat, {}, scrubber).attributes['gen_ai.output.messages']
+      expect(generation).toEqual(expect.stringContaining(invoke.role === 'child' ? 'msg_5' : 'msg_7'))
+      expect(String(generation)).not.toContain(secret)
+      expect(toExportSpan(invoke, {}, scrubber).attributes['langfuse.observation.output']).toBe(generation)
+    }
+  })
+
+  it('omits invoke output when the last primary chat has no text, even after an earlier answer', () => {
+    // #given the quick subagent with the parent's last answer removed
+    const observations = fixture('subagent-quick').filter(
+      observation => !(observation.kind === 'output' && observation.messageId === 'msg_7'),
+    )
+
+    // #when replayed and the root invoke is exported
+    const {records} = replay(observations, {flush: false})
+    const [root] = roots(records)
+    if (root === undefined) throw new Error('missing root invoke')
+
+    // #then the root carries no output, rather than an earlier answer
+    expect(toExportSpan(root, {}, createScrubber()).attributes).not.toHaveProperty(['langfuse.observation.output'])
+  })
+
+  it('marks an invoke answer truncated when its serialized output exceeds the cap', () => {
+    // #given a turn whose answer is as long as the output cap allows
+    const s = script()
+    s.prompt('p', 'm')
+    s.enqueued('p', 'm', 'user')
+    s.started('p')
+    s.delivered('p', 'm')
+    s.request('p')
+    s.stepStarted('p', 's')
+    s.text('p', 's', 'a'.repeat(CONTENT_MAX_CHARS.outputMessages))
+    s.stepEnded('p', 's')
+    s.ended('p')
+
+    // #when replayed and the root invoke is exported
+    const [root] = roots(replay(s.out).records)
+    if (root === undefined) throw new Error('missing root invoke')
+    const {attributes} = toExportSpan(root, {}, createScrubber())
+
+    // #then the serialized output is cut to the cap and flagged as truncated
+    expect(attributes['fro_bot.content.truncated']).toContain('langfuse.observation.output')
+    expect(String(attributes['langfuse.observation.output']).length).toBeLessThanOrEqual(
+      CONTENT_MAX_CHARS.outputMessages,
+    )
+  })
+
+  it('marks invoke output omitted when the raw answer exceeds the capture budget', () => {
+    // #given a turn replayed with a one-character output capture budget
+    const s = script()
+    s.turn('p', 'turn')
+
+    // #when the root invoke is exported
+    const [root] = roots(replay(s.out, {limits: {maxOutputChars: 1}}).records)
+    if (root === undefined) throw new Error('missing root invoke')
+    const {attributes} = toExportSpan(root, {}, createScrubber())
+
+    // #then the output is omitted and the omission is named
+    expect(attributes['fro_bot.content.omitted']).toContain('langfuse.observation.output:output-omitted')
+    expect(attributes).not.toHaveProperty(['langfuse.observation.output'])
+  })
+
+  it('omits an earlier answer when a later primary hook was lost', () => {
+    // #given a settled answer followed by a lost request in the same execution
+    const s = script()
+    s.started('p')
+    s.request('p')
+    s.stepStarted('p', 'first')
+    s.text('p', 'first', 'earlier answer')
+    s.stepEnded('p', 'first')
+    const at = lastAt(s.out) + 1
+    s.out.push({kind: 'loss', at, sessionIds: ['p'], reason: 'inbox-full', hookAt: new Map([['p', at]])})
+    s.at(at)
+    s.stepStarted('p', 'missing', at)
+    s.ended('p')
+
+    // #when the invoke is exported
+    const [root] = roots(replay(s.out).records)
+    if (root === undefined) throw new Error('missing root invoke')
+
+    // #then the earlier answer is not mislabeled
+    expect(toExportSpan(root, {}, createScrubber()).attributes).not.toHaveProperty(['langfuse.observation.output'])
+  })
+
+  it('keeps the first turn’s answer when the next turn’s hook arrives before its end event', () => {
+    // #given a title keeping the first trace open while a second turn starts
+    const s = script()
+    s.started('p')
+    s.request('p')
+    s.stepStarted('p', 'first')
+    s.text('p', 'first', 'first answer')
+    s.stepEnded('p', 'first')
+    s.request('p', 'title')
+    const boundary = lastAt(s.out) + 1
+    s.request('p', 'primary', {at: boundary + 2})
+    s.out.push({kind: 'execution.ended', at: boundary, sessionId: 'p', outcome: 'succeeded'})
+    s.out.push({kind: 'execution.started', at: boundary + 1, sessionId: 'p'})
+    s.stepStarted('p', 'second')
+    s.text('p', 'second', 'second answer')
+    s.stepEnded('p', 'second')
+    s.ended('p')
+    s.out.push({kind: 'title', at: lastAt(s.out) + 1, sessionId: 'p', title: 'title'})
+
+    // #when both turns have run
+    const [first] = roots(replay(s.out).records)
+    if (first === undefined) throw new Error('missing first invoke')
+
+    // #then the first invoke carries only its own answer
+    const output = toExportSpan(first, {}, createScrubber()).attributes['langfuse.observation.output']
+    expect(output).toEqual(expect.stringContaining('first answer'))
+    expect(String(output)).not.toContain('second answer')
+  })
+
+  it('does not spend the chat capture budget on retained invoke answers', () => {
+    // #given a retained answer and two other sessions with their own requests
+    const s = script()
+    for (const session of ['a', 'b']) {
+      s.started(session)
+      s.request(session)
+      s.stepStarted(session, session)
+      s.text(session, session, '1234')
+      s.stepEnded(session, session)
+    }
+    s.ended('a', 'interrupted')
+    s.turn('c', 'turn')
+    s.ended('b')
+
+    // #when chat and invoke retention are both capped at four characters
+    const {records, model} = replay(s.out, {limits: {maxHeldOutputChars: 4}})
+
+    // #then B's chat is intact, only its invoke was omitted, and A's interruption freed the invoke budget for C
+    expect(chats(records).find(chat => chat.sessionId === 'b')?.texts).toEqual(['1234'])
+    expect(roots(records).find(invoke => invoke.sessionId === 'b')?.outputOmission).toBe('output-omitted')
+    expect(roots(records).find(invoke => invoke.sessionId === 'c')?.outputTexts).toEqual(['ok'])
+    expect(model.stats().heldInvokeOutputChars).toBe(0)
+  })
+
+  it.each([
+    {name: 'reasoning omission', texts: ['answer'], reasoning: ['x'.repeat(16)], finish: 'stop', expected: ['answer']},
+    {
+      name: 'text part overflow',
+      texts: ['answer', 'extra'],
+      reasoning: [],
+      finish: 'stop',
+      omission: 'output-over-limit',
+    },
+    {name: 'tool-call finish', texts: ['intermediate'], reasoning: [], finish: 'tool-calls'},
+  ] as const)('handles $name without promoting incomplete or intermediate text', test => {
+    // #given one request with constrained capture
+    const s = script()
+    s.started('p')
+    s.request('p')
+    s.stepStarted('p', 's')
+    for (const text of test.reasoning) s.text('p', 's', text, 'reasoning')
+    for (const text of test.texts) s.text('p', 's', text)
+    s.out.push({kind: 'step.ended', sessionId: 'p', messageId: 's', at: lastAt(s.out) + 1, finish: test.finish})
+    s.at(lastAt(s.out))
+    s.ended('p')
+
+    // #when the invoke is settled
+    const [root] = roots(replay(s.out, {limits: {maxOutputParts: 1, maxOutputChars: 12}}).records)
+
+    // #then only complete final text is copied
+    expect(root).toBeDefined()
+    expect(root?.outputTexts).toEqual('expected' in test ? test.expected : undefined)
+    expect(root?.outputOmission).toEqual('omission' in test ? test.omission : undefined)
+  })
+
+  it.each(['failed', 'incomplete'] as const)('omits the answer on a %s invoke', outcome => {
+    // #given a settled chat whose enclosing execution never succeeds
+    const s = script()
+    s.started('p')
+    s.request('p')
+    s.stepStarted('p', 's')
+    s.text('p', 's', 'answer')
+    s.stepEnded('p', 's')
+    if (outcome === 'failed') s.ended('p', 'failed')
+
+    // #when the model exports remaining spans
+    const {records, model} = replay(s.out)
+    const [root] = roots(records)
+    if (root === undefined) throw new Error('missing root invoke')
+
+    // #then the generation remains visible but no answer is promoted to the invoke
+    expect(chats(records)[0]?.texts).toEqual(['answer'])
+    expect(toExportSpan(root, {}, createScrubber()).attributes).not.toHaveProperty(['langfuse.observation.output'])
+    expect(model.stats().heldInvokeOutputChars).toBe(0)
   })
 
   it("the parent's follow-on model call after the child reports back is in the same trace", () => {
@@ -3659,15 +3868,18 @@ describe('a step belongs to the latest primary hook at or before its own start t
       // #when
       const {model, records} = replay(s.out, {flush: false})
 
-      // #then every span exported, the record holds exactly its bound of times and none of the requests, and nothing is withheld
+      // #then every chat exported; only the latest answer is still charged to the output budget
       expect(primaries(records)).toHaveLength(count)
       expect(model.stats()).toMatchObject({
         hookTimes: DEFAULT_LIMITS.maxHookTimes,
         historyRequestsHeld: 0,
         heldOutputChars: 0,
+        heldInvokeOutputChars: 50,
         openSteps: 0,
         withholds: 0,
       })
+      s.ended('p')
+      expect(replay(s.out, {flush: false}).model.stats().heldInvokeOutputChars).toBe(0)
     })
 
     it('lets go of a request, and its step, when its step fails and the execution stays open, keeping its time for the join', () => {

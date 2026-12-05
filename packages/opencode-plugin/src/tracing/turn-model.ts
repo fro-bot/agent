@@ -62,6 +62,8 @@ export interface InvokeRecord extends RecordBase {
   readonly kind: 'invoke_agent'
   readonly role: 'root' | 'child'
   readonly prompts: readonly PromptRecord[]
+  readonly outputTexts?: readonly string[]
+  readonly outputOmission?: 'output-omitted' | 'output-over-limit'
   /** Set when this trace continues a closed one: a report that arrived after the trace ended. */
   readonly continuationOf?: string | undefined
   /** Set when this turn's subagent report was consumed by another turn's execution. */
@@ -166,7 +168,7 @@ export interface TurnModelLimits {
    * span's own output bound.
    */
   readonly maxOutputChars: number
-  /** The same, summed over every open request in the model: past it, parts are cut or omitted the same way. */
+  /** Aggregate ceiling for open requests; retained invoke answers have an independent pool of the same size. */
   readonly maxHeldOutputChars: number
   /**
    * A session with no trace, no running execution and nothing open is forgotten after this long without an observation, and
@@ -251,6 +253,7 @@ export interface TurnModelStats {
   readonly pendingToolNotes: number
   /** Characters of model output held by open requests. */
   readonly heldOutputChars: number
+  readonly heldInvokeOutputChars: number
   readonly droppedSpans: number
 }
 
@@ -284,6 +287,14 @@ interface InvokeState {
   start: number
   agent: string | undefined
   prompts: PromptRecord[]
+  output?:
+    | {
+        readonly hookAt: number
+        readonly chars: number
+        readonly texts?: readonly string[]
+        readonly omission?: NonNullable<InvokeRecord['outputOmission']>
+      }
+    | undefined
   gaps: Set<string>
   marks: Set<string>
   status: SpanStatus
@@ -343,7 +354,7 @@ interface RequestState {
   readonly spanId: string
   readonly trace: TraceState
   readonly sessionId: string
-  readonly parentSpanId: string
+  readonly invoke: InvokeState
   readonly requestKind: RequestKind
   readonly start: number
   agent: string | undefined
@@ -356,6 +367,7 @@ interface RequestState {
   reasoning: string[]
   /** Characters of `texts` and `reasoning`, counted against the output budgets. */
   outputChars: number
+  textOmission?: InvokeRecord['outputOmission']
   toolCalls: RequestedToolCall[]
   finishReason: string | undefined
   rawFinishReason: string | undefined
@@ -506,6 +518,15 @@ function observedSize(observation: Observation): number {
 /** A confirmed subagent dispatch: the stock `subagent` tool, by the same test the called-event path uses. */
 const isSubagentDispatch = (tool: {readonly tool: string}): boolean => tool.tool === 'subagent'
 
+function omitOutput(
+  request: RequestState,
+  parts: readonly string[],
+  reason: NonNullable<InvokeRecord['outputOmission']>,
+): void {
+  request.gaps.add(reason)
+  if (parts === request.texts) request.textOmission ??= reason
+}
+
 export function createTurnModel(options: {
   readonly ids: IdSource
   readonly limits?: Partial<TurnModelLimits>
@@ -527,8 +548,9 @@ export function createTurnModel(options: {
   const linked = new Set<string>()
   /** Children already given their own unattributed trace (their buffer was released before a link came), oldest first. */
   const releasedChildren = new Set<string>()
-  /** Characters of model output held by open requests, against `maxHeldOutputChars`. */
+  /** Independent pools: retaining invoke text must not squeeze chat capture. */
   let heldOutputChars = 0
+  let heldInvokeOutputChars = 0
   /** Tool spans held across the model, against `maxHeldToolSpans`. */
   let heldToolSpans = 0
 
@@ -698,9 +720,19 @@ export function createTurnModel(options: {
 
   // ------------------------------------------------------------------ emitting
 
+  function clearInvokeOutput(invoke: InvokeState): void {
+    heldInvokeOutputChars -= invoke.output?.chars ?? 0
+    invoke.output = undefined
+  }
+
   function emitInvoke(trace: TraceState, invoke: InvokeState, at: number, extraMarks: readonly string[] = []): void {
     if (invoke.closed) return
     invoke.closed = true
+    const includeOutput =
+      invoke.status === 'ok' && !extraMarks.includes('incomplete') && !invoke.marks.has('incomplete')
+    const texts = includeOutput ? invoke.output?.texts : undefined
+    const omission = includeOutput ? invoke.output?.omission : undefined
+    clearInvokeOutput(invoke)
     emit({
       kind: 'invoke_agent',
       role: invoke.role,
@@ -718,6 +750,8 @@ export function createTurnModel(options: {
       gaps: [...invoke.gaps],
       marks: [...invoke.marks, ...extraMarks],
       prompts: invoke.prompts,
+      ...(texts === undefined ? {} : {outputTexts: texts}),
+      ...(omission === undefined ? {} : {outputOmission: omission}),
       continuationOf: invoke.continuationOf,
       reportDeliveredInTrace: invoke.reportDeliveredInTrace,
       standalone: invoke.standalone,
@@ -746,12 +780,13 @@ export function createTurnModel(options: {
     // may be someone else's, and one whose events were partly lost are all this one case: a partial answer with no way to know
     // what is missing is worse than none, and there is one gap name for it. The outcome is only "incomplete".
     const unbound = request.bindUncertain
+    const {invoke} = request
     const model = request.model ?? (unbound ? undefined : request.stepModel)
     emit({
       kind: 'chat',
       spanId: request.spanId,
       traceId: request.trace.id,
-      parentSpanId: request.parentSpanId,
+      parentSpanId: invoke.spanId,
       name: `chat ${model ?? request.requestKind}`,
       start: request.start,
       end: Math.max(at, request.start),
@@ -1218,6 +1253,14 @@ export function createTurnModel(options: {
 
   function onExecutionEnded(o: Extract<Observation, {kind: 'execution.ended'}>): void {
     const node = sessions.get(o.sessionId)
+    const activeTrace = node?.active?.trace
+    if (node !== undefined && activeTrace !== undefined) {
+      const invoke = invokeOf(node, activeTrace)
+      const hookAt = invoke.output?.hookAt
+      // A later hook of this execution, even if lost or refused, makes an earlier answer stale. Hooks at or beyond
+      // the server's end timestamp can be for the next execution, even if their observation arrived before this event.
+      if (hookAt !== undefined && node.hooks.some(hook => hook.at > hookAt && hook.at < o.at)) clearInvokeOutput(invoke)
+    }
     // The execution is over: what waited for a step that cannot be trusted is closed here, as incomplete.
     if (node !== undefined) closeUncertain(node, o.at)
     const trace = node?.active?.trace
@@ -1288,7 +1331,7 @@ export function createTurnModel(options: {
       spanId: ids.span(),
       trace,
       sessionId: node.id,
-      parentSpanId: invoke.spanId,
+      invoke,
       requestKind: o.requestKind,
       start: o.at,
       // A title or compaction request is the framework's own, not an agent's turn: `fro_bot.request.kind` says what it is, and the
@@ -1397,6 +1440,7 @@ export function createTurnModel(options: {
   function withhold(node: SessionNode): void {
     if (!node.withheld) withholds += 1
     node.withheld = true
+    if (node.active !== undefined) clearInvokeOutput(invokeOf(node, node.active.trace))
     node.hooks.length = 0
     markUnfinished(node)
   }
@@ -1560,6 +1604,7 @@ export function createTurnModel(options: {
     request.cost = o.cost
     if (o.finish === undefined) request.gaps.add('finishReason')
     if (o.usage === undefined) request.gaps.add('usage')
+    settleInvokeOutput(node, request, request.certainty.stepEnded && o.finish !== 'tool-calls')
     emitRequest(request, o.at, 'ok')
     removeRequest(node, request)
     touch(request.trace, o.at)
@@ -1571,20 +1616,39 @@ export function createTurnModel(options: {
     if (node === undefined || request === undefined) return
     request.usage = o.usage
     request.gaps.add('finishReason')
+    settleInvokeOutput(node, request, false)
     emitRequest(request, o.at, o.error.type === 'aborted' ? 'interrupted' : 'error', o.error)
     removeRequest(node, request)
     touch(request.trace, o.at)
   }
 
+  function settleInvokeOutput(node: SessionNode, request: RequestState, final: boolean): void {
+    // Hooks lead the event stream. A step can bind to a hook recorded under the previous execution.
+    // Keep the existing chat attribution, but never use such a step as either invoke's final answer.
+    const {invoke} = request
+    if (invoke.closed || request.requestKind !== 'primary' || node.active?.trace !== request.trace) return
+    clearInvokeOutput(invoke)
+    if (!final) return
+    const chars = request.texts.reduce((sum, text) => sum + text.length, 0)
+    const omission =
+      request.textOmission ?? (heldInvokeOutputChars + chars > limits.maxHeldOutputChars ? 'output-omitted' : undefined)
+    if (omission !== undefined) invoke.output = {hookAt: request.start, chars: 0, omission}
+    else if (chars > 0) {
+      invoke.output = {hookAt: request.start, chars, texts: request.texts}
+      heldInvokeOutputChars += chars
+    }
+  }
+
   function onOutput(o: Extract<Observation, {kind: 'output'}>): void {
     const request = sessions.get(o.sessionId)?.stepOwner.get(o.messageId)
     if (request === undefined || request.bindUncertain) return
+    const parts = o.part === 'text' ? request.texts : request.reasoning
     if (o.omitted === true) {
       // The pipeline's inbox was full of raw text: the text is not here, and the span says so.
-      request.gaps.add('output-omitted')
+      omitOutput(request, parts, 'output-omitted')
       return
     }
-    addOutput(request, o.part === 'text' ? request.texts : request.reasoning, o.text)
+    addOutput(request, parts, o.text)
   }
 
   /**
@@ -1594,18 +1658,18 @@ export function createTurnModel(options: {
   function addOutput(request: RequestState, parts: string[], text: string): void {
     if (request.closed) return
     if (parts.length >= limits.maxOutputParts) {
-      request.gaps.add('output-over-limit')
+      omitOutput(request, parts, 'output-over-limit')
       return
     }
     const room = Math.min(limits.maxOutputChars - request.outputChars, limits.maxHeldOutputChars - heldOutputChars)
     if (room <= 0) {
-      request.gaps.add('output-omitted')
+      omitOutput(request, parts, 'output-omitted')
       return
     }
     // Raw text is never clipped before redaction (a cut could split a secret and leave its prefix): a part that does not fit
     // is omitted whole, and the span says so.
     if (text.length > room) {
-      request.gaps.add('output-omitted')
+      omitOutput(request, parts, 'output-omitted')
       return
     }
     const kept = text
@@ -2072,6 +2136,7 @@ export function createTurnModel(options: {
       tombstones: tombstones.size,
       unresolvedDispatches: unresolved.size,
       heldOutputChars,
+      heldInvokeOutputChars,
       pendingToolNotes: [...sessions.values()].reduce((sum, node) => sum + node.notes.size, 0),
       droppedSpans,
     }),
