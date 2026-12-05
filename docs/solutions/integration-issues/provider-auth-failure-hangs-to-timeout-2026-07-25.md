@@ -76,18 +76,23 @@ Both the Action and the gateway reach this classifier through `classifyProviderF
 
 ### Merge auth and quota into one sticky terminal state
 
-`mergeActivityError` in `src/features/agent/streaming.ts` generalizes the earlier quota path. A generic observation may upgrade to a terminal provider error, but the first terminal provider error freezes the state. Terminal-ness comes from the shared classifier's stop decision (plus context overflow, which the Action settles as terminal so overflow recovery still fires), carried on each observation as `terminal`:
+`recordFailure` in `src/features/agent/streaming-v2.ts` keeps one sticky terminal state on the activity tracker. A generic observation is kept only while no terminal error exists, and a terminal provider error replaces it; the first terminal provider error freezes the state. Terminal-ness comes from the shared classifier's stop decision (`classifyV2Error`), carried on each observation as `terminal`:
 
 ```ts
-const existingTerminal = activityTracker?.terminalProviderError
-if (existingTerminal != null) return {error: existingTerminal, terminal: true}
-
-let merged = existing ?? candidate
-if (existing?.terminal === true) merged = existing
-else if (candidate.terminal) merged = candidate
+if (tracker.terminalProviderError != null) return
+if (observed.terminal) {
+  tracker.terminalProviderError = observed.error
+  tracker.genericError = undefined
+  tracker.classificationPath = observed.classificationPath
+  return
+}
+if (tracker.genericError == null) {
+  tracker.genericError = observed.error
+  tracker.classificationPath = observed.classificationPath
+}
 ```
 
-Both `processEventStream` and `pollForSessionCompletion` feed this state. The retry path checks it before retrying or accepting a successful V2 wait result, so a poll-only auth failure and an SSE auth failure converge on the same outcome.
+Both `processEventStreamV2` (`streaming-v2.ts`) and `pollForSessionCompletionObservationV2` (`session-poll-v2.ts`) feed this state, and `snapshotFailuresV2` reads it back. `retry-v2.ts` reduces those failures to an attempt outcome before it retries or accepts a successful wait result, so a poll-only auth failure and an SSE auth failure converge on the same outcome.
 
 Deadline ordering remains explicit: a terminal provider error observed before the deadline is authoritative; a deadline that became authoritative first remains a timeout. No cleanup or later generic observation can rewrite the winner.
 

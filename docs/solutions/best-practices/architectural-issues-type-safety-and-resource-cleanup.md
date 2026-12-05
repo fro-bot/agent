@@ -183,14 +183,14 @@ const pruneResult = await pruneSessions(pruneBackend, DEFAULT_PRUNING_CONFIG, pr
 
 ### Fix #2: Shut the Server Down Before the Cache Save, in Its Own Try/Catch
 
-PR #198 moved shutdown into a `finally` block. The current shape is in `runCleanup` at `src/harness/phases/cleanup.ts:262-277`. Shutdown runs before the cache save. It waits, with a bound and on a best-effort basis, for the server to exit. If the exit is not confirmed, persistence is declined, so the SQLite checkpoint inside `saveCache` cannot race a writer that is still alive. Shutdown has its own try/catch:
+PR #198 moved shutdown into a `finally` block. The current shape is in `runCleanup` in `src/harness/phases/cleanup.ts`. Shutdown runs before the cache save. It waits, with a bound and on a best-effort basis, for the server to exit. If the exit is not confirmed, persistence is declined, so the SQLite checkpoint inside `saveCache` cannot race a writer that is still alive. Shutdown has its own try/catch:
 
 ```typescript
-if (serverHandle != null) {
+if (serverHandleV2 != null) {
   try {
-    const shutdownResult = await serverHandle.shutdown()
-    quiescenceConfirmed = shutdownResult.quiesced
-    if (!shutdownResult.quiesced) {
+    const quiesced = (await serverHandleV2.shutdown()).exit.outcome !== 'unconfirmed'
+    quiescenceConfirmed = quiesced
+    if (!quiesced) {
       bootstrapLogger.warning('OpenCode server did not confirm shutdown within the quiescence window; ...')
     }
   } catch (shutdownError) {

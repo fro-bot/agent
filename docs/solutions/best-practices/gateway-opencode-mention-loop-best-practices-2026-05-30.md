@@ -172,14 +172,16 @@ await sendMessage(thread, {content: userMessage}, logger)
 
 ### 5. Bounded execution + guaranteed resource release
 
-Thread `AbortSignal.timeout(runTimeoutMs)` into the event loop so a hung stream can't run
-forever. Release resources in nested `finally` blocks: inner releases the lock + stops the
+Thread `AbortSignal.timeout(remainingBudgetMs)` into the event loop so a hung stream can't run
+forever. `remainingBudgetMs` is the run timeout minus the time spent since run start, so the hard
+abort and the approval deadline share one origin and the approval deadline fires first. Release resources in nested `finally` blocks: inner releases the lock + stops the
 heartbeat, outer **always** releases the concurrency slot — both survive the timeout/throw
 path.
 
 ```ts
 // packages/gateway/src/execute/run.ts
-const timeoutSignal = AbortSignal.timeout(runTimeoutMs)
+const remainingBudgetMs = Math.max(0, runTimeoutMs - (Date.now() - runStartMs))
+const timeoutSignal = AbortSignal.timeout(remainingBudgetMs)
 try {
   try {
     await runOpenCodeCore({handle, directory: binding.workspacePath, promptText, sink, signal: timeoutSignal, logger})
@@ -251,7 +253,7 @@ leaves run and lock untouched; never delete the lock (it lapses by TTL, takeover
 **Failure handling** — best-effort `sink.flush()` inside catch, then the coarse user reply;
 never let a flush failure hide the real error.
 
-**Lifecycle** — `AbortSignal.timeout(runTimeoutMs)`; inner finally = heartbeat stop + lock
+**Lifecycle** — `AbortSignal.timeout(remainingBudgetMs)`; inner finally = heartbeat stop + lock
 release; outer finally = concurrency slot release.
 
 **Stream correctness** — the root's `session.execution.succeeded` starts the drain and success waits for directory quiescence (drain-completion gate, see `ARCHITECTURE.md`); EOF before drain admission = `stream-ended` (throw);

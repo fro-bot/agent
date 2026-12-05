@@ -127,7 +127,7 @@ Before, in `ARCHITECTURE.md`, added by the same PR that then removed the behavio
 
 > …on timeout or failure it warns and lets the server's own install serve as the fallback it always was, and setup still proceeds to `saveToolsCache`.
 
-After, matching `src/services/setup/setup.ts` where the save is gated on `status === 'installed'`:
+After, matching `src/services/setup/setup.ts`, where a failed plugin install returns before the save and the save runs only when `installedNow || toolsCacheResult.hit === false`:
 
 > …and setup skips `saveToolsCache` entirely, so an incomplete install is never persisted into an immutable cache key.
 

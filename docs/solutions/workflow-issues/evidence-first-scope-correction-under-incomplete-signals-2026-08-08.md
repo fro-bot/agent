@@ -134,7 +134,7 @@ Apply this before adding control flow around retry, recovery, liveness, delivery
 
 `completed_with_side_effects` was removed because artifact counters showed attempts, not accepted remote effects. The liveness implementation was withdrawn because heartbeat showed server and connection health rather than per-session progress, the proposed tool-progress signal was not emitted, and `busy` was only a latched status.
 
-In both cases, the right fix was scope correction: keep only behavior the available evidence can support. Retryability now maps from observable `AttemptOutcome` values in `src/features/agent/retry.ts`, while the existing test `does not treat matching busy session status as activity` remains the liveness regression guard.
+In both cases, the right fix was scope correction: keep only behavior the available evidence can support. Retryability maps from observable `AttemptOutcome` values through `shouldRetryFromOutcome` in `src/features/agent/attempt-outcome.ts`, the single source of truth for the outcome-to-retry mapping.
 
 ### Incomplete repository evidence: record the gap
 

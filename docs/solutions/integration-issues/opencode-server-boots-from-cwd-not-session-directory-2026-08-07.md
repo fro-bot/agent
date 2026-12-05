@@ -19,6 +19,8 @@ tags:
   - test-isolation
 ---
 
+> Superseded in part: the launch path below is gone. The Action runs OpenCode V2 only, and `startOpenCodeV2Server` (`packages/runtime/src/agent/server-v2.ts`) spawns the server with `cwd: options.directory`, so the server's working directory is the session directory by construction. The `createOpencode` and `execution.ts` snippets and the eval runner's `process.chdir` workaround describe the retired V1 path; the Prevention guidance still holds.
+
 ## Problem
 
 `createOpencode` accepts no directory option. In `src/features/agent/execution.ts` it is called with only a signal:
