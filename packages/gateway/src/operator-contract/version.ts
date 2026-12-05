@@ -1,6 +1,15 @@
 // Operator API contract version — build-time pinned, never negotiated over the wire.
 //
 // Changelog (latest first):
+//   1.16.0 — `POST /operator/dispatch` joins the contract (additive; the route has been served since gateway
+//            v0.106.0, so this names its wire shapes and changes no behavior): `OperatorDispatchRequest`
+//            (`{repo, task, idempotencyKey?}`), `OperatorDispatchResponse` (`{outcome}`, with the closed
+//            `OperatorDispatchOutcome` union, every member a 200) and `OperatorDispatchErrorBody` (the uniform
+//            400, 404, 429 and 500 bodies). Also adds `OPERATOR_CONTRACT_ROUTES`, the routes the gateway serves,
+//            pinned by a test to the gateway's own route inventory. The `outcome` union may grow in later MINOR
+//            versions: consumers must treat an outcome they do not recognise as not accepted, never as a failure
+//            of the request. The gateway and the dashboard deploy as a pair (the dashboard's contract pin must
+//            be 1.16.0).
 //   1.15.0 — `GET /operator/repos` and `GET /operator/runs` gain a 503 `{error: 'redaction-policy-unavailable'}`
 //            (additive, a new status on existing routes, no field changes): while the gateway holds no usable
 //            redaction policy (a cold start with no successful load, or a grace window that expired without a
@@ -65,4 +74,4 @@
 // Security constraint: the version is BUILD-TIME pinned and is never supplied or
 // negotiated over the wire. Any endpoint reading a version header must reject
 // unrecognized versions fail-closed.
-export const OPERATOR_CONTRACT_VERSION = '1.15.0'
+export const OPERATOR_CONTRACT_VERSION = '1.16.0'

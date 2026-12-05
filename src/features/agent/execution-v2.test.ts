@@ -99,6 +99,12 @@ function usageRecord(input: number, cost: number): unknown {
   }
 }
 
+/** Answers the server's list of a session's children with none, and every other route with `route`. */
+function withEmptyChildren(route: (path: string) => Promise<Response>): (path: string) => Promise<Response> {
+  return async path =>
+    path.startsWith('/api/session?') ? new Response(JSON.stringify({data: [], cursor: {}}), {status: 200}) : route(path)
+}
+
 function putCalls(server: ReturnType<typeof createFakeServer>): readonly [string, string, string, AbortSignal][] {
   return server.calls.putInstructionEntry.mock.calls as [string, string, string, AbortSignal][]
 }
@@ -137,10 +143,16 @@ describe('executeOpenCodeV2', () => {
   })
 
   describe('usage', () => {
-    it('fills tokens, cost and model from the session record once the attempt succeeded', async () => {
-      // #given a new session whose record carries the turn's usage
+    // Execution reads no usage at all: it hands the release what it needs to read once the run has settled. These rows
+    // pin that nothing here waits on accounting, and what is passed forward.
+    const hangingRoute = () => vi.fn(async (_path: string): Promise<Response> => new Promise<Response>(() => undefined))
+    const sourceOf = (outcome: {readonly usageSources?: readonly unknown[]}) => outcome.usageSources?.[0]
+
+    it('hands the release the root, its baseline and its start, and reads nothing itself', async () => {
+      // #given a new session
       const server = createFakeServer({onPrompt: (_, pipe) => succeedWithText(pipe)})
-      const route = vi.fn(async (_path: string) => new Response(JSON.stringify(usageRecord(120, 0.5)), {status: 200}))
+      const route = hangingRoute()
+      const before = Date.now()
 
       // #when
       const result = executeOpenCodeV2(
@@ -148,46 +160,36 @@ describe('executeOpenCodeV2', () => {
         logger,
         {agent: null, model: null, timeoutMs: 60_000},
         handle(route),
-        undefined,
-        server.client,
-      )
-      await advance(2_000)
-
-      // #then
-      expect(await result).toMatchObject({
-        success: true,
-        tokenUsage: {input: 120, output: 10, reasoning: 0, cache: {read: 0, write: 0}},
-        cost: 0.5,
-        model: 'anthropic/claude-x',
-      })
-    })
-
-    it('leaves the observation running and lets the release re-read usage after the last turn', async () => {
-      // #given a run with a ledger, whose session record grows after the attempt returned
-      const server = createFakeServer({onPrompt: (_, pipe) => succeedWithText(pipe)})
-      const records = [usageRecord(120, 0.5), usageRecord(200, 0.9)]
-      const route = vi.fn(async (_path: string) => new Response(JSON.stringify(records.shift()), {status: 200}))
-      const ledger = createOwnershipLedger()
-
-      // #when
-      const result = executeOpenCodeV2(
-        promptOptions(),
-        logger,
-        {agent: null, model: null, timeoutMs: 60_000},
-        handle(route),
-        ledger,
+        createOwnershipLedger(),
         server.client,
       )
       await advance(2_000)
       const outcome = await result
 
-      // #then the attempt reported the usage it saw, and the observation it left can read the later figures
-      expect(outcome.tokenUsage?.input).toBe(120)
-      const live = outcome.liveObservation
-      expect(live?.refreshUsage).toBeDefined()
-      expect(await live?.refreshUsage?.()).toMatchObject({tokens: {input: 200}, cost: 0.9})
+      // #then no usage request was made, and the result says where to read it
+      expect(route).not.toHaveBeenCalled()
+      expect(outcome).toMatchObject({success: true, tokenUsage: null, cost: null})
+      expect(sourceOf(outcome)).toMatchObject({rootSessionId: ROOT_SESSION_ID, baseline: null, vouched: true})
+      expect((sourceOf(outcome) as {since: number}).since).toBeGreaterThanOrEqual(before)
+      expect(outcome.liveObservation).toBeDefined()
+      await outcome.liveObservation?.stop()
+    })
 
-      // #and the subscription is still open: a turn that starts and fails after the return is recorded
+    it('leaves the observation running after the return, so a later failed turn is recorded', async () => {
+      // #given
+      const server = createFakeServer({onPrompt: (_, pipe) => succeedWithText(pipe)})
+      const result = executeOpenCodeV2(
+        promptOptions(),
+        logger,
+        {agent: null, model: null, timeoutMs: 60_000},
+        handle(hangingRoute()),
+        createOwnershipLedger(),
+        server.client,
+      )
+      await advance(2_000)
+      const live = (await result).liveObservation
+
+      // #when a turn starts and fails after the return
       server.pipes.at(-1)?.push(frame('session.execution.started', {sessionID: ROOT_SESSION_ID}))
       server.pipes.at(-1)?.push(
         frame('session.execution.failed', {
@@ -196,6 +198,8 @@ describe('executeOpenCodeV2', () => {
         }),
       )
       await advance(500)
+
+      // #then
       expect(live?.tracker.rootTerminal).toEqual({kind: 'failed'})
       await live?.stop()
     })
@@ -211,7 +215,7 @@ describe('executeOpenCodeV2', () => {
           promptOptions(),
           logger,
           {agent: null, model: null, timeoutMs: 60_000},
-          handle(route),
+          handle(withEmptyChildren(route)),
           createOwnershipLedger(),
           server.client,
         )
@@ -244,11 +248,10 @@ describe('executeOpenCodeV2', () => {
       await b.liveObservation?.stop()
     })
 
-    it('reports only the growth of a continued session, from a baseline read before the first prompt', async () => {
+    it("hands a continued session's baseline forward, so the release reports only its growth", async () => {
       // #given a continued session that already carried 100 tokens and 0.2
       const server = createFakeServer({onPrompt: (_, pipe) => succeedWithText(pipe)})
-      const records = [usageRecord(100, 0.2), usageRecord(160, 0.5)]
-      const route = vi.fn(async (_path: string) => new Response(JSON.stringify(records.shift()), {status: 200}))
+      const route = vi.fn(async (_path: string) => new Response(JSON.stringify(usageRecord(100, 0.2)), {status: 200}))
 
       // #when
       const result = executeOpenCodeV2(
@@ -260,14 +263,15 @@ describe('executeOpenCodeV2', () => {
         server.client,
       )
       await advance(2_000)
-
-      // #then
       const outcome = await result
-      expect(outcome.tokenUsage?.input).toBe(60)
-      expect(outcome.cost).toBeCloseTo(0.3)
+
+      // #then only the baseline was read, and it travels with the source
+      expect(route).toHaveBeenCalledTimes(1)
+      expect(sourceOf(outcome)).toMatchObject({baseline: {tokens: {input: 100}, cost: 0.2}, vouched: true})
+      await outcome.liveObservation?.stop()
     })
 
-    it('leaves usage out of a continued session whose baseline cannot be read, rather than overcounting', async () => {
+    it('marks a continued session whose baseline cannot be read as not vouched for', async () => {
       // #given
       const server = createFakeServer({onPrompt: (_, pipe) => succeedWithText(pipe)})
       const route = vi.fn(async (_path: string) => new Response(null, {status: 500}))
@@ -282,9 +286,95 @@ describe('executeOpenCodeV2', () => {
         server.client,
       )
       await advance(2_000)
+      const outcome = await result
 
       // #then
-      expect(await result).toMatchObject({success: true, tokenUsage: null, cost: null, model: null})
+      expect(outcome).toMatchObject({success: true, tokenUsage: null, cost: null, model: null})
+      expect(sourceOf(outcome)).toMatchObject({vouched: false})
+      await outcome.liveObservation?.stop()
+    })
+
+    it('marks a continued session that timed out before its baseline was read as not vouched for', async () => {
+      // #given a continued session whose model switch never answers, so the deadline fires during configuration
+      const server = createFakeServer()
+      server.calls.switchModel.mockReturnValueOnce(new Promise<never>(() => undefined))
+      const route = hangingRoute()
+
+      // #when
+      const result = executeOpenCodeV2(
+        promptOptions(),
+        logger,
+        {agent: null, model: null, timeoutMs: 3_000, continueSessionId: ROOT_SESSION_ID},
+        handle(route),
+        undefined,
+        server.client,
+      )
+      await advance(8_000)
+
+      // #then
+      const outcome = await result
+      expect(outcome).toMatchObject({success: false, exitCode: 130, tokenUsage: null, cost: null})
+      expect(sourceOf(outcome)).toMatchObject({rootSessionId: ROOT_SESSION_ID, baseline: null, vouched: false})
+      expect(route).not.toHaveBeenCalled()
+    })
+
+    it('interrupts the root at its deadline without waiting on a usage request that never answers', async () => {
+      // #given a turn that never ends, a server whose every session read hangs, and a child the run is tracking
+      const server = createFakeServer({onPrompt: (_, pipe) => pipe.push(STARTED)})
+      const route = hangingRoute()
+      const ledger = createOwnershipLedger()
+      ledger.adopt('ses_child', 'child')
+
+      // #when the deadline passes
+      const result = executeOpenCodeV2(
+        promptOptions(),
+        logger,
+        {agent: null, model: null, timeoutMs: 3_000},
+        handle(route),
+        ledger,
+        server.client,
+      )
+      await advance(8_000)
+
+      // #then the run reported its timeout and interrupted the root, and no usage request was ever made
+      const outcome = await result
+      expect(outcome).toMatchObject({success: false, exitCode: 130, sessionId: ROOT_SESSION_ID})
+      expect(server.calls.interrupt).toHaveBeenCalledWith(expect.objectContaining({sessionId: ROOT_SESSION_ID}))
+      expect(route).not.toHaveBeenCalled()
+      expect(sourceOf(outcome)).toMatchObject({rootSessionId: ROOT_SESSION_ID})
+    })
+
+    it('reports a failed turn without waiting on a usage request that never answers', async () => {
+      // #given a turn that fails with a quota error, and a server whose session reads hang
+      const server = createFakeServer({
+        onPrompt: (_, pipe) => {
+          pipe.push(STARTED)
+          pipe.push(
+            frame('session.execution.failed', {
+              sessionID: ROOT_SESSION_ID,
+              error: {type: 'provider.quota', message: 'out of credit', status: 402},
+            }),
+          )
+        },
+      })
+      const route = hangingRoute()
+
+      // #when
+      const result = executeOpenCodeV2(
+        promptOptions(),
+        logger,
+        {agent: null, model: null, timeoutMs: 60_000},
+        handle(route),
+        createOwnershipLedger(),
+        server.client,
+      )
+      await advance(8_000)
+
+      // #then
+      const outcome = await result
+      expect(outcome.success).toBe(false)
+      expect(route).not.toHaveBeenCalled()
+      expect(sourceOf(outcome)).toMatchObject({rootSessionId: ROOT_SESSION_ID, vouched: true})
     })
   })
 

@@ -74,6 +74,7 @@ vi.mock('../features/observability/index.js', async importOriginal => ({
 vi.mock('./config/outputs.js', () => ({
   setActionOutputs: vi.fn(),
   setInvocationOutcomeOutput: vi.fn(),
+  setUsageOutputs: vi.fn(),
   setCacheSaveResultOutput: vi.fn(),
 }))
 

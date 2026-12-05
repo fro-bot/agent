@@ -9,6 +9,7 @@ import type {
 } from '@fro-bot/runtime'
 import type {LiveObservationV2} from '../../features/agent/live-observation-v2.js'
 import type {ExecutionConfig, PromptOptions} from '../../features/agent/types.js'
+import type {UsageSource} from '../../features/agent/usage-v2.js'
 import type {MetricsCollector} from '../../features/observability/index.js'
 import type {LifecycleSpan} from '../../shared/lifecycle-tracer.js'
 import type {Logger} from '../../shared/logger.js'
@@ -24,6 +25,7 @@ import * as core from '@actions/core'
 import {createOwnershipLedger} from '@fro-bot/runtime'
 import {resolveOutputMode} from '../../features/agent/index.js'
 import {inspectResponseFile, resolveResponseSurface} from '../../features/agent/response-file.js'
+import {trackedSessionIds} from '../../features/agent/usage-v2.js'
 import {BOT_LOGIN_FALLBACK} from '../../services/github/client.js'
 import {createLogger} from '../../shared/logger.js'
 import {STATE_KEYS} from '../config/state-keys.js'
@@ -56,6 +58,11 @@ export interface ExecutePhaseResult {
    * After an overflow recovery this is the replacement run's; the overflowed run's is stopped at the restart.
    */
   readonly liveObservation?: LiveObservationV2
+  /**
+   * V2 only. The session trees whose usage this invocation accounts for, read once by the release. After an overflow
+   * recovery it holds both attempts' roots.
+   */
+  readonly usageSources?: readonly UsageSource[]
   /**
    * V2 only. The prompt POST failed after it may have reached the server (see `AttemptResultV2.sendUncertain`): it was not
    * resent, the run failed, and what the session holds cannot be vouched for. `run.ts` declines the save and vetoes
@@ -186,6 +193,8 @@ async function recoverFromContextOverflow(options: ContextOverflowRecoveryOption
     return {...overflowedResult, recoveryBoundaryUnresolved: true}
   }
 
+  // The overflowed tree's tracked children, kept now: its ledger is not the one the release holds.
+  const overflowedTracked = trackedSessionIds(overflowedLedger)
   const archiveSucceeded = await backend.archive(overflowedSessionId, execLogger)
   if (archiveSucceeded === false) {
     execLogger.warning('Overflowed session archive failed; next run may re-continue it', {
@@ -278,6 +287,15 @@ async function recoverFromContextOverflow(options: ContextOverflowRecoveryOption
     resolvedOutputMode: overflowedResult.resolvedOutputMode,
     outputModeMigration: overflowedResult.outputModeMigration,
     ownershipLedger: recoveryLedger,
+    // Both attempts' trees are read at release, from the root ids kept here: the archived first one stays readable.
+    ...(overflowedResult.usageSources === undefined || recoveryExecResult.usageSources === undefined
+      ? {usageSources: undefined}
+      : {
+          usageSources: [
+            ...overflowedResult.usageSources.map(source => ({...source, tracked: overflowedTracked})),
+            ...recoveryExecResult.usageSources,
+          ],
+        }),
     // The overflowed session's own observation gap and unresolved ownership facts must not
     // be erased by this boundary -- see this field's doc comment and recoveryBoundaryUnresolved's.
     observationGap: overflowedResult.observationGap || recoveryExecResult.observationGap,

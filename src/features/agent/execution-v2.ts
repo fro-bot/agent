@@ -7,9 +7,9 @@ import type {
 } from '@fro-bot/runtime'
 import type {LifecycleSpan} from '../../shared/lifecycle-tracer.js'
 import type {Logger} from '../../shared/logger.js'
-import type {AgentResultV2, AttemptResultV2, LiveObservationV2} from './live-observation-v2.js'
+import type {AgentResultV2, AttemptResultV2} from './live-observation-v2.js'
 import type {EventStreamResult, FormAskV2, PermissionAskV2} from './streaming-v2.js'
-import type {AgentResult, ExecutionConfig, PromptOptions} from './types.js'
+import type {ExecutionConfig, PromptOptions} from './types.js'
 import * as crypto from 'node:crypto'
 import * as fs from 'node:fs/promises'
 import * as path from 'node:path'
@@ -36,7 +36,7 @@ import {buildAgentPrompt} from './prompt.js'
 import {materializeReferenceFiles} from './reference-files.js'
 import {MAX_LLM_RETRIES, RETRY_DELAYS_MS} from './retry-v2.js'
 import {waitForAbortableDelay} from './session-poll-v2.js'
-import {collectRunUsageV2, readSessionUsageV2, type SessionUsageV2} from './usage-v2.js'
+import {readSessionUsageV2, type SessionUsageV2} from './usage-v2.js'
 
 const SESSION_INTERRUPT_TIMEOUT_MS = 2_000
 const PERMISSION_REPLY_TIMEOUT_MS = 5_000
@@ -240,30 +240,23 @@ export async function executeOpenCodeV2(
   // The root's usage before this run's first prompt: V2 reports cumulative figures per session, so a continued session
   // is read once up front. Without a baseline a continued session's usage would include earlier runs, so it is left out.
   let usageBaseline: SessionUsageV2 | null = null
-  let usageReadable = true
-  const applyUsage = async (): Promise<void> => {
-    if (sessionId == null || !usageReadable) return
-    const usage = await collectRunUsageV2({
-      fetchRoute: serverHandle.fetch,
-      rootSessionId: sessionId,
-      baseline: usageBaseline,
-      ...(ownershipLedger === undefined ? {} : {ledger: ownershipLedger}),
-    })
-    final = {
-      ...final,
-      tokens: usage.tokens ?? final.tokens,
-      cost: usage.cost ?? final.cost,
-      model: usage.model ?? final.model,
-    }
-  }
+  // A continued session reports lifetime figures, so nothing is vouched for until its baseline has been read (a timeout
+  // during configuration must not publish them). A fresh session starts at zero and needs none.
+  let usageReadable = config?.continueSessionId == null
+  // What the release needs to read this run's usage once it has settled. Nothing is read here: execution decides the
+  // interrupt, the retry and the outcome, and none of them may wait on accounting.
+  const usageSources = (): Pick<AgentResultV2, 'usageSources'> =>
+    sessionId === null
+      ? {}
+      : {usageSources: [{rootSessionId: sessionId, baseline: usageBaseline, since: startTime, vouched: usageReadable}]}
+
   logger.info('Executing OpenCode agent (V2)', {
     agent: config?.agent ?? 'host default',
     hasModelOverride: config?.model != null,
     timeoutMs,
   })
 
-  const timeoutResult = async (): Promise<AgentResult> => {
-    await applyUsage()
+  const timeoutResult = (): AgentResultV2 => {
     return {
       success: false,
       exitCode: 130,
@@ -280,6 +273,7 @@ export async function executeOpenCodeV2(
       classificationPath: final.classificationPath,
       observationGap,
       ...(sendUncertain ? {sendUncertain} : {}),
+      ...usageSources(),
     }
   }
 
@@ -422,7 +416,7 @@ export async function executeOpenCodeV2(
     for (let attempt = 1; attempt <= MAX_LLM_RETRIES; attempt++) {
       if (deadline.isExpired()) {
         stoppingCause = 'deadline'
-        return await timeoutResult()
+        return timeoutResult()
       }
       // After every await since the session was made (the file writes, a retry delay): an early exit that spares the event
       // subscription. The check that decides is at the POST itself (`sendPromptToSessionV2`), after the stream's waits.
@@ -461,21 +455,6 @@ export async function executeOpenCodeV2(
 
       if (result.success) {
         stoppingCause = 'other'
-        // The turn a notice starts after this return adds to the session's figures; the release reads them again.
-        const liveObservation: LiveObservationV2 | undefined =
-          result.liveObservation === undefined || !usageReadable
-            ? result.liveObservation
-            : {
-                ...result.liveObservation,
-                refreshUsage: async () =>
-                  collectRunUsageV2({
-                    fetchRoute: serverHandle.fetch,
-                    rootSessionId: activeSessionId,
-                    baseline: usageBaseline,
-                    ...(ownershipLedger === undefined ? {} : {ledger: ownershipLedger}),
-                  }),
-              }
-        await applyUsage()
         return {
           success: true,
           exitCode: 0,
@@ -491,13 +470,15 @@ export async function executeOpenCodeV2(
           llmError: null,
           classificationPath: final.classificationPath,
           observationGap,
-          ...(liveObservation === undefined ? {} : {liveObservation}),
+          ...(result.liveObservation === undefined ? {} : {liveObservation: result.liveObservation}),
+          // The turn a notice starts after this return adds to the session's figures; the release reads them once settled.
+          ...usageSources(),
         }
       }
 
       if (result.outcome === 'timeout') {
         stoppingCause = 'deadline'
-        return await timeoutResult()
+        return timeoutResult()
       }
 
       lastError = result.error
@@ -528,7 +509,6 @@ export async function executeOpenCodeV2(
       }, 'retry delay')
     }
 
-    await applyUsage()
     return {
       success: false,
       exitCode: 1,
@@ -545,12 +525,13 @@ export async function executeOpenCodeV2(
       classificationPath: final.classificationPath,
       observationGap,
       ...(sendUncertain ? {sendUncertain} : {}),
+      ...usageSources(),
     }
   } catch (error) {
     // An explicit, tagged deadline rejection is the one exception that IS a deadline cause, identified by name.
     if (error instanceof Error && error.name === 'DeadlineExceededError') {
       stoppingCause = 'deadline'
-      return await timeoutResult()
+      return timeoutResult()
     }
     // An untagged exception never became an attempt result. If the deadline already expired, default to deadline-caused
     // so teardown interrupts (nothing was decided); otherwise 'other' gives teardown no interrupt authority.
@@ -575,6 +556,7 @@ export async function executeOpenCodeV2(
       classificationPath: transportFailure ? 'fallback' : 'unclassified',
       observationGap,
       ...(sendUncertain ? {sendUncertain} : {}),
+      ...usageSources(),
     }
   } finally {
     // Interrupt the root if and only if the selected stopping cause is 'deadline' and a session exists. This never

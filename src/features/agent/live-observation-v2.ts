@@ -1,7 +1,7 @@
 import type {AttemptResult} from './attempt-outcome.js'
 import type {ActivityTrackerV2, EventStreamResult} from './streaming-v2.js'
 import type {AgentResult} from './types.js'
-import type {RunUsageV2} from './usage-v2.js'
+import type {UsageSource} from './usage-v2.js'
 
 /**
  * The event observation of a V2 run that outlives the prompt attempt.
@@ -23,8 +23,6 @@ export interface LiveObservationV2 {
   readonly snapshot: () => EventStreamResult
   /** Stop observing and return everything the stream gathered over its whole life. Idempotent. */
   readonly stop: () => Promise<EventStreamResult>
-  /** Re-reads the run's usage once the last turn is over. Set by the execution loop, which knows the baseline. */
-  refreshUsage?: () => Promise<RunUsageV2>
 }
 
 /** A V2 attempt's result. Only a successful attempt of a run that can keep observing carries an observation. */
@@ -42,4 +40,9 @@ export type AgentResultV2 = AgentResult & {
   readonly liveObservation?: LiveObservationV2
   /** An attempt's prompt POST failed after it may have been sent; see `AttemptResultV2.sendUncertain`. */
   readonly sendUncertain?: boolean
+  /**
+   * The session trees whose usage this invocation accounts for, to be read once at release: one per attempt (an overflow
+   * restart adds the replacement's). Absent when no session was started.
+   */
+  readonly usageSources?: readonly UsageSource[]
 }
