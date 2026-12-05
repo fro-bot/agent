@@ -1606,7 +1606,9 @@ export function createTurnModel(options: {
     request.cost = o.cost
     if (o.finish === undefined) request.gaps.add('finishReason')
     if (o.usage === undefined) request.gaps.add('usage')
-    if (o.finish === 'length' && request.requestKind === 'primary') request.invoke.cutOff = true
+    if (o.finish === 'length' && request.requestKind === 'primary' && node.active !== undefined) {
+      invokeOf(node, node.active.trace).cutOff = true
+    }
     settleInvokeOutput(node, request, request.certainty.stepEnded && o.finish !== 'tool-calls')
     emitRequest(request, o.at, 'ok')
     removeRequest(node, request)
@@ -1625,11 +1627,21 @@ export function createTurnModel(options: {
     touch(request.trace, o.at)
   }
 
+  /**
+   * The invoke a settled step may answer for. Hooks lead the event stream: a hook recorded under the previous execution's trace
+   * still keeps its chat attribution, but a hook at or after that execution's end is the active execution's, so it answers there.
+   * One from before the end is nobody's final answer.
+   */
+  function answerInvokeOf(node: SessionNode, request: RequestState): InvokeState | undefined {
+    const active = node.active?.trace
+    if (active === undefined || request.requestKind !== 'primary') return undefined
+    if (active === request.trace) return request.invoke
+    return request.start >= node.lastEndedAt ? invokeOf(node, active) : undefined
+  }
+
   function settleInvokeOutput(node: SessionNode, request: RequestState, final: boolean): void {
-    // Hooks lead the event stream. A step can bind to a hook recorded under the previous execution.
-    // Keep the existing chat attribution, but never use such a step as either invoke's final answer.
-    const {invoke} = request
-    if (invoke.closed || request.requestKind !== 'primary' || node.active?.trace !== request.trace) return
+    const invoke = answerInvokeOf(node, request)
+    if (invoke === undefined || invoke.closed) return
     clearInvokeOutput(invoke)
     if (!final || invoke.cutOff === true) return
     const chars = request.texts.reduce((sum, text) => sum + text.length, 0)

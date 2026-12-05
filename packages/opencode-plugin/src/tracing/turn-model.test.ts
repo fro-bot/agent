@@ -450,17 +450,20 @@ describe('recorded fixtures', () => {
     s.stepStarted('p', 'second')
     s.text('p', 'second', 'second answer')
     s.stepEnded('p', 'second')
-    s.ended('p')
     s.out.push({kind: 'title', at: lastAt(s.out) + 1, sessionId: 'p', title: 'title'})
+    s.ended('p')
 
     // #when both turns have run
-    const [first] = roots(replay(s.out).records)
-    if (first === undefined) throw new Error('missing first invoke')
+    const [first, second] = roots(replay(s.out).records).toSorted((a, b) => a.start - b.start)
+    if (first === undefined || second === undefined) throw new Error('missing invoke')
 
-    // #then the first invoke carries only its own answer
-    const output = toExportSpan(first, {}, createScrubber()).attributes['langfuse.observation.output']
-    expect(output).toEqual(expect.stringContaining('first answer'))
-    expect(String(output)).not.toContain('second answer')
+    // #then each invoke carries only its own answer
+    const output = (invoke: typeof first) =>
+      String(toExportSpan(invoke, {}, createScrubber()).attributes['langfuse.observation.output'])
+    expect(output(first)).toContain('first answer')
+    expect(output(first)).not.toContain('second answer')
+    expect(output(second)).toContain('second answer')
+    expect(output(second)).not.toContain('first answer')
   })
 
   it('does not spend the chat capture budget on retained invoke answers', () => {
