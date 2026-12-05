@@ -312,10 +312,11 @@ jobs:
     name: Fro Bot
     runs-on: ubuntu-latest
     env:
-      # A dispatch from fro-bot/.github's dispatcher (contract heading in the prompt) runs the isolated branch-pr step.
+      # A dispatch by the fro-bot/.github dispatcher (fro-bot[bot], contract heading in the prompt) runs the isolated branch-pr step.
       CROSS_REPO_DISPATCH: >-
         ${{
           github.event_name == 'workflow_dispatch' &&
+          github.triggering_actor == 'fro-bot[bot]' &&
           github.workflow_ref == format('{0}/.github/workflows/fro-bot.yaml@refs/heads/main', github.repository) &&
           github.event.inputs.release-tag == '' &&
           github.event.inputs.correlation-id == '' &&
@@ -511,6 +512,7 @@ jobs:
             ${{
               (
                 github.event_name == 'workflow_dispatch' &&
+                github.triggering_actor == 'fro-bot[bot]' &&
                 github.workflow_ref == format('{0}/.github/workflows/fro-bot.yaml@refs/heads/main', github.repository) &&
                 github.event.inputs.release-tag == '' &&
                 github.event.inputs.correlation-id == '' &&
@@ -612,7 +614,6 @@ jobs:
         if: ${{ env.CROSS_REPO_DISPATCH == 'true' }}
         uses: fro-bot/agent@f69d2efdd346531825749faea71d2462c01ef263 # v0.161.1
         env:
-          OPENCODE_PROMPT_ARTIFACT: 'true'
           AWS_ACCESS_KEY_ID: ${{ secrets.FRO_BOT_S3_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.FRO_BOT_S3_SECRET_ACCESS_KEY }}
           PROMPT: >-

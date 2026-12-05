@@ -65,6 +65,11 @@ const PERMISSIONS = {
 }
 
 const DISPATCH_PERMISSIONS = {...PERMISSIONS, workflows: 'write'}
+const DISPATCH_REPOSITORIES = [{name: 'agent'}, {name: '.github'}]
+
+function dispatchTokenBody(overrides: Record<string, unknown> = {}) {
+  return tokenBody({permissions: DISPATCH_PERMISSIONS, repositories: DISPATCH_REPOSITORIES, ...overrides})
+}
 
 function futureExpiry(minutes = 30): string {
   return new Date(Date.now() + minutes * 60_000).toISOString()
@@ -160,15 +165,34 @@ describe('validateTokenResponse', () => {
     expect(result.ok).toBe(false)
   })
 
-  it('accepts the cross-repo-dispatch echo, which adds workflows: write', () => {
+  it('accepts the cross-repo-dispatch echo, which adds workflows: write on exactly agent and .github', () => {
     // #given
-    const body = tokenBody({permissions: DISPATCH_PERMISSIONS})
+    const body = dispatchTokenBody()
 
     // #when
     const result = validateTokenResponse(body, Date.now(), 'cross-repo-dispatch')
 
     // #then
     expect(result.ok).toBe(true)
+  })
+
+  it.each([
+    ['reversed order', [{name: '.github'}, {name: 'agent'}], true],
+    ['an extra repository', [...DISPATCH_REPOSITORIES, {name: 'other'}], false],
+    ['a missing repository', [{name: 'agent'}], false],
+    ['a different repository', [{name: 'agent'}, {name: 'other'}], false],
+    ['a duplicated repository', [{name: 'agent'}, {name: 'agent'}], false],
+    ['no repositories field', undefined, false],
+    ['a non-array repositories field', 'all', false],
+  ])('checks the dispatch profile repositories echo: %s', (_label, repositories, accepted) => {
+    // #given
+    const body = dispatchTokenBody({repositories})
+
+    // #when
+    const result = validateTokenResponse(body, Date.now(), 'cross-repo-dispatch')
+
+    // #then
+    expect(result.ok).toBe(accepted)
   })
 
   it('rejects a default-profile echo under the cross-repo-dispatch profile (workflows missing)', () => {
@@ -380,7 +404,7 @@ describe('main — happy path', () => {
     const fetchMock = vi
       .fn()
       .mockResolvedValueOnce(jsonResponse(200, {id: 999}))
-      .mockResolvedValueOnce(jsonResponse(201, tokenBody({permissions: DISPATCH_PERMISSIONS})))
+      .mockResolvedValueOnce(jsonResponse(201, dispatchTokenBody()))
     installFetchMock(fetchMock)
 
     // #when
@@ -397,6 +421,7 @@ describe('main — happy path', () => {
         vulnerability_alerts: 'read',
         workflows: 'write',
       },
+      repositories: ['agent', '.github'],
     })
     expect(process.exitCode).toBe(0)
     expect(mocks.setOutput).toHaveBeenCalledWith('github-token', 'ghs_faketoken123')
@@ -415,7 +440,9 @@ describe('main — happy path', () => {
 
     // #then
     const [, init] = fetchMock.mock.calls[1] as [string, RequestInit]
-    expect((JSON.parse(init.body as string) as {permissions: object}).permissions).not.toHaveProperty('workflows')
+    const requested = JSON.parse(init.body as string) as {permissions: object}
+    expect(requested.permissions).not.toHaveProperty('workflows')
+    expect(Object.keys(requested)).toEqual(['permissions'])
   })
 
   it('verifies the JWT signature using the public key', async () => {
@@ -503,6 +530,23 @@ describe('main — error paths (fail closed)', () => {
     // #then
     expect(process.exitCode).toBe(1)
     expect(fetchMock).not.toHaveBeenCalled()
+    expect(mocks.setOutput).not.toHaveBeenCalled()
+  })
+
+  it('rejects a dispatch token that is not scoped to exactly agent and .github', async () => {
+    // #given
+    process.env.MINT_PROFILE = 'cross-repo-dispatch'
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(jsonResponse(200, {id: 999}))
+      .mockResolvedValueOnce(jsonResponse(201, dispatchTokenBody({repositories: undefined})))
+    installFetchMock(fetchMock)
+
+    // #when
+    await main()
+
+    // #then
+    expect(process.exitCode).toBe(1)
     expect(mocks.setOutput).not.toHaveBeenCalled()
   })
 

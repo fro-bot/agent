@@ -11,7 +11,7 @@
 //      timeout — no retry loop.
 //   3. Validate the minted token response ALL-OR-NOTHING: token, expires_at,
 //      and exact permissions echo must all hold or the entire mint is
-//      rejected. The mint is owner-wide: the request carries no
+//      rejected. The default mint is owner-wide: its request carries no
 //      `repositories` field. GitHub adds the implied `metadata: read` grant
 //      to every installation access token — it is not requestable or
 //      declinable — so the echo is pinned to exactly the requested grant
@@ -54,12 +54,19 @@ const BASE_PERMISSIONS: Readonly<Record<string, string>> = {
   security_events: 'read',
   vulnerability_alerts: 'read',
 }
-// MINT_PROFILE picks the grant: `cross-repo-dispatch` adds `workflows: write`; an unknown name fails the mint.
-const PROFILES = {
-  default: BASE_PERMISSIONS,
-  'cross-repo-dispatch': {...BASE_PERMISSIONS, workflows: 'write'},
-} as const satisfies Readonly<Record<string, Readonly<Record<string, string>>>>
-export type MintProfile = keyof typeof PROFILES
+export type MintProfile = 'default' | 'cross-repo-dispatch'
+interface ProfileSpec {
+  readonly permissions: Readonly<Record<string, string>>
+  readonly repositories?: readonly string[]
+}
+// MINT_PROFILE picks the grant: `cross-repo-dispatch` adds `workflows: write` on agent and .github only; an unknown name fails the mint.
+const PROFILES: Readonly<Record<MintProfile, ProfileSpec>> = {
+  default: {permissions: BASE_PERMISSIONS},
+  'cross-repo-dispatch': {
+    permissions: {...BASE_PERMISSIONS, workflows: 'write'},
+    repositories: ['agent', '.github'],
+  },
+}
 
 // Unset or blank selects `default`; an unknown name returns undefined so the caller fails closed.
 export function parseMintProfile(raw: string | undefined): MintProfile | undefined {
@@ -76,7 +83,15 @@ export function parseMintProfile(raw: string | undefined): MintProfile | undefin
 // exactly the requested grant plus that implied read; any other extra,
 // missing, or different grant still rejects.
 function permissionsEcho(profile: MintProfile): Readonly<Record<string, string>> {
-  return {...PROFILES[profile], metadata: 'read'}
+  return {...PROFILES[profile].permissions, metadata: 'read'}
+}
+
+function requestBody(profile: MintProfile): {
+  permissions: Readonly<Record<string, string>>
+  repositories?: readonly string[]
+} {
+  const {permissions, repositories} = PROFILES[profile]
+  return repositories === undefined ? {permissions} : {permissions, repositories}
 }
 
 function base64url(input: Buffer | string): string {
@@ -144,7 +159,22 @@ export function validateTokenResponse(
     }
   }
 
+  const expectedRepositories = PROFILES[profile].repositories
+  if (expectedRepositories !== undefined && !repositoriesMatch(body.repositories, expectedRepositories)) {
+    return {ok: false, reason: 'token response repositories do not match the requested scope exactly'}
+  }
+
   return {ok: true, token: body.token}
+}
+
+function repositoriesMatch(returned: unknown, expected: readonly string[]): boolean {
+  if (!Array.isArray(returned) || returned.length !== expected.length) {
+    return false
+  }
+  const names = returned.map(entry =>
+    typeof entry === 'object' && entry !== null ? (entry as {name?: unknown}).name : undefined,
+  )
+  return expected.every(name => names.includes(name)) && new Set(names).size === expected.length
 }
 
 /**
@@ -228,7 +258,7 @@ export async function main(): Promise<void> {
           'X-GitHub-Api-Version': '2022-11-28',
           'Content-Type': 'application/json',
         },
-        body: JSON.stringify({permissions: PROFILES[profile]}),
+        body: JSON.stringify(requestBody(profile)),
         // Single attempt — no retry loop.
         signal,
       })

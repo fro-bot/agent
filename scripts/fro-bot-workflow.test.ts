@@ -33,6 +33,7 @@ interface RoutingScenario {
   readonly useWikiPrompt: boolean
   readonly schedule: string
   readonly workflowRef: string
+  readonly triggeringActor: string
   readonly repository: string
   readonly ref: string
 }
@@ -61,6 +62,8 @@ const PAT = 'pat-token'
 // cross-repo dispatch by this line, not by the generic receipt marker.
 const DISPATCH_CONTRACT_HEADING = '--- fro-bot cross-repo receipt contract (machine-readable, do not omit) ---'
 const DISPATCH_PROMPT = `Pin the lint action.\n\n${DISPATCH_CONTRACT_HEADING}\ncorrelation_id: abc\nnonce: n`
+// The App identity that runs the dispatcher; a person quoting the heading is not a dispatch.
+const DISPATCHER = 'fro-bot[bot]'
 const BRANCH_REF = 'refs/heads/feature'
 const BRANCH_WORKFLOW_REF = `${REPOSITORY}/.github/workflows/fro-bot.yaml@${BRANCH_REF}`
 
@@ -219,6 +222,11 @@ function isTruthy(value: ExpressionValue): boolean {
   return value !== false && value !== ''
 }
 
+// GitHub expression string comparison is case-insensitive.
+function sameText(left: string | undefined, right: string | undefined): boolean {
+  return (left ?? '').toLowerCase() === (right ?? '').toLowerCase()
+}
+
 function evaluateAtom(atom: string, scenario: RoutingScenario, mintOutput: string): ExpressionValue {
   if (atom === "github.event.inputs.release-tag != ''") {
     return scenario.releaseTag !== ''
@@ -258,7 +266,7 @@ function evaluateAtom(atom: string, scenario: RoutingScenario, mintOutput: strin
 
   const literalComparisonMatch = /^'([^']*)' (==|!=) '([^']*)'$/.exec(atom)
   if (literalComparisonMatch !== null) {
-    return (literalComparisonMatch[1] === literalComparisonMatch[3]) === (literalComparisonMatch[2] === '==')
+    return sameText(literalComparisonMatch[1], literalComparisonMatch[3]) === (literalComparisonMatch[2] === '==')
   }
 
   const promptContainsMatch = /^contains\(github\.event\.inputs\.prompt, '([^']*)'\)$/.exec(atom)
@@ -271,12 +279,17 @@ function evaluateAtom(atom: string, scenario: RoutingScenario, mintOutput: strin
       atom,
     )
   if (mainWorkflowRefMatch !== null) {
-    return scenario.workflowRef === `${scenario.repository}/.github/workflows/fro-bot.yaml@refs/heads/main`
+    return sameText(scenario.workflowRef, `${scenario.repository}/.github/workflows/fro-bot.yaml@refs/heads/main`)
   }
 
   const eventNameMatch = /^github\.event_name == '([^']*)'$/.exec(atom)
   if (eventNameMatch !== null) {
-    return scenario.eventName === eventNameMatch[1]
+    return sameText(scenario.eventName, eventNameMatch[1])
+  }
+
+  const triggeringActorMatch = /^github\.triggering_actor == '([^']*)'$/.exec(atom)
+  if (triggeringActorMatch !== null) {
+    return sameText(scenario.triggeringActor, triggeringActorMatch[1])
   }
 
   const workflowRefMatch =
@@ -284,7 +297,7 @@ function evaluateAtom(atom: string, scenario: RoutingScenario, mintOutput: strin
       atom,
     )
   if (workflowRefMatch !== null) {
-    return scenario.workflowRef === `${scenario.repository}/.github/workflows/fro-bot.yaml@${scenario.ref}`
+    return sameText(scenario.workflowRef, `${scenario.repository}/.github/workflows/fro-bot.yaml@${scenario.ref}`)
   }
 
   throw new TypeError(`unsupported workflow expression atom: ${atom}`)
@@ -397,6 +410,10 @@ function resolveOutputModeCaller(job: WorkflowJob, routingScenario: RoutingScena
   return resolveStepInput(runFroBot.with?.['output-mode'], 'output-mode', routingScenario, '')
 }
 
+function dispatchScenario(overrides: Partial<RoutingScenario> = {}): RoutingScenario {
+  return scenario({eventName: 'workflow_dispatch', prompt: DISPATCH_PROMPT, triggeringActor: DISPATCHER, ...overrides})
+}
+
 function scenario(overrides: Partial<RoutingScenario>): RoutingScenario {
   return {
     eventName: 'issue_comment',
@@ -406,6 +423,7 @@ function scenario(overrides: Partial<RoutingScenario>): RoutingScenario {
     useWikiPrompt: false,
     schedule: '',
     workflowRef: DIRECT_WORKFLOW_REF,
+    triggeringActor: 'marcusrbrown',
     repository: REPOSITORY,
     ref: DIRECT_REF,
     ...overrides,
@@ -425,7 +443,7 @@ const ROUTING_CASES = [
   },
   {
     name: 'cross-repo dispatch (workflow_dispatch with the dispatcher contract heading)',
-    input: scenario({eventName: 'workflow_dispatch', prompt: DISPATCH_PROMPT}),
+    input: dispatchScenario(),
     expected: {checkoutToken: GITHUB_TOKEN, mint: true, actionToken: MINTED_TOKEN},
   },
   {
@@ -641,17 +659,48 @@ interface AgentRoute {
 const AGENT_ROUTES: readonly AgentRoute[] = [
   {
     name: 'cross-repo dispatch',
-    input: scenario({eventName: 'workflow_dispatch', prompt: DISPATCH_PROMPT}),
+    input: dispatchScenario(),
     agent: 'isolated',
     outputMode: 'branch-pr',
     crossRepoDispatch: true,
   },
   {
     name: 'cross-repo dispatch whose prompt heading differs only in case',
-    input: scenario({eventName: 'workflow_dispatch', prompt: DISPATCH_PROMPT.toUpperCase()}),
+    input: dispatchScenario({prompt: DISPATCH_PROMPT.toUpperCase()}),
     agent: 'isolated',
     outputMode: 'branch-pr',
     crossRepoDispatch: true,
+  },
+  {
+    name: 'cross-repo dispatch whose workflow_ref and actor differ only in case',
+    input: dispatchScenario({
+      workflowRef: DIRECT_WORKFLOW_REF.toUpperCase(),
+      triggeringActor: DISPATCHER.toUpperCase(),
+    }),
+    agent: 'isolated',
+    outputMode: 'branch-pr',
+    crossRepoDispatch: true,
+  },
+  {
+    name: 'manual dispatch by the operator quoting the full contract heading',
+    input: dispatchScenario({triggeringActor: 'marcusrbrown'}),
+    agent: 'local',
+    outputMode: 'working-dir',
+    crossRepoDispatch: false,
+  },
+  {
+    name: 'dispatch by another bot quoting the full contract heading',
+    input: dispatchScenario({triggeringActor: 'renovate[bot]'}),
+    agent: 'local',
+    outputMode: 'working-dir',
+    crossRepoDispatch: false,
+  },
+  {
+    name: 'dispatch by an actor that only resembles the dispatcher',
+    input: dispatchScenario({triggeringActor: 'fro-bot'}),
+    agent: 'local',
+    outputMode: 'working-dir',
+    crossRepoDispatch: false,
   },
   {
     name: 'ordinary manual prompt',
@@ -669,40 +718,35 @@ const AGENT_ROUTES: readonly AgentRoute[] = [
   },
   {
     name: 'dispatch contract with a correlation-id (release-notes narration shape)',
-    input: scenario({eventName: 'workflow_dispatch', prompt: DISPATCH_PROMPT, correlationId: 'release-123'}),
+    input: dispatchScenario({correlationId: 'release-123'}),
     agent: 'local',
     outputMode: 'working-dir',
     crossRepoDispatch: false,
   },
   {
     name: 'dispatch contract with a release-tag',
-    input: scenario({eventName: 'workflow_dispatch', prompt: DISPATCH_PROMPT, releaseTag: 'v1.2.3'}),
+    input: dispatchScenario({releaseTag: 'v1.2.3'}),
     agent: 'local',
     outputMode: 'working-dir',
     crossRepoDispatch: false,
   },
   {
     name: 'dispatch contract from a reusable caller',
-    input: scenario({eventName: 'workflow_dispatch', prompt: DISPATCH_PROMPT, workflowRef: CALLER_WORKFLOW_REF}),
+    input: dispatchScenario({workflowRef: CALLER_WORKFLOW_REF}),
     agent: 'local',
     outputMode: 'working-dir',
     crossRepoDispatch: false,
   },
   {
     name: 'dispatch contract on a branch other than main',
-    input: scenario({
-      eventName: 'workflow_dispatch',
-      prompt: DISPATCH_PROMPT,
-      workflowRef: BRANCH_WORKFLOW_REF,
-      ref: BRANCH_REF,
-    }),
+    input: dispatchScenario({workflowRef: BRANCH_WORKFLOW_REF, ref: BRANCH_REF}),
     agent: 'local',
     outputMode: 'working-dir',
     crossRepoDispatch: false,
   },
   {
     name: 'dispatch contract prompt on a non-dispatch event',
-    input: scenario({eventName: 'schedule', schedule: '30 15 * * *', prompt: DISPATCH_PROMPT}),
+    input: dispatchScenario({eventName: 'schedule', schedule: '30 15 * * *'}),
     agent: 'local',
     outputMode: 'working-dir',
     crossRepoDispatch: false,
@@ -840,6 +884,7 @@ describe('fro-bot workflow — cross-repo dispatch routing', () => {
     expect(flag).not.toContain('cross-repo-result')
     // #then it is a direct dispatch with no narration inputs
     expect(flag).toContain("github.event_name == 'workflow_dispatch'")
+    expect(flag).toContain("github.triggering_actor == 'fro-bot[bot]'")
     expect(flag).toContain("github.event.inputs.release-tag == ''")
     expect(flag).toContain("github.event.inputs.correlation-id == ''")
   })
@@ -877,8 +922,11 @@ describe('fro-bot workflow — cross-repo dispatch routing', () => {
       ...inherited(local),
       'isolate-agent': undefined,
     })
-    // #then the job env of the step is identical (prompt, S3 credentials, prompt artifact)
-    expect(isolated.env).toEqual(local.env)
+    // #then the env is identical except the prompt artifact: the dispatch prompt carries the raw receipt nonce
+    const {OPENCODE_PROMPT_ARTIFACT: localArtifact, ...localEnv} = local.env ?? {}
+    expect(localArtifact).toBe('true')
+    expect(isolated.env).toEqual(localEnv)
+    expect(isolated.env).not.toHaveProperty('OPENCODE_PROMPT_ARTIFACT')
   })
 
   it('keeps checkout credentials out of the checkout the isolated agent can write', () => {
@@ -1604,7 +1652,7 @@ describe('fro-bot workflow — action execution budget: boundary execution', () 
     },
     {
       name: 'a cross-repo dispatch run (45 minutes)',
-      input: scenario({eventName: 'workflow_dispatch', prompt: DISPATCH_PROMPT}),
+      input: dispatchScenario(),
       expected: '2700000',
     },
     {
