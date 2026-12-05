@@ -57,6 +57,7 @@ import {
   arePluginsCachedV2,
   installPluginsV2,
   resolveCacheHome,
+  resolveDataHome,
   resolvePluginSpecsV2,
 } from '../../services/setup/plugin-install-v2.js'
 import {admitRepoSkills, discardRepoSkillsStaging} from '../../services/setup/repo-skills.js'
@@ -492,6 +493,7 @@ export async function startActionOpenCodeV2(
     // instead, made before the config that allows it (fro-bot/agent#2440).
     const agentTmpDirectory = options.sandbox == null ? await createAgentTmpDirectory(options.env, logger) : undefined
 
+    const dataHome = resolveDataHome(options.env)
     const configInputs = {
       opencodeConfig: options.opencodeConfig,
       credential: options.credential,
@@ -503,7 +505,16 @@ export async function startActionOpenCodeV2(
         ? {}
         : {integrationWorkDir: options.env.FRO_BOT_INTEGRATION_WORK_DIR}),
       ...(options.sandbox == null
-        ? {providerKeyFiles: keyFiles, ...(agentTmpDirectory === undefined ? {} : {agentTmpDirectory})}
+        ? {
+            providerKeyFiles: keyFiles,
+            ...(agentTmpDirectory === undefined ? {} : {agentTmpDirectory}),
+            // The server spills long shell output and truncated tool output under its own data directory, and the agent reads
+            // them back (fro-bot/agent#2440). Only these two subdirectories: the session database and `auth.json` are above.
+            agentOutputDirectories: [
+              path.join(dataHome, 'opencode', 'shell'),
+              path.join(dataHome, 'opencode', 'tool-output'),
+            ],
+          }
         : // The account (and so its TMPDIR and data directory) does not exist yet: the paths are fixed and checked at the launch
           // (`prepare`).
           {

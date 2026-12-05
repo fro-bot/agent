@@ -346,6 +346,59 @@ describe('startActionOpenCodeV2', () => {
       expect(evaluatePermissionV2('external_directory', `${runnerTemp}/*`, rules)).toBe('deny')
     })
 
+    it("allows the shell and tool-output spill directories of the server's own data directory (fro-bot/agent#2440)", async () => {
+      // #given a run with no sandbox, whose server keeps its data under $HOME/.local/share
+      const deps = recordingDeps(fakeServer())
+      const home = path.join(root, 'home')
+      const env = {RUNNER_TEMP: runnerTemp, PATH: '/usr/bin', XDG_CACHE_HOME: cacheHome, HOME: home}
+
+      // #when
+      const result = await startActionOpenCodeV2(options({deps, env}))
+
+      // #then the spill files are readable at any depth
+      expect(result.success).toBe(true)
+      const rules = (
+        vi.mocked(deps.startServer as StartServer).mock.calls[0]?.[0].config as {
+          permissions: readonly PermissionRuleV2[]
+        }
+      ).permissions
+      const dataRoot = path.join(home, '.local', 'share', 'opencode')
+      expect(evaluatePermissionV2('external_directory', `${dataRoot}/shell/prj_abc/*`, rules)).toBe('allow')
+      expect(evaluatePermissionV2('external_directory', `${dataRoot}/tool-output/*`, rules)).toBe('allow')
+      // #and the data directory (session database, auth.json) and its other contents stay refused
+      expect(evaluatePermissionV2('external_directory', `${dataRoot}/*`, rules)).toBe('deny')
+      expect(evaluatePermissionV2('external_directory', `${dataRoot}/log/*`, rules)).toBe('deny')
+      expect(evaluatePermissionV2('external_directory', `${dataRoot}/shell-other/*`, rules)).toBe('deny')
+    })
+
+    it('puts the spill directories under XDG_DATA_HOME when it is set, and not under the home', async () => {
+      // #given an XDG_DATA_HOME apart from the home
+      const deps = recordingDeps(fakeServer())
+      const home = path.join(root, 'home')
+      const xdgData = path.join(root, 'xdg-data')
+      const env = {
+        RUNNER_TEMP: runnerTemp,
+        PATH: '/usr/bin',
+        XDG_CACHE_HOME: cacheHome,
+        HOME: home,
+        XDG_DATA_HOME: xdgData,
+      }
+
+      // #when
+      await startActionOpenCodeV2(options({deps, env}))
+
+      // #then
+      const rules = (
+        vi.mocked(deps.startServer as StartServer).mock.calls[0]?.[0].config as {
+          permissions: readonly PermissionRuleV2[]
+        }
+      ).permissions
+      expect(evaluatePermissionV2('external_directory', `${xdgData}/opencode/shell/prj_abc/*`, rules)).toBe('allow')
+      expect(evaluatePermissionV2('external_directory', `${xdgData}/opencode/tool-output/*`, rules)).toBe('allow')
+      expect(evaluatePermissionV2('external_directory', `${xdgData}/opencode/*`, rules)).toBe('deny')
+      expect(evaluatePermissionV2('external_directory', `${home}/.local/share/opencode/shell/*`, rules)).toBe('deny')
+    })
+
     it('leaves the environment and the config as they were when RUNNER_TEMP is unset', async () => {
       // #given no RUNNER_TEMP, as in a local run
       const deps = recordingDeps(fakeServer())
@@ -2052,6 +2105,30 @@ describe('startActionOpenCodeV2 with isolate-agent', () => {
     // #and the data directory, where the session database and auth.json are, is still refused
     expect(evaluatePermissionV2('external_directory', `${dataRoot}/*`, rules)).toBe('deny')
     expect(evaluatePermissionV2('external_directory', `${dataRoot}/log/*`, rules)).toBe('deny')
+  })
+
+  it("does not allow the host's data directory spill paths on the isolated branch, whatever XDG_DATA_HOME says", async () => {
+    // #given an isolated run whose runner env names a data home
+    const deps = depsFor(fakeServer())
+    const xdgData = path.join(os.tmpdir(), 'host-xdg-data')
+
+    // #when started
+    const result = await run(fakeSandbox().sandbox, deps, {
+      RUNNER_TEMP: runnerTemp,
+      PATH: '/usr/bin',
+      XDG_CACHE_HOME: cacheHome,
+      XDG_DATA_HOME: xdgData,
+    })
+
+    // #then only the sandbox account's two directories are allowed
+    expect(result.success).toBe(true)
+    const rules = (vi.mocked(deps.startServer).mock.calls[0]?.[0].config as {permissions: readonly PermissionRuleV2[]})
+      .permissions
+    expect(evaluatePermissionV2('external_directory', `${xdgData}/opencode/shell/prj_abc/*`, rules)).toBe('deny')
+    expect(evaluatePermissionV2('external_directory', `${xdgData}/opencode/tool-output/*`, rules)).toBe('deny')
+    expect(
+      rules.filter(rule => rule.action === 'external_directory' && rule.effect === 'allow').map(rule => rule.resource),
+    ).toContain(`${SANDBOX_SHELL_OUTPUT_DIRECTORY}/*`)
   })
 
   it('sets no TMPDIR of its own for an isolated run: the launch gives it the sandbox one', async () => {

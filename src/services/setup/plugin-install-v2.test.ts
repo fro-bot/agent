@@ -1,6 +1,6 @@
 import type {ExecAdapter} from './types.js'
 import {mkdir, mkdtemp, readFile, rm, stat, writeFile} from 'node:fs/promises'
-import {tmpdir} from 'node:os'
+import {homedir, tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {DEFAULT_SYSTEMATIC_VERSION, FRO_BOT_PLUGIN_PACKAGE, FRO_BOT_PLUGIN_VERSION} from '@fro-bot/runtime'
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest'
@@ -10,6 +10,7 @@ import {
   installPluginsV2,
   PLUGIN_INSTALL_TIMEOUT_MS,
   pluginCacheDir,
+  resolveDataHome,
   resolvePluginSpecsV2,
 } from './plugin-install-v2.js'
 
@@ -18,6 +19,21 @@ const FRO_BOT_SPEC = `${FRO_BOT_PLUGIN_PACKAGE}@${FRO_BOT_PLUGIN_VERSION}`
 const SPECS = [SYSTEMATIC_SPEC, FRO_BOT_SPEC] as const
 
 type ExecCall = Parameters<NonNullable<ExecAdapter['execWithTimeout']>>
+
+describe('resolveDataHome', () => {
+  it('uses XDG_DATA_HOME when set', () => {
+    expect(resolveDataHome({XDG_DATA_HOME: '/srv/data', HOME: '/home/runner'})).toBe('/srv/data')
+  })
+
+  it('falls back to $HOME/.local/share, as OpenCode does', () => {
+    expect(resolveDataHome({HOME: '/home/runner'})).toBe('/home/runner/.local/share')
+    expect(resolveDataHome({HOME: '/home/runner', XDG_DATA_HOME: '  '})).toBe('/home/runner/.local/share')
+  })
+
+  it('falls back to the process home when the env names none', () => {
+    expect(resolveDataHome({})).toBe(join(homedir(), '.local', 'share'))
+  })
+})
 
 describe('resolvePluginSpecsV2', () => {
   it('resolves "latest" and an empty input to the pinned version and pins the fro.bot plugin', () => {
