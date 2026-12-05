@@ -29,7 +29,9 @@ interface RoutingScenario {
   readonly eventName: string
   readonly releaseTag: string
   readonly correlationId: string
+  // `inputs.prompt` (a reusable caller) and `github.event.inputs.prompt` (a manual dispatch).
   readonly prompt: string
+  readonly eventPrompt: string
   readonly useWikiPrompt: boolean
   readonly useSchedulePrompt: boolean
   readonly schedule: string
@@ -52,6 +54,7 @@ const DIRECT_WORKFLOW_REF = `${REPOSITORY}/.github/workflows/fro-bot.yaml@refs/h
 const CALLER_WORKFLOW_REF = `${REPOSITORY}/.github/workflows/caller.yaml@refs/heads/main`
 const GITHUB_TOKEN = 'github-token'
 const PAT = 'pat-token'
+const OPERATOR_CONFIG = 'operator-config'
 
 function loadWorkflow(path = WORKFLOW_PATH): Workflow {
   const parsed = parse(readFileSync(path, 'utf8')) as Record<string, unknown>
@@ -220,6 +223,15 @@ function evaluateAtom(atom: string, scenario: RoutingScenario): ExpressionValue 
   if (atom === "github.event.inputs.correlation-id != ''") {
     return scenario.correlationId !== ''
   }
+  if (atom === "inputs.prompt != ''") {
+    return scenario.prompt !== ''
+  }
+  if (atom === "github.event.inputs.prompt != ''") {
+    return scenario.eventPrompt !== ''
+  }
+  if (atom === "github.event.inputs.use-wiki-prompt == 'true'") {
+    return scenario.useWikiPrompt
+  }
   if (atom === "github.event.inputs.use-schedule-prompt == 'true'") {
     return scenario.useSchedulePrompt
   }
@@ -231,6 +243,9 @@ function evaluateAtom(atom: string, scenario: RoutingScenario): ExpressionValue 
   }
   if (atom === 'secrets.FRO_BOT_PAT') {
     return PAT
+  }
+  if (atom === 'secrets.OPENCODE_CONFIG') {
+    return OPERATOR_CONFIG
   }
 
   const stringLiteralMatch = /^'([^']*)'$/.exec(atom)
@@ -319,6 +334,7 @@ function scenario(overrides: Partial<RoutingScenario>): RoutingScenario {
     releaseTag: '',
     correlationId: '',
     prompt: '',
+    eventPrompt: '',
     useWikiPrompt: false,
     useSchedulePrompt: false,
     schedule: '',
@@ -468,8 +484,23 @@ const OUTPUT_MODE_ROUTES = [
   },
   {
     name: 'custom-prompt dispatch',
-    input: scenario({eventName: 'workflow_dispatch', prompt: 'write a release summary'}),
+    input: scenario({eventName: 'workflow_dispatch', eventPrompt: 'write a release summary'}),
     outputMode: 'branch-pr',
+  },
+  {
+    name: 'custom-prompt dispatch that also sets use-schedule-prompt',
+    input: scenario({eventName: 'workflow_dispatch', eventPrompt: 'write a release summary', useSchedulePrompt: true}),
+    outputMode: 'branch-pr',
+  },
+  {
+    name: 'wiki dispatch that also sets use-schedule-prompt',
+    input: scenario({eventName: 'workflow_dispatch', useWikiPrompt: true, useSchedulePrompt: true}),
+    outputMode: 'branch-pr',
+  },
+  {
+    name: 'release-notes narration with a prompt',
+    input: scenario({eventName: 'workflow_dispatch', correlationId: 'release-123', eventPrompt: 'narrate it'}),
+    outputMode: 'working-dir',
   },
   {
     name: 'manual dispatch with no prompt',
@@ -527,23 +558,54 @@ function workflowFiles(): string[] {
     .map(name => join(WORKFLOWS_DIR, name))
 }
 
-// Run tracing needs the trace MCP config on every run: an unconditional pinned composite builds it from the
-// operator config, and the one agent step consumes its output. The reader token reaches only that step.
+// The pinned composite builds the trace MCP config from the operator config on schedule and workflow_dispatch,
+// the only triggers whose remote MCP servers reach the agent. The agent falls back to the raw operator config
+// when the step is skipped. A failed step fails the job. The reader token reaches only that step.
 describe('fro-bot workflow — trace MCP config', () => {
-  it('pins the composite by commit SHA, merges into the operator config, and runs on every route', () => {
+  const TRACE_CONFIG = 'traces-config'
+
+  // Evaluates the step's own `if`, then the agent's `opencode-config` with the step output (or its absence) filled in.
+  const resolveOpencodeConfig = (
+    job: WorkflowJob,
+    routingScenario: RoutingScenario,
+  ): {ran: boolean; config: string} => {
+    const ran = isTruthy(
+      evaluateExpression(expressionFrom(tracesMcpStep(job).if, 'trace step condition'), routingScenario),
+    )
+    const expression = expressionFrom(localAgentStep(job).with?.['opencode-config'], 'opencode-config').replace(
+      'steps.traces-mcp.outputs.opencode-config',
+      ran ? `'${TRACE_CONFIG}'` : "''",
+    )
+    return {ran, config: String(evaluateExpression(expression, routingScenario))}
+  }
+
+  it('pins the composite by commit SHA and merges into the operator config', () => {
     // #given the trace step
     const step = tracesMcpStep(loadFroBotJob())
 
-    // #then it is SHA-pinned, unconditional, and takes the secrets as inputs, in merge mode so the operator's servers stay
+    // #then it is SHA-pinned and takes the secrets as inputs, in merge mode so the operator's servers stay
     expect(step.uses).toMatch(TRACES_MCP_USES)
     expect(step.id).toBe('traces-mcp')
-    expect(step.if).toBeUndefined()
     expect(step.with).toEqual({
       mode: 'merge',
       'opencode-config': '${' + '{ secrets.OPENCODE_CONFIG }}',
       'traces-token': '${' + '{ secrets.TRACES_READER_TOKEN }}',
     })
     expect(step.env).toBeUndefined()
+  })
+
+  it.each([
+    {eventName: 'schedule', ran: true, config: TRACE_CONFIG},
+    {eventName: 'workflow_dispatch', ran: true, config: TRACE_CONFIG},
+    {eventName: 'issue_comment', ran: false, config: OPERATOR_CONFIG},
+    {eventName: 'pull_request', ran: false, config: OPERATOR_CONFIG},
+    {eventName: 'issues', ran: false, config: OPERATOR_CONFIG},
+  ])('on $eventName the trace step runs: $ran, and the agent gets $config', ({eventName, ran, config}) => {
+    // #given the parsed Fro Bot job
+    const job = loadFroBotJob()
+
+    // #then the step's own condition and the agent's fallback resolve as the route needs
+    expect(resolveOpencodeConfig(job, scenario({eventName}))).toEqual({ran, config})
   })
 
   it('runs after the budget and immediately before the agent step', () => {
@@ -558,13 +620,13 @@ describe('fro-bot workflow — trace MCP config', () => {
     expect(trace + 1).toBe(agent)
   })
 
-  it('feeds the agent step the composite output instead of the raw secret', () => {
-    // #given the agent step and the trace step
+  it('gives the agent the composite output, falling back to the operator config when the step is skipped', () => {
+    // #given the agent step
     const job = loadFroBotJob()
 
-    // #then the agent consumes the composite output, never `secrets.OPENCODE_CONFIG` directly
+    // #then the input is exactly the composite output or the raw secret, in that order
     expect(localAgentStep(job).with?.['opencode-config']).toBe(
-      '${' + `{ steps.${String(tracesMcpStep(job).id)}.outputs.opencode-config }}`,
+      '${' + '{ steps.traces-mcp.outputs.opencode-config || secrets.OPENCODE_CONFIG }}',
     )
   })
 

@@ -385,10 +385,9 @@ jobs:
         uses: ./.github/actions/setup
 
       # Gathers #1598 runtime-verification evidence across the four owners the
-      # roster spans. Daily-schedule only: the App token minted below is scoped
-      # to a single owner, so this step uses FRO_BOT_PAT instead -- confined to
-      # this step's own env, never job- or workflow-level. Fail-soft: a
-      # collector failure must never block the daily report.
+      # roster spans. Daily-schedule only, with FRO_BOT_PAT confined to this
+      # step's own env. Fail-soft: a collector failure must never block the
+      # daily report.
       - name: 'Gather #1598 runtime-verification evidence'
         if: >-
           ${{
@@ -462,8 +461,10 @@ jobs:
           echo "timeout-ms=${budget_ms}" >> "$GITHUB_OUTPUT"
           echo "narration-timeout-ms=${narration_budget_ms}" >> "$GITHUB_OUTPUT"
 
+      # Remote MCP servers reach the agent only on schedule and workflow_dispatch; other triggers drop them.
       - name: Build the trace MCP config
         id: traces-mcp
+        if: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
         uses: fro-bot/.github/.github/actions/traces-mcp-config@3a2ef2b2d4af5cee381e7a5a48de4e1e8821fd6d
         with:
           mode: merge
@@ -510,13 +511,16 @@ jobs:
           # Release-tag narration uses github.token; everything else uses the PAT.
           github-token: ${{ github.event.inputs.release-tag != '' && github.token || secrets.FRO_BOT_PAT }}
           model: ${{ inputs.model || vars.FRO_BOT_MODEL }}
-          opencode-config: ${{ steps.traces-mcp.outputs.opencode-config }}
+          opencode-config: ${{ steps.traces-mcp.outputs.opencode-config || secrets.OPENCODE_CONFIG }}
           systematic-config: ${{ vars.FRO_BOT_SYSTEMATIC_CONFIG }}
           # Release-notes narration and the daily report stay in the working directory; every other
           # schedule and dispatch run (custom prompts, the wiki update) can push a branch and open a PR.
           output-mode: >-
             ${{
               (github.event.inputs.correlation-id != '' && 'working-dir')
+              || (inputs.prompt != '' && 'branch-pr')
+              || (github.event.inputs.prompt != '' && 'branch-pr')
+              || (github.event.inputs.use-wiki-prompt == 'true' && 'branch-pr')
               || (github.event.inputs.use-schedule-prompt == 'true' && 'working-dir')
               || (github.event_name == 'schedule' && github.event.schedule != '0 20 * * 0' && 'working-dir')
               || 'branch-pr'
