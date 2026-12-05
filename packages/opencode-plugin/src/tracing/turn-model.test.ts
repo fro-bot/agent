@@ -518,6 +518,57 @@ describe('recorded fixtures', () => {
     expect(root?.outputOmission).toEqual('omission' in test ? test.omission : undefined)
   })
 
+  const primarySteps = (steps: readonly (readonly [id: string, text: string, finish: string])[]) => {
+    const s = script()
+    s.started('p')
+    for (const [id, text, finish] of steps) {
+      s.request('p')
+      s.stepStarted('p', id)
+      s.text('p', id, text)
+      s.out.push({kind: 'step.ended', sessionId: 'p', messageId: id, at: lastAt(s.out) + 1, finish})
+      s.at(lastAt(s.out))
+    }
+    s.ended('p')
+    const {records, model} = replay(s.out)
+    const [root] = roots(records)
+    if (root === undefined) throw new Error('missing root invoke')
+    return {records, model, root}
+  }
+
+  it.each([
+    {
+      name: 'a length step followed by a stop continuation',
+      steps: [
+        ['a', 'head', 'length'],
+        ['b', 'tail', 'stop'],
+      ],
+    },
+    {name: 'a lone length step', steps: [['a', 'head', 'length']]},
+  ] as const)('exports no answer for $name', ({steps}) => {
+    // #given primary steps where one was cut off at the output limit
+    // #when the invoke is replayed and exported
+    const {records, model, root} = primarySteps(steps)
+
+    // #then every chat keeps its text, but the invoke claims no answer: the tail alone is not the whole answer
+    expect(chats(records).flatMap(chat => chat.texts)).toEqual(steps.map(([, text]) => text))
+    expect(toExportSpan(root, {}, createScrubber()).attributes).not.toHaveProperty(['langfuse.observation.output'])
+    expect(model.stats().heldInvokeOutputChars).toBe(0)
+  })
+
+  it('still exports the final answer after an intermediate tool-calls step', () => {
+    // #given a step that asked for tools, then a step that stopped
+    // #when the invoke is replayed and exported
+    const {root} = primarySteps([
+      ['a', 'interim', 'tool-calls'],
+      ['b', 'FINAL', 'stop'],
+    ])
+
+    // #then only the stopped step's text is the answer
+    const output = toExportSpan(root, {}, createScrubber()).attributes['langfuse.observation.output']
+    expect(output).toEqual(expect.stringContaining('FINAL'))
+    expect(String(output)).not.toContain('interim')
+  })
+
   it.each(['failed', 'incomplete'] as const)('omits the answer on a %s invoke', outcome => {
     // #given a settled chat whose enclosing execution never succeeds
     const s = script()

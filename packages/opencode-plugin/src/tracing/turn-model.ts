@@ -287,6 +287,8 @@ interface InvokeState {
   start: number
   agent: string | undefined
   prompts: PromptRecord[]
+  /** A primary step ended at the output limit: whatever settles later is a continuation, never the whole answer. */
+  cutOff?: boolean
   output?:
     | {
         readonly hookAt: number
@@ -1604,6 +1606,7 @@ export function createTurnModel(options: {
     request.cost = o.cost
     if (o.finish === undefined) request.gaps.add('finishReason')
     if (o.usage === undefined) request.gaps.add('usage')
+    if (o.finish === 'length' && request.requestKind === 'primary') request.invoke.cutOff = true
     settleInvokeOutput(node, request, request.certainty.stepEnded && o.finish !== 'tool-calls')
     emitRequest(request, o.at, 'ok')
     removeRequest(node, request)
@@ -1628,7 +1631,7 @@ export function createTurnModel(options: {
     const {invoke} = request
     if (invoke.closed || request.requestKind !== 'primary' || node.active?.trace !== request.trace) return
     clearInvokeOutput(invoke)
-    if (!final) return
+    if (!final || invoke.cutOff === true) return
     const chars = request.texts.reduce((sum, text) => sum + text.length, 0)
     const omission =
       request.textOmission ?? (heldInvokeOutputChars + chars > limits.maxHeldOutputChars ? 'output-omitted' : undefined)
