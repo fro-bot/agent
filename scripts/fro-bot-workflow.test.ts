@@ -36,6 +36,10 @@ interface RoutingScenario {
   readonly useSchedulePrompt: boolean
   readonly schedule: string
   readonly workflowRef: string
+  // Whether an issue_comment event's issue is a pull request.
+  readonly issueIsPullRequest: boolean
+  // The workflow's `model` input, empty when unset.
+  readonly model: string
 }
 
 interface RoutingResult {
@@ -238,6 +242,12 @@ function evaluateAtom(atom: string, scenario: RoutingScenario): ExpressionValue 
   if (atom === "github.event.schedule != '0 20 * * 0'") {
     return scenario.schedule !== '0 20 * * 0'
   }
+  if (atom === 'github.event.issue.pull_request != null') {
+    return scenario.issueIsPullRequest
+  }
+  if (atom === '!inputs.model') {
+    return scenario.model === ''
+  }
   if (atom === 'github.token') {
     return GITHUB_TOKEN
   }
@@ -339,6 +349,8 @@ function scenario(overrides: Partial<RoutingScenario>): RoutingScenario {
     useSchedulePrompt: false,
     schedule: '',
     workflowRef: DIRECT_WORKFLOW_REF,
+    issueIsPullRequest: false,
+    model: '',
     ...overrides,
   }
 }
@@ -644,6 +656,104 @@ describe('fro-bot workflow — trace MCP config', () => {
     const otherJobs = Object.entries(loadWorkflow().jobs).filter(([name]) => name !== 'fro-bot')
     expect(otherJobs.filter(([, other]) => JSON.stringify(other).includes('TRACES_READER_TOKEN'))).toEqual([])
     expect(JSON.stringify(loadRawWorkflow(WORKFLOW_PATH).env ?? {})).not.toContain('TRACES_READER_TOKEN')
+  })
+})
+
+const AGENT_MODEL_USES = /^fro-bot\/\.github\/\.github\/actions\/agent-model@[0-9a-f]{40}$/
+const AGENT_MODEL_OUTPUT = '${' + '{ steps.agent-model.outputs.model }}'
+
+const MODEL_TIER_CASES: readonly {name: string; input: RoutingScenario; tier: string}[] = [
+  {name: 'PR mention', input: scenario({eventName: 'issue_comment', issueIsPullRequest: true}), tier: 'review'},
+  {name: 'PR review comment', input: scenario({eventName: 'pull_request_review_comment'}), tier: 'review'},
+  {name: 'reusable caller on a pull request', input: scenario({eventName: 'pull_request'}), tier: 'review'},
+  {name: 'issue mention', input: scenario({eventName: 'issue_comment'}), tier: 'light'},
+  {name: 'opened issue', input: scenario({eventName: 'issues'}), tier: 'light'},
+  {name: 'discussion mention', input: scenario({eventName: 'discussion_comment'}), tier: 'light'},
+  {
+    name: 'release-notes narration',
+    input: scenario({eventName: 'workflow_dispatch', releaseTag: 'v1.2.3', correlationId: 'release-123'}),
+    tier: 'light',
+  },
+  {name: 'daily schedule', input: scenario({eventName: 'schedule', schedule: '30 15 * * *'}), tier: 'act'},
+  {name: 'weekly wiki schedule', input: scenario({eventName: 'schedule', schedule: '0 20 * * 0'}), tier: 'act'},
+  {name: 'manual dispatch', input: scenario({eventName: 'workflow_dispatch', prompt: 'do it'}), tier: 'act'},
+  {
+    name: 'reusable caller on push',
+    input: scenario({eventName: 'push', workflowRef: CALLER_WORKFLOW_REF}),
+    tier: 'act',
+  },
+]
+
+function agentModelStep(job: WorkflowJob): WorkflowStep {
+  return findStep(job, step => step.id === 'agent-model')
+}
+
+// The agent step takes its model from the shared agent-model composite, which picks FRO_BOT_MODEL_REVIEW,
+// FRO_BOT_MODEL_ACT or FRO_BOT_MODEL_LIGHT by the kind of work and falls back to FRO_BOT_MODEL.
+describe('fro-bot workflow — agent model tiers', () => {
+  it.each(MODEL_TIER_CASES)('resolves the $tier tier for $name', ({input, tier}) => {
+    // #given the parsed Fro Bot job
+    const job = loadFroBotJob()
+
+    // #when the tier expression is evaluated for the route
+    const resolved = resolveStepInput(agentModelStep(job).with?.tier, 'tier', input)
+
+    // #then the route gets the tier for its kind of work
+    expect(resolved).toBe(tier)
+  })
+
+  it('passes every tier variable and the fallback to a SHA-pinned composite', () => {
+    // #given the resolve step
+    const step = agentModelStep(loadFroBotJob())
+
+    // #then it is pinned and reads each repository variable
+    expect(step.uses).toMatch(AGENT_MODEL_USES)
+    expect(step.with?.review).toBe('${' + '{ vars.FRO_BOT_MODEL_REVIEW }}')
+    expect(step.with?.act).toBe('${' + '{ vars.FRO_BOT_MODEL_ACT }}')
+    expect(step.with?.light).toBe('${' + '{ vars.FRO_BOT_MODEL_LIGHT }}')
+    expect(step.with?.fallback).toBe('${' + '{ vars.FRO_BOT_MODEL }}')
+  })
+
+  it('skips the resolver only when the model input overrides it', () => {
+    // #given the resolve step's condition
+    const condition = expressionFrom(agentModelStep(loadFroBotJob()).if, 'agent-model condition')
+
+    // #then it runs without an override and is skipped with one
+    expect(isTruthy(evaluateExpression(condition, scenario({})))).toBe(true)
+    expect(isTruthy(evaluateExpression(condition, scenario({model: 'anthropic/claude-haiku-4-5'})))).toBe(false)
+  })
+
+  it('resolves the model before the agent step, which reads the override or the resolver output only', () => {
+    // #given the job's steps
+    const job = loadFroBotJob()
+    const resolver = job.steps.indexOf(agentModelStep(job))
+    const agent = localAgentStep(job)
+
+    // #then the agent step comes after the resolver and reads no `vars.` model
+    expect(resolver).toBeLessThan(job.steps.indexOf(agent))
+    expect(agent.with?.model).toBe('${' + '{ inputs.model || steps.agent-model.outputs.model }}')
+    expect(readFileSync(WORKFLOW_PATH, 'utf8')).not.toMatch(/model: \$\{\{[^}]*vars\.FRO_BOT_MODEL/)
+  })
+
+  it('resolves the CI Test GitHub Action model as review on pull requests and light otherwise', () => {
+    // #given the CI test-action steps
+    const steps = stepsFor(CI_WORKFLOW_PATH, 'test-action')
+    const resolver = stepById(steps, 'agent-model')
+    const runIndex = steps.findIndex(step => step.name === 'Test main action')
+    const runStep = steps[runIndex] as WorkflowStep
+
+    // #then the resolver is pinned, precedes the action, and picks the tier by event
+    expect(resolver.uses).toMatch(AGENT_MODEL_USES)
+    expect(steps.indexOf(resolver)).toBeLessThan(runIndex)
+    expect(runStep.with?.model).toBe(AGENT_MODEL_OUTPUT)
+    for (const [eventName, expected] of [
+      ['pull_request', 'review'],
+      ['merge_group', 'light'],
+      ['workflow_dispatch', 'light'],
+    ] as const) {
+      const value = resolveStepInput((resolver.with as Record<string, unknown>).tier, 'tier', scenario({eventName}))
+      expect(value).toBe(expected)
+    }
   })
 })
 
