@@ -1036,6 +1036,7 @@ describe('fro-bot workflow — cross-repo dispatch trace MCP config', () => {
     const traceStep = tracesMcpStep(job)
     const stepsWithToken = job.steps.filter(step => JSON.stringify(step).includes('TRACES_READER_TOKEN'))
     expect(stepsWithToken).toEqual([traceStep])
+    expect(JSON.stringify(job.env ?? {})).not.toContain('TRACES_READER_TOKEN')
     const otherJobs = Object.entries(loadWorkflow().jobs).filter(([name]) => name !== 'fro-bot')
     expect(otherJobs.filter(([, other]) => JSON.stringify(other).includes('TRACES_READER_TOKEN'))).toEqual([])
     expect(JSON.stringify(loadRawWorkflow(WORKFLOW_PATH).env ?? {})).not.toContain('TRACES_READER_TOKEN')
