@@ -332,13 +332,13 @@ describe('recorded fixtures', () => {
 
   it('exports each invoke’s own final answer, scrubbed like its generation output', () => {
     // #given a child and a parent with different final answers and a configured literal secret
-    const secret = '[REDACTED]'
+    const secret = 's3cr3t-test-value'
     const observations = fixture('subagent-quick').map(observation =>
       observation.kind === 'output' && observation.part === 'text'
         ? {...observation, text: `${observation.messageId}: ${secret}`}
         : observation,
     )
-    const scrubber = createScrubber({extraSecrets: [REDACTED]})
+    const scrubber = createScrubber({extraSecrets: [secret]})
 
     // #when the trace is replayed and exported
     const {records} = replay(observations, {flush: false})
