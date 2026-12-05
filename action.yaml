@@ -261,6 +261,24 @@ outputs:
       not succeed), or skipped (this invocation intentionally attempted no delivery --
       no matching trigger, a deduplicated repeat, or coordination-lock contention; no dedup
       marker was written and no reaction was posted). Only set from the main step.
+  model:
+    description: >-
+      Root session's provider/model as of the run's end (the last model it ran); empty when unknown.
+      Delegated subagents may run other models.
+  tokens-input:
+    description: >-
+      Input tokens used by this invocation, including delegated subagents; empty when unknown
+  tokens-output:
+    description: >-
+      Output tokens used by this invocation (reasoning excluded), including delegated subagents; empty when unknown
+  tokens-cache-read:
+    description: Cache-read tokens used by this invocation, including delegated subagents; empty when unknown
+  tokens-cache-write:
+    description: Cache-write tokens used by this invocation, including delegated subagents; empty when unknown
+  cost-usd:
+    description: >-
+      USD cost of this invocation as a plain decimal, including delegated subagents; empty when any cost is
+      unknown, never 0 for a missing one. Tokens are empty too when the usage is not complete
   duration:
     description: Run duration in milliseconds
 

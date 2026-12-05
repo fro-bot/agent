@@ -24,6 +24,7 @@ type RunBrokeredPushMock = (params: BrokeredPushParams) => Promise<BrokeredPushO
 const mocks = vi.hoisted(() => ({
   setFailed: vi.fn(),
   setOutput: vi.fn(),
+  info: vi.fn(),
   summaryAddRaw: vi.fn().mockReturnThis(),
   runResponsePost: vi.fn(),
   readAndParseResponseFile: vi.fn(),
@@ -36,6 +37,7 @@ const mocks = vi.hoisted(() => ({
 vi.mock('@actions/core', () => ({
   setFailed: mocks.setFailed,
   setOutput: mocks.setOutput,
+  info: mocks.info,
   warning: vi.fn(),
   summary: {
     addHeading: vi.fn().mockReturnThis(),
@@ -365,6 +367,61 @@ describe('runFinalize file-convention delivery', () => {
     )
     expect(mocks.setOutput.mock.calls.filter(([name]) => name === 'resolved-output-mode')).toHaveLength(1)
     expect(mocks.setOutput.mock.calls.filter(([name]) => name === 'output-mode-migration')).toHaveLength(1)
+  })
+
+  it('sets the usage outputs and one usage line from a failed run that still has usage', async () => {
+    // #given a failed execution whose final snapshot carries usage with an unknown cost
+    const execution = createExecution({
+      success: false,
+      exitCode: 1,
+      error: 'agent failed',
+      tokenUsage: {input: 10, output: 4, reasoning: 2, cache: {read: 6, write: 1}},
+      model: 'p/m',
+      cost: null,
+    })
+    mocks.runResponsePost.mockResolvedValue({delivered: true, kind: 'comment'})
+
+    // #when
+    await runFinalize(
+      createBootstrap(),
+      createRouting(),
+      cacheRestore,
+      execution,
+      createMetrics(),
+      Date.now(),
+      createMockLogger(),
+    )
+
+    // #then
+    expect(mocks.setOutput).toHaveBeenCalledWith('model', 'p/m')
+    expect(mocks.setOutput).toHaveBeenCalledWith('tokens-input', '10')
+    expect(mocks.setOutput).toHaveBeenCalledWith('cost-usd', '')
+    expect(mocks.info.mock.calls.filter(([line]) => String(line).startsWith('fro-bot usage:'))).toEqual([
+      [
+        'fro-bot usage: model=p/m tokens-input=10 tokens-output=4 tokens-cache-read=6 tokens-cache-write=1 cost-usd= scope=invocation',
+      ],
+    ])
+  })
+
+  it('sets empty usage outputs and logs no usage line when the run read no usage', async () => {
+    // #given
+    mocks.runResponsePost.mockResolvedValue({delivered: true, kind: 'comment'})
+
+    // #when
+    await runFinalize(
+      createBootstrap(),
+      createRouting(),
+      cacheRestore,
+      createExecution(),
+      createMetrics(),
+      Date.now(),
+      createMockLogger(),
+    )
+
+    // #then
+    expect(mocks.setOutput).toHaveBeenCalledWith('tokens-input', '')
+    expect(mocks.setOutput).toHaveBeenCalledWith('cost-usd', '')
+    expect(mocks.info).not.toHaveBeenCalledWith(expect.stringContaining('fro-bot usage:'))
   })
 
   it('emits the effective brokered-push allowlist with configured extra prefixes', async () => {
