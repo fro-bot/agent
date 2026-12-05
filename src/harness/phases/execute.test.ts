@@ -1,5 +1,6 @@
 import type {OpenCodeV2ServerHandle, SessionSearchResult} from '@fro-bot/runtime'
 import type {executeOpenCodeV2} from '../../features/agent/execution-v2.js'
+import type {AgentResultV2} from '../../features/agent/live-observation-v2.js'
 import type {AgentResult} from '../../features/agent/types.js'
 import type {MetricsCollector} from '../../features/observability/index.js'
 import type {LifecycleSpan} from '../../shared/lifecycle-tracer.js'
@@ -238,6 +239,12 @@ function createMetrics(): MetricsCollector {
   }
 }
 
+async function restart(first: AgentResultV2, second: AgentResultV2) {
+  mocks.searchSessions.mockResolvedValue({success: true, data: []})
+  mocks.executeOpenCodeV2.mockResolvedValueOnce(first).mockResolvedValueOnce(second)
+  return runExecute(createBootstrap(0), createRouting(), createCacheRestore(), createSessionPrep(), createMetrics())
+}
+
 describe('runExecute overflow recovery', () => {
   beforeEach(() => {
     vi.clearAllMocks()
@@ -412,6 +419,77 @@ describe('runExecute overflow recovery', () => {
       sessionId: 'recovered-session',
       commentsPosted: 1,
       overflowRecovery: {recovered: true, archivedSessionId: 'overflowed-session', archiveSucceeded: true},
+    })
+  })
+
+  describe('the usage an overflow restart publishes', () => {
+    const usageOf = (input: number, cost: number | null, model: string) => ({
+      tokens: {input, output: 1, reasoning: 0, cache: {read: 2, write: 3}},
+      cost,
+      model,
+    })
+
+    const recovered = {
+      ...createAgentResult({success: true, exitCode: 0, error: null, sessionId: 'recovered-session', llmError: null}),
+    }
+
+    it("sums both attempts, with the replacement's model", async () => {
+      // #given both attempts add usage, the overflowed one read after its work was stopped
+      const result = await restart(
+        {...createAgentResult(), refreshUsage: async () => usageOf(100, 0.25, 'p/first')},
+        {...recovered, refreshUsage: async () => usageOf(40, 0.5, 'p/second')},
+      )
+
+      // #then
+      expect(await result.refreshUsage?.()).toEqual({
+        tokens: {input: 140, output: 2, reasoning: 0, cache: {read: 4, write: 6}},
+        cost: 0.75,
+        model: 'p/second',
+      })
+    })
+
+    it("has an unknown cost when either attempt's cost is unknown", async () => {
+      // #given
+      const result = await restart(
+        {...createAgentResult(), refreshUsage: async () => usageOf(100, null, 'p/first')},
+        {...recovered, refreshUsage: async () => usageOf(40, 0.5, 'p/second')},
+      )
+
+      // #then the tokens are complete, the cost is not
+      expect(await result.refreshUsage?.()).toMatchObject({tokens: {input: 140}, cost: null})
+    })
+
+    it('has no totals when the overflowed attempt cannot be read, never the replacement alone', async () => {
+      // #given
+      const result = await restart(
+        {...createAgentResult(), refreshUsage: async () => ({tokens: null, cost: null, model: null})},
+        {...recovered, refreshUsage: async () => usageOf(40, 0.5, 'p/second')},
+      )
+
+      // #then
+      expect(await result.refreshUsage?.()).toEqual({tokens: null, cost: null, model: 'p/second'})
+    })
+
+    it('has no totals when the overflowed attempt has nothing to read', async () => {
+      // #given an overflowed attempt that could not vouch for its usage at all
+      const result = await restart(createAgentResult(), {
+        ...recovered,
+        refreshUsage: async () => usageOf(40, 0.5, 'p/s'),
+      })
+
+      // #then
+      expect(await result.refreshUsage?.()).toMatchObject({tokens: null, cost: null})
+    })
+
+    it('has nothing to read when the replacement has nothing to read', async () => {
+      // #given
+      const result = await restart(
+        {...createAgentResult(), refreshUsage: async () => usageOf(100, 0.25, 'p/first')},
+        recovered,
+      )
+
+      // #then
+      expect(result.refreshUsage).toBeUndefined()
     })
   })
 

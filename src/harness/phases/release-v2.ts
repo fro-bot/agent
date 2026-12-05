@@ -1,5 +1,6 @@
 import type {OpenCodeV2ServerHandle, OwnershipLedger} from '@fro-bot/runtime'
 import type {LiveObservationV2} from '../../features/agent/live-observation-v2.js'
+import type {RunUsageV2} from '../../features/agent/usage-v2.js'
 import type {Logger} from '../../shared/logger.js'
 import type {DrainOutcome, ExecutePhaseResult} from './execute.js'
 import type {ObservedTurnV2} from './observed-turn-v2.js'
@@ -32,6 +33,8 @@ export interface RunReleaseV2Options {
   readonly logger: Logger
   /** The event observation the execute phase kept open (`ExecutePhaseResult.liveObservation`): stopped here, once. */
   readonly liveObservation?: LiveObservationV2 | undefined
+  /** `ExecutePhaseResult.refreshUsage`: read once the directory is confirmed quiet. Absent means no usage can be vouched for. */
+  readonly refreshUsage?: (() => Promise<RunUsageV2>) | undefined
 }
 
 export interface RunReleaseV2Result {
@@ -45,6 +48,12 @@ export interface RunReleaseV2Result {
   readonly serverExitUnconfirmed?: boolean
   /** What the event observation saw after the attempt returned, when it was kept running. See `observed-turn-v2.ts`. */
   readonly observed?: ObservedTurnV2 | undefined
+  /**
+   * The run's usage read after the directory was confirmed quiet (and the observation stopped), or `null` when it was
+   * not: no refresh to call, a directory that was not confirmed quiet, or a root that could not be read. `null` is
+   * "not known", never zero.
+   */
+  readonly usage?: RunUsageV2 | null
 }
 
 type FetchRoute = OpenCodeV2ServerHandle['fetch']
@@ -88,12 +97,13 @@ export function releaseOptionsFromExecution(
     rootSessionId: execution.sessionId,
     ledger: execution.ownershipLedger,
     liveObservation: execution.liveObservation,
+    refreshUsage: execution.refreshUsage,
   }
 }
 
 export async function runReleaseV2(options: RunReleaseV2Options): Promise<RunReleaseV2Result> {
   const {serverHandle, logger} = options
-  const seen: {observed: ObservedTurnV2 | undefined} = {observed: undefined}
+  const seen: {observed: ObservedTurnV2 | undefined; usage: RunUsageV2 | null} = {observed: undefined, usage: null}
   const outcome = await releaseRunV2({
     client: createActionClientV2(serverHandle),
     handle: serverHandle,
@@ -108,12 +118,13 @@ export async function runReleaseV2(options: RunReleaseV2Options): Promise<RunRel
     // server can emit anything for shutdown (a stream that dies with the server would read as a gap).
     onSettled: async quiet => {
       const live = options.liveObservation
-      if (live === undefined) return
-      const result = await live.stop()
+      const stopped = live === undefined ? undefined : await live.stop()
+      // Usage only from a quiet directory: a turn that may still be running has not finished adding to it. Read for a
+      // failed or timed-out run too: the stop that confirmed the directory quiet can end work that was still spending.
+      seen.usage = quiet && options.refreshUsage !== undefined ? await options.refreshUsage() : null
+      if (live === undefined || stopped === undefined) return
       const failure = getObservedFailureV2(live.tracker)
-      // Usage only from a quiet directory: a turn that may still be running has not finished adding to it.
-      const usage = quiet && live.refreshUsage !== undefined ? await live.refreshUsage() : null
-      seen.observed = {result, rootTerminal: live.tracker.rootTerminal, failure: failure?.error ?? null, usage}
+      seen.observed = {result: stopped, rootTerminal: live.tracker.rootTerminal, failure: failure?.error ?? null}
     },
     beforeShutdown: async signal => {
       const fetchRoute = boundRequests(serverHandle.fetch, signal)
@@ -148,5 +159,6 @@ export async function runReleaseV2(options: RunReleaseV2Options): Promise<RunRel
     persistenceDeclineReason: outcome.declineReason ?? exitDeclineReason,
     serverExitUnconfirmed,
     observed: seen.observed,
+    usage: seen.usage,
   }
 }

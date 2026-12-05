@@ -23,8 +23,6 @@ export interface LiveObservationV2 {
   readonly snapshot: () => EventStreamResult
   /** Stop observing and return everything the stream gathered over its whole life. Idempotent. */
   readonly stop: () => Promise<EventStreamResult>
-  /** Re-reads the run's usage once the last turn is over. Set by the execution loop, which knows the baseline. */
-  refreshUsage?: () => Promise<RunUsageV2>
 }
 
 /** A V2 attempt's result. Only a successful attempt of a run that can keep observing carries an observation. */
@@ -42,4 +40,10 @@ export type AgentResultV2 = AgentResult & {
   readonly liveObservation?: LiveObservationV2
   /** An attempt's prompt POST failed after it may have been sent; see `AttemptResultV2.sendUncertain`. */
   readonly sendUncertain?: boolean
+  /**
+   * Re-reads this invocation's usage; the release calls it once the directory is confirmed quiet, and that read is the
+   * only usage the run publishes. Absent when the usage cannot be vouched for (no session, or a continued session whose
+   * baseline was never read), which publishes as empty rather than as lifetime totals.
+   */
+  readonly refreshUsage?: () => Promise<RunUsageV2>
 }

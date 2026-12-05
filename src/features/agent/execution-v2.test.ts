@@ -184,8 +184,8 @@ describe('executeOpenCodeV2', () => {
       // #then the attempt reported the usage it saw, and the observation it left can read the later figures
       expect(outcome.tokenUsage?.input).toBe(120)
       const live = outcome.liveObservation
-      expect(live?.refreshUsage).toBeDefined()
-      expect(await live?.refreshUsage?.()).toMatchObject({tokens: {input: 200}, cost: 0.9})
+      expect(outcome.refreshUsage).toBeDefined()
+      expect(await outcome.refreshUsage?.()).toMatchObject({tokens: {input: 200}, cost: 0.9})
 
       // #and the subscription is still open: a turn that starts and fails after the return is recorded
       server.pipes.at(-1)?.push(frame('session.execution.started', {sessionID: ROOT_SESSION_ID}))
@@ -285,6 +285,90 @@ describe('executeOpenCodeV2', () => {
 
       // #then
       expect(await result).toMatchObject({success: true, tokenUsage: null, cost: null, model: null})
+    })
+
+    it('vouches for no usage of a continued session that timed out before its baseline was read', async () => {
+      // #given a continued session whose model switch never answers, so the deadline fires during configuration; its
+      // record carries the lifetime totals of earlier runs
+      const server = createFakeServer()
+      server.calls.switchModel.mockReturnValueOnce(new Promise<never>(() => undefined))
+      const route = vi.fn(async (_path: string) => new Response(JSON.stringify(usageRecord(5_000, 9)), {status: 200}))
+
+      // #when
+      const result = executeOpenCodeV2(
+        promptOptions(),
+        logger,
+        {agent: null, model: null, timeoutMs: 3_000, continueSessionId: ROOT_SESSION_ID},
+        handle(route),
+        undefined,
+        server.client,
+      )
+      await advance(8_000)
+
+      // #then neither the result nor the release can publish the lifetime totals
+      const outcome = await result
+      expect(outcome).toMatchObject({success: false, exitCode: 130, tokenUsage: null, cost: null})
+      expect(outcome.refreshUsage).toBeUndefined()
+      expect(route).not.toHaveBeenCalled()
+    })
+
+    it('counts a child that adds usage while a failed root is being stopped, in what the release publishes', async () => {
+      // #given a timed-out root with one tracked child, whose record grows between the attempt's read and the release's
+      const server = createFakeServer()
+      server.calls.putInstructionEntry.mockReturnValueOnce(new Promise<never>(() => undefined))
+      const childReads = [
+        {data: {id: 'ses_child', cost: 0.1, tokens: {input: 5, output: 1, reasoning: 0, cache: {read: 0, write: 0}}}},
+      ]
+      const grown = {
+        data: {id: 'ses_child', cost: 0.3, tokens: {input: 50, output: 1, reasoning: 0, cache: {read: 0, write: 0}}},
+      }
+      const route = vi.fn(async (path: string) =>
+        path.includes('ses_child')
+          ? new Response(JSON.stringify(childReads.shift() ?? grown), {status: 200})
+          : new Response(JSON.stringify(usageRecord(10, 0.1)), {status: 200}),
+      )
+      const ledger = createOwnershipLedger()
+      ledger.adopt('ses_child', 'child')
+
+      // #when
+      const result = executeOpenCodeV2(
+        {...promptOptions(), systemPromptAppend: 'append'},
+        logger,
+        {agent: null, model: null, timeoutMs: 3_000},
+        handle(route),
+        ledger,
+        server.client,
+      )
+      await advance(8_000)
+      const outcome = await result
+
+      // #then what the release publishes includes the child's usage as it stood after the stop, not at the attempt
+      expect(outcome.tokenUsage?.input).toBe(15)
+      expect(await outcome.refreshUsage?.()).toMatchObject({tokens: {input: 60}, cost: 0.4})
+    })
+
+    it('hands a timed-out fresh session a refresh for the release to call once the directory is quiet', async () => {
+      // #given a fresh session that times out, whose record grows while it is being stopped
+      const server = createFakeServer()
+      server.calls.putInstructionEntry.mockReturnValueOnce(new Promise<never>(() => undefined))
+      const records = [usageRecord(10, 0.1), usageRecord(70, 0.4)]
+      const route = vi.fn(async (_path: string) => new Response(JSON.stringify(records.shift()), {status: 200}))
+
+      // #when
+      const result = executeOpenCodeV2(
+        {...promptOptions(), systemPromptAppend: 'append'},
+        logger,
+        {agent: null, model: null, timeoutMs: 3_000},
+        handle(route),
+        undefined,
+        server.client,
+      )
+      await advance(8_000)
+      const outcome = await result
+
+      // #then the attempt-time figures are what it read first; the refresh reads the settled ones
+      expect(outcome).toMatchObject({success: false, exitCode: 130})
+      expect(await outcome.refreshUsage?.()).toMatchObject({tokens: {input: 70}, cost: 0.4})
     })
   })
 

@@ -85,6 +85,11 @@ export interface UsageOutputValues {
   readonly costUsd: string
 }
 
+/** The model as one token of the log line: whitespace, control characters and `=` (the field separators) become `_`. */
+function sanitizeModel(model: string): string {
+  return model.replaceAll(/[\s=\p{Cc}]/gu, '_')
+}
+
 /** `String(cost)` switches to exponent notation below 1e-6; an output must stay a plain decimal. */
 function formatCostUsd(cost: number): string {
   const text = String(cost)
@@ -110,7 +115,7 @@ export function formatUsageOutputs(usage: RunUsageSnapshot | null): UsageOutputV
   if (usage === null || usage.tokenUsage === null) return null
   const {input, output, cache} = usage.tokenUsage
   return {
-    model: usage.model ?? '',
+    model: sanitizeModel(usage.model ?? ''),
     tokensInput: String(input),
     tokensOutput: String(output),
     tokensCacheRead: String(cache.read),

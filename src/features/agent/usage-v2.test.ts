@@ -1,6 +1,6 @@
 import {createOwnershipLedger, shellLedgerKey} from '@fro-bot/runtime'
 import {describe, expect, it, vi} from 'vitest'
-import {collectRunUsageV2, parseSessionUsageV2, readSessionUsageV2} from './usage-v2.js'
+import {collectRunUsageV2, combineRunUsageV2, parseSessionUsageV2, readSessionUsageV2} from './usage-v2.js'
 
 function sessionRecord(input: number, cost: number, model: {providerID: string; id: string} | null = null) {
   return {
@@ -79,27 +79,39 @@ describe('unknown cost', () => {
     expect(usage.cost).toBeNull()
   })
 
-  it('reports the run cost as unknown when a child has none or cannot be read, never a smaller sum', async () => {
+  it('reports the run cost as unknown when a child has none, with its tokens still counted', async () => {
     // #given
     const ledger = createOwnershipLedger()
     ledger.adopt('ses_child', 'child')
-    const withCostlessChild = await collectRunUsageV2({
+
+    // #when
+    const usage = await collectRunUsageV2({
       fetchRoute: routeOf({ses_root: sessionRecord(300, 0.4), ses_child: noCost}),
       rootSessionId: 'ses_root',
       baseline: null,
       ledger,
     })
-    const withUnreadableChild = await collectRunUsageV2({
-      fetchRoute: routeOf({ses_root: sessionRecord(300, 0.4)}),
+
+    // #then the child was read, so its tokens are complete; only the cost is not
+    expect(usage.cost).toBeNull()
+    expect(usage.tokens?.input).toBe(310)
+  })
+
+  it('reports no totals when a child cannot be read, since any sum would be a lower bound, and keeps the model', async () => {
+    // #given a tracked child whose record is gone
+    const ledger = createOwnershipLedger()
+    ledger.adopt('ses_child', 'child')
+
+    // #when
+    const usage = await collectRunUsageV2({
+      fetchRoute: routeOf({ses_root: sessionRecord(300, 0.4, {providerID: 'p', id: 'm'})}),
       rootSessionId: 'ses_root',
       baseline: null,
       ledger,
     })
 
     // #then
-    expect(withCostlessChild.cost).toBeNull()
-    expect(withUnreadableChild.cost).toBeNull()
-    expect(withUnreadableChild.tokens?.input).toBe(300)
+    expect(usage).toEqual({tokens: null, cost: null, model: 'p/m'})
   })
 
   it('keeps a known zero cost as zero', async () => {
@@ -164,5 +176,29 @@ describe('collectRunUsageV2', () => {
 
     // #then
     expect(usage).toEqual({tokens: null, cost: null, model: null})
+  })
+})
+
+describe('combineRunUsageV2', () => {
+  const part = (input: number, cost: number | null, model: string | null) => ({
+    tokens: {input, output: 1, reasoning: 1, cache: {read: 1, write: 1}},
+    cost,
+    model,
+  })
+
+  it("sums tokens and cost and takes the later attempt's model", () => {
+    // #given / #when / #then
+    expect(combineRunUsageV2(part(1, 0.5, 'a'), part(2, 0.25, 'b'))).toEqual({
+      tokens: {input: 3, output: 2, reasoning: 2, cache: {read: 2, write: 2}},
+      cost: 0.75,
+      model: 'b',
+    })
+  })
+
+  it('is unknown, not a lower bound, when either side is', () => {
+    // #given / #when / #then
+    expect(combineRunUsageV2(null, part(2, 0.25, 'b'))).toEqual({tokens: null, cost: null, model: 'b'})
+    expect(combineRunUsageV2({tokens: null, cost: null, model: 'a'}, part(2, 0.25, 'b')).tokens).toBeNull()
+    expect(combineRunUsageV2(part(1, null, 'a'), part(2, 0.25, 'b'))).toMatchObject({cost: null})
   })
 })

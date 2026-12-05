@@ -69,7 +69,7 @@ import {
 import {runFinalizeWithResult} from './phases/finalize.js'
 import {releaseRunGhConfig} from './phases/gh-config.js'
 import {snapshotLogDirectory} from './phases/log-snapshot.js'
-import {mergeObservedTurn, recordObservedTurn} from './phases/observed-turn-v2.js'
+import {mergeObservedTurn, recordObservedTurn, recordSettledUsage, withSettledUsage} from './phases/observed-turn-v2.js'
 import {releaseOptionsFromExecution, runReleaseV2} from './phases/release-v2.js'
 import {removeRepoSkillsStaging, runRepoSkills} from './phases/repo-skills.js'
 import {runReviewReconciliation} from './phases/review-reconciliation.js'
@@ -731,7 +731,9 @@ async function runWithTrace(trace: RunTrace, startTime: number, bootstrapLogger:
     // Sticky, invocation-scoped facts -- feed the invocation-outcome assessment
     // (src/harness/outcome.ts), never `execution.success` itself.
     observationGap = execution.observationGap === true
-    usageSnapshot = execution
+    // The attempt's figures were read before the stop and the drain, so they are never published; only the release's
+    // settled read is. Until it is known the run publishes its model alone.
+    usageSnapshot = {tokenUsage: null, cost: null, model: execution.model}
 
     // Release: owned background work settles before anything below this point publishes, persists, or releases
     // (Unit 10). The server is released by its directory, not by the ledger (probe P2: root idle is not terminal):
@@ -756,6 +758,12 @@ async function runWithTrace(trace: RunTrace, startTime: number, bootstrapLogger:
           : {outcome: 'succeeded', reason: 'drained'},
     )
     serverReleasedV2 = true
+    // The usage the release read once the directory was quiet replaces the attempt's, in the summary and the outputs. Kept
+    // before the sandbox take-back below, which can throw: an error from there still reports what was spent.
+    const settledExecution = withSettledUsage(execution, release.usage ?? null)
+    recordSettledUsage(execution, settledExecution, metrics)
+    execution = settledExecution
+    usageSnapshot = execution
     const drainResult = release.drain
     serverExitUnconfirmed = release.serverExitUnconfirmed === true
     // The server has exited, so whatever its plugin was going to send is sent: the relay can go. Not awaited: the sandbox is
@@ -823,7 +831,6 @@ async function runWithTrace(trace: RunTrace, startTime: number, bootstrapLogger:
       recordObservedTurn(execution, merged, metrics)
       execution = merged
       observationGap = execution.observationGap === true
-      usageSnapshot = execution
     }
     if (release.persistenceDeclineReason !== undefined) {
       skipSessionPersistence = true

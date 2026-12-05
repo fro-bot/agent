@@ -298,6 +298,32 @@ describe('setUsageOutputs', () => {
   })
 })
 
+describe('formatUsageOutputs model', () => {
+  const tokenUsage = {input: 1, output: 1, reasoning: 0, cache: {read: 0, write: 0}}
+
+  it('replaces whitespace, control characters and the field separators so one model stays one token', () => {
+    // #given a model string that tries to add a field and a second line
+    const model = 'p/m tokens-input=9\nfro-bot\tusage: x\u0000'
+
+    // #when
+    const values = formatUsageOutputs({tokenUsage, cost: 0.1, model})
+
+    // #then
+    expect(values?.model).toBe('p/m_tokens-input_9_fro-bot_usage:_x_')
+    setUsageOutputs({tokenUsage, cost: 0.1, model})
+    const line = String(vi.mocked(core.info).mock.calls.at(-1)?.[0])
+    expect(line).not.toMatch(/\p{Cc}/u)
+    expect(line.match(/ tokens-input=/g)).toHaveLength(1)
+  })
+
+  it('leaves an ordinary provider/model untouched', () => {
+    // #given / #when / #then
+    expect(formatUsageOutputs({tokenUsage, cost: 0, model: 'anthropic/claude-sonnet-4-5'})?.model).toBe(
+      'anthropic/claude-sonnet-4-5',
+    )
+  })
+})
+
 describe('formatUsageOutputs cost', () => {
   const tokenUsage = {input: 1, output: 1, reasoning: 0, cache: {read: 0, write: 0}}
 

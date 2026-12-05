@@ -278,7 +278,7 @@ outputs:
   cost-usd:
     description: >-
       USD cost of this invocation as a plain decimal, including delegated subagents; empty when any cost is
-      unknown, never 0 for a missing one
+      unknown, never 0 for a missing one. Tokens are empty too when the usage is not complete
   duration:
     description: Run duration in milliseconds
 

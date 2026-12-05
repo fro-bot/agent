@@ -592,7 +592,6 @@ describe('run on an OpenCode V2 server', () => {
         },
         rootTerminal: {kind: 'failed'},
         failure: {type: 'quota_exceeded', message: 'out of credit', retryable: false},
-        usage: null,
       },
     })
 

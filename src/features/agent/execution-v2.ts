@@ -7,7 +7,7 @@ import type {
 } from '@fro-bot/runtime'
 import type {LifecycleSpan} from '../../shared/lifecycle-tracer.js'
 import type {Logger} from '../../shared/logger.js'
-import type {AgentResultV2, AttemptResultV2, LiveObservationV2} from './live-observation-v2.js'
+import type {AgentResultV2, AttemptResultV2} from './live-observation-v2.js'
 import type {EventStreamResult, FormAskV2, PermissionAskV2} from './streaming-v2.js'
 import type {AgentResult, ExecutionConfig, PromptOptions} from './types.js'
 import * as crypto from 'node:crypto'
@@ -240,7 +240,23 @@ export async function executeOpenCodeV2(
   // The root's usage before this run's first prompt: V2 reports cumulative figures per session, so a continued session
   // is read once up front. Without a baseline a continued session's usage would include earlier runs, so it is left out.
   let usageBaseline: SessionUsageV2 | null = null
-  let usageReadable = true
+  // A continued session reports lifetime figures, so nothing is vouched for until its baseline has been read (a timeout
+  // during configuration must not publish them). A fresh session starts at zero and needs none.
+  let usageReadable = config?.continueSessionId == null
+  // What the release calls once the directory is quiet: the one read the published usage comes from.
+  const usageRefresh = (): Pick<AgentResultV2, 'refreshUsage'> => {
+    if (sessionId == null || !usageReadable) return {}
+    const rootSessionId = sessionId
+    return {
+      refreshUsage: async () =>
+        collectRunUsageV2({
+          fetchRoute: serverHandle.fetch,
+          rootSessionId,
+          baseline: usageBaseline,
+          ...(ownershipLedger === undefined ? {} : {ledger: ownershipLedger}),
+        }),
+    }
+  }
   const applyUsage = async (): Promise<void> => {
     if (sessionId == null || !usageReadable) return
     const usage = await collectRunUsageV2({
@@ -280,6 +296,7 @@ export async function executeOpenCodeV2(
       classificationPath: final.classificationPath,
       observationGap,
       ...(sendUncertain ? {sendUncertain} : {}),
+      ...usageRefresh(),
     }
   }
 
@@ -461,20 +478,6 @@ export async function executeOpenCodeV2(
 
       if (result.success) {
         stoppingCause = 'other'
-        // The turn a notice starts after this return adds to the session's figures; the release reads them again.
-        const liveObservation: LiveObservationV2 | undefined =
-          result.liveObservation === undefined || !usageReadable
-            ? result.liveObservation
-            : {
-                ...result.liveObservation,
-                refreshUsage: async () =>
-                  collectRunUsageV2({
-                    fetchRoute: serverHandle.fetch,
-                    rootSessionId: activeSessionId,
-                    baseline: usageBaseline,
-                    ...(ownershipLedger === undefined ? {} : {ledger: ownershipLedger}),
-                  }),
-              }
         await applyUsage()
         return {
           success: true,
@@ -491,7 +494,9 @@ export async function executeOpenCodeV2(
           llmError: null,
           classificationPath: final.classificationPath,
           observationGap,
-          ...(liveObservation === undefined ? {} : {liveObservation}),
+          ...(result.liveObservation === undefined ? {} : {liveObservation: result.liveObservation}),
+          // The turn a notice starts after this return adds to the session's figures; the release reads them again.
+          ...usageRefresh(),
         }
       }
 
@@ -545,6 +550,7 @@ export async function executeOpenCodeV2(
       classificationPath: final.classificationPath,
       observationGap,
       ...(sendUncertain ? {sendUncertain} : {}),
+      ...usageRefresh(),
     }
   } catch (error) {
     // An explicit, tagged deadline rejection is the one exception that IS a deadline cause, identified by name.
@@ -575,6 +581,7 @@ export async function executeOpenCodeV2(
       classificationPath: transportFailure ? 'fallback' : 'unclassified',
       observationGap,
       ...(sendUncertain ? {sendUncertain} : {}),
+      ...usageRefresh(),
     }
   } finally {
     // Interrupt the root if and only if the selected stopping cause is 'deadline' and a session exists. This never

@@ -119,9 +119,10 @@ export interface RunUsageV2 {
  * The usage of this run: the root's growth since `baseline` plus every background child the ledger tracked. `null`
  * figures when the root cannot be read: a child's usage without the root's would be a misleading partial.
  *
- * `cost` is `null` (unknown) when any contributing figure is: a session whose cost is unreadable, a baseline without
- * one, or a tracked child that could not be read at all. A partial sum would look like a smaller bill, so none is given.
- * `model` is the root's, as of the read: the last model the root session ran, whatever its children used.
+ * `tokens` and `cost` are `null` (unknown) when a tracked child could not be read at all: its share is missing, so any
+ * sum would be a lower bound. `cost` is also `null` when any contributing cost is unreadable (a session without one, or a
+ * baseline without one). `model` is the root's, as of the read: the last model the root session ran, whatever its
+ * children used, and it is kept when the totals are not.
  */
 export async function collectRunUsageV2(options: {
   readonly fetchRoute: FetchRoute
@@ -141,9 +142,10 @@ export async function collectRunUsageV2(options: {
   const children = await Promise.all(childIds.map(async id => readSessionUsageV2(fetchRoute, id)))
 
   let {tokens, cost} = subtract(root, baseline)
+  let childUnreadable = false
   for (const child of children) {
     if (child === null) {
-      cost = null
+      childUnreadable = true
       continue
     }
     tokens = {
@@ -154,5 +156,26 @@ export async function collectRunUsageV2(options: {
     }
     cost = cost === null || child.cost === null ? null : cost + child.cost
   }
-  return {tokens, cost, model: root.model}
+  return childUnreadable ? {tokens: null, cost: null, model: root.model} : {tokens, cost, model: root.model}
+}
+
+/**
+ * Two attempts' settled usage as one: tokens summed, cost summed, `model` the later attempt's. Unknown when either
+ * attempt's totals are (`first` is `null` when it could not be read), never a lower bound.
+ */
+export function combineRunUsageV2(first: RunUsageV2 | null, second: RunUsageV2): RunUsageV2 {
+  if (first?.tokens == null || second.tokens == null) return {tokens: null, cost: null, model: second.model}
+  return {
+    tokens: {
+      input: first.tokens.input + second.tokens.input,
+      output: first.tokens.output + second.tokens.output,
+      reasoning: first.tokens.reasoning + second.tokens.reasoning,
+      cache: {
+        read: first.tokens.cache.read + second.tokens.cache.read,
+        write: first.tokens.cache.write + second.tokens.cache.write,
+      },
+    },
+    cost: first.cost === null || second.cost === null ? null : first.cost + second.cost,
+    model: second.model ?? first.model,
+  }
 }

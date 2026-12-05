@@ -80,7 +80,6 @@ function liveFor(order: string[]) {
       order.push('stop')
       return result
     },
-    refreshUsage,
   }
   return {observation, refreshUsage}
 }
@@ -232,15 +231,15 @@ describe('runReleaseV2', () => {
       )
 
       // #when
-      const result = await release({liveObservation: observation})
+      const result = await release({liveObservation: observation, refreshUsage})
 
       // #then
       expect(order).toEqual(['decided', 'stop', 'shutdown'])
       expect(result.observed).toMatchObject({
         rootTerminal: {kind: 'failed'},
         failure: {message: 'notice turn failed'},
-        usage: {cost: 0.2},
       })
+      expect(result.usage).toMatchObject({cost: 0.2})
       expect(refreshUsage).toHaveBeenCalledTimes(1)
     })
 
@@ -255,11 +254,49 @@ describe('runReleaseV2', () => {
       )
 
       // #when
-      const result = await release({liveObservation: observation})
+      const result = await release({liveObservation: observation, refreshUsage})
 
       // #then
       expect(refreshUsage).not.toHaveBeenCalled()
-      expect(result.observed?.usage).toBeNull()
+      expect(result.usage).toBeNull()
+    })
+
+    it('reads usage after the stop for a run with no observation, such as a failed or timed-out one', async () => {
+      // #given a failed run: no observation to stop, but a refresh the execution handed over
+      const order: string[] = []
+      const refreshUsage = vi.fn(async () => {
+        order.push('refresh')
+        return {tokens: null, cost: 0.4, model: 'p/m'}
+      })
+      mocks.releaseRunV2.mockImplementation(
+        async (options: {onSettled?: (quiet: boolean, signal: AbortSignal) => Promise<void>}) => {
+          order.push('stopped-directory')
+          await options.onSettled?.(true, new AbortController().signal)
+          order.push('shutdown')
+          return outcome()
+        },
+      )
+
+      // #when
+      const result = await release({executionSucceeded: false, refreshUsage})
+
+      // #then the read happens once the directory is quiet and before shutdown
+      expect(order).toEqual(['stopped-directory', 'refresh', 'shutdown'])
+      expect(result.usage).toEqual({tokens: null, cost: 0.4, model: 'p/m'})
+      expect(result.observed).toBeUndefined()
+    })
+
+    it('reports no usage when the execution handed over nothing to read', async () => {
+      // #given
+      mocks.releaseRunV2.mockImplementation(
+        async (options: {onSettled?: (quiet: boolean, signal: AbortSignal) => Promise<void>}) => {
+          await options.onSettled?.(true, new AbortController().signal)
+          return outcome()
+        },
+      )
+
+      // #when / #then
+      expect((await release()).usage).toBeNull()
     })
 
     it('reports nothing observed for a run that handed nothing over', async () => {
@@ -297,8 +334,8 @@ describe('runReleaseV2', () => {
 
     // #when
     const [a, b] = await Promise.all([
-      release({liveObservation: first.observation}),
-      release({liveObservation: second.observation}),
+      release({liveObservation: first.observation, refreshUsage: first.refreshUsage}),
+      release({liveObservation: second.observation, refreshUsage: second.refreshUsage}),
     ])
 
     // #then

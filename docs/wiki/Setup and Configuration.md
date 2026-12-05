@@ -548,9 +548,9 @@ The action accepts over 20 inputs defined in `action.yaml`, grouped into core, a
 | `tokens-output` | Output tokens used by this invocation, including delegated subagents; reasoning tokens are not counted. Empty when unknown |
 | `tokens-cache-read` | Cache-read tokens used by this invocation, including delegated subagents; empty when unknown |
 | `tokens-cache-write` | Cache-write tokens used by this invocation, including delegated subagents; empty when unknown |
-| `cost-usd` | USD cost of this invocation as a plain decimal, including delegated subagents. Empty when any contributing cost is unknown (for example an unreadable subagent), never `0` for a missing one; `0` is what OpenCode reported |
+| `cost-usd` | USD cost of this invocation as a plain decimal, including delegated subagents. Empty when any contributing cost is unknown, never `0` for a missing one; `0` is what OpenCode reported |
 
-The usage outputs cover this invocation only, not the session's earlier runs, and are read after background work settles. A failed run sets whatever usage is known; a run with none sets them to empty. The run also logs one plain line, `fro-bot usage: model=… tokens-input=… tokens-output=… tokens-cache-read=… tokens-cache-write=… cost-usd=… scope=invocation` (find it with `gh run view --log | grep 'fro-bot usage:'`). Usage that was not read logs no line.
+The usage outputs cover this invocation only, not the session's earlier runs, and are read after background work settles. A figure is published only when it is complete: tokens and cost are empty when a subagent's usage, the continued session's starting point, or an overflow restart's first attempt cannot be read, and `cost-usd` is also empty when any cost is unknown (the model is kept). A failed run publishes what it can read after its work stopped. The run also logs one plain line, `fro-bot usage: model=… tokens-input=… tokens-output=… tokens-cache-read=… tokens-cache-write=… cost-usd=… scope=invocation` (find it with `gh run view --log | grep 'fro-bot usage:'`). Usage that was not read logs no line.
 
 See the full outputs table in the repository [README](../../README.md#outputs).
 

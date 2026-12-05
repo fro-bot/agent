@@ -22,8 +22,6 @@ export interface ObservedTurnV2 {
   readonly rootTerminal: RootTerminalV2 | null
   /** The failure the tracker recorded for that turn, when there is one. */
   readonly failure: ErrorInfo | null
-  /** The run's usage re-read after the last turn, or `null` when it could not be read. */
-  readonly usage: RunUsageV2 | null
 }
 
 function appendNew(known: readonly string[], seen: readonly string[]): string[] {
@@ -38,9 +36,6 @@ export function mergeObservedTurn(execution: ExecutePhaseResult, observed: Obser
     commitsCreated: appendNew(execution.commitsCreated, observed.result.commitsCreated),
     commentsPosted: Math.max(execution.commentsPosted, observed.result.commentsPosted),
     observationGap: execution.observationGap || observed.result.discontinuity !== undefined,
-    ...(observed.usage?.tokens == null
-      ? {}
-      : {tokenUsage: observed.usage.tokens, cost: observed.usage.cost, model: observed.usage.model ?? execution.model}),
   }
   if (!execution.success) return base
 
@@ -74,9 +69,6 @@ export function recordObservedTurn(
   for (const commit of after.commitsCreated)
     if (!before.commitsCreated.includes(commit)) metrics.addCommitCreated(commit)
   for (let i = before.commentsPosted; i < after.commentsPosted; i++) metrics.incrementComments()
-  if (after.tokenUsage != null && after.tokenUsage !== before.tokenUsage) {
-    metrics.setTokenUsage(after.tokenUsage, after.model, after.cost)
-  }
   if (after.llmError != null && before.llmError == null) {
     metrics.recordError(
       after.llmError.type,
@@ -86,4 +78,31 @@ export function recordObservedTurn(
       after.llmError.suggestedAction,
     )
   }
+}
+
+/**
+ * The execution with the usage the release read once the directory was quiet, in place of whatever the attempt carried.
+ *
+ * The attempt's own figures were read before the stop and the drain, so work that finished after them is missing; they
+ * are never published. `usage` `null` (nothing to read, a directory not confirmed quiet, an unreadable root) or without
+ * tokens (a child that could not be read) leaves the tokens and cost empty, never the attempt's subtotal. The model is
+ * kept when it is known.
+ */
+export function withSettledUsage(execution: ExecutePhaseResult, usage: RunUsageV2 | null): ExecutePhaseResult {
+  return {
+    ...execution,
+    tokenUsage: usage?.tokens ?? null,
+    cost: usage?.tokens == null ? null : usage.cost,
+    model: usage?.model ?? execution.model,
+  }
+}
+
+/** Put the settled usage into the run's metrics (the job summary), but only when it differs from what they hold. */
+export function recordSettledUsage(
+  before: ExecutePhaseResult,
+  after: ExecutePhaseResult,
+  metrics: MetricsCollector,
+): void {
+  if (after.tokenUsage === before.tokenUsage && after.cost === before.cost) return
+  metrics.setTokenUsage(after.tokenUsage, after.model, after.cost)
 }
