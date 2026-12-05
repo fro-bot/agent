@@ -238,6 +238,9 @@ jobs:
     timeout-minutes: 50
     env:
       PR_REVIEW_PROMPT: |
+        Review the pull request directly using the instructions below. Do not load or invoke
+        `ce:review`, read its skill files, or delegate to any agent or workflow that uses it.
+
         Focus your review on:
         - Correctness and edge cases
         - Security implications
@@ -303,6 +306,7 @@ jobs:
           trace-endpoint: ${{ github.event_name != 'merge_group' && 'https://traces.fro.bot/fro-bot/v1/traces' || '' }}
           trace-headers: "${{ github.event_name != 'merge_group' && format('Authorization: Bearer {0}', secrets.FRO_BOT_TRACE_TOKEN) || '' }}"
           opencode-config: ${{ secrets.OPENCODE_CONFIG }}
+          systematic-config: ${{ vars.FRO_BOT_SYSTEMATIC_CONFIG }}
           prompt: ${{ env.PROMPT }}
           # 40 minutes, against this job's 50-minute cap. The action's deadline must expire
           # before the job clock, which has been running since checkout. If the job clock wins,

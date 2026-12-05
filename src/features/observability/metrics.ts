@@ -12,7 +12,7 @@ export interface MetricsCollector {
   addPRCreated: (prUrl: string) => void
   addCommitCreated: (sha: string) => void
   incrementComments: () => void
-  setTokenUsage: (usage: TokenUsage, model: string | null, cost: number | null) => void
+  setTokenUsage: (usage: TokenUsage | null, model: string | null, cost: number | null) => void
   recordError: (
     type: string,
     message: string,
@@ -90,7 +90,7 @@ export function createMetricsCollector(): MetricsCollector {
       commentsPosted++
     },
 
-    setTokenUsage(usage: TokenUsage, modelId: string | null, costValue: number | null): void {
+    setTokenUsage(usage: TokenUsage | null, modelId: string | null, costValue: number | null): void {
       tokenUsage = usage
       model = modelId
       cost = costValue

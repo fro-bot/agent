@@ -543,6 +543,14 @@ The action accepts over 20 inputs defined in `action.yaml`, grouped into core, a
 | `cache-status` | Cache restore status (`hit`, `miss`, `corrupted`) |
 | `cache-save-result` | Cache save outcome (`durable`, `store-only`, `skipped`, `declined-for-safety`, `not-persisted`); set from the main step — the post-action retry reports only to the job summary |
 | `invocation-outcome` | The run's final verified outcome (`succeeded`, `incomplete`, `failed`, `skipped`). `incomplete` means a useful result may exist but this invocation could not certify completion, so no dedup marker was written and no success reaction was posted (see [[Execution Lifecycle]]). Main step only |
+| `model` | Root session's `provider/model` as of the run's end (the last model it ran); empty when unknown. Delegated subagents may run other models |
+| `tokens-input` | Input tokens used by this invocation, including delegated subagents (which may run other models); empty when unknown |
+| `tokens-output` | Output tokens used by this invocation, including delegated subagents; reasoning tokens are not counted. Empty when unknown |
+| `tokens-cache-read` | Cache-read tokens used by this invocation, including delegated subagents; empty when unknown |
+| `tokens-cache-write` | Cache-write tokens used by this invocation, including delegated subagents; empty when unknown |
+| `cost-usd` | USD cost of this invocation as a plain decimal, including delegated subagents. Empty when any contributing cost is unknown, never `0` for a missing one; `0` is what OpenCode reported |
+
+The usage outputs cover this invocation only, not the session's earlier runs, and are read after background work settles. A figure is published only when it is complete: tokens and cost are empty when a subagent's usage, the server's list of this invocation's subagent sessions, the continued session's starting point, or an overflow restart's first attempt cannot be read within a 5 s budget, and `cost-usd` is also empty when any cost is unknown (`model` is kept). A failed run publishes what it can read after its work stopped. The run also logs one plain line, `fro-bot usage: model=… tokens-input=… tokens-output=… tokens-cache-read=… tokens-cache-write=… cost-usd=… scope=invocation` (find it with `gh run view --log | grep 'fro-bot usage:'`). Usage that was not read logs no line.
 
 See the full outputs table in the repository [README](../../README.md#outputs).
 

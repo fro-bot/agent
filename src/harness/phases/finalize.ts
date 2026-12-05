@@ -26,7 +26,7 @@ import {toErrorMessage} from '../../shared/errors.js'
 import {NOOP_SPAN, withSpan} from '../../shared/lifecycle-tracer.js'
 import {createLogger} from '../../shared/logger.js'
 import {htmlParagraph, htmlText} from '../../shared/summary-html.js'
-import {setActionOutputs, setDeliveryKindOutput} from '../config/outputs.js'
+import {setActionOutputs, setDeliveryKindOutput, setUsageOutputs} from '../config/outputs.js'
 import {AGENT_ERROR_CHECK_RESULT, runDeliveryCheck} from './delivery-check.js'
 
 /**
@@ -306,6 +306,8 @@ export async function runFinalizeWithResult(
     cacheStatus: cacheRestore.cacheStatus,
     duration,
   })
+  // The same final execution the job summary reads (merged with the observed turns after the release settled).
+  setUsageOutputs(execution)
 
   const baseSummaryOptions: Omit<CommentSummaryOptions, 'deliveryKind'> = {
     eventType: routing.agentContext.eventName,
