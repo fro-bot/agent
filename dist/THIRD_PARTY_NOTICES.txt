@@ -11965,7 +11965,7 @@ Apache License
    limitations under the License.
 
 
-effect@3.22.5
+effect@3.22.6
 MIT
 MIT License
 
