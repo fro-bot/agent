@@ -282,7 +282,7 @@ interface IsolatedRunOptions {
   readonly steps: readonly Probe[]
   readonly logger: Logger
   readonly ghConfigDir?: string
-  /** The directory of the Action's own OpenCode binary, which the agent's `PATH` gets last. */
+  /** The directory of the Action's own OpenCode binary, which the agent's `PATH` gets after the CLI guard. */
   readonly opencodeDirectory?: string
   /** The Action's own OpenCode binary: the guard in front of the agent's `opencode` runs it for `--version` (#2369). */
   readonly opencodeBinaryPath?: string
@@ -2639,7 +2639,7 @@ describe.skipIf(!gated)("isolate-agent PATH mirrors the runner's", () => {
     },
     {
       // Nothing on the runner's PATH provides `opencode`, so it resolves through the CLI guard first (#2369), which runs the
-      // Action's own binary for `--version`; the Action's directory is appended last.
+      // Action's own binary for `--version`; the Action's directory follows it.
       id: 'path_opencode',
       category: 'works',
       // The exit status must be zero: an executable that resolves but fails to start is not a working `opencode`.
@@ -2666,6 +2666,11 @@ describe.skipIf(!gated)("isolate-agent PATH mirrors the runner's", () => {
       id: 'path_value',
       category: 'info',
       cmd: 'R path_value INFO "$PATH"',
+    },
+    {
+      id: 'path_home',
+      category: 'info',
+      cmd: 'R path_home INFO "$HOME"',
     },
   ]
 
@@ -2724,16 +2729,21 @@ describe.skipIf(!gated)("isolate-agent PATH mirrors the runner's", () => {
     const agentPath = (result?.rows.get('path_value')?.[0]?.evidence ?? '').split(':')
     const resolved = evidence.split(' ')[0] ?? ''
     const guardDirectory = path.dirname(resolved)
+    const agentHome = result?.rows.get('path_home')?.[0]?.evidence ?? ''
+    const afterAction = agentPath.slice(agentPath.indexOf(opencodeDirectory) + 1)
 
     // #then both succeed, it resolves into the guard directory (first on the PATH, in the runner's temp directory), the
-    // version is the real binary's, and the Action's own directory is still the final entry
+    // version is the real binary's, and the Action's directory follows the guard; OpenCode's own tool directories (e.g.
+    // bundled ripgrep) may follow it
     expect(failuresFor(result?.rows ?? new Map(), 'path_opencode', 'WORKS')).toEqual([])
     expect(path.basename(resolved)).toBe('opencode')
     expect(path.dirname(guardDirectory)).toBe(runnerTemp)
     expect(path.basename(guardDirectory).startsWith('fro-bot-opencode-cli-')).toBe(true)
     expect(evidence.slice(resolved.length + 1)).toMatch(/\bv?\d+\.\d+\.\d+/)
     expect(agentPath[0]).toBe(guardDirectory)
-    expect(agentPath.at(-1)).toBe(opencodeDirectory)
+    expect(agentPath.indexOf(opencodeDirectory)).toBeGreaterThan(0)
+    expect(agentHome).not.toBe('')
+    for (const entry of afterAction) expect(entry.startsWith(`${agentHome}/.cache/opencode/bin/`)).toBe(true)
   })
 
   it('refuses `opencode api get` and `opencode serve` with exit 2, and starts no second server', () => {
