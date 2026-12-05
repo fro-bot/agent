@@ -25,6 +25,7 @@ import * as core from '@actions/core'
 import {createOwnershipLedger} from '@fro-bot/runtime'
 import {resolveOutputMode} from '../../features/agent/index.js'
 import {inspectResponseFile, resolveResponseSurface} from '../../features/agent/response-file.js'
+import {trackedSessionIds} from '../../features/agent/usage-v2.js'
 import {BOT_LOGIN_FALLBACK} from '../../services/github/client.js'
 import {createLogger} from '../../shared/logger.js'
 import {STATE_KEYS} from '../config/state-keys.js'
@@ -192,6 +193,8 @@ async function recoverFromContextOverflow(options: ContextOverflowRecoveryOption
     return {...overflowedResult, recoveryBoundaryUnresolved: true}
   }
 
+  // The overflowed tree's tracked children, kept now: its ledger is not the one the release holds.
+  const overflowedTracked = trackedSessionIds(overflowedLedger)
   const archiveSucceeded = await backend.archive(overflowedSessionId, execLogger)
   if (archiveSucceeded === false) {
     execLogger.warning('Overflowed session archive failed; next run may re-continue it', {
@@ -287,7 +290,12 @@ async function recoverFromContextOverflow(options: ContextOverflowRecoveryOption
     // Both attempts' trees are read at release, from the root ids kept here: the archived first one stays readable.
     ...(overflowedResult.usageSources === undefined || recoveryExecResult.usageSources === undefined
       ? {usageSources: undefined}
-      : {usageSources: [...overflowedResult.usageSources, ...recoveryExecResult.usageSources]}),
+      : {
+          usageSources: [
+            ...overflowedResult.usageSources.map(source => ({...source, tracked: overflowedTracked})),
+            ...recoveryExecResult.usageSources,
+          ],
+        }),
     // The overflowed session's own observation gap and unresolved ownership facts must not
     // be erased by this boundary -- see this field's doc comment and recoveryBoundaryUnresolved's.
     observationGap: overflowedResult.observationGap || recoveryExecResult.observationGap,

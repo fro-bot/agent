@@ -218,6 +218,13 @@ export interface UsageSource {
   readonly since: number
   /** `false` when totals cannot be vouched for (a continued session whose baseline was never read): the model only. */
   readonly vouched: boolean
+  /** Child sessions the run tracked for this tree, kept when its ledger is not the one at release (an archived first attempt). */
+  readonly tracked?: readonly string[]
+}
+
+/** The session ids a ledger tracks, shells excluded. */
+export function trackedSessionIds(ledger: OwnershipLedger | undefined): readonly string[] {
+  return (ledger?.snapshot() ?? []).flatMap(entry => (isShellLedgerKey(entry.sessionId) ? [] : [entry.sessionId]))
 }
 
 export interface RunUsageV2 {
@@ -269,8 +276,9 @@ async function readTreeUsageV2(
 }
 
 /**
- * The invocation's usage: every source's tree, read in order under the one `signal`, combined by `combineRunUsageV2`
- * (the last source is the one the run ended on, and its ledger is `ledger`). Never throws.
+ * The invocation's usage: every source's tree under the one `signal`, combined by `combineRunUsageV2`. The last source is
+ * the one the run ended on (its tracked children are `ledger`'s too) and is read first, so a stall in an archived tree
+ * costs the totals and never the final root's model. Never throws.
  */
 export async function collectRunUsageV2(options: {
   readonly fetchRoute: FetchRoute
@@ -279,19 +287,18 @@ export async function collectRunUsageV2(options: {
   readonly signal: AbortSignal
 }): Promise<RunUsageV2> {
   const {fetchRoute, sources, ledger, signal} = options
-  const trackedByLedger = new Set(
-    (ledger?.snapshot() ?? []).flatMap(entry => (isShellLedgerKey(entry.sessionId) ? [] : [entry.sessionId])),
-  )
-  let combined: RunUsageV2 = {tokens: null, cost: null, model: null}
-  for (const [index, source] of sources.entries()) {
-    const tree = await readTreeUsageV2(
-      fetchRoute,
-      source,
-      index === sources.length - 1 ? trackedByLedger : new Set(),
-      signal,
-    )
-    combined = index === 0 ? tree : combineRunUsageV2(combined, tree)
+  const trees: RunUsageV2[] = []
+  for (let index = sources.length - 1; index >= 0; index--) {
+    const source = sources[index]
+    if (source === undefined) continue
+    const tracked = new Set([
+      ...(source.tracked ?? []),
+      ...(index === sources.length - 1 ? trackedSessionIds(ledger) : []),
+    ])
+    trees[index] = await readTreeUsageV2(fetchRoute, source, tracked, signal)
   }
+  let combined: RunUsageV2 = trees[0] ?? {tokens: null, cost: null, model: null}
+  for (const tree of trees.slice(1)) combined = combineRunUsageV2(combined, tree)
   return combined
 }
 

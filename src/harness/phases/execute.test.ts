@@ -446,6 +446,31 @@ describe('runExecute overflow recovery', () => {
       ])
     })
 
+    it("keeps the first attempt's tracked children on its source, taken before the archive", async () => {
+      // #given the first attempt tracked a child in its own ledger, which the restart then replaces
+      mocks.searchSessions.mockResolvedValue({success: true, data: []})
+      mocks.executeOpenCodeV2
+        .mockImplementationOnce(async (_prompt, _logger, _config, _handle, ledger) => {
+          // Settled, so the drain has nothing to stop and the restart is safe.
+          ledger?.adopt('ses_kid', 'child')
+          ledger?.settle('ses_kid')
+          return {...createAgentResult(), usageSources: [source('overflowed-session')]}
+        })
+        .mockResolvedValueOnce({...recovered, usageSources: [source('recovered-session')]})
+
+      // #when
+      const result = await runExecute(
+        createBootstrap(0),
+        createRouting(),
+        createCacheRestore(),
+        createSessionPrep(),
+        createMetrics(),
+      )
+
+      // #then only the first attempt's source carries it
+      expect(result.usageSources?.map(entry => entry.tracked)).toEqual([['ses_kid'], undefined])
+    })
+
     it('has nothing to read when either attempt has no source', async () => {
       // #given / #when / #then
       expect(

@@ -380,6 +380,44 @@ describe('collectRunUsageV2 over two attempts', () => {
     expect(unvouched).toEqual({tokens: null, cost: null, model: 'p/b'})
   })
 
+  it('counts a first-attempt child its tracking kept even when discovery does not list it, and blanks when it is gone', async () => {
+    // #given the first attempt tracked `ses_kid`; the server lists no children, as it may for an archived tree
+    const second = tree('ses_second', 2, 0.25, {providerID: 'p', id: 'b'})
+    const withKid = [{...sources[0]!, tracked: ['ses_kid']}, sources[1]!]
+    const readable = await collect({
+      fetchRoute: routeOf(Object.fromEntries([tree('ses_first', 1, 0.5, null), tree('ses_kid', 4, 0.1, null), second])),
+      sources: withKid,
+    })
+    const missing = await collect({
+      fetchRoute: routeOf(Object.fromEntries([tree('ses_first', 1, 0.5, null), second])),
+      sources: withKid,
+    })
+
+    // #then a readable record is counted (1 + 4 + 2); a missing one blanks the totals and the final root's model stays
+    expect(readable).toMatchObject({tokens: {input: 7}, cost: 0.85, model: 'p/b'})
+    expect(missing).toEqual({tokens: null, cost: null, model: 'p/b'})
+  })
+
+  it("keeps the final root's model, and blanks the totals, when the archived tree stalls", async () => {
+    // #given the replacement answers and the archived first root hangs until the deadline fires
+    const controller = new AbortController()
+    const base = routeOf(Object.fromEntries([tree('ses_second', 2, 0.25, {providerID: 'p', id: 'b'})]))
+    const fetchRoute = vi.fn(async (path: string, init?: RequestInit): Promise<Response> => {
+      if (!path.includes('ses_first')) return base(path)
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => reject(new Error('aborted')), {once: true})
+        setTimeout(() => controller.abort(), 5)
+      })
+    })
+
+    // #when
+    const usage = await collectRunUsageV2({fetchRoute, sources, signal: controller.signal})
+
+    // #then
+    expect(usage).toEqual({tokens: null, cost: null, model: 'p/b'})
+    expect(fetchRoute.mock.calls[0]?.[0]).toBe('/api/session/ses_second')
+  })
+
   it('reads an archived first attempt like any other, from its retained root id', async () => {
     // #given the first session carries an archive time, as after the overflow restart
     const archived = {data: {...sessionRecord(1, 0.5).data, id: 'ses_first', time: {archived: 1_500}}}
