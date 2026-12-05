@@ -33,6 +33,8 @@ interface RoutingScenario {
   readonly useWikiPrompt: boolean
   readonly schedule: string
   readonly workflowRef: string
+  // The person or app that started the run (stays the original on a re-run), and who clicked the latest (re-)run.
+  readonly actor: string
   readonly triggeringActor: string
   readonly repository: string
   readonly ref: string
@@ -287,6 +289,11 @@ function evaluateAtom(atom: string, scenario: RoutingScenario, mintOutput: strin
     return sameText(scenario.eventName, eventNameMatch[1])
   }
 
+  const actorMatch = /^github\.actor == '([^']*)'$/.exec(atom)
+  if (actorMatch !== null) {
+    return sameText(scenario.actor, actorMatch[1])
+  }
+
   const triggeringActorMatch = /^github\.triggering_actor == '([^']*)'$/.exec(atom)
   if (triggeringActorMatch !== null) {
     return sameText(scenario.triggeringActor, triggeringActorMatch[1])
@@ -411,7 +418,13 @@ function resolveOutputModeCaller(job: WorkflowJob, routingScenario: RoutingScena
 }
 
 function dispatchScenario(overrides: Partial<RoutingScenario> = {}): RoutingScenario {
-  return scenario({eventName: 'workflow_dispatch', prompt: DISPATCH_PROMPT, triggeringActor: DISPATCHER, ...overrides})
+  return scenario({
+    eventName: 'workflow_dispatch',
+    prompt: DISPATCH_PROMPT,
+    actor: DISPATCHER,
+    triggeringActor: DISPATCHER,
+    ...overrides,
+  })
 }
 
 function scenario(overrides: Partial<RoutingScenario>): RoutingScenario {
@@ -423,6 +436,7 @@ function scenario(overrides: Partial<RoutingScenario>): RoutingScenario {
     useWikiPrompt: false,
     schedule: '',
     workflowRef: DIRECT_WORKFLOW_REF,
+    actor: 'marcusrbrown',
     triggeringActor: 'marcusrbrown',
     repository: REPOSITORY,
     ref: DIRECT_REF,
@@ -444,7 +458,7 @@ const ROUTING_CASES = [
   {
     name: 'cross-repo dispatch (workflow_dispatch with the dispatcher contract heading)',
     input: dispatchScenario(),
-    expected: {checkoutToken: GITHUB_TOKEN, mint: true, actionToken: MINTED_TOKEN},
+    expected: {checkoutToken: GITHUB_TOKEN, mint: true, actionToken: PAT},
   },
   {
     name: 'workflow_dispatch release narration',
@@ -538,22 +552,19 @@ describe('fro-bot workflow — owner-wide App token routing', () => {
     expect(result).not.toEqual({checkoutToken: PAT, mint: false, actionToken: PAT})
   })
 
-  it('keeps mint profile selection and credential ownership explicit', () => {
+  it('keeps credential ownership explicit', () => {
     // #given the mint step and every Fro Bot job step
     const job = loadFroBotJob()
     const mintStep = findStep(job, step => step.id === 'mint-app-token')
     const checkout = findStep(job, step => step.uses?.startsWith('actions/checkout@') === true)
     const checkoutToken = String(checkout.with?.token)
 
-    // #then minting is a plain checked-in script with only the App credentials and a profile selector
+    // #then minting is a plain checked-in script with only the App credentials
     expect(mintStep.run).toBe('node --experimental-strip-types scripts/harness/mint-app-token.ts')
-    expect(Object.keys(mintStep.env ?? {}).sort()).toEqual([
-      'APPLICATION_ID',
-      'APPLICATION_PRIVATE_KEY',
-      'MINT_PROFILE',
-    ])
-    expect(mintStep.env?.APPLICATION_ID).toBe(`\${{ secrets.APPLICATION_ID }}`)
-    expect(mintStep.env?.APPLICATION_PRIVATE_KEY).toBe(`\${{ secrets.APPLICATION_PRIVATE_KEY }}`)
+    expect(mintStep.env).toEqual({
+      APPLICATION_ID: `\${{ secrets.APPLICATION_ID }}`,
+      APPLICATION_PRIVATE_KEY: `\${{ secrets.APPLICATION_PRIVATE_KEY }}`,
+    })
 
     // #then checkout cannot depend on an output from the later mint step
     expect(checkoutToken).not.toContain('steps.mint-app-token.outputs.github-token')
@@ -675,29 +686,43 @@ const AGENT_ROUTES: readonly AgentRoute[] = [
     name: 'cross-repo dispatch whose workflow_ref and actor differ only in case',
     input: dispatchScenario({
       workflowRef: DIRECT_WORKFLOW_REF.toUpperCase(),
-      triggeringActor: DISPATCHER.toUpperCase(),
+      actor: DISPATCHER.toUpperCase(),
     }),
     agent: 'isolated',
     outputMode: 'branch-pr',
     crossRepoDispatch: true,
   },
   {
-    name: 'manual dispatch by the operator quoting the full contract heading',
+    name: 'maintainer re-run of a genuine bot dispatch (actor stays the dispatcher)',
     input: dispatchScenario({triggeringActor: 'marcusrbrown'}),
+    agent: 'isolated',
+    outputMode: 'branch-pr',
+    crossRepoDispatch: true,
+  },
+  {
+    name: 'bot re-run of an operator dispatch that quotes the contract heading',
+    input: dispatchScenario({actor: 'marcusrbrown', triggeringActor: DISPATCHER}),
+    agent: 'local',
+    outputMode: 'working-dir',
+    crossRepoDispatch: false,
+  },
+  {
+    name: 'manual dispatch by the operator quoting the full contract heading',
+    input: dispatchScenario({actor: 'marcusrbrown', triggeringActor: 'marcusrbrown'}),
     agent: 'local',
     outputMode: 'working-dir',
     crossRepoDispatch: false,
   },
   {
     name: 'dispatch by another bot quoting the full contract heading',
-    input: dispatchScenario({triggeringActor: 'renovate[bot]'}),
+    input: dispatchScenario({actor: 'renovate[bot]', triggeringActor: 'renovate[bot]'}),
     agent: 'local',
     outputMode: 'working-dir',
     crossRepoDispatch: false,
   },
   {
     name: 'dispatch by an actor that only resembles the dispatcher',
-    input: dispatchScenario({triggeringActor: 'fro-bot'}),
+    input: dispatchScenario({actor: 'fro-bot', triggeringActor: 'fro-bot'}),
     agent: 'local',
     outputMode: 'working-dir',
     crossRepoDispatch: false,
@@ -824,22 +849,11 @@ describe('fro-bot workflow — cross-repo dispatch routing', () => {
     expect(isCrossRepoDispatch(job, input)).toBe(crossRepoDispatch)
     expect(running).toHaveLength(1)
     expect(running[0]).toBe(agent === 'isolated' ? isolatedAgentStep(job) : localAgentStep(job))
+    expect(running[0]?.env?.OPENCODE_PROMPT_ARTIFACT).toBe(agent === 'isolated' ? undefined : 'true')
     expect(resolveOutputModeCaller(job, input)).toBe(outputMode)
   })
 
-  it.each(AGENT_ROUTES)('selects the $name mint profile from event metadata', ({input, crossRepoDispatch}) => {
-    // #given the mint step's profile selector
-    const job = loadFroBotJob()
-    const mint = findStep(job, step => step.id === 'mint-app-token')
-
-    // #when the selector is evaluated for the route
-    const profile = String(evaluateExpression(expressionFrom(mint.env?.MINT_PROFILE, 'MINT_PROFILE'), input, ''))
-
-    // #then only the cross-repo dispatch asks for the workflows grant
-    expect(profile).toBe(crossRepoDispatch ? 'cross-repo-dispatch' : 'default')
-  })
-
-  it('mints for every route it classifies as a cross-repo dispatch, with the App token as the agent token', () => {
+  it('gives the isolated dispatch agent FRO_BOT_PAT, as every other dispatch target does, not the minted token', () => {
     // #given the routes classified as a cross-repo dispatch
     const job = loadFroBotJob()
     const dispatchRoutes = AGENT_ROUTES.filter(route => route.crossRepoDispatch)
@@ -847,30 +861,19 @@ describe('fro-bot workflow — cross-repo dispatch routing', () => {
     // #when routing is resolved for each
     const results = dispatchRoutes.map(route => resolveRouting(job, route.input))
 
-    // #then the mint runs and the isolated agent receives its token
+    // #then the agent token is the PAT on every one
     expect(dispatchRoutes.length).toBeGreaterThan(0)
-    expect(results).toEqual(
-      dispatchRoutes.map(() => ({checkoutToken: GITHUB_TOKEN, mint: true, actionToken: MINTED_TOKEN})),
-    )
+    expect(results.map(result => result.actionToken)).toEqual(dispatchRoutes.map(() => PAT))
   })
 
-  it('decides the classification and the mint profile from the same expression, using GitHub context only', () => {
-    // #given the job-level flag and the mint step's selector
+  it('decides the classification from GitHub context only', () => {
+    // #given the job-level flag with string literals removed
     const job = loadFroBotJob()
-    const mint = findStep(job, step => step.id === 'mint-app-token')
-    const normalize = (expression: string): string => expression.replaceAll(/\s+/g, ' ')
-    const flag = normalize(expressionFrom(job.env?.CROSS_REPO_DISPATCH, 'CROSS_REPO_DISPATCH'))
-    const selector = normalize(expressionFrom(mint.env?.MINT_PROFILE, 'MINT_PROFILE'))
+    const flag = expressionFrom(job.env?.CROSS_REPO_DISPATCH, 'CROSS_REPO_DISPATCH').replaceAll(/'[^']*'/g, "''")
 
-    // #then the selector repeats the flag verbatim (the two cannot share a variable safely) and adds only the profile choice
-    expect(selector).toBe(`( ${flag} ) && 'cross-repo-dispatch' || 'default'`)
-
-    // #then neither reads `env`, `steps`, `secrets` or `vars`, which an earlier step could influence
-    for (const expression of [flag, selector]) {
-      const withoutLiterals = expression.replaceAll(/'[^']*'/g, "''")
-      const contexts = new Set([...withoutLiterals.matchAll(/(?<![\w.])([A-Z_]+)\.[A-Z_]/gi)].map(match => match[1]))
-      expect([...contexts]).toEqual(['github'])
-    }
+    // #then it reads no `env`, `steps`, `secrets` or `vars`, which an earlier step could influence
+    const contexts = new Set([...flag.matchAll(/(?<![\w.])([A-Z_]+)\.[A-Z_]/gi)].map(match => match[1]))
+    expect([...contexts]).toEqual(['github'])
   })
 
   it("matches the dispatcher's whole contract heading line and the main workflow ref, not a marker", () => {
@@ -884,7 +887,8 @@ describe('fro-bot workflow — cross-repo dispatch routing', () => {
     expect(flag).not.toContain('cross-repo-result')
     // #then it is a direct dispatch with no narration inputs
     expect(flag).toContain("github.event_name == 'workflow_dispatch'")
-    expect(flag).toContain("github.triggering_actor == 'fro-bot[bot]'")
+    expect(flag).toContain("github.actor == 'fro-bot[bot]'")
+    expect(flag).not.toContain('triggering_actor')
     expect(flag).toContain("github.event.inputs.release-tag == ''")
     expect(flag).toContain("github.event.inputs.correlation-id == ''")
   })
@@ -900,7 +904,7 @@ describe('fro-bot workflow — cross-repo dispatch routing', () => {
     expect(step.with?.['isolate-agent']).toBe('true')
     expect(step.with?.['output-mode']).toBe('branch-pr')
     expect(step.with?.['response-mode']).toBe('github')
-    expect(step.with?.['github-token']).toBe('${' + '{ steps.mint-app-token.outputs.github-token }}')
+    expect(step.with?.['github-token']).toBe('${' + '{ secrets.FRO_BOT_PAT }}')
     // #then isolate-agent is only ever combined with the published action, never `uses: ./`
     expect(localAgentStep(job).with).not.toHaveProperty('isolate-agent')
     expect(step.if).toBe('${' + "{ env.CROSS_REPO_DISPATCH == 'true' }}")

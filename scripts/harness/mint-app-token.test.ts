@@ -15,7 +15,7 @@ const mocks = {
   setOutput: mockedCore.setOutput as unknown as CoreMock,
 }
 
-const {buildAppJwt, main, parseMintProfile, validateTokenResponse} = await import('./mint-app-token.js')
+const {buildAppJwt, main, validateTokenResponse} = await import('./mint-app-token.js')
 
 const {privateKey, publicKey} = generateKeyPairSync('rsa', {
   modulusLength: 2048,
@@ -62,13 +62,6 @@ const PERMISSIONS = {
   security_events: 'read',
   vulnerability_alerts: 'read',
   metadata: 'read',
-}
-
-const DISPATCH_PERMISSIONS = {...PERMISSIONS, workflows: 'write'}
-const DISPATCH_REPOSITORIES = [{name: 'agent'}, {name: '.github'}]
-
-function dispatchTokenBody(overrides: Record<string, unknown> = {}) {
-  return tokenBody({permissions: DISPATCH_PERMISSIONS, repositories: DISPATCH_REPOSITORIES, ...overrides})
 }
 
 function futureExpiry(minutes = 30): string {
@@ -165,58 +158,6 @@ describe('validateTokenResponse', () => {
     expect(result.ok).toBe(false)
   })
 
-  it('accepts the cross-repo-dispatch echo, which adds workflows: write on exactly agent and .github', () => {
-    // #given
-    const body = dispatchTokenBody()
-
-    // #when
-    const result = validateTokenResponse(body, Date.now(), 'cross-repo-dispatch')
-
-    // #then
-    expect(result.ok).toBe(true)
-  })
-
-  it.each([
-    ['reversed order', [{name: '.github'}, {name: 'agent'}], true],
-    ['an extra repository', [...DISPATCH_REPOSITORIES, {name: 'other'}], false],
-    ['a missing repository', [{name: 'agent'}], false],
-    ['a different repository', [{name: 'agent'}, {name: 'other'}], false],
-    ['a duplicated repository', [{name: 'agent'}, {name: 'agent'}], false],
-    ['no repositories field', undefined, false],
-    ['a non-array repositories field', 'all', false],
-  ])('checks the dispatch profile repositories echo: %s', (_label, repositories, accepted) => {
-    // #given
-    const body = dispatchTokenBody({repositories})
-
-    // #when
-    const result = validateTokenResponse(body, Date.now(), 'cross-repo-dispatch')
-
-    // #then
-    expect(result.ok).toBe(accepted)
-  })
-
-  it('rejects a default-profile echo under the cross-repo-dispatch profile (workflows missing)', () => {
-    // #given
-    const body = tokenBody()
-
-    // #when
-    const result = validateTokenResponse(body, Date.now(), 'cross-repo-dispatch')
-
-    // #then
-    expect(result.ok).toBe(false)
-  })
-
-  it('rejects an echo carrying workflows: write under the default profile', () => {
-    // #given
-    const body = tokenBody({permissions: DISPATCH_PERMISSIONS})
-
-    // #when
-    const result = validateTokenResponse(body)
-
-    // #then
-    expect(result.ok).toBe(false)
-  })
-
   it('rejects a response missing token', () => {
     // #given
     const body = {...VALID_TOKEN_BODY, token: undefined}
@@ -240,28 +181,6 @@ describe('validateTokenResponse', () => {
   })
 })
 
-describe('parseMintProfile', () => {
-  it.each([
-    [undefined, 'default'],
-    ['', 'default'],
-    ['  ', 'default'],
-    ['default', 'default'],
-    ['cross-repo-dispatch', 'cross-repo-dispatch'],
-    [' cross-repo-dispatch ', 'cross-repo-dispatch'],
-  ])('selects %j as %s', (raw, expected) => {
-    // #given / #when / #then
-    expect(parseMintProfile(raw)).toBe(expected)
-  })
-
-  it.each(['workflows', 'Default', 'cross-repo-dispatch,default', 'toString', '__proto__'])(
-    'refuses unknown profile %j',
-    raw => {
-      // #given / #when / #then
-      expect(parseMintProfile(raw)).toBeUndefined()
-    },
-  )
-})
-
 describe('main — happy path', () => {
   beforeEach(() => {
     vi.clearAllMocks()
@@ -275,7 +194,6 @@ describe('main — happy path', () => {
     process.exitCode = 0
     delete process.env.APPLICATION_ID
     delete process.env.APPLICATION_PRIVATE_KEY
-    delete process.env.MINT_PROFILE
   })
 
   it('emits the masked token as a step output', async () => {
@@ -398,53 +316,6 @@ describe('main — happy path', () => {
     })
   })
 
-  it('requests workflows: write only under the cross-repo-dispatch profile', async () => {
-    // #given
-    process.env.MINT_PROFILE = 'cross-repo-dispatch'
-    const fetchMock = vi
-      .fn()
-      .mockResolvedValueOnce(jsonResponse(200, {id: 999}))
-      .mockResolvedValueOnce(jsonResponse(201, dispatchTokenBody()))
-    installFetchMock(fetchMock)
-
-    // #when
-    await main()
-
-    // #then
-    const [, init] = fetchMock.mock.calls[1] as [string, RequestInit]
-    expect(JSON.parse(init.body as string)).toEqual({
-      permissions: {
-        contents: 'write',
-        pull_requests: 'write',
-        issues: 'write',
-        security_events: 'read',
-        vulnerability_alerts: 'read',
-        workflows: 'write',
-      },
-      repositories: ['agent', '.github'],
-    })
-    expect(process.exitCode).toBe(0)
-    expect(mocks.setOutput).toHaveBeenCalledWith('github-token', 'ghs_faketoken123')
-  })
-
-  it('never requests workflows: write when no profile is selected', async () => {
-    // #given
-    const fetchMock = vi
-      .fn()
-      .mockResolvedValueOnce(jsonResponse(200, {id: 999}))
-      .mockResolvedValueOnce(jsonResponse(201, VALID_TOKEN_BODY))
-    installFetchMock(fetchMock)
-
-    // #when
-    await main()
-
-    // #then
-    const [, init] = fetchMock.mock.calls[1] as [string, RequestInit]
-    const requested = JSON.parse(init.body as string) as {permissions: object}
-    expect(requested.permissions).not.toHaveProperty('workflows')
-    expect(Object.keys(requested)).toEqual(['permissions'])
-  })
-
   it('verifies the JWT signature using the public key', async () => {
     // #given
     const fetchMock = vi
@@ -485,7 +356,6 @@ describe('main — error paths (fail closed)', () => {
     process.exitCode = 0
     delete process.env.APPLICATION_ID
     delete process.env.APPLICATION_PRIVATE_KEY
-    delete process.env.MINT_PROFILE
   })
 
   it('exits non-zero and never fetches when APPLICATION_ID is missing', async () => {
@@ -515,55 +385,6 @@ describe('main — error paths (fail closed)', () => {
     // #then
     expect(process.exitCode).toBe(1)
     expect(fetchMock).not.toHaveBeenCalled()
-    expect(mocks.setOutput).not.toHaveBeenCalled()
-  })
-
-  it('exits non-zero and never fetches for an unknown MINT_PROFILE', async () => {
-    // #given
-    process.env.MINT_PROFILE = 'workflows'
-    const fetchMock = vi.fn()
-    installFetchMock(fetchMock)
-
-    // #when
-    await main()
-
-    // #then
-    expect(process.exitCode).toBe(1)
-    expect(fetchMock).not.toHaveBeenCalled()
-    expect(mocks.setOutput).not.toHaveBeenCalled()
-  })
-
-  it('rejects a dispatch token that is not scoped to exactly agent and .github', async () => {
-    // #given
-    process.env.MINT_PROFILE = 'cross-repo-dispatch'
-    const fetchMock = vi
-      .fn()
-      .mockResolvedValueOnce(jsonResponse(200, {id: 999}))
-      .mockResolvedValueOnce(jsonResponse(201, dispatchTokenBody({repositories: undefined})))
-    installFetchMock(fetchMock)
-
-    // #when
-    await main()
-
-    // #then
-    expect(process.exitCode).toBe(1)
-    expect(mocks.setOutput).not.toHaveBeenCalled()
-  })
-
-  it('rejects a default-profile echo returned for a cross-repo-dispatch request', async () => {
-    // #given
-    process.env.MINT_PROFILE = 'cross-repo-dispatch'
-    const fetchMock = vi
-      .fn()
-      .mockResolvedValueOnce(jsonResponse(200, {id: 999}))
-      .mockResolvedValueOnce(jsonResponse(201, VALID_TOKEN_BODY))
-    installFetchMock(fetchMock)
-
-    // #when
-    await main()
-
-    // #then
-    expect(process.exitCode).toBe(1)
     expect(mocks.setOutput).not.toHaveBeenCalled()
   })
 

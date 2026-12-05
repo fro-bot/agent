@@ -11,7 +11,7 @@
 //      timeout — no retry loop.
 //   3. Validate the minted token response ALL-OR-NOTHING: token, expires_at,
 //      and exact permissions echo must all hold or the entire mint is
-//      rejected. The default mint is owner-wide: its request carries no
+//      rejected. The mint is owner-wide: the request carries no
 //      `repositories` field. GitHub adds the implied `metadata: read` grant
 //      to every installation access token — it is not requestable or
 //      declinable — so the echo is pinned to exactly the requested grant
@@ -47,51 +47,21 @@ const MINT_TIMEOUT_MS = 30_000
 const JWT_BACKDATE_SECONDS = 60
 const JWT_LIFETIME_SECONDS = 540
 const MAX_TOKEN_LIFETIME_MS = 60 * 60 * 1000
-const BASE_PERMISSIONS: Readonly<Record<string, string>> = {
+const PERMISSIONS: Readonly<Record<string, string>> = {
   contents: 'write',
   pull_requests: 'write',
   issues: 'write',
   security_events: 'read',
   vulnerability_alerts: 'read',
 }
-export type MintProfile = 'default' | 'cross-repo-dispatch'
-interface ProfileSpec {
-  readonly permissions: Readonly<Record<string, string>>
-  readonly repositories?: readonly string[]
-}
-// MINT_PROFILE picks the grant: `cross-repo-dispatch` adds `workflows: write` on agent and .github only; an unknown name fails the mint.
-const PROFILES: Readonly<Record<MintProfile, ProfileSpec>> = {
-  default: {permissions: BASE_PERMISSIONS},
-  'cross-repo-dispatch': {
-    permissions: {...BASE_PERMISSIONS, workflows: 'write'},
-    repositories: ['agent', '.github'],
-  },
-}
-
-// Unset or blank selects `default`; an unknown name returns undefined so the caller fails closed.
-export function parseMintProfile(raw: string | undefined): MintProfile | undefined {
-  const name = raw?.trim() ?? ''
-  if (name === '') {
-    return 'default'
-  }
-  return Object.keys(PROFILES).includes(name) ? (name as MintProfile) : undefined
-}
-
 // GitHub always adds the implied `metadata: read` grant to every installation
 // access token — it is not requestable or declinable in the request body, but
 // it is always present in the response echo. The validator pins the echo to
 // exactly the requested grant plus that implied read; any other extra,
 // missing, or different grant still rejects.
-function permissionsEcho(profile: MintProfile): Readonly<Record<string, string>> {
-  return {...PROFILES[profile].permissions, metadata: 'read'}
-}
-
-function requestBody(profile: MintProfile): {
-  permissions: Readonly<Record<string, string>>
-  repositories?: readonly string[]
-} {
-  const {permissions, repositories} = PROFILES[profile]
-  return repositories === undefined ? {permissions} : {permissions, repositories}
+const PERMISSIONS_ECHO: Readonly<Record<string, string>> = {
+  ...PERMISSIONS,
+  metadata: 'read',
 }
 
 function base64url(input: Buffer | string): string {
@@ -123,11 +93,7 @@ export type ValidateTokenResponseResult =
  * Validate the installation access-token response ALL-OR-NOTHING. Pure — no
  * I/O, never throws; every branch returns a discriminated result.
  */
-export function validateTokenResponse(
-  parsed: unknown,
-  nowMs = Date.now(),
-  profile: MintProfile = 'default',
-): ValidateTokenResponseResult {
+export function validateTokenResponse(parsed: unknown, nowMs = Date.now()): ValidateTokenResponseResult {
   if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
     return {ok: false, reason: 'token response is not an object'}
   }
@@ -149,7 +115,7 @@ export function validateTokenResponse(
     return {ok: false, reason: 'token response permissions is not an object'}
   }
   const permissionEntries = Object.entries(permissions as Record<string, unknown>)
-  const expectedEntries = Object.entries(permissionsEcho(profile))
+  const expectedEntries = Object.entries(PERMISSIONS_ECHO)
   if (permissionEntries.length !== expectedEntries.length) {
     return {ok: false, reason: 'token response permissions do not match the requested scope exactly'}
   }
@@ -159,22 +125,7 @@ export function validateTokenResponse(
     }
   }
 
-  const expectedRepositories = PROFILES[profile].repositories
-  if (expectedRepositories !== undefined && !repositoriesMatch(body.repositories, expectedRepositories)) {
-    return {ok: false, reason: 'token response repositories do not match the requested scope exactly'}
-  }
-
   return {ok: true, token: body.token}
-}
-
-function repositoriesMatch(returned: unknown, expected: readonly string[]): boolean {
-  if (!Array.isArray(returned) || returned.length !== expected.length) {
-    return false
-  }
-  const names = returned.map(entry =>
-    typeof entry === 'object' && entry !== null ? (entry as {name?: unknown}).name : undefined,
-  )
-  return expected.every(name => names.includes(name)) && new Set(names).size === expected.length
 }
 
 /**
@@ -198,10 +149,6 @@ export async function main(): Promise<void> {
     }
     if (appId.length === 0 || privateKey.trim().length === 0) {
       throw new Error('missing-app-credentials')
-    }
-    const profile = parseMintProfile(process.env.MINT_PROFILE)
-    if (profile === undefined) {
-      throw new Error('unknown-mint-profile')
     }
 
     let jwt: string
@@ -258,7 +205,7 @@ export async function main(): Promise<void> {
           'X-GitHub-Api-Version': '2022-11-28',
           'Content-Type': 'application/json',
         },
-        body: JSON.stringify(requestBody(profile)),
+        body: JSON.stringify({permissions: PERMISSIONS}),
         // Single attempt — no retry loop.
         signal,
       })
@@ -275,7 +222,7 @@ export async function main(): Promise<void> {
       throw new Error('token-mint-failed')
     }
 
-    const result = validateTokenResponse(tokenBody, Date.now(), profile)
+    const result = validateTokenResponse(tokenBody)
     if (!result.ok) {
       throw new Error('token-mint-failed')
     }

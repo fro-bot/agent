@@ -316,7 +316,7 @@ jobs:
       CROSS_REPO_DISPATCH: >-
         ${{
           github.event_name == 'workflow_dispatch' &&
-          github.triggering_actor == 'fro-bot[bot]' &&
+          github.actor == 'fro-bot[bot]' &&
           github.workflow_ref == format('{0}/.github/workflows/fro-bot.yaml@refs/heads/main', github.repository) &&
           github.event.inputs.release-tag == '' &&
           github.event.inputs.correlation-id == '' &&
@@ -507,18 +507,6 @@ jobs:
         env:
           APPLICATION_ID: ${{ secrets.APPLICATION_ID }}
           APPLICATION_PRIVATE_KEY: ${{ secrets.APPLICATION_PRIVATE_KEY }}
-          # Repeats CROSS_REPO_DISPATCH from the github context only (env is writable via $GITHUB_ENV); a test pins them equal.
-          MINT_PROFILE: >-
-            ${{
-              (
-                github.event_name == 'workflow_dispatch' &&
-                github.triggering_actor == 'fro-bot[bot]' &&
-                github.workflow_ref == format('{0}/.github/workflows/fro-bot.yaml@refs/heads/main', github.repository) &&
-                github.event.inputs.release-tag == '' &&
-                github.event.inputs.correlation-id == '' &&
-                contains(github.event.inputs.prompt, '--- fro-bot cross-repo receipt contract (machine-readable, do not omit) ---')
-              ) && 'cross-repo-dispatch' || 'default'
-            }}
 
       - name: Run Fro Bot
         if: ${{ env.CROSS_REPO_DISPATCH != 'true' }}
@@ -627,7 +615,7 @@ jobs:
               || ''
             }}
         with:
-          # Under isolation the model pushes through the run's gh credential helper (the minted token).
+          # Under isolation the model pushes through the run's gh credential helper (FRO_BOT_PAT).
           isolate-agent: 'true'
           output-mode: branch-pr
           response-mode: github
@@ -641,7 +629,7 @@ jobs:
           s3-prefix: ${{ vars.FRO_BOT_S3_PREFIX }}
           s3-expected-bucket-owner: ${{ vars.FRO_BOT_S3_EXPECTED_BUCKET_OWNER }}
           s3-sse-encryption: AES256
-          github-token: ${{ steps.mint-app-token.outputs.github-token }}
+          github-token: ${{ secrets.FRO_BOT_PAT }}
           model: ${{ inputs.model || vars.FRO_BOT_MODEL }}
           opencode-config: ${{ secrets.OPENCODE_CONFIG }}
           prompt: ${{ env.PROMPT }}
