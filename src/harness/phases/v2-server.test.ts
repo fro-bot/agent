@@ -399,6 +399,55 @@ describe('startActionOpenCodeV2', () => {
       expect(evaluatePermissionV2('external_directory', `${home}/.local/share/opencode/shell/*`, rules)).toBe('deny')
     })
 
+    it('allows the exact spill paths of an absolute data home that ends in a space, as the server resolves it', async () => {
+      // #given an XDG_DATA_HOME with a trailing space, which OpenCode takes verbatim
+      const deps = recordingDeps(fakeServer())
+      const xdgData = `${path.join(root, 'xdg-data')} `
+      const env = {RUNNER_TEMP: runnerTemp, PATH: '/usr/bin', XDG_CACHE_HOME: cacheHome, XDG_DATA_HOME: xdgData}
+
+      // #when
+      const result = await startActionOpenCodeV2(options({deps, env}))
+
+      // #then the untrimmed paths are allowed, and the trimmed sibling is not
+      expect(result.success).toBe(true)
+      const rules = (
+        vi.mocked(deps.startServer as StartServer).mock.calls[0]?.[0].config as {
+          permissions: readonly PermissionRuleV2[]
+        }
+      ).permissions
+      expect(evaluatePermissionV2('external_directory', `${xdgData}/opencode/shell/prj_abc/*`, rules)).toBe('allow')
+      expect(evaluatePermissionV2('external_directory', `${xdgData}/opencode/tool-output/*`, rules)).toBe('allow')
+      expect(evaluatePermissionV2('external_directory', `${xdgData.trim()}/opencode/shell/*`, rules)).toBe('deny')
+    })
+
+    it.each(['?', '*'])(
+      'starts without a spill allowance, and warns, when the data home contains a literal %s',
+      async wildcard => {
+        // #given a data home the permission rules cannot name literally
+        const logger = createMockLogger()
+        const deps = recordingDeps(fakeServer())
+        const xdgData = path.join(root, `data${wildcard}`)
+        const env = {RUNNER_TEMP: runnerTemp, PATH: '/usr/bin', XDG_CACHE_HOME: cacheHome, XDG_DATA_HOME: xdgData}
+
+        // #when
+        const result = await startActionOpenCodeV2(options({deps, env, logger}))
+
+        // #then the server starts, no allow names the data directory (nor a pattern over it), and one warning says why
+        expect(result.success).toBe(true)
+        const spawned = vi.mocked(deps.startServer as StartServer).mock.calls[0]?.[0]
+        const rules = (spawned?.config as {permissions: readonly PermissionRuleV2[]}).permissions
+        expect(JSON.stringify(rules)).not.toContain('opencode/shell')
+        expect(JSON.stringify(rules)).not.toContain('tool-output')
+        expect(evaluatePermissionV2('external_directory', `${path.join(root, 'data1')}/opencode/shell/*`, rules)).toBe(
+          'deny',
+        )
+        expect(logger.warning).toHaveBeenCalledWith(
+          expect.stringContaining('spilled output'),
+          expect.objectContaining({dataHome: xdgData}),
+        )
+      },
+    )
+
     it('leaves the environment and the config as they were when RUNNER_TEMP is unset', async () => {
       // #given no RUNNER_TEMP, as in a local run
       const deps = recordingDeps(fakeServer())

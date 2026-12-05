@@ -49,7 +49,7 @@ export function externalDirectoryResource(directory: string): string {
  * So a directory must be a literal, absolute path: `/srv/cache?` would otherwise also grant `/srv/cache1/*`.
  * The filesystem root is refused because `/` normalizes to the pattern `/*`, which matches every path.
  */
-function validateExceptionDirectory(directory: string): Result<string, string> {
+export function validateExceptionDirectory(directory: string): Result<string, string> {
   if (!path.isAbsolute(directory)) {
     return err(`Exception directories must be absolute paths, got: ${directory}`)
   }

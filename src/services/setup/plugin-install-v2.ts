@@ -105,13 +105,13 @@ export function resolveCacheHome(env: NodeJS.ProcessEnv): string {
 }
 
 /**
- * The XDG data home the spawned server reads, resolved as OpenCode's `Global` does: `XDG_DATA_HOME` when set, else
- * `$HOME/.local/share` (the server's `HOME` is the `env` one, falling back to the process's).
+ * The XDG data home the spawned server reads, resolved as OpenCode's `global-roots` does: any non-empty `XDG_DATA_HOME`
+ * verbatim (not trimmed), else `<HOME>/.local/share`. `HOME` is the server's own: the `env` one, else the process's home.
  */
 export function resolveDataHome(env: NodeJS.ProcessEnv): string {
-  const configured = env.XDG_DATA_HOME?.trim() ?? ''
+  const configured = env.XDG_DATA_HOME ?? ''
   if (configured !== '') return configured
-  const home = env.HOME?.trim() ?? ''
+  const home = env.HOME ?? ''
   return join(home === '' ? homedir() : home, '.local', 'share')
 }
 

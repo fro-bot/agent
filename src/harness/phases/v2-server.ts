@@ -35,6 +35,7 @@ import {
   spawnConfigFromConfig,
   startOpenCodeV2Server,
   SYSTEMATIC_V2_PLUGIN_ID,
+  validateExceptionDirectory,
   verifyCredentialGate,
   verifyPermissionRules,
 } from '@fro-bot/runtime'
@@ -238,6 +239,29 @@ const DEFAULT_AGENT_LIST_RETRY: AgentListRetryPolicy = {
 
 function isTimeoutOrAbort(error: unknown): boolean {
   return error instanceof Error && (error.name === 'TimeoutError' || error.name === 'AbortError')
+}
+
+/**
+ * Where the server spills long shell output and truncated tool output, which the agent reads back (fro-bot/agent#2440): the
+ * two subdirectories of its own data directory, never the directory itself (the session database and `auth.json` are there).
+ * Optional, so a data home the permission rules cannot name literally (a `*` or `?` in it) gets a warning and no allowance, never a
+ * failed start or a pattern that grants other paths.
+ */
+function resolveSpillDirectories(env: NodeJS.ProcessEnv, logger: Logger): readonly string[] {
+  const dataHome = resolveDataHome(env)
+  const directories = [path.join(dataHome, 'opencode', 'shell'), path.join(dataHome, 'opencode', 'tool-output')]
+  const invalid = directories.map(validateExceptionDirectory).find(result => !result.success)
+  if (invalid?.success === false) {
+    logger.warning(
+      'Not allowing the agent to read its spilled output: the data directory is not a literal absolute path',
+      {
+        dataHome,
+        reason: invalid.error,
+      },
+    )
+    return []
+  }
+  return directories
 }
 
 /**
@@ -493,7 +517,7 @@ export async function startActionOpenCodeV2(
     // instead, made before the config that allows it (fro-bot/agent#2440).
     const agentTmpDirectory = options.sandbox == null ? await createAgentTmpDirectory(options.env, logger) : undefined
 
-    const dataHome = resolveDataHome(options.env)
+    const spillDirectories = options.sandbox == null ? resolveSpillDirectories(options.env, logger) : []
     const configInputs = {
       opencodeConfig: options.opencodeConfig,
       credential: options.credential,
@@ -508,12 +532,7 @@ export async function startActionOpenCodeV2(
         ? {
             providerKeyFiles: keyFiles,
             ...(agentTmpDirectory === undefined ? {} : {agentTmpDirectory}),
-            // The server spills long shell output and truncated tool output under its own data directory, and the agent reads
-            // them back (fro-bot/agent#2440). Only these two subdirectories: the session database and `auth.json` are above.
-            agentOutputDirectories: [
-              path.join(dataHome, 'opencode', 'shell'),
-              path.join(dataHome, 'opencode', 'tool-output'),
-            ],
+            ...(spillDirectories.length === 0 ? {} : {agentOutputDirectories: spillDirectories}),
           }
         : // The account (and so its TMPDIR and data directory) does not exist yet: the paths are fixed and checked at the launch
           // (`prepare`).

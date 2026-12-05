@@ -27,7 +27,12 @@ describe('resolveDataHome', () => {
 
   it('falls back to $HOME/.local/share, as OpenCode does', () => {
     expect(resolveDataHome({HOME: '/home/runner'})).toBe('/home/runner/.local/share')
-    expect(resolveDataHome({HOME: '/home/runner', XDG_DATA_HOME: '  '})).toBe('/home/runner/.local/share')
+    expect(resolveDataHome({HOME: '/home/runner', XDG_DATA_HOME: ''})).toBe('/home/runner/.local/share')
+  })
+
+  it('takes a non-empty XDG_DATA_HOME verbatim, untrimmed, as OpenCode does', () => {
+    expect(resolveDataHome({HOME: '/home/runner', XDG_DATA_HOME: '/srv/data '})).toBe('/srv/data ')
+    expect(resolveDataHome({HOME: '/home/runner', XDG_DATA_HOME: ' '})).toBe(' ')
   })
 
   it('falls back to the process home when the env names none', () => {
