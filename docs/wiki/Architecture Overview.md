@@ -63,7 +63,6 @@ sources:
   - packages/runtime/src/agent/error-format/types.ts
   - src/features/triggers/skip-conditions-pr.ts
   - src/features/delegated/brokered-push.ts
-  - scripts/harness/mint-app-token.ts
   - packages/harness/harness.config.json
   - apps/workspace-agent/src/main.ts
   - apps/workspace-agent/src/server.ts
