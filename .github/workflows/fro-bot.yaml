@@ -311,6 +311,17 @@ jobs:
       )
     name: Fro Bot
     runs-on: ubuntu-latest
+    env:
+      # A dispatch by the fro-bot/.github dispatcher (fro-bot[bot], contract heading in the prompt) runs the isolated branch-pr step.
+      CROSS_REPO_DISPATCH: >-
+        ${{
+          github.event_name == 'workflow_dispatch' &&
+          github.actor == 'fro-bot[bot]' &&
+          github.workflow_ref == format('{0}/.github/workflows/fro-bot.yaml@refs/heads/main', github.repository) &&
+          github.event.inputs.release-tag == '' &&
+          github.event.inputs.correlation-id == '' &&
+          contains(github.event.inputs.prompt, '--- fro-bot cross-repo receipt contract (machine-readable, do not omit) ---')
+        }}
     outputs:
       # 'true' only when a release-notes run left a non-empty release-notes-candidate.md
       # (set by the "Detect release-notes candidate" step). Job outputs are strings; the
@@ -498,6 +509,7 @@ jobs:
           APPLICATION_PRIVATE_KEY: ${{ secrets.APPLICATION_PRIVATE_KEY }}
 
       - name: Run Fro Bot
+        if: ${{ env.CROSS_REPO_DISPATCH != 'true' }}
         uses: ./
         env:
           OPENCODE_PROMPT_ARTIFACT: 'true'
@@ -584,6 +596,44 @@ jobs:
           # phases, its post step, and its setup adapters. That's deferred to its own change;
           # this step only closes the pre-action (job-level) gap.
           timeout: ${{ github.event.inputs.correlation-id != '' && steps.budget.outputs.narration-timeout-ms || steps.budget.outputs.timeout-ms }}
+
+      # `uses: ./` can't run isolated, so dispatches use the pinned release.
+      - name: Run Fro Bot (cross-repo dispatch)
+        if: ${{ env.CROSS_REPO_DISPATCH == 'true' }}
+        uses: fro-bot/agent@f69d2efdd346531825749faea71d2462c01ef263 # v0.161.1
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.FRO_BOT_S3_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.FRO_BOT_S3_SECRET_ACCESS_KEY }}
+          PROMPT: >-
+            ${{
+              (inputs.prompt != '' && inputs.prompt)
+              || (github.event_name == 'workflow_dispatch' && github.event.inputs.prompt != '' && github.event.inputs.prompt)
+              || (github.event_name == 'workflow_dispatch' && github.event.inputs.use-wiki-prompt == 'true' && env.WIKI_PROMPT)
+              || (github.event_name == 'workflow_dispatch' && github.event.inputs.use-schedule-prompt == 'true' && env.SCHEDULE_PROMPT)
+              || (github.event_name == 'schedule' && github.event.schedule == '0 20 * * 0' && env.WIKI_PROMPT)
+              || (github.event_name == 'schedule' && env.SCHEDULE_PROMPT)
+              || ''
+            }}
+        with:
+          # Under isolation the model pushes through the run's gh credential helper (FRO_BOT_PAT).
+          isolate-agent: 'true'
+          output-mode: branch-pr
+          response-mode: github
+          auth-json: ${{ secrets.OPENCODE_AUTH_JSON }}
+          trusted-head-sha: ${{ steps.prehead.outputs.ref }}
+          trace-endpoint: ${{ steps.prehead.outputs.trace == 'true' && github.workflow_ref == format('{0}/.github/workflows/fro-bot.yaml@{1}', github.repository, github.ref) && 'https://traces.fro.bot/fro-bot/v1/traces' || '' }}
+          trace-headers: "${{ steps.prehead.outputs.trace == 'true' && github.workflow_ref == format('{0}/.github/workflows/fro-bot.yaml@{1}', github.repository, github.ref) && format('Authorization: Bearer {0}', secrets.FRO_BOT_TRACE_TOKEN) || '' }}"
+          s3-backup: 'true'
+          s3-bucket: ${{ vars.FRO_BOT_S3_BUCKET }}
+          aws-region: ${{ vars.FRO_BOT_S3_REGION }}
+          s3-prefix: ${{ vars.FRO_BOT_S3_PREFIX }}
+          s3-expected-bucket-owner: ${{ vars.FRO_BOT_S3_EXPECTED_BUCKET_OWNER }}
+          s3-sse-encryption: AES256
+          github-token: ${{ secrets.FRO_BOT_PAT }}
+          model: ${{ inputs.model || vars.FRO_BOT_MODEL }}
+          opencode-config: ${{ secrets.OPENCODE_CONFIG }}
+          prompt: ${{ env.PROMPT }}
+          timeout: ${{ steps.budget.outputs.timeout-ms }}
 
       - name: Detect release-notes candidate
         id: candidate
