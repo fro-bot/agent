@@ -322,6 +322,18 @@ describe('startActionOpenCodeV2', () => {
     expect(JSON.stringify(startArgs?.config)).not.toContain(CANARY)
   })
 
+  /** Starts a run with this data-home environment and returns the rules the server was given, and the logger. */
+  async function startWithDataHome(dataEnv: NodeJS.ProcessEnv) {
+    const logger = createMockLogger()
+    const deps = recordingDeps(fakeServer())
+    const env = {RUNNER_TEMP: runnerTemp, PATH: '/usr/bin', XDG_CACHE_HOME: cacheHome, ...dataEnv}
+    const result = await startActionOpenCodeV2(options({deps, env, logger}))
+    const config = vi.mocked(deps.startServer as StartServer).mock.calls[0]?.[0].config as {
+      permissions: readonly PermissionRuleV2[]
+    }
+    return {result, rules: config.permissions, logger}
+  }
+
   describe('the agent temp directory of a run that is not isolated (fro-bot/agent#2440)', () => {
     it('gives the server a private TMPDIR under RUNNER_TEMP and allows exactly that directory', async () => {
       // #given a run with RUNNER_TEMP and no sandbox
@@ -348,21 +360,12 @@ describe('startActionOpenCodeV2', () => {
 
     it("allows the shell and tool-output spill directories of the server's own data directory (fro-bot/agent#2440)", async () => {
       // #given a run with no sandbox, whose server keeps its data under $HOME/.local/share
-      const deps = recordingDeps(fakeServer())
-      const home = path.join(root, 'home')
-      const env = {RUNNER_TEMP: runnerTemp, PATH: '/usr/bin', XDG_CACHE_HOME: cacheHome, HOME: home}
-
       // #when
-      const result = await startActionOpenCodeV2(options({deps, env}))
+      const {result, rules} = await startWithDataHome({HOME: '/home/runner'})
 
       // #then the spill files are readable at any depth
       expect(result.success).toBe(true)
-      const rules = (
-        vi.mocked(deps.startServer as StartServer).mock.calls[0]?.[0].config as {
-          permissions: readonly PermissionRuleV2[]
-        }
-      ).permissions
-      const dataRoot = path.join(home, '.local', 'share', 'opencode')
+      const dataRoot = '/home/runner/.local/share/opencode'
       expect(evaluatePermissionV2('external_directory', `${dataRoot}/shell/prj_abc/*`, rules)).toBe('allow')
       expect(evaluatePermissionV2('external_directory', `${dataRoot}/tool-output/*`, rules)).toBe('allow')
       // #and the data directory (session database, auth.json) and its other contents stay refused
@@ -373,80 +376,43 @@ describe('startActionOpenCodeV2', () => {
 
     it('puts the spill directories under XDG_DATA_HOME when it is set, and not under the home', async () => {
       // #given an XDG_DATA_HOME apart from the home
-      const deps = recordingDeps(fakeServer())
-      const home = path.join(root, 'home')
-      const xdgData = path.join(root, 'xdg-data')
-      const env = {
-        RUNNER_TEMP: runnerTemp,
-        PATH: '/usr/bin',
-        XDG_CACHE_HOME: cacheHome,
-        HOME: home,
-        XDG_DATA_HOME: xdgData,
-      }
-
       // #when
-      await startActionOpenCodeV2(options({deps, env}))
+      const {rules} = await startWithDataHome({HOME: '/home/runner', XDG_DATA_HOME: '/srv/data'})
 
       // #then
-      const rules = (
-        vi.mocked(deps.startServer as StartServer).mock.calls[0]?.[0].config as {
-          permissions: readonly PermissionRuleV2[]
-        }
-      ).permissions
-      expect(evaluatePermissionV2('external_directory', `${xdgData}/opencode/shell/prj_abc/*`, rules)).toBe('allow')
-      expect(evaluatePermissionV2('external_directory', `${xdgData}/opencode/tool-output/*`, rules)).toBe('allow')
-      expect(evaluatePermissionV2('external_directory', `${xdgData}/opencode/*`, rules)).toBe('deny')
-      expect(evaluatePermissionV2('external_directory', `${home}/.local/share/opencode/shell/*`, rules)).toBe('deny')
+      expect(evaluatePermissionV2('external_directory', '/srv/data/opencode/shell/prj_abc/*', rules)).toBe('allow')
+      expect(evaluatePermissionV2('external_directory', '/srv/data/opencode/tool-output/*', rules)).toBe('allow')
+      expect(evaluatePermissionV2('external_directory', '/srv/data/opencode/*', rules)).toBe('deny')
+      expect(evaluatePermissionV2('external_directory', '/home/runner/.local/share/opencode/shell/*', rules)).toBe(
+        'deny',
+      )
     })
 
-    it('allows the exact spill paths of an absolute data home that ends in a space, as the server resolves it', async () => {
-      // #given an XDG_DATA_HOME with a trailing space, which OpenCode takes verbatim
-      const deps = recordingDeps(fakeServer())
-      const xdgData = `${path.join(root, 'xdg-data')} `
-      const env = {RUNNER_TEMP: runnerTemp, PATH: '/usr/bin', XDG_CACHE_HOME: cacheHome, XDG_DATA_HOME: xdgData}
-
+    it.each([
+      ['a trailing space', '/srv/data '],
+      ['a literal ?', '/srv/data?'],
+      ['a literal *', '/srv/data*'],
+      ['a literal [', '/srv/data['],
+      ['a backslash', String.raw`/srv/data\archive`],
+      ['an {env:...} reference', '/srv/{env:CI}'],
+      ['a {file:...} reference', '/srv/{file:secret}'],
+      ['a relative path', 'srv/data'],
+    ])('starts without a spill allowance, and warns, when the data home has %s', async (_label, xdgData) => {
+      // #given a data home that is not a plain absolute path
       // #when
-      const result = await startActionOpenCodeV2(options({deps, env}))
+      const {result, rules, logger} = await startWithDataHome({XDG_DATA_HOME: xdgData})
 
-      // #then the untrimmed paths are allowed, and the trimmed sibling is not
+      // #then the server starts, no allow names the data directory or a path the matcher would rewrite it to, and one warning says why
       expect(result.success).toBe(true)
-      const rules = (
-        vi.mocked(deps.startServer as StartServer).mock.calls[0]?.[0].config as {
-          permissions: readonly PermissionRuleV2[]
-        }
-      ).permissions
-      expect(evaluatePermissionV2('external_directory', `${xdgData}/opencode/shell/prj_abc/*`, rules)).toBe('allow')
-      expect(evaluatePermissionV2('external_directory', `${xdgData}/opencode/tool-output/*`, rules)).toBe('allow')
-      expect(evaluatePermissionV2('external_directory', `${xdgData.trim()}/opencode/shell/*`, rules)).toBe('deny')
+      expect(JSON.stringify(rules)).not.toContain('opencode/shell')
+      expect(JSON.stringify(rules)).not.toContain('tool-output')
+      expect(evaluatePermissionV2('external_directory', '/srv/data/archive/opencode/shell/*', rules)).toBe('deny')
+      expect(evaluatePermissionV2('external_directory', '/srv/data/opencode/shell/*', rules)).toBe('deny')
+      expect(logger.warning).toHaveBeenCalledWith(
+        expect.stringContaining('spilled output'),
+        expect.objectContaining({dataHome: xdgData}),
+      )
     })
-
-    it.each(['?', '*'])(
-      'starts without a spill allowance, and warns, when the data home contains a literal %s',
-      async wildcard => {
-        // #given a data home the permission rules cannot name literally
-        const logger = createMockLogger()
-        const deps = recordingDeps(fakeServer())
-        const xdgData = path.join(root, `data${wildcard}`)
-        const env = {RUNNER_TEMP: runnerTemp, PATH: '/usr/bin', XDG_CACHE_HOME: cacheHome, XDG_DATA_HOME: xdgData}
-
-        // #when
-        const result = await startActionOpenCodeV2(options({deps, env, logger}))
-
-        // #then the server starts, no allow names the data directory (nor a pattern over it), and one warning says why
-        expect(result.success).toBe(true)
-        const spawned = vi.mocked(deps.startServer as StartServer).mock.calls[0]?.[0]
-        const rules = (spawned?.config as {permissions: readonly PermissionRuleV2[]}).permissions
-        expect(JSON.stringify(rules)).not.toContain('opencode/shell')
-        expect(JSON.stringify(rules)).not.toContain('tool-output')
-        expect(evaluatePermissionV2('external_directory', `${path.join(root, 'data1')}/opencode/shell/*`, rules)).toBe(
-          'deny',
-        )
-        expect(logger.warning).toHaveBeenCalledWith(
-          expect.stringContaining('spilled output'),
-          expect.objectContaining({dataHome: xdgData}),
-        )
-      },
-    )
 
     it('leaves the environment and the config as they were when RUNNER_TEMP is unset', async () => {
       // #given no RUNNER_TEMP, as in a local run
