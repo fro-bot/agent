@@ -253,6 +253,7 @@ export async function executeOpenCodeV2(
           fetchRoute: serverHandle.fetch,
           rootSessionId,
           baseline: usageBaseline,
+          since: startTime,
           ...(ownershipLedger === undefined ? {} : {ledger: ownershipLedger}),
         }),
     }
@@ -263,6 +264,7 @@ export async function executeOpenCodeV2(
       fetchRoute: serverHandle.fetch,
       rootSessionId: sessionId,
       baseline: usageBaseline,
+      since: startTime,
       ...(ownershipLedger === undefined ? {} : {ledger: ownershipLedger}),
     })
     final = {

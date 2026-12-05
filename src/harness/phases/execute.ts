@@ -25,7 +25,7 @@ import * as core from '@actions/core'
 import {createOwnershipLedger} from '@fro-bot/runtime'
 import {resolveOutputMode} from '../../features/agent/index.js'
 import {inspectResponseFile, resolveResponseSurface} from '../../features/agent/response-file.js'
-import {combineRunUsageV2} from '../../features/agent/usage-v2.js'
+import {BOUNDED_USAGE_READ_MS, combineRunUsageV2, readUsageWithin} from '../../features/agent/usage-v2.js'
 import {BOT_LOGIN_FALLBACK} from '../../services/github/client.js'
 import {createLogger} from '../../shared/logger.js'
 import {STATE_KEYS} from '../config/state-keys.js'
@@ -194,8 +194,13 @@ async function recoverFromContextOverflow(options: ContextOverflowRecoveryOption
   }
 
   // The overflowed attempt's usage, settled: its work is stopped, so this is its final figure. The replacement's own
-  // refresh reads only the replacement, so the run's usage is the two together (`null` when this read failed).
-  const overflowedUsage = overflowedResult.refreshUsage === undefined ? null : await overflowedResult.refreshUsage()
+  // refresh reads only the replacement, so the run's usage is the two together. Started here and not awaited: the restart
+  // and its time budget must not wait on a read. It is bounded, and a read still pending then is unreadable (`null`),
+  // which blanks the totals.
+  const overflowedUsage =
+    overflowedResult.refreshUsage === undefined
+      ? Promise.resolve(null)
+      : readUsageWithin(overflowedResult.refreshUsage, BOUNDED_USAGE_READ_MS)
 
   const archiveSucceeded = await backend.archive(overflowedSessionId, execLogger)
   if (archiveSucceeded === false) {
@@ -292,7 +297,7 @@ async function recoverFromContextOverflow(options: ContextOverflowRecoveryOption
     ownershipLedger: recoveryLedger,
     ...(recoveredRefresh === undefined
       ? {}
-      : {refreshUsage: async () => combineRunUsageV2(overflowedUsage, await recoveredRefresh())}),
+      : {refreshUsage: async () => combineRunUsageV2(await overflowedUsage, await recoveredRefresh())}),
     // The overflowed session's own observation gap and unresolved ownership facts must not
     // be erased by this boundary -- see this field's doc comment and recoveryBoundaryUnresolved's.
     observationGap: overflowedResult.observationGap || recoveryExecResult.observationGap,

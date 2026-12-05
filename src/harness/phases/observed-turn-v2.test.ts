@@ -145,7 +145,7 @@ describe('withSettledUsage', () => {
 
     // #then the attempt's subtotal is not carried over
     expect(settled).toMatchObject({tokenUsage: null, cost: null, model: 'p/m'})
-    expect(formatUsageOutputs(settled)).toBeNull()
+    expect(formatUsageOutputs(settled)).toMatchObject({model: 'p/m', tokensInput: '', costUsd: ''})
   })
 
   it('publishes empty tokens and cost, with the execution model kept, when the settled root read failed', () => {

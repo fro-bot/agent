@@ -1,10 +1,12 @@
 import type {ActionOutputs} from '../../shared/types.js'
+import type {ExecutePhaseResult} from '../phases/execute.js'
 import {readFileSync} from 'node:fs'
 import {join} from 'node:path'
 import * as core from '@actions/core'
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest'
 import {parse} from 'yaml'
 import {CACHE_SAVE_STATE_VALUES} from '../../shared/cache-save-result.js'
+import {withSettledUsage} from '../phases/observed-turn-v2.js'
 import {formatUsageOutputs, setActionOutputs, setCacheSaveResultOutput, setUsageOutputs} from './outputs.js'
 
 // Mock @actions/core
@@ -267,6 +269,29 @@ describe('setUsageOutputs', () => {
       ['tokens-cache-write', ''],
       ['cost-usd', ''],
     ])
+    expect(vi.mocked(core.info)).not.toHaveBeenCalled()
+  })
+
+  it('publishes a known model, with empty counters and no line, when the totals could not be completed', () => {
+    // #given the collector's answer for an unreadable child, applied as the run applies it
+    const settled = withSettledUsage({tokenUsage: null, cost: null, model: null} as ExecutePhaseResult, {
+      tokens: null,
+      cost: null,
+      model: 'anthropic/claude-sonnet-4-5',
+    })
+
+    // #when
+    setUsageOutputs(settled)
+
+    // #then
+    expect(outputsSet()).toEqual({
+      model: 'anthropic/claude-sonnet-4-5',
+      'tokens-input': '',
+      'tokens-output': '',
+      'tokens-cache-read': '',
+      'tokens-cache-write': '',
+      'cost-usd': '',
+    })
     expect(vi.mocked(core.info)).not.toHaveBeenCalled()
   })
 

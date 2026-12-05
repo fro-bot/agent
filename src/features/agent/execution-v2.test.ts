@@ -99,6 +99,12 @@ function usageRecord(input: number, cost: number): unknown {
   }
 }
 
+/** Answers the server's list of a session's children with none, and every other route with `route`. */
+function withEmptyChildren(route: (path: string) => Promise<Response>): (path: string) => Promise<Response> {
+  return async path =>
+    path.startsWith('/api/session?') ? new Response(JSON.stringify({data: [], cursor: {}}), {status: 200}) : route(path)
+}
+
 function putCalls(server: ReturnType<typeof createFakeServer>): readonly [string, string, string, AbortSignal][] {
   return server.calls.putInstructionEntry.mock.calls as [string, string, string, AbortSignal][]
 }
@@ -147,7 +153,7 @@ describe('executeOpenCodeV2', () => {
         promptOptions(),
         logger,
         {agent: null, model: null, timeoutMs: 60_000},
-        handle(route),
+        handle(withEmptyChildren(route)),
         undefined,
         server.client,
       )
@@ -174,7 +180,7 @@ describe('executeOpenCodeV2', () => {
         promptOptions(),
         logger,
         {agent: null, model: null, timeoutMs: 60_000},
-        handle(route),
+        handle(withEmptyChildren(route)),
         ledger,
         server.client,
       )
@@ -211,7 +217,7 @@ describe('executeOpenCodeV2', () => {
           promptOptions(),
           logger,
           {agent: null, model: null, timeoutMs: 60_000},
-          handle(route),
+          handle(withEmptyChildren(route)),
           createOwnershipLedger(),
           server.client,
         )
@@ -255,7 +261,7 @@ describe('executeOpenCodeV2', () => {
         promptOptions(),
         logger,
         {agent: null, model: null, timeoutMs: 60_000, continueSessionId: ROOT_SESSION_ID},
-        handle(route),
+        handle(withEmptyChildren(route)),
         undefined,
         server.client,
       )
@@ -277,7 +283,7 @@ describe('executeOpenCodeV2', () => {
         promptOptions(),
         logger,
         {agent: null, model: null, timeoutMs: 60_000, continueSessionId: ROOT_SESSION_ID},
-        handle(route),
+        handle(withEmptyChildren(route)),
         undefined,
         server.client,
       )
@@ -299,7 +305,7 @@ describe('executeOpenCodeV2', () => {
         promptOptions(),
         logger,
         {agent: null, model: null, timeoutMs: 3_000, continueSessionId: ROOT_SESSION_ID},
-        handle(route),
+        handle(withEmptyChildren(route)),
         undefined,
         server.client,
       )
@@ -335,7 +341,7 @@ describe('executeOpenCodeV2', () => {
         {...promptOptions(), systemPromptAppend: 'append'},
         logger,
         {agent: null, model: null, timeoutMs: 3_000},
-        handle(route),
+        handle(withEmptyChildren(route)),
         ledger,
         server.client,
       )
@@ -345,6 +351,38 @@ describe('executeOpenCodeV2', () => {
       // #then what the release publishes includes the child's usage as it stood after the stop, not at the attempt
       expect(outcome.tokenUsage?.input).toBe(15)
       expect(await outcome.refreshUsage?.()).toMatchObject({tokens: {input: 60}, cost: 0.4})
+    })
+
+    it("counts a child the stream never adopted, found through the server's list of the root's children", async () => {
+      // #given a succeeded run with no ledger entry for its child, which the server lists as created during the run
+      const server = createFakeServer({onPrompt: (_, pipe) => succeedWithText(pipe)})
+      const route = vi.fn(async (path: string) => {
+        if (path.startsWith('/api/session?')) {
+          const parent = new URLSearchParams(path.slice('/api/session?'.length)).get('parentID')
+          const data =
+            parent === ROOT_SESSION_ID
+              ? [{id: 'ses_missed', parentID: ROOT_SESSION_ID, time: {created: Date.now()}}]
+              : []
+          return new Response(JSON.stringify({data, cursor: {}}), {status: 200})
+        }
+        return new Response(JSON.stringify(usageRecord(path.includes('ses_missed') ? 30 : 100, 0.1)), {status: 200})
+      })
+
+      // #when
+      const result = executeOpenCodeV2(
+        promptOptions(),
+        logger,
+        {agent: null, model: null, timeoutMs: 60_000},
+        handle(route),
+        createOwnershipLedger(),
+        server.client,
+      )
+      await advance(2_000)
+      const outcome = await result
+
+      // #then both the attempt-time figures and the release's read include it
+      expect(outcome.tokenUsage?.input).toBe(130)
+      expect(await outcome.refreshUsage?.()).toMatchObject({tokens: {input: 130}, cost: 0.2})
     })
 
     it('hands a timed-out fresh session a refresh for the release to call once the directory is quiet', async () => {
@@ -359,7 +397,7 @@ describe('executeOpenCodeV2', () => {
         {...promptOptions(), systemPromptAppend: 'append'},
         logger,
         {agent: null, model: null, timeoutMs: 3_000},
-        handle(route),
+        handle(withEmptyChildren(route)),
         undefined,
         server.client,
       )

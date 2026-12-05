@@ -13,8 +13,38 @@ function sessionRecord(input: number, cost: number, model: {providerID: string; 
   }
 }
 
-function routeOf(records: Record<string, unknown>) {
+interface ListedChild {
+  readonly id: string
+  /** `time.created` in epoch milliseconds; `undefined` leaves it out. */
+  readonly created?: number
+}
+
+/**
+ * A server answering `GET /api/session/:id` from `records` and `GET /api/session?parentID=` from `children` (an empty
+ * list for a parent it has none for; `'fail'` answers 500). Pages of one child each when `pageSize` is 1.
+ */
+function routeOf(records: Record<string, unknown>, children: Record<string, readonly ListedChild[] | 'fail'> = {}) {
   return vi.fn(async (path: string) => {
+    if (path.startsWith('/api/session?')) {
+      const query = new URLSearchParams(path.slice('/api/session?'.length))
+      const parent = query.get('parentID') ?? ''
+      const listed = children[parent] ?? []
+      if (listed === 'fail') return new Response(null, {status: 500})
+      const start = Number(query.get('cursor') ?? 0)
+      const page = listed.slice(start, start + 1)
+      const next = start + 1 < listed.length ? String(start + 1) : undefined
+      return new Response(
+        JSON.stringify({
+          data: page.map(child => ({
+            id: child.id,
+            parentID: parent,
+            ...(child.created === undefined ? {} : {time: {created: child.created}}),
+          })),
+          cursor: next === undefined ? {} : {next},
+        }),
+        {status: 200},
+      )
+    }
     const id = decodeURIComponent(path.replace('/api/session/', ''))
     return id in records ? new Response(JSON.stringify(records[id]), {status: 200}) : new Response(null, {status: 404})
   })
@@ -59,6 +89,7 @@ describe('unknown cost', () => {
     const usage = await collectRunUsageV2({
       fetchRoute: routeOf({ses_root: noCost}),
       rootSessionId: 'ses_root',
+      since: 1_000,
       baseline: null,
     })
 
@@ -72,6 +103,7 @@ describe('unknown cost', () => {
     const usage = await collectRunUsageV2({
       fetchRoute: routeOf({ses_root: sessionRecord(300, 0.4)}),
       rootSessionId: 'ses_root',
+      since: 1_000,
       baseline: parseSessionUsageV2(noCost),
     })
 
@@ -88,6 +120,7 @@ describe('unknown cost', () => {
     const usage = await collectRunUsageV2({
       fetchRoute: routeOf({ses_root: sessionRecord(300, 0.4), ses_child: noCost}),
       rootSessionId: 'ses_root',
+      since: 1_000,
       baseline: null,
       ledger,
     })
@@ -106,6 +139,7 @@ describe('unknown cost', () => {
     const usage = await collectRunUsageV2({
       fetchRoute: routeOf({ses_root: sessionRecord(300, 0.4, {providerID: 'p', id: 'm'})}),
       rootSessionId: 'ses_root',
+      since: 1_000,
       baseline: null,
       ledger,
     })
@@ -119,6 +153,7 @@ describe('unknown cost', () => {
     const usage = await collectRunUsageV2({
       fetchRoute: routeOf({ses_root: sessionRecord(300, 0)}),
       rootSessionId: 'ses_root',
+      since: 1_000,
       baseline: null,
     })
 
@@ -152,13 +187,14 @@ describe('collectRunUsageV2', () => {
     const baseline = parseSessionUsageV2(sessionRecord(100, 0.1))
 
     // #when
-    const usage = await collectRunUsageV2({fetchRoute, rootSessionId: 'ses_root', baseline, ledger})
+    const usage = await collectRunUsageV2({fetchRoute, rootSessionId: 'ses_root', since: 1_000, baseline, ledger})
 
     // #then 200 + 40 input, cost 0.3 + 0.05, and no request was made for the shell
     expect(usage.tokens).toEqual({input: 240, output: 120, reasoning: 1, cache: {read: 10, write: 5}})
     expect(usage.cost).toBeCloseTo(0.35)
     expect(usage.model).toBe('p/m')
-    expect(fetchRoute.mock.calls.map(([path]) => path)).toEqual(['/api/session/ses_root', '/api/session/ses_child'])
+    expect(fetchRoute.mock.calls.some(([path]) => path.includes('sh_1'))).toBe(false)
+    expect(fetchRoute.mock.calls.filter(([path]) => path === '/api/session/ses_child')).toHaveLength(1)
   })
 
   it('reports nothing rather than a partial when the root cannot be read', async () => {
@@ -170,12 +206,99 @@ describe('collectRunUsageV2', () => {
     const usage = await collectRunUsageV2({
       fetchRoute: routeOf({ses_child: sessionRecord(40, 0.05)}),
       rootSessionId: 'ses_root',
+      since: 1_000,
       baseline: null,
       ledger,
     })
 
     // #then
     expect(usage).toEqual({tokens: null, cost: null, model: null})
+  })
+})
+
+describe('children the ledger never heard of', () => {
+  const root = sessionRecord(300, 0.4, {providerID: 'p', id: 'm'})
+
+  it('counts a session the server lists below the root that the stream never adopted', async () => {
+    // #given a child created during the invocation (after `since`) that is in no ledger
+    const fetchRoute = routeOf(
+      {ses_root: root, ses_missed: sessionRecord(40, 0.05)},
+      {ses_root: [{id: 'ses_missed', created: 2_000}]},
+    )
+
+    // #when
+    const usage = await collectRunUsageV2({fetchRoute, rootSessionId: 'ses_root', since: 1_000, baseline: null})
+
+    // #then
+    expect(usage.tokens?.input).toBe(340)
+    expect(usage.cost).toBeCloseTo(0.45)
+  })
+
+  it('follows a grandchild, and reads a session in the ledger and in the list once', async () => {
+    // #given a tracked child with a missed child of its own, and a list that repeats the tracked child
+    const ledger = createOwnershipLedger()
+    ledger.adopt('ses_child', 'child')
+    const fetchRoute = routeOf(
+      {ses_root: root, ses_child: sessionRecord(40, 0.05), ses_grand: sessionRecord(7, 0.01)},
+      {ses_root: [{id: 'ses_child', created: 2_000}], ses_child: [{id: 'ses_grand', created: 2_100}]},
+    )
+
+    // #when
+    const usage = await collectRunUsageV2({fetchRoute, rootSessionId: 'ses_root', since: 1_000, baseline: null, ledger})
+
+    // #then 300 + 40 + 7, each read once
+    expect(usage.tokens?.input).toBe(347)
+    expect(fetchRoute.mock.calls.filter(([path]) => path === '/api/session/ses_child')).toHaveLength(1)
+  })
+
+  it('leaves out, and does not follow, a child an earlier run created', async () => {
+    // #given a continued root with an old child that has a child of its own
+    const fetchRoute = routeOf(
+      {ses_root: root, ses_old: sessionRecord(9_000, 5)},
+      {ses_root: [{id: 'ses_old', created: 500}], ses_old: [{id: 'ses_older', created: 600}]},
+    )
+
+    // #when
+    const usage = await collectRunUsageV2({fetchRoute, rootSessionId: 'ses_root', since: 1_000, baseline: null})
+
+    // #then
+    expect(usage.tokens?.input).toBe(300)
+    expect(fetchRoute.mock.calls.map(([path]) => path)).not.toContain('/api/session/ses_old')
+    expect(fetchRoute.mock.calls.some(([path]) => path.includes('parentID=ses_old'))).toBe(false)
+  })
+
+  it('follows pages of children', async () => {
+    // #given two children, one per page
+    const fetchRoute = routeOf(
+      {ses_root: root, ses_a: sessionRecord(1, 0.01), ses_b: sessionRecord(2, 0.01)},
+      {
+        ses_root: [
+          {id: 'ses_a', created: 2_000},
+          {id: 'ses_b', created: 2_000},
+        ],
+      },
+    )
+
+    // #when
+    const usage = await collectRunUsageV2({fetchRoute, rootSessionId: 'ses_root', since: 1_000, baseline: null})
+
+    // #then
+    expect(usage.tokens?.input).toBe(303)
+  })
+
+  it.each<[string, Record<string, readonly ListedChild[] | 'fail'>]>([
+    ['the list fails', {ses_root: 'fail'}],
+    ['a new session has no creation time', {ses_root: [{id: 'ses_x'}]}],
+    ['a listed session cannot be read', {ses_root: [{id: 'ses_gone', created: 2_000}]}],
+  ])('reports no totals, with the root model kept, when %s', async (_name, children) => {
+    // #given
+    const fetchRoute = routeOf({ses_root: root}, children)
+
+    // #when
+    const usage = await collectRunUsageV2({fetchRoute, rootSessionId: 'ses_root', since: 1_000, baseline: null})
+
+    // #then
+    expect(usage).toEqual({tokens: null, cost: null, model: 'p/m'})
   })
 })
 
@@ -193,6 +316,15 @@ describe('combineRunUsageV2', () => {
       cost: 0.75,
       model: 'b',
     })
+  })
+
+  it("never puts the first attempt's model in place of a replacement with none", () => {
+    // #given a replacement with totals but no known model
+    const combined = combineRunUsageV2(part(1, 0.5, 'a'), part(2, 0.25, null))
+
+    // #then the totals are summed and the model is empty
+    expect(combined).toMatchObject({tokens: {input: 3}, cost: 0.75, model: null})
+    expect(combineRunUsageV2(part(1, 0.5, 'a'), {tokens: null, cost: null, model: null}).model).toBeNull()
   })
 
   it('is unknown, not a lower bound, when either side is', () => {

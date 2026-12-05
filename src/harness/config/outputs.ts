@@ -106,16 +106,22 @@ function formatCostUsd(cost: number): string {
 }
 
 /**
- * The usage outputs of a run, or `null` when none of it is known (no turn's usage was read).
+ * The usage outputs of a run, or `null` when the run has none to report at all.
  *
- * Unreported cost is `''`, so a missing price never reads as $0; `0` only when the run reported zero. Token counts are
- * this invocation's, including delegated subagents; `model` is the root session's, whichever models its children used.
+ * `model` is the final root session's, whichever models its children used, and is published whether or not the counters
+ * are: an unreadable child blanks the totals, not the model. Counters are `''` unless the totals are complete, and
+ * unreported cost is `''` too, so a missing price never reads as $0; `0` only when the run reported zero. Token counts
+ * are this invocation's, including delegated subagents.
  */
 export function formatUsageOutputs(usage: RunUsageSnapshot | null): UsageOutputValues | null {
-  if (usage === null || usage.tokenUsage === null) return null
+  if (usage === null) return null
+  const model = sanitizeModel(usage.model ?? '')
+  if (usage.tokenUsage === null) {
+    return {model, tokensInput: '', tokensOutput: '', tokensCacheRead: '', tokensCacheWrite: '', costUsd: ''}
+  }
   const {input, output, cache} = usage.tokenUsage
   return {
-    model: sanitizeModel(usage.model ?? ''),
+    model,
     tokensInput: String(input),
     tokensOutput: String(output),
     tokensCacheRead: String(cache.read),
@@ -138,7 +144,8 @@ export function formatUsageLogLine(values: UsageOutputValues): string {
  *
  * Standalone, like `setInvocationOutcomeOutput`: `ActionOutputs` comes from `@fro-bot/runtime`, and the usage is the
  * run's final one (after background work settled), so it is passed in rather than read from a collector. With no usage
- * known every output is `''` (as `session-id` is when unknown) and no line is logged. The line goes through
+ * known every output is `''` (as `session-id` is when unknown). Without complete totals the counters are `''`, the model is
+ * still set when known, and no line is logged. The line goes through
  * `core.info`, not the injected JSON logger, so it reaches the step log as plain text.
  */
 export function setUsageOutputs(usage: RunUsageSnapshot | null): void {
@@ -149,5 +156,6 @@ export function setUsageOutputs(usage: RunUsageSnapshot | null): void {
   core.setOutput('tokens-cache-read', values?.tokensCacheRead ?? '')
   core.setOutput('tokens-cache-write', values?.tokensCacheWrite ?? '')
   core.setOutput('cost-usd', values?.costUsd ?? '')
-  if (values !== null) core.info(formatUsageLogLine(values))
+  // The line reports counters; with none to report there is nothing to compare, and no line is written.
+  if (values !== null && usage?.tokenUsage != null) core.info(formatUsageLogLine(values))
 }

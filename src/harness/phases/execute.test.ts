@@ -11,7 +11,9 @@ import type {SessionPrepPhaseResult} from './session-prep.js'
 import {buildAgentPrompt} from '@fro-bot/runtime'
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest'
 import {createMockLogger} from '../../shared/test-helpers.js'
+import {formatUsageOutputs} from '../config/outputs.js'
 import {computeDrainDeadlineMs, DEFAULT_DRAIN_TEARDOWN_RESERVE_MS, runExecute} from './execute.js'
+import {withSettledUsage} from './observed-turn-v2.js'
 
 const mocks = vi.hoisted(() => ({
   updateSession: vi.fn(),
@@ -479,6 +481,59 @@ describe('runExecute overflow recovery', () => {
 
       // #then
       expect(await result.refreshUsage?.()).toMatchObject({tokens: null, cost: null})
+    })
+
+    it('does not wait for a hung read of the overflowed attempt, keeps the restart budget, and blanks the totals', async () => {
+      // #given an overflowed attempt whose usage read never answers, under an Action deadline
+      vi.useFakeTimers({toFake: ['setTimeout', 'clearTimeout']})
+      const nowSpy = vi
+        .spyOn(Date, 'now')
+        .mockReturnValueOnce(1_000)
+        .mockReturnValueOnce(1_000)
+        .mockReturnValueOnce(1_100)
+        .mockReturnValue(1_100)
+      mocks.searchSessions.mockResolvedValue({success: true, data: []})
+      mocks.executeOpenCodeV2
+        .mockResolvedValueOnce({...createAgentResult(), refreshUsage: async () => new Promise<never>(() => undefined)})
+        .mockResolvedValueOnce({...recovered, refreshUsage: async () => usageOf(40, 0.5, 'p/second')})
+
+      try {
+        // #when the phase runs: it returns without the read having settled
+        const result = await runExecute(
+          createBootstrap(1_000),
+          createRouting(),
+          createCacheRestore(),
+          createSessionPrep(),
+          createMetrics(),
+        )
+
+        // #then the restart happened with the same remaining budget as without a read
+        expect(mocks.executeOpenCodeV2).toHaveBeenCalledTimes(2)
+        expect(mocks.executeOpenCodeV2.mock.calls[1]?.[2]?.timeoutMs).toBe(900)
+        expect(result).toMatchObject({success: true, overflowRecovery: {recovered: true}})
+
+        // #and once the bound passes, the read counts as unreadable: no totals, the replacement's model
+        const settled = result.refreshUsage?.()
+        await vi.advanceTimersByTimeAsync(2_000)
+        expect(await settled).toEqual({tokens: null, cost: null, model: 'p/second'})
+      } finally {
+        nowSpy.mockRestore()
+        vi.useRealTimers()
+      }
+    })
+
+    it("publishes no model when the replacement has totals but no known model, never the archived attempt's", async () => {
+      // #given both attempts read, the replacement reporting no model
+      const result = await restart(
+        {...createAgentResult(), refreshUsage: async () => usageOf(100, 0.25, 'p/first')},
+        {...recovered, refreshUsage: async () => ({...usageOf(40, 0.5, 'p/second'), model: null})},
+      )
+
+      // #when the release's read is applied and published
+      const settled = withSettledUsage(result, (await result.refreshUsage?.()) ?? null)
+
+      // #then
+      expect(formatUsageOutputs(settled)).toMatchObject({model: '', tokensInput: '140', costUsd: '0.75'})
     })
 
     it('has nothing to read when the replacement has nothing to read', async () => {
