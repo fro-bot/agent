@@ -119,7 +119,7 @@ vi.mock('../features/agent/index.js', () => ({
   })),
 }))
 vi.mock('../features/observability/index.js', () => ({
-  createMetricsCollector: vi.fn(() => ({start: vi.fn(), end: vi.fn(), recordError: vi.fn()})),
+  createMetricsCollector: vi.fn(() => ({start: vi.fn(), end: vi.fn(), recordError: vi.fn(), setTokenUsage: vi.fn()})),
   writeInvocationOutcomeSummary: vi.fn(),
 }))
 vi.mock('../shared/logger.js', () => ({
@@ -195,6 +195,8 @@ interface RunPlan {
   /** `expect-delivery` failed an otherwise clean run: finalize hands the run a delivery reason. */
   readonly deliveryCheck?: 'not-delivered'
   readonly sandboxRestore?: 'unsafe' | 'never-started'
+  /** The release read this usage once the directory was quiet (root plus a child), model from the root. */
+  readonly settledUsage?: true
   readonly cleanup?: 'throws'
   readonly cacheSaveOutcome?: 'persisted'
   readonly traced?: boolean
@@ -497,6 +499,15 @@ async function arrange(plan: RunPlan): Promise<void> {
   vi.mocked(runReleaseV2).mockResolvedValue({
     drain: {expired: false, cancelledCount: 0, settledCount: 0, unknownCount: 0},
     persistenceDeclineReason: undefined,
+    ...(plan.settledUsage === true
+      ? {
+          usage: {
+            tokens: {input: 140, output: 70, reasoning: 5, cache: {read: 13, write: 7}},
+            cost: 0.35,
+            model: 'root/model',
+          },
+        }
+      : {}),
   })
 }
 
@@ -888,6 +899,33 @@ describe('run with lifecycle tracing', () => {
       expect(attr(takeBack, 'fro_bot.outcome')).toBe('failed')
       expect(attr(takeBack, 'fro_bot.reason')).toBe('not-restored')
       expect(takeBack.events?.some(event => event.name === 'exception')).toBe(true)
+    })
+
+    it('a take-back that throws after the release still publishes the settled usage, as exactly one line', async () => {
+      // #given a settled read of 140 input tokens, and a sandbox that is not restored (the run throws before finalize)
+      const {exitCode} = await execute({sandboxRestore: 'unsafe', settledUsage: true})
+
+      // #then the outputs and the one usage line come from the settled snapshot, not from a finalize that never ran
+      const core = await import('@actions/core')
+      const usageLines = vi.mocked(core.info).mock.calls.filter(([line]) => String(line).startsWith('fro-bot usage:'))
+      expect(exitCode).toBe(1)
+      expect(usageLines).toEqual([
+        [
+          'fro-bot usage: model=root/model tokens-input=140 tokens-output=70 tokens-cache-read=13 tokens-cache-write=7 cost-usd=0.35 scope=invocation',
+        ],
+      ])
+      expect(vi.mocked(core.setOutput)).toHaveBeenCalledWith('tokens-input', '140')
+      expect(vi.mocked(core.setOutput).mock.calls.filter(([name]) => name === 'tokens-input')).toHaveLength(1)
+    })
+
+    it('a take-back that throws with no settled usage sets empty usage outputs and writes no usage line', async () => {
+      // #given
+      await execute({sandboxRestore: 'unsafe'})
+
+      // #then
+      const core = await import('@actions/core')
+      expect(vi.mocked(core.setOutput)).toHaveBeenCalledWith('tokens-input', '')
+      expect(vi.mocked(core.info).mock.calls.some(([line]) => String(line).startsWith('fro-bot usage:'))).toBe(false)
     })
 
     it('an uncaught throw: the reached spans, the exception on its span, cleanup and report; exit 1', async () => {

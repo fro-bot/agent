@@ -1,5 +1,6 @@
 import type {OpenCodeV2ServerHandle, SessionSearchResult} from '@fro-bot/runtime'
 import type {executeOpenCodeV2} from '../../features/agent/execution-v2.js'
+import type {AgentResultV2} from '../../features/agent/live-observation-v2.js'
 import type {AgentResult} from '../../features/agent/types.js'
 import type {MetricsCollector} from '../../features/observability/index.js'
 import type {LifecycleSpan} from '../../shared/lifecycle-tracer.js'
@@ -238,6 +239,12 @@ function createMetrics(): MetricsCollector {
   }
 }
 
+async function restart(first: AgentResultV2, second: AgentResultV2) {
+  mocks.searchSessions.mockResolvedValue({success: true, data: []})
+  mocks.executeOpenCodeV2.mockResolvedValueOnce(first).mockResolvedValueOnce(second)
+  return runExecute(createBootstrap(0), createRouting(), createCacheRestore(), createSessionPrep(), createMetrics())
+}
+
 describe('runExecute overflow recovery', () => {
   beforeEach(() => {
     vi.clearAllMocks()
@@ -412,6 +419,102 @@ describe('runExecute overflow recovery', () => {
       sessionId: 'recovered-session',
       commentsPosted: 1,
       overflowRecovery: {recovered: true, archivedSessionId: 'overflowed-session', archiveSucceeded: true},
+    })
+  })
+
+  describe('the usage an overflow restart hands the release', () => {
+    const source = (rootSessionId: string, vouched = true) => ({rootSessionId, baseline: null, since: 1_000, vouched})
+    const recovered = createAgentResult({
+      success: true,
+      exitCode: 0,
+      error: null,
+      sessionId: 'recovered-session',
+      llmError: null,
+    })
+
+    it("keeps both attempts' roots, the first one retained from before the archive, in order", async () => {
+      // #given
+      const result = await restart(
+        {...createAgentResult(), usageSources: [source('overflowed-session')]},
+        {...recovered, usageSources: [source('recovered-session')]},
+      )
+
+      // #then
+      expect(result.usageSources?.map(entry => entry.rootSessionId)).toEqual([
+        'overflowed-session',
+        'recovered-session',
+      ])
+    })
+
+    it("keeps the first attempt's tracked children on its source, taken before the archive", async () => {
+      // #given the first attempt tracked a child in its own ledger, which the restart then replaces
+      mocks.searchSessions.mockResolvedValue({success: true, data: []})
+      mocks.executeOpenCodeV2
+        .mockImplementationOnce(async (_prompt, _logger, _config, _handle, ledger) => {
+          // Settled, so the drain has nothing to stop and the restart is safe.
+          ledger?.adopt('ses_kid', 'child')
+          ledger?.settle('ses_kid')
+          return {...createAgentResult(), usageSources: [source('overflowed-session')]}
+        })
+        .mockResolvedValueOnce({...recovered, usageSources: [source('recovered-session')]})
+
+      // #when
+      const result = await runExecute(
+        createBootstrap(0),
+        createRouting(),
+        createCacheRestore(),
+        createSessionPrep(),
+        createMetrics(),
+      )
+
+      // #then only the first attempt's source carries it
+      expect(result.usageSources?.map(entry => entry.tracked)).toEqual([['ses_kid'], undefined])
+    })
+
+    it('has nothing to read when either attempt has no source', async () => {
+      // #given / #when / #then
+      expect(
+        (await restart(createAgentResult(), {...recovered, usageSources: [source('r')]})).usageSources,
+      ).toBeUndefined()
+      expect(
+        (await restart({...createAgentResult(), usageSources: [source('o')]}, recovered)).usageSources,
+      ).toBeUndefined()
+    })
+
+    it('reads no usage on the launch path: a server whose session reads hang cannot delay or stop the restart', async () => {
+      // #given an eligible overflow under an Action deadline, and a server whose every request hangs
+      const hanging = vi.fn(async (_path: string): Promise<Response> => new Promise<Response>(() => undefined))
+      const cacheRestore = createCacheRestore()
+      const serverHandle = {...cacheRestore.serverHandle, fetch: hanging} as unknown as OpenCodeV2ServerHandle
+      const nowSpy = vi
+        .spyOn(Date, 'now')
+        .mockReturnValueOnce(1_000)
+        .mockReturnValueOnce(1_000)
+        .mockReturnValueOnce(1_100)
+        .mockReturnValue(1_100)
+      mocks.searchSessions.mockResolvedValue({success: true, data: []})
+      mocks.executeOpenCodeV2
+        .mockResolvedValueOnce({...createAgentResult(), usageSources: [source('overflowed-session')]})
+        .mockResolvedValueOnce({...recovered, usageSources: [source('recovered-session')]})
+
+      try {
+        // #when
+        const result = await runExecute(
+          createBootstrap(1_000),
+          createRouting(),
+          {...cacheRestore, serverHandle},
+          createSessionPrep(),
+          createMetrics(),
+        )
+
+        // #then the restart ran with its full remaining budget and nothing was requested of the server
+        expect(mocks.executeOpenCodeV2).toHaveBeenCalledTimes(2)
+        expect(mocks.executeOpenCodeV2.mock.calls[1]?.[2]?.timeoutMs).toBe(900)
+        expect(result).toMatchObject({success: true, overflowRecovery: {recovered: true}})
+        expect(hanging).not.toHaveBeenCalled()
+      } finally {
+        nowSpy.mockRestore()
+      }
     })
   })
 
