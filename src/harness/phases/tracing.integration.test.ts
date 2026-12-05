@@ -575,6 +575,8 @@ describe.skipIf(!enabled)('Action tracing against the real OpenCode V2 binary an
     expect(root?.attrs['fro_bot.run.attempt']).toBe('3')
     expect(root?.attrs['fro_bot.job']).toBe('review')
     expect(root?.attrs['fro_bot.trigger']).toBe('pull_request')
+    // #and the root `invoke_agent` span carries the invoke's own final answer (the scripted run's last text step) as its Langfuse output
+    expect(String(root?.attrs['langfuse.observation.output'])).toContain('env dumped')
 
     // #and the stop line says the batches were acknowledged by the collector
     const stopLine = vi.mocked(turn.relayLog.info).mock.calls.find(call => call[0] === 'Trace relay stopped')

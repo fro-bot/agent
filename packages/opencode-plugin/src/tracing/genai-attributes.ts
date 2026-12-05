@@ -320,6 +320,12 @@ function invokeSpan(record: InvokeRecord, options: AttributeOptions): PendingSpa
     if (messages.length > 0)
       attributes['gen_ai.input.messages'] = contentAttribute(messages, CONTENT_MAX_CHARS.prompt, true)
   }
+  const outputKey = 'langfuse.observation.output'
+  if (record.outputOmission !== undefined) omitted.push(`${outputKey}:${record.outputOmission}`)
+  if (record.outputTexts !== undefined) {
+    const output = extractOutputMessages({texts: record.outputTexts, reasoning: [], toolCalls: []})
+    if (output !== undefined) attributes[outputKey] = contentAttribute(output, CONTENT_MAX_CHARS.outputMessages)
+  }
 
   return {
     traceId: record.traceId,

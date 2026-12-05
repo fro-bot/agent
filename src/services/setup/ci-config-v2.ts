@@ -36,9 +36,9 @@ export interface CIConfigV2Inputs {
    */
   readonly agentTmpDirectory?: string
   /**
-   * `isolate-agent` runs: the subdirectories of OpenCode's data directory where it spills the agent's own long shell output
-   * and truncated tool output (`SANDBOX_SHELL_OUTPUT_DIRECTORY`, `SANDBOX_TOOL_OUTPUT_DIRECTORY`), so the agent can read
-   * them back (fro-bot/agent#2440). Each becomes one allow, covering the project-id subdirectory below it. Never the data
+   * The subdirectories of OpenCode's data directory where it spills the agent's own long shell output and truncated tool
+   * output, so the agent can read them back (fro-bot/agent#2440): `SANDBOX_SHELL_OUTPUT_DIRECTORY` and
+   * `SANDBOX_TOOL_OUTPUT_DIRECTORY` on an `isolate-agent` run, the server's own `<data>/opencode/{shell,tool-output}` otherwise. Each becomes one allow, covering the project-id subdirectory below it. Never the data
    * directory itself: the session database and `auth.json` are there.
    */
   readonly agentOutputDirectories?: readonly string[]

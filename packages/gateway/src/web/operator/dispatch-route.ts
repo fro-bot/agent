@@ -25,6 +25,7 @@
 import type {Hono} from 'hono'
 import type {DispatchOutcome, DispatchWorkflow} from '../../github/dispatch.js'
 import type {RateLimiter} from '../../http/rate-limit.js'
+import type {OperatorDispatchErrorBody, OperatorDispatchResponse} from '../../operator-contract/dispatch.js'
 import type {DenylistCache} from '../../redaction/denylist.js'
 import type {AuditLogger} from '../audit.js'
 import type {DurableSessionStore} from '../auth/session.js'
@@ -125,11 +126,11 @@ export function buildDispatchRoute(app: Hono, deps: DispatchRouteDeps): void {
       body = await c.req.json()
     } catch {
       deps.logger.warn({githubUserId, gate: 'bad-body'}, 'dispatch: denied — invalid JSON body')
-      return c.json({error: 'bad request'}, 400)
+      return c.json({error: 'bad request'} satisfies OperatorDispatchErrorBody, 400)
     }
     if (body === null || typeof body !== 'object' || Array.isArray(body)) {
       deps.logger.warn({githubUserId, gate: 'bad-body'}, 'dispatch: denied — body is not a plain object')
-      return c.json({error: 'bad request'}, 400)
+      return c.json({error: 'bad request'} satisfies OperatorDispatchErrorBody, 400)
     }
 
     const bodyObj = body as Record<string, unknown>
@@ -137,19 +138,19 @@ export function buildDispatchRoute(app: Hono, deps: DispatchRouteDeps): void {
     const taskField = bodyObj.task
     if (typeof repoField !== 'string' || typeof taskField !== 'string' || taskField.trim().length === 0) {
       deps.logger.warn({githubUserId, gate: 'bad-body'}, 'dispatch: denied — missing or empty dispatch field')
-      return c.json({error: 'bad request'}, 400)
+      return c.json({error: 'bad request'} satisfies OperatorDispatchErrorBody, 400)
     }
 
     const parsedRepo = parseRepoSlug(repoField)
     if (parsedRepo.success === false) {
       deps.logger.warn({githubUserId, gate: 'bad-body'}, 'dispatch: denied — repo field must be owner/repo format')
-      return c.json({error: 'bad request'}, 400)
+      return c.json({error: 'bad request'} satisfies OperatorDispatchErrorBody, 400)
     }
     const {owner, repo} = parsedRepo.data
     const idempotencyKeyField = bodyObj.idempotencyKey
     if (typeof idempotencyKeyField === 'string' && idempotencyKeyField.length > IDEMPOTENCY_KEY_MAX_LENGTH) {
       deps.logger.warn({githubUserId, gate: 'bad-body'}, 'dispatch: denied — idempotency key is too long')
-      return c.json({error: 'bad request'}, 400)
+      return c.json({error: 'bad request'} satisfies OperatorDispatchErrorBody, 400)
     }
     const idempotencyKey =
       typeof idempotencyKeyField === 'string' && idempotencyKeyField.length > 0 ? idempotencyKeyField : undefined
@@ -178,21 +179,27 @@ export function buildDispatchRoute(app: Hono, deps: DispatchRouteDeps): void {
         const completed = completedDispatches.get(idempotencyMapKey)
         if (completed !== undefined && deps.now() < completed.expiresAt) {
           if (completed.fingerprint !== fingerprint) {
-            return c.json({error: 'idempotency key reuse with different request'}, 400)
+            return c.json(
+              {error: 'idempotency key reuse with different request'} satisfies OperatorDispatchErrorBody,
+              400,
+            )
           }
-          return c.json({outcome: completed.outcome}, 200)
+          return c.json({outcome: completed.outcome} satisfies OperatorDispatchResponse, 200)
         }
         if (completed !== undefined) completedDispatches.delete(idempotencyMapKey)
 
         const inFlight = inFlightDispatches.get(idempotencyMapKey)
         if (inFlight !== undefined) {
           if (inFlight.fingerprint !== fingerprint) {
-            return c.json({error: 'idempotency key reuse with different request'}, 400)
+            return c.json(
+              {error: 'idempotency key reuse with different request'} satisfies OperatorDispatchErrorBody,
+              400,
+            )
           }
           try {
-            return c.json({outcome: await inFlight.promise}, 200)
+            return c.json({outcome: await inFlight.promise} satisfies OperatorDispatchResponse, 200)
           } catch {
-            return c.json({error: 'internal error'}, 500)
+            return c.json({error: 'internal error'} satisfies OperatorDispatchErrorBody, 500)
           }
         }
 
@@ -200,7 +207,7 @@ export function buildDispatchRoute(app: Hono, deps: DispatchRouteDeps): void {
         // from independent in-process eviction (or an inconsistent/injected guard).
         // Do not dispatch twice.
         deps.logger.warn({githubUserId, gate: 'idempotent'}, 'dispatch: idempotency outcome unavailable')
-        return c.json({error: 'internal error'}, 500)
+        return c.json({error: 'internal error'} satisfies OperatorDispatchErrorBody, 500)
       }
 
       deps.idempotencyGuard.reserve(githubUserId, idempotencyKey, randomUUID())
@@ -220,9 +227,9 @@ export function buildDispatchRoute(app: Hono, deps: DispatchRouteDeps): void {
           pruneCompletedDispatches(completedDispatches, deps.now())
         }
         emitDispatchAudit(deps.auditLogger, outcome, githubUserId, boundOwner, boundRepo)
-        return c.json({outcome}, 200)
+        return c.json({outcome} satisfies OperatorDispatchResponse, 200)
       } catch {
-        return c.json({error: 'internal error'}, 500)
+        return c.json({error: 'internal error'} satisfies OperatorDispatchErrorBody, 500)
       } finally {
         inFlightDispatches.delete(idempotencyMapKey)
         if (committed === false) deps.idempotencyGuard.rollback(githubUserId, idempotencyKey)
@@ -232,9 +239,9 @@ export function buildDispatchRoute(app: Hono, deps: DispatchRouteDeps): void {
     try {
       const outcome = await deps.dispatchWorkflow(boundOwner, boundRepo, taskField)
       emitDispatchAudit(deps.auditLogger, outcome, githubUserId, boundOwner, boundRepo)
-      return c.json({outcome}, 200)
+      return c.json({outcome} satisfies OperatorDispatchResponse, 200)
     } catch {
-      return c.json({error: 'internal error'}, 500)
+      return c.json({error: 'internal error'} satisfies OperatorDispatchErrorBody, 500)
     }
   })
 }
