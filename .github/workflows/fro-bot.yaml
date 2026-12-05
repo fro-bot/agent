@@ -311,17 +311,6 @@ jobs:
       )
     name: Fro Bot
     runs-on: ubuntu-latest
-    env:
-      # A dispatch by the fro-bot/.github dispatcher (fro-bot[bot], contract heading in the prompt) runs the isolated branch-pr step.
-      CROSS_REPO_DISPATCH: >-
-        ${{
-          github.event_name == 'workflow_dispatch' &&
-          github.actor == 'fro-bot[bot]' &&
-          github.workflow_ref == format('{0}/.github/workflows/fro-bot.yaml@refs/heads/main', github.repository) &&
-          github.event.inputs.release-tag == '' &&
-          github.event.inputs.correlation-id == '' &&
-          contains(github.event.inputs.prompt, '--- fro-bot cross-repo receipt contract (machine-readable, do not omit) ---')
-        }}
     outputs:
       # 'true' only when a release-notes run left a non-empty release-notes-candidate.md
       # (set by the "Detect release-notes candidate" step). Job outputs are strings; the
@@ -389,18 +378,16 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
           ref: ${{ steps.prehead.outputs.ref }}
-          # Direct autonomous schedule/dispatch and release-tag narration use
-          # github.token. Reusable callers and all other triggers retain the PAT.
-          token: ${{ github.event.inputs.release-tag != '' && github.token || ((github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && github.workflow_ref == format('{0}/.github/workflows/fro-bot.yaml@{1}', github.repository, github.ref) && github.token) || secrets.FRO_BOT_PAT }}
+          # Release-tag narration uses github.token; everything else uses the PAT.
+          token: ${{ github.event.inputs.release-tag != '' && github.token || secrets.FRO_BOT_PAT }}
 
       - name: Setup Node.js and Bun
         uses: ./.github/actions/setup
 
       # Gathers #1598 runtime-verification evidence across the four owners the
-      # roster spans. Daily-schedule only: the App token minted below is scoped
-      # to a single owner, so this step uses FRO_BOT_PAT instead -- confined to
-      # this step's own env, never job- or workflow-level. Fail-soft: a
-      # collector failure must never block the daily report.
+      # roster spans. Daily-schedule only, with FRO_BOT_PAT confined to this
+      # step's own env. Fail-soft: a collector failure must never block the
+      # daily report.
       - name: 'Gather #1598 runtime-verification evidence'
         if: >-
           ${{
@@ -421,14 +408,6 @@ jobs:
         id: budget
         env:
           JOB_START_EPOCH_MS: ${{ steps.job-start.outputs.epoch-ms }}
-          # Same condition as the mint step's `if:` below, from event metadata only. Step env
-          # outranks an earlier $GITHUB_ENV write; it only picks a timeout, never a credential.
-          MINT_APP_TOKEN: >-
-            ${{
-              github.workflow_ref == format('{0}/.github/workflows/fro-bot.yaml@{1}', github.repository, github.ref) &&
-              ((github.event_name == 'schedule' && github.event.inputs.release-tag == '') ||
-               (github.event_name == 'workflow_dispatch' && github.event.inputs.release-tag == ''))
-            }}
         # Derives the action's execution deadline from the job-wide 75-minute cap minus an
         # explicit 15-minute reserve for the action's own teardown (drain owned background
         # work, cancel what will not settle, write a job summary, publish a response) --
@@ -453,13 +432,8 @@ jobs:
         # elapsed pre-action time rather than overstating it -- treat it as an approximation
         # the reserve below is sized to comfortably absorb, not an exact clock.
         #
-        # App-token runs (MINT_APP_TOKEN) get a 45-minute ceiling, not the 60 the arithmetic
-        # allows: the token minted right after this step expires about 60 minutes later, and the
-        # action still needs setup before and reporting after the execution deadline. Mint time
-        # comes out of the reserve. Other runs keep the 60-minute ceiling.
-        #
         # Release-notes narration keeps its own tighter ceiling (600000ms / 10 minutes,
-        # unrelated to the 45- and 60-minute ones -- it exists so an unroutable model or provider
+        # unrelated to the 60-minute one -- it exists so an unroutable model or provider
         # stall fails fast) but is now bounded by the same remaining-job-lifetime check below
         # instead of being handed that fixed value regardless of how much job time is left.
         run: |
@@ -470,7 +444,6 @@ jobs:
           job_cap_ms=$(( 75 * 60 * 1000 ))
           reserve_ms=$(( 15 * 60 * 1000 ))
           max_budget_ms=3600000
-          app_token_max_budget_ms=2700000
           narration_max_budget_ms=600000
           min_budget_ms=300000
           available_ms=$(( job_cap_ms - reserve_ms - elapsed_ms ))
@@ -481,7 +454,6 @@ jobs:
             echo "::error::Refusing to launch the action: ${elapsed_min}m already elapsed against a ${cap_min}m job cap with a ${reserve_min}m teardown reserve, leaving too little of the job budget to admit a run safely. Failing before launch beats handing the action a deadline it cannot honor." >&2
             exit 1
           fi
-          if [ "${MINT_APP_TOKEN}" = 'true' ]; then max_budget_ms=${app_token_max_budget_ms}; fi
           budget_ms=${available_ms}
           if [ "${budget_ms}" -gt "${max_budget_ms}" ]; then budget_ms=${max_budget_ms}; fi
           narration_budget_ms=${available_ms}
@@ -489,37 +461,17 @@ jobs:
           echo "timeout-ms=${budget_ms}" >> "$GITHUB_OUTPUT"
           echo "narration-timeout-ms=${narration_budget_ms}" >> "$GITHUB_OUTPUT"
 
-      # Dispatch-only: the isolated agent's key proxy brokers the remote MCP headers, so the token never reaches the model.
-      - name: Build the trace MCP config (cross-repo dispatch)
+      # Remote MCP servers reach the agent only on schedule and workflow_dispatch; other triggers drop them.
+      - name: Build the trace MCP config
         id: traces-mcp
-        if: ${{ env.CROSS_REPO_DISPATCH == 'true' }}
+        if: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
         uses: fro-bot/.github/.github/actions/traces-mcp-config@3a2ef2b2d4af5cee381e7a5a48de4e1e8821fd6d
         with:
           mode: merge
           opencode-config: ${{ secrets.OPENCODE_CONFIG }}
           traces-token: ${{ secrets.TRACES_READER_TOKEN }}
 
-      # Direct autonomous schedule/dispatch runs mint a short-lived owner-wide
-      # App token. The token expires about 60 minutes after the mint, so this step
-      # runs immediately before the agent: the 45-minute budget cap in "Compute
-      # action execution budget" plus action setup and reporting stays inside that
-      # lifetime. App credentials are scoped to this plain run step only; release
-      # narration and reusable callers retain their existing token paths.
-      - name: Mint owner-wide workflow App token
-        id: mint-app-token
-        if: >-
-          ${{
-            github.workflow_ref == format('{0}/.github/workflows/fro-bot.yaml@{1}', github.repository, github.ref) &&
-            ((github.event_name == 'schedule' && github.event.inputs.release-tag == '') ||
-             (github.event_name == 'workflow_dispatch' && github.event.inputs.release-tag == ''))
-          }}
-        run: node --experimental-strip-types scripts/harness/mint-app-token.ts
-        env:
-          APPLICATION_ID: ${{ secrets.APPLICATION_ID }}
-          APPLICATION_PRIVATE_KEY: ${{ secrets.APPLICATION_PRIVATE_KEY }}
-
       - name: Run Fro Bot
-        if: ${{ env.CROSS_REPO_DISPATCH != 'true' }}
         uses: ./
         env:
           OPENCODE_PROMPT_ARTIFACT: 'true'
@@ -556,25 +508,22 @@ jobs:
           # AWS, which would demand KMS grants the session-state policy does not have.
           # The bucket is SSE-S3.
           s3-sse-encryption: AES256
-          # Direct autonomous runs use the minted owner-wide App token;
-          # release-tag narration uses github.token; all other paths retain the PAT.
-          github-token: ${{ steps.mint-app-token.outputs.github-token || (github.event.inputs.release-tag != '' && github.token) || secrets.FRO_BOT_PAT }}
+          # Release-tag narration uses github.token; everything else uses the PAT.
+          github-token: ${{ github.event.inputs.release-tag != '' && github.token || secrets.FRO_BOT_PAT }}
           model: ${{ inputs.model || vars.FRO_BOT_MODEL }}
-          opencode-config: ${{ secrets.OPENCODE_CONFIG }}
+          opencode-config: ${{ steps.traces-mcp.outputs.opencode-config || secrets.OPENCODE_CONFIG }}
           systematic-config: ${{ vars.FRO_BOT_SYSTEMATIC_CONFIG }}
-          # Wiki paths opt into branch-pr explicitly so delivery contract is
-          # self-documenting and decoupled from prompt-wording drift. Correlation
-          # and custom-prompt paths opt into working-dir explicitly. The remaining
-          # manual fallback uses public auto compatibility mode, which always
-          # resolves to working-dir.
-          # See docs/plans/2026-04-17-001-fix-manual-delivery-mode-plan.md.
+          # Release-notes narration and the daily report stay in the working directory; every other
+          # schedule and dispatch run (custom prompts, the wiki update) can push a branch and open a PR.
           output-mode: >-
             ${{
               (github.event.inputs.correlation-id != '' && 'working-dir')
-              || (inputs.prompt != '' && 'working-dir')
-              || (github.event_name == 'workflow_dispatch' && github.event.inputs.use-wiki-prompt == 'true' && 'branch-pr')
-              || (github.event_name == 'schedule' && github.event.schedule == '0 20 * * 0' && 'branch-pr')
-              || 'auto'
+              || (inputs.prompt != '' && 'branch-pr')
+              || (github.event.inputs.prompt != '' && 'branch-pr')
+              || (github.event.inputs.use-wiki-prompt == 'true' && 'branch-pr')
+              || (github.event.inputs.use-schedule-prompt == 'true' && 'working-dir')
+              || (github.event_name == 'schedule' && github.event.schedule != '0 20 * * 0' && 'working-dir')
+              || 'branch-pr'
             }}
           prompt: ${{ env.PROMPT }}
           # Correlation-id-tagged dispatches (release-notes narration) post nothing to
@@ -607,45 +556,6 @@ jobs:
           # phases, its post step, and its setup adapters. That's deferred to its own change;
           # this step only closes the pre-action (job-level) gap.
           timeout: ${{ github.event.inputs.correlation-id != '' && steps.budget.outputs.narration-timeout-ms || steps.budget.outputs.timeout-ms }}
-
-      # `uses: ./` can't run isolated, so dispatches use the pinned release.
-      - name: Run Fro Bot (cross-repo dispatch)
-        if: ${{ env.CROSS_REPO_DISPATCH == 'true' }}
-        uses: fro-bot/agent@4f5f8bbcd9659c14729a12204f4a13815eae5c99 # v0.162.0
-        env:
-          AWS_ACCESS_KEY_ID: ${{ secrets.FRO_BOT_S3_ACCESS_KEY_ID }}
-          AWS_SECRET_ACCESS_KEY: ${{ secrets.FRO_BOT_S3_SECRET_ACCESS_KEY }}
-          PROMPT: >-
-            ${{
-              (inputs.prompt != '' && inputs.prompt)
-              || (github.event_name == 'workflow_dispatch' && github.event.inputs.prompt != '' && github.event.inputs.prompt)
-              || (github.event_name == 'workflow_dispatch' && github.event.inputs.use-wiki-prompt == 'true' && env.WIKI_PROMPT)
-              || (github.event_name == 'workflow_dispatch' && github.event.inputs.use-schedule-prompt == 'true' && env.SCHEDULE_PROMPT)
-              || (github.event_name == 'schedule' && github.event.schedule == '0 20 * * 0' && env.WIKI_PROMPT)
-              || (github.event_name == 'schedule' && env.SCHEDULE_PROMPT)
-              || ''
-            }}
-        with:
-          # Under isolation the model pushes through the run's gh credential helper (FRO_BOT_PAT).
-          isolate-agent: 'true'
-          output-mode: branch-pr
-          response-mode: github
-          auth-json: ${{ secrets.OPENCODE_AUTH_JSON }}
-          trusted-head-sha: ${{ steps.prehead.outputs.ref }}
-          trace-endpoint: ${{ steps.prehead.outputs.trace == 'true' && github.workflow_ref == format('{0}/.github/workflows/fro-bot.yaml@{1}', github.repository, github.ref) && 'https://traces.fro.bot/fro-bot/v1/traces' || '' }}
-          trace-headers: "${{ steps.prehead.outputs.trace == 'true' && github.workflow_ref == format('{0}/.github/workflows/fro-bot.yaml@{1}', github.repository, github.ref) && format('Authorization: Bearer {0}', secrets.FRO_BOT_TRACE_TOKEN) || '' }}"
-          s3-backup: 'true'
-          s3-bucket: ${{ vars.FRO_BOT_S3_BUCKET }}
-          aws-region: ${{ vars.FRO_BOT_S3_REGION }}
-          s3-prefix: ${{ vars.FRO_BOT_S3_PREFIX }}
-          s3-expected-bucket-owner: ${{ vars.FRO_BOT_S3_EXPECTED_BUCKET_OWNER }}
-          s3-sse-encryption: AES256
-          github-token: ${{ secrets.FRO_BOT_PAT }}
-          model: ${{ inputs.model || vars.FRO_BOT_MODEL }}
-          opencode-config: ${{ steps.traces-mcp.outputs.opencode-config }}
-          systematic-config: ${{ vars.FRO_BOT_SYSTEMATIC_CONFIG }}
-          prompt: ${{ env.PROMPT }}
-          timeout: ${{ steps.budget.outputs.timeout-ms }}
 
       - name: Detect release-notes candidate
         id: candidate
