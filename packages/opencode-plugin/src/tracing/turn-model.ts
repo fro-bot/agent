@@ -1597,7 +1597,17 @@ export function createTurnModel(options: {
   function onStepEnded(o: Extract<Observation, {kind: 'step.ended'}>): void {
     const node = sessions.get(o.sessionId)
     const request = node?.stepOwner.get(o.messageId)
-    if (node === undefined || request === undefined) return
+    if (node === undefined) return
+    // Cut off at the output limit, even when nothing tracks the step (its hook was lost, so it has no request): what follows is
+    // a continuation, never the whole answer.
+    if (
+      o.finish === 'length' &&
+      (request === undefined || request.requestKind === 'primary') &&
+      node.active !== undefined
+    ) {
+      invokeOf(node, node.active.trace).cutOff = true
+    }
+    if (request === undefined) return
     // Settled: held tool spans keep their verdict if the binding was certain all the way here (emitRequest releases them).
     request.certainty.stepEnded = request.certainty.certain
     request.finishReason = o.finish
@@ -1606,9 +1616,6 @@ export function createTurnModel(options: {
     request.cost = o.cost
     if (o.finish === undefined) request.gaps.add('finishReason')
     if (o.usage === undefined) request.gaps.add('usage')
-    if (o.finish === 'length' && request.requestKind === 'primary' && node.active !== undefined) {
-      invokeOf(node, node.active.trace).cutOff = true
-    }
     settleInvokeOutput(node, request, request.certainty.stepEnded && o.finish !== 'tool-calls')
     emitRequest(request, o.at, 'ok')
     removeRequest(node, request)

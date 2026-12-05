@@ -558,6 +558,34 @@ describe('recorded fixtures', () => {
     expect(model.stats().heldInvokeOutputChars).toBe(0)
   })
 
+  it('exports no answer when the length step’s hook was lost and a stop continuation was captured', () => {
+    // #given a primary step cut off at the limit whose hook is only a time (a named inbox drop), then a captured continuation
+    const s = script()
+    s.started('p')
+    const lostAt = lastAt(s.out) + 1
+    s.out.push({kind: 'loss', at: lostAt, sessionIds: ['p'], reason: 'inbox-full', hookAt: new Map([['p', lostAt]])})
+    s.at(lostAt)
+    s.stepStarted('p', 'lost', lostAt)
+    s.text('p', 'lost', 'head')
+    s.out.push({kind: 'step.ended', sessionId: 'p', messageId: 'lost', at: lastAt(s.out) + 1, finish: 'length'})
+    s.at(lastAt(s.out))
+    s.request('p')
+    s.stepStarted('p', 'tail')
+    s.text('p', 'tail', 'tail')
+    s.stepEnded('p', 'tail')
+    s.ended('p')
+
+    // #when the invoke is replayed and exported
+    const {records, model} = replay(s.out)
+    const [root] = roots(records)
+    if (root === undefined) throw new Error('missing root invoke')
+
+    // #then the chat keeps the tail, but the invoke claims no answer
+    expect(chats(records).flatMap(chat => chat.texts)).toEqual(['tail'])
+    expect(toExportSpan(root, {}, createScrubber()).attributes).not.toHaveProperty(['langfuse.observation.output'])
+    expect(model.stats().heldInvokeOutputChars).toBe(0)
+  })
+
   it('still exports the final answer after an intermediate tool-calls step', () => {
     // #given a step that asked for tools, then a step that stopped
     // #when the invoke is replayed and exported
