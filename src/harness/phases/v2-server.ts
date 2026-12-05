@@ -57,6 +57,7 @@ import {
   arePluginsCachedV2,
   installPluginsV2,
   resolveCacheHome,
+  resolveDataHome,
   resolvePluginSpecsV2,
 } from '../../services/setup/plugin-install-v2.js'
 import {admitRepoSkills, discardRepoSkillsStaging} from '../../services/setup/repo-skills.js'
@@ -237,6 +238,28 @@ const DEFAULT_AGENT_LIST_RETRY: AgentListRetryPolicy = {
 
 function isTimeoutOrAbort(error: unknown): boolean {
   return error instanceof Error && (error.name === 'TimeoutError' || error.name === 'AbortError')
+}
+
+// A plain absolute path only: the permission matcher and the config reader give `* ? [ { \` meaning, so anything else gets no allowance.
+const PLAIN_DATA_HOME = /^\/[\w./-]+$/
+
+/**
+ * Where the server spills long shell output and truncated tool output, which the agent reads back (fro-bot/agent#2440): the
+ * two subdirectories of its own data directory, never the directory itself (the session database and `auth.json` are there).
+ * Optional, so a data home that is not a plain path gets a warning and no allowance, never a failed start.
+ */
+function resolveSpillDirectories(env: NodeJS.ProcessEnv, logger: Logger): readonly string[] {
+  const dataHome = resolveDataHome(env)
+  if (!PLAIN_DATA_HOME.test(dataHome)) {
+    logger.warning(
+      'Not allowing the agent to read its spilled output: the data directory is not a plain absolute path',
+      {
+        dataHome,
+      },
+    )
+    return []
+  }
+  return [path.join(dataHome, 'opencode', 'shell'), path.join(dataHome, 'opencode', 'tool-output')]
 }
 
 /**
@@ -492,6 +515,7 @@ export async function startActionOpenCodeV2(
     // instead, made before the config that allows it (fro-bot/agent#2440).
     const agentTmpDirectory = options.sandbox == null ? await createAgentTmpDirectory(options.env, logger) : undefined
 
+    const spillDirectories = options.sandbox == null ? resolveSpillDirectories(options.env, logger) : []
     const configInputs = {
       opencodeConfig: options.opencodeConfig,
       credential: options.credential,
@@ -503,7 +527,11 @@ export async function startActionOpenCodeV2(
         ? {}
         : {integrationWorkDir: options.env.FRO_BOT_INTEGRATION_WORK_DIR}),
       ...(options.sandbox == null
-        ? {providerKeyFiles: keyFiles, ...(agentTmpDirectory === undefined ? {} : {agentTmpDirectory})}
+        ? {
+            providerKeyFiles: keyFiles,
+            ...(agentTmpDirectory === undefined ? {} : {agentTmpDirectory}),
+            ...(spillDirectories.length === 0 ? {} : {agentOutputDirectories: spillDirectories}),
+          }
         : // The account (and so its TMPDIR and data directory) does not exist yet: the paths are fixed and checked at the launch
           // (`prepare`).
           {
