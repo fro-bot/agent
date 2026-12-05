@@ -489,6 +489,16 @@ jobs:
           echo "timeout-ms=${budget_ms}" >> "$GITHUB_OUTPUT"
           echo "narration-timeout-ms=${narration_budget_ms}" >> "$GITHUB_OUTPUT"
 
+      # Dispatch-only: the isolated agent's key proxy brokers the remote MCP headers, so the token never reaches the model.
+      - name: Build the trace MCP config (cross-repo dispatch)
+        id: traces-mcp
+        if: ${{ env.CROSS_REPO_DISPATCH == 'true' }}
+        uses: fro-bot/.github/.github/actions/traces-mcp-config@3a2ef2b2d4af5cee381e7a5a48de4e1e8821fd6d
+        with:
+          mode: merge
+          opencode-config: ${{ secrets.OPENCODE_CONFIG }}
+          traces-token: ${{ secrets.TRACES_READER_TOKEN }}
+
       # Direct autonomous schedule/dispatch runs mint a short-lived owner-wide
       # App token. The token expires about 60 minutes after the mint, so this step
       # runs immediately before the agent: the 45-minute budget cap in "Compute
@@ -632,7 +642,7 @@ jobs:
           s3-sse-encryption: AES256
           github-token: ${{ secrets.FRO_BOT_PAT }}
           model: ${{ inputs.model || vars.FRO_BOT_MODEL }}
-          opencode-config: ${{ secrets.OPENCODE_CONFIG }}
+          opencode-config: ${{ steps.traces-mcp.outputs.opencode-config }}
           systematic-config: ${{ vars.FRO_BOT_SYSTEMATIC_CONFIG }}
           prompt: ${{ env.PROMPT }}
           timeout: ${{ steps.budget.outputs.timeout-ms }}

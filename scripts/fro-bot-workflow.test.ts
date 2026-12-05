@@ -1,6 +1,6 @@
 import type {Buffer} from 'node:buffer'
 import {execFileSync} from 'node:child_process'
-import {mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs'
+import {mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {describe, expect, it} from 'vitest'
@@ -916,7 +916,13 @@ describe('fro-bot workflow — cross-repo dispatch routing', () => {
     const job = loadFroBotJob()
     const local = localAgentStep(job)
     const isolated = isolatedAgentStep(job)
-    const deliberatelyDifferent = new Set(['github-token', 'output-mode', 'response-mode', 'timeout'])
+    const deliberatelyDifferent = new Set([
+      'github-token',
+      'opencode-config',
+      'output-mode',
+      'response-mode',
+      'timeout',
+    ])
     const inherited = (step: WorkflowStep): Record<string, unknown> =>
       Object.fromEntries(Object.entries(step.with ?? {}).filter(([name]) => !deliberatelyDifferent.has(name)))
 
@@ -940,6 +946,100 @@ describe('fro-bot workflow — cross-repo dispatch routing', () => {
 
     // #then isolate-agent's preflight is satisfied
     expect(checkout.with?.['persist-credentials']).toBe(false)
+  })
+})
+
+const TRACES_MCP_USES = /^fro-bot\/\.github\/\.github\/actions\/traces-mcp-config@[0-9a-f]{40}$/
+const WORKFLOWS_DIR = '.github/workflows'
+
+function tracesMcpStep(job: WorkflowJob): WorkflowStep {
+  return findStep(job, step => step.uses?.startsWith('fro-bot/.github/.github/actions/traces-mcp-config@') === true)
+}
+
+/** Whether a non-agent step's own `if` lets it run, given the job-level CROSS_REPO_DISPATCH classification. */
+function stepRuns(job: WorkflowJob, step: WorkflowStep, routingScenario: RoutingScenario): boolean {
+  if (step.if === undefined) {
+    return true
+  }
+  const flag = isCrossRepoDispatch(job, routingScenario) ? 'true' : 'false'
+  const condition = expressionFrom(step.if, 'step condition').replaceAll('env.CROSS_REPO_DISPATCH', `'${flag}'`)
+  return isTruthy(evaluateExpression(condition, routingScenario, ''))
+}
+
+function workflowFiles(): string[] {
+  return readdirSync(WORKFLOWS_DIR)
+    .filter(name => name.endsWith('.yaml') || name.endsWith('.yml'))
+    .map(name => join(WORKFLOWS_DIR, name))
+}
+
+// The trace reader token reaches only the dispatch route, through a pinned composite whose output the isolated
+// agent consumes; the local install and every other step never see the token or the trace config.
+describe('fro-bot workflow — cross-repo dispatch trace MCP config', () => {
+  it.each(AGENT_ROUTES)('runs the trace step only on a cross-repo dispatch: $name', ({input, crossRepoDispatch}) => {
+    // #given the parsed Fro Bot job
+    const job = loadFroBotJob()
+
+    // #when the checked-in condition is evaluated for the route
+    const runs = stepRuns(job, tracesMcpStep(job), input)
+
+    // #then it runs exactly on the dispatch route
+    expect(runs).toBe(crossRepoDispatch)
+  })
+
+  it('pins the composite by commit SHA and merges into the operator config', () => {
+    // #given the trace step
+    const step = tracesMcpStep(loadFroBotJob())
+
+    // #then it is SHA-pinned and takes the secrets as inputs, in merge mode so the operator's servers stay
+    expect(step.uses).toMatch(TRACES_MCP_USES)
+    expect(step.id).toBe('traces-mcp')
+    expect(step.with).toEqual({
+      mode: 'merge',
+      'opencode-config': '${' + '{ secrets.OPENCODE_CONFIG }}',
+      'traces-token': '${' + '{ secrets.TRACES_READER_TOKEN }}',
+    })
+    expect(step.env).toBeUndefined()
+  })
+
+  it('runs the trace step after the budget and before the mint, so the mint stays next to the agent steps', () => {
+    // #given the ordered job steps
+    const job = loadFroBotJob()
+    const budget = stepIndex(job, step => step.id === 'budget')
+    const mint = stepIndex(job, step => step.id === 'mint-app-token')
+    const trace = job.steps.indexOf(tracesMcpStep(job))
+    const isolated = job.steps.indexOf(isolatedAgentStep(job))
+
+    // #then a trace failure stops only the dispatch route, and the agent reads the step's output
+    expect(budget).toBeLessThan(trace)
+    expect(trace).toBeLessThan(mint)
+    expect(mint).toBeLessThan(isolated)
+  })
+
+  it('feeds the isolated agent the composite output and keeps the secret on the local install', () => {
+    // #given both agent steps
+    const job = loadFroBotJob()
+
+    // #then the dispatch agent consumes the composite output, the local install the raw secret
+    expect(isolatedAgentStep(job).with?.['opencode-config']).toBe(
+      '${' + `{ steps.${String(tracesMcpStep(job).id)}.outputs.opencode-config }}`,
+    )
+    expect(localAgentStep(job).with?.['opencode-config']).toBe('${' + '{ secrets.OPENCODE_CONFIG }}')
+  })
+
+  it('keeps the trace reader token in the trace step alone, across every workflow', () => {
+    // #given every workflow file of this repository
+    const holders = workflowFiles().filter(path => readFileSync(path, 'utf8').includes('TRACES_READER_TOKEN'))
+
+    // #then only fro-bot.yaml names it, and only in the trace step
+    expect(holders).toEqual([join(WORKFLOWS_DIR, 'fro-bot.yaml')])
+    const job = loadFroBotJob()
+    const traceStep = tracesMcpStep(job)
+    const stepsWithToken = job.steps.filter(step => JSON.stringify(step).includes('TRACES_READER_TOKEN'))
+    expect(stepsWithToken).toEqual([traceStep])
+    expect(JSON.stringify(job.env ?? {})).not.toContain('TRACES_READER_TOKEN')
+    const otherJobs = Object.entries(loadWorkflow().jobs).filter(([name]) => name !== 'fro-bot')
+    expect(otherJobs.filter(([, other]) => JSON.stringify(other).includes('TRACES_READER_TOKEN'))).toEqual([])
+    expect(JSON.stringify(loadRawWorkflow(WORKFLOW_PATH).env ?? {})).not.toContain('TRACES_READER_TOKEN')
   })
 })
 
