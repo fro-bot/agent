@@ -238,6 +238,9 @@ jobs:
     timeout-minutes: 50
     env:
       PR_REVIEW_PROMPT: |
+        Review the pull request directly using the instructions below. Do not load or invoke
+        `ce:review`, read its skill files, or delegate to any agent or workflow that uses it.
+
         Focus your review on:
         - Correctness and edge cases
         - Security implications
