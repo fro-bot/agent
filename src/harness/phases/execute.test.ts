@@ -11,9 +11,7 @@ import type {SessionPrepPhaseResult} from './session-prep.js'
 import {buildAgentPrompt} from '@fro-bot/runtime'
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest'
 import {createMockLogger} from '../../shared/test-helpers.js'
-import {formatUsageOutputs} from '../config/outputs.js'
 import {computeDrainDeadlineMs, DEFAULT_DRAIN_TEARDOWN_RESERVE_MS, runExecute} from './execute.js'
-import {withSettledUsage} from './observed-turn-v2.js'
 
 const mocks = vi.hoisted(() => ({
   updateSession: vi.fn(),
@@ -424,68 +422,45 @@ describe('runExecute overflow recovery', () => {
     })
   })
 
-  describe('the usage an overflow restart publishes', () => {
-    const usageOf = (input: number, cost: number | null, model: string) => ({
-      tokens: {input, output: 1, reasoning: 0, cache: {read: 2, write: 3}},
-      cost,
-      model,
+  describe('the usage an overflow restart hands the release', () => {
+    const source = (rootSessionId: string, vouched = true) => ({rootSessionId, baseline: null, since: 1_000, vouched})
+    const recovered = createAgentResult({
+      success: true,
+      exitCode: 0,
+      error: null,
+      sessionId: 'recovered-session',
+      llmError: null,
     })
 
-    const recovered = {
-      ...createAgentResult({success: true, exitCode: 0, error: null, sessionId: 'recovered-session', llmError: null}),
-    }
-
-    it("sums both attempts, with the replacement's model", async () => {
-      // #given both attempts add usage, the overflowed one read after its work was stopped
-      const result = await restart(
-        {...createAgentResult(), refreshUsage: async () => usageOf(100, 0.25, 'p/first')},
-        {...recovered, refreshUsage: async () => usageOf(40, 0.5, 'p/second')},
-      )
-
-      // #then
-      expect(await result.refreshUsage?.()).toEqual({
-        tokens: {input: 140, output: 2, reasoning: 0, cache: {read: 4, write: 6}},
-        cost: 0.75,
-        model: 'p/second',
-      })
-    })
-
-    it("has an unknown cost when either attempt's cost is unknown", async () => {
+    it("keeps both attempts' roots, the first one retained from before the archive, in order", async () => {
       // #given
       const result = await restart(
-        {...createAgentResult(), refreshUsage: async () => usageOf(100, null, 'p/first')},
-        {...recovered, refreshUsage: async () => usageOf(40, 0.5, 'p/second')},
-      )
-
-      // #then the tokens are complete, the cost is not
-      expect(await result.refreshUsage?.()).toMatchObject({tokens: {input: 140}, cost: null})
-    })
-
-    it('has no totals when the overflowed attempt cannot be read, never the replacement alone', async () => {
-      // #given
-      const result = await restart(
-        {...createAgentResult(), refreshUsage: async () => ({tokens: null, cost: null, model: null})},
-        {...recovered, refreshUsage: async () => usageOf(40, 0.5, 'p/second')},
+        {...createAgentResult(), usageSources: [source('overflowed-session')]},
+        {...recovered, usageSources: [source('recovered-session')]},
       )
 
       // #then
-      expect(await result.refreshUsage?.()).toEqual({tokens: null, cost: null, model: 'p/second'})
+      expect(result.usageSources?.map(entry => entry.rootSessionId)).toEqual([
+        'overflowed-session',
+        'recovered-session',
+      ])
     })
 
-    it('has no totals when the overflowed attempt has nothing to read', async () => {
-      // #given an overflowed attempt that could not vouch for its usage at all
-      const result = await restart(createAgentResult(), {
-        ...recovered,
-        refreshUsage: async () => usageOf(40, 0.5, 'p/s'),
-      })
-
-      // #then
-      expect(await result.refreshUsage?.()).toMatchObject({tokens: null, cost: null})
+    it('has nothing to read when either attempt has no source', async () => {
+      // #given / #when / #then
+      expect(
+        (await restart(createAgentResult(), {...recovered, usageSources: [source('r')]})).usageSources,
+      ).toBeUndefined()
+      expect(
+        (await restart({...createAgentResult(), usageSources: [source('o')]}, recovered)).usageSources,
+      ).toBeUndefined()
     })
 
-    it('does not wait for a hung read of the overflowed attempt, keeps the restart budget, and blanks the totals', async () => {
-      // #given an overflowed attempt whose usage read never answers, under an Action deadline
-      vi.useFakeTimers({toFake: ['setTimeout', 'clearTimeout']})
+    it('reads no usage on the launch path: a server whose session reads hang cannot delay or stop the restart', async () => {
+      // #given an eligible overflow under an Action deadline, and a server whose every request hangs
+      const hanging = vi.fn(async (_path: string): Promise<Response> => new Promise<Response>(() => undefined))
+      const cacheRestore = createCacheRestore()
+      const serverHandle = {...cacheRestore.serverHandle, fetch: hanging} as unknown as OpenCodeV2ServerHandle
       const nowSpy = vi
         .spyOn(Date, 'now')
         .mockReturnValueOnce(1_000)
@@ -494,57 +469,27 @@ describe('runExecute overflow recovery', () => {
         .mockReturnValue(1_100)
       mocks.searchSessions.mockResolvedValue({success: true, data: []})
       mocks.executeOpenCodeV2
-        .mockResolvedValueOnce({...createAgentResult(), refreshUsage: async () => new Promise<never>(() => undefined)})
-        .mockResolvedValueOnce({...recovered, refreshUsage: async () => usageOf(40, 0.5, 'p/second')})
+        .mockResolvedValueOnce({...createAgentResult(), usageSources: [source('overflowed-session')]})
+        .mockResolvedValueOnce({...recovered, usageSources: [source('recovered-session')]})
 
       try {
-        // #when the phase runs: it returns without the read having settled
+        // #when
         const result = await runExecute(
           createBootstrap(1_000),
           createRouting(),
-          createCacheRestore(),
+          {...cacheRestore, serverHandle},
           createSessionPrep(),
           createMetrics(),
         )
 
-        // #then the restart happened with the same remaining budget as without a read
+        // #then the restart ran with its full remaining budget and nothing was requested of the server
         expect(mocks.executeOpenCodeV2).toHaveBeenCalledTimes(2)
         expect(mocks.executeOpenCodeV2.mock.calls[1]?.[2]?.timeoutMs).toBe(900)
         expect(result).toMatchObject({success: true, overflowRecovery: {recovered: true}})
-
-        // #and once the bound passes, the read counts as unreadable: no totals, the replacement's model
-        const settled = result.refreshUsage?.()
-        await vi.advanceTimersByTimeAsync(2_000)
-        expect(await settled).toEqual({tokens: null, cost: null, model: 'p/second'})
+        expect(hanging).not.toHaveBeenCalled()
       } finally {
         nowSpy.mockRestore()
-        vi.useRealTimers()
       }
-    })
-
-    it("publishes no model when the replacement has totals but no known model, never the archived attempt's", async () => {
-      // #given both attempts read, the replacement reporting no model
-      const result = await restart(
-        {...createAgentResult(), refreshUsage: async () => usageOf(100, 0.25, 'p/first')},
-        {...recovered, refreshUsage: async () => ({...usageOf(40, 0.5, 'p/second'), model: null})},
-      )
-
-      // #when the release's read is applied and published
-      const settled = withSettledUsage(result, (await result.refreshUsage?.()) ?? null)
-
-      // #then
-      expect(formatUsageOutputs(settled)).toMatchObject({model: '', tokensInput: '140', costUsd: '0.75'})
-    })
-
-    it('has nothing to read when the replacement has nothing to read', async () => {
-      // #given
-      const result = await restart(
-        {...createAgentResult(), refreshUsage: async () => usageOf(100, 0.25, 'p/first')},
-        recovered,
-      )
-
-      // #then
-      expect(result.refreshUsage).toBeUndefined()
     })
   })
 

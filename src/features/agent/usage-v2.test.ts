@@ -1,6 +1,6 @@
 import {createOwnershipLedger, shellLedgerKey} from '@fro-bot/runtime'
 import {describe, expect, it, vi} from 'vitest'
-import {collectRunUsageV2, combineRunUsageV2, parseSessionUsageV2, readSessionUsageV2} from './usage-v2.js'
+import {collectRunUsageV2, parseSessionUsageV2, readSessionUsageV2, type UsageSource} from './usage-v2.js'
 
 function sessionRecord(input: number, cost: number, model: {providerID: string; id: string} | null = null) {
   return {
@@ -50,6 +50,25 @@ function routeOf(records: Record<string, unknown>, children: Record<string, read
   })
 }
 
+/** One invocation's tree rooted at `ses_root` (a fresh session started at t=1000 unless said otherwise). */
+async function collect(options: {
+  readonly fetchRoute: ReturnType<typeof routeOf>
+  readonly baseline?: ReturnType<typeof parseSessionUsageV2>
+  readonly ledger?: ReturnType<typeof createOwnershipLedger>
+  readonly sources?: readonly UsageSource[]
+  readonly signal?: AbortSignal
+}) {
+  const sources = options.sources ?? [
+    {rootSessionId: 'ses_root', baseline: options.baseline ?? null, since: 1_000, vouched: true},
+  ]
+  return collectRunUsageV2({
+    fetchRoute: options.fetchRoute,
+    sources,
+    signal: options.signal ?? new AbortController().signal,
+    ...(options.ledger === undefined ? {} : {ledger: options.ledger}),
+  })
+}
+
 describe('parseSessionUsageV2', () => {
   it('reads cumulative tokens, cost and the model from a V2 session record', () => {
     // #given / #when
@@ -86,10 +105,8 @@ describe('unknown cost', () => {
 
   it('reports the run cost as unknown when the root has none, and tokens are still known', async () => {
     // #given
-    const usage = await collectRunUsageV2({
+    const usage = await collect({
       fetchRoute: routeOf({ses_root: noCost}),
-      rootSessionId: 'ses_root',
-      since: 1_000,
       baseline: null,
     })
 
@@ -100,10 +117,8 @@ describe('unknown cost', () => {
 
   it('reports the run cost as unknown when the baseline has none', async () => {
     // #given
-    const usage = await collectRunUsageV2({
+    const usage = await collect({
       fetchRoute: routeOf({ses_root: sessionRecord(300, 0.4)}),
-      rootSessionId: 'ses_root',
-      since: 1_000,
       baseline: parseSessionUsageV2(noCost),
     })
 
@@ -117,10 +132,8 @@ describe('unknown cost', () => {
     ledger.adopt('ses_child', 'child')
 
     // #when
-    const usage = await collectRunUsageV2({
+    const usage = await collect({
       fetchRoute: routeOf({ses_root: sessionRecord(300, 0.4), ses_child: noCost}),
-      rootSessionId: 'ses_root',
-      since: 1_000,
       baseline: null,
       ledger,
     })
@@ -136,10 +149,8 @@ describe('unknown cost', () => {
     ledger.adopt('ses_child', 'child')
 
     // #when
-    const usage = await collectRunUsageV2({
+    const usage = await collect({
       fetchRoute: routeOf({ses_root: sessionRecord(300, 0.4, {providerID: 'p', id: 'm'})}),
-      rootSessionId: 'ses_root',
-      since: 1_000,
       baseline: null,
       ledger,
     })
@@ -150,10 +161,8 @@ describe('unknown cost', () => {
 
   it('keeps a known zero cost as zero', async () => {
     // #given
-    const usage = await collectRunUsageV2({
+    const usage = await collect({
       fetchRoute: routeOf({ses_root: sessionRecord(300, 0)}),
-      rootSessionId: 'ses_root',
-      since: 1_000,
       baseline: null,
     })
 
@@ -187,7 +196,7 @@ describe('collectRunUsageV2', () => {
     const baseline = parseSessionUsageV2(sessionRecord(100, 0.1))
 
     // #when
-    const usage = await collectRunUsageV2({fetchRoute, rootSessionId: 'ses_root', since: 1_000, baseline, ledger})
+    const usage = await collect({fetchRoute, baseline, ledger})
 
     // #then 200 + 40 input, cost 0.3 + 0.05, and no request was made for the shell
     expect(usage.tokens).toEqual({input: 240, output: 120, reasoning: 1, cache: {read: 10, write: 5}})
@@ -203,10 +212,8 @@ describe('collectRunUsageV2', () => {
     ledger.adopt('ses_child', 'child')
 
     // #when
-    const usage = await collectRunUsageV2({
+    const usage = await collect({
       fetchRoute: routeOf({ses_child: sessionRecord(40, 0.05)}),
-      rootSessionId: 'ses_root',
-      since: 1_000,
       baseline: null,
       ledger,
     })
@@ -227,7 +234,7 @@ describe('children the ledger never heard of', () => {
     )
 
     // #when
-    const usage = await collectRunUsageV2({fetchRoute, rootSessionId: 'ses_root', since: 1_000, baseline: null})
+    const usage = await collect({fetchRoute, baseline: null})
 
     // #then
     expect(usage.tokens?.input).toBe(340)
@@ -244,7 +251,7 @@ describe('children the ledger never heard of', () => {
     )
 
     // #when
-    const usage = await collectRunUsageV2({fetchRoute, rootSessionId: 'ses_root', since: 1_000, baseline: null, ledger})
+    const usage = await collect({fetchRoute, baseline: null, ledger})
 
     // #then 300 + 40 + 7, each read once
     expect(usage.tokens?.input).toBe(347)
@@ -259,7 +266,7 @@ describe('children the ledger never heard of', () => {
     )
 
     // #when
-    const usage = await collectRunUsageV2({fetchRoute, rootSessionId: 'ses_root', since: 1_000, baseline: null})
+    const usage = await collect({fetchRoute, baseline: null})
 
     // #then
     expect(usage.tokens?.input).toBe(300)
@@ -280,7 +287,7 @@ describe('children the ledger never heard of', () => {
     )
 
     // #when
-    const usage = await collectRunUsageV2({fetchRoute, rootSessionId: 'ses_root', since: 1_000, baseline: null})
+    const usage = await collect({fetchRoute, baseline: null})
 
     // #then
     expect(usage.tokens?.input).toBe(303)
@@ -295,42 +302,164 @@ describe('children the ledger never heard of', () => {
     const fetchRoute = routeOf({ses_root: root}, children)
 
     // #when
-    const usage = await collectRunUsageV2({fetchRoute, rootSessionId: 'ses_root', since: 1_000, baseline: null})
+    const usage = await collect({fetchRoute, baseline: null})
 
     // #then
     expect(usage).toEqual({tokens: null, cost: null, model: 'p/m'})
   })
 })
 
-describe('combineRunUsageV2', () => {
-  const part = (input: number, cost: number | null, model: string | null) => ({
-    tokens: {input, output: 1, reasoning: 1, cache: {read: 1, write: 1}},
-    cost,
-    model,
-  })
+describe('collectRunUsageV2 over two attempts', () => {
+  const tree = (id: string, input: number, cost: number | null, model: {providerID: string; id: string} | null) =>
+    [
+      id,
+      cost === null
+        ? {
+            data: {
+              id,
+              tokens: {input, output: 1, reasoning: 1, cache: {read: 1, write: 1}},
+              ...(model === null ? {} : {model}),
+            },
+          }
+        : {
+            data: {
+              ...sessionRecord(input, cost, model).data,
+              id,
+              tokens: {input, output: 1, reasoning: 1, cache: {read: 1, write: 1}},
+            },
+          },
+    ] as const
+  const sources: readonly UsageSource[] = [
+    {rootSessionId: 'ses_first', baseline: null, since: 1_000, vouched: true},
+    {rootSessionId: 'ses_second', baseline: null, since: 2_000, vouched: true},
+  ]
 
-  it("sums tokens and cost and takes the later attempt's model", () => {
-    // #given / #when / #then
-    expect(combineRunUsageV2(part(1, 0.5, 'a'), part(2, 0.25, 'b'))).toEqual({
+  it("sums tokens and cost and takes the replacement's model", async () => {
+    // #given
+    const fetchRoute = routeOf(
+      Object.fromEntries([
+        tree('ses_first', 1, 0.5, {providerID: 'p', id: 'a'}),
+        tree('ses_second', 2, 0.25, {providerID: 'p', id: 'b'}),
+      ]),
+    )
+
+    // #when / #then
+    expect(await collect({fetchRoute, sources})).toEqual({
       tokens: {input: 3, output: 2, reasoning: 2, cache: {read: 2, write: 2}},
       cost: 0.75,
-      model: 'b',
+      model: 'p/b',
     })
   })
 
-  it("never puts the first attempt's model in place of a replacement with none", () => {
-    // #given a replacement with totals but no known model
-    const combined = combineRunUsageV2(part(1, 0.5, 'a'), part(2, 0.25, null))
+  it("never puts the first attempt's model in place of a replacement with none", async () => {
+    // #given
+    const fetchRoute = routeOf(
+      Object.fromEntries([tree('ses_first', 1, 0.5, {providerID: 'p', id: 'a'}), tree('ses_second', 2, 0.25, null)]),
+    )
 
-    // #then the totals are summed and the model is empty
-    expect(combined).toMatchObject({tokens: {input: 3}, cost: 0.75, model: null})
-    expect(combineRunUsageV2(part(1, 0.5, 'a'), {tokens: null, cost: null, model: null}).model).toBeNull()
+    // #when / #then
+    expect(await collect({fetchRoute, sources})).toMatchObject({tokens: {input: 3}, cost: 0.75, model: null})
   })
 
-  it('is unknown, not a lower bound, when either side is', () => {
-    // #given / #when / #then
-    expect(combineRunUsageV2(null, part(2, 0.25, 'b'))).toEqual({tokens: null, cost: null, model: 'b'})
-    expect(combineRunUsageV2({tokens: null, cost: null, model: 'a'}, part(2, 0.25, 'b')).tokens).toBeNull()
-    expect(combineRunUsageV2(part(1, null, 'a'), part(2, 0.25, 'b'))).toMatchObject({cost: null})
+  it("is unknown, not a lower bound, when either tree is, and keeps the replacement's model", async () => {
+    // #given a first attempt that cannot be read, then one that has no cost, then a first one that cannot be vouched for
+    const second = tree('ses_second', 2, 0.25, {providerID: 'p', id: 'b'})
+    const unreadable = await collect({fetchRoute: routeOf(Object.fromEntries([second])), sources})
+    const costless = await collect({
+      fetchRoute: routeOf(Object.fromEntries([tree('ses_first', 1, null, null), second])),
+      sources,
+    })
+    const unvouched = await collect({
+      fetchRoute: routeOf(Object.fromEntries([tree('ses_first', 1, 0.5, null), second])),
+      sources: [{...sources[0]!, vouched: false}, sources[1]!],
+    })
+
+    // #then
+    expect(unreadable).toEqual({tokens: null, cost: null, model: 'p/b'})
+    expect(costless).toMatchObject({tokens: {input: 3}, cost: null})
+    expect(unvouched).toEqual({tokens: null, cost: null, model: 'p/b'})
+  })
+
+  it('reads an archived first attempt like any other, from its retained root id', async () => {
+    // #given the first session carries an archive time, as after the overflow restart
+    const archived = {data: {...sessionRecord(1, 0.5).data, id: 'ses_first', time: {archived: 1_500}}}
+    const fetchRoute = routeOf({
+      ses_first: archived,
+      ...Object.fromEntries([tree('ses_second', 2, 0.25, {providerID: 'p', id: 'b'})]),
+    })
+
+    // #when / #then
+    expect((await collect({fetchRoute, sources})).tokens?.input).toBe(3)
+  })
+})
+
+describe('the shared deadline', () => {
+  it('stops paging: no list request is made once the signal has fired', async () => {
+    // #given a root with children listed one per page, and a signal that fires after the first page is served
+    const controller = new AbortController()
+    const listed = Array.from({length: 5}, (_, i) => ({id: `ses_c${i}`, created: 2_000}))
+    const base = routeOf({ses_root: sessionRecord(300, 0.4, {providerID: 'p', id: 'm'})}, {ses_root: listed})
+    const fetchRoute = vi.fn(async (path: string, init?: RequestInit) => {
+      const response = await base(path)
+      if (path.startsWith('/api/session?')) controller.abort()
+      return init?.signal?.aborted === true ? Promise.reject(new Error('aborted')) : response
+    })
+
+    // #when
+    const usage = await collectRunUsageV2({
+      fetchRoute,
+      sources: [{rootSessionId: 'ses_root', baseline: null, since: 1_000, vouched: true}],
+      signal: controller.signal,
+    })
+
+    // #then one list request was made, none after the fire, and the totals are blank with the model kept
+    expect(fetchRoute.mock.calls.filter(([path]) => path.startsWith('/api/session?'))).toHaveLength(1)
+    expect(usage).toEqual({tokens: null, cost: null, model: 'p/m'})
+  })
+
+  it('ends a hung child listing with the deadline, keeping the root model and blanking the totals', async () => {
+    // #given the root answers, and the server's list of its children hangs until aborted
+    const controller = new AbortController()
+    const fetchRoute = vi.fn(async (path: string, init?: RequestInit): Promise<Response> => {
+      if (!path.startsWith('/api/session?')) {
+        return new Response(JSON.stringify(sessionRecord(300, 0.4, {providerID: 'p', id: 'm'})), {status: 200})
+      }
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => reject(new Error('aborted')), {once: true})
+        setTimeout(() => controller.abort(), 5)
+      })
+    })
+
+    // #when
+    const usage = await collectRunUsageV2({
+      fetchRoute,
+      sources: [{rootSessionId: 'ses_root', baseline: null, since: 1_000, vouched: true}],
+      signal: controller.signal,
+    })
+
+    // #then
+    expect(usage).toEqual({tokens: null, cost: null, model: 'p/m'})
+  })
+
+  it('gives every request the shared signal, so a hung one ends with the deadline', async () => {
+    // #given a server whose every answer hangs until the request is aborted
+    const controller = new AbortController()
+    const fetchRoute = vi.fn(
+      async (_path: string, init?: RequestInit) =>
+        new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => reject(new Error('aborted')), {once: true})
+        }),
+    )
+
+    // #when the deadline fires while the root read hangs
+    const pending = collectRunUsageV2({
+      fetchRoute,
+      sources: [{rootSessionId: 'ses_root', baseline: null, since: 1_000, vouched: true}],
+      signal: controller.signal,
+    })
+    controller.abort()
+
+    // #then it settles at once with nothing known
+    expect(await pending).toEqual({tokens: null, cost: null, model: null})
   })
 })

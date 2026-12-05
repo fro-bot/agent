@@ -1,7 +1,7 @@
 import type {AttemptResult} from './attempt-outcome.js'
 import type {ActivityTrackerV2, EventStreamResult} from './streaming-v2.js'
 import type {AgentResult} from './types.js'
-import type {RunUsageV2} from './usage-v2.js'
+import type {UsageSource} from './usage-v2.js'
 
 /**
  * The event observation of a V2 run that outlives the prompt attempt.
@@ -41,9 +41,8 @@ export type AgentResultV2 = AgentResult & {
   /** An attempt's prompt POST failed after it may have been sent; see `AttemptResultV2.sendUncertain`. */
   readonly sendUncertain?: boolean
   /**
-   * Re-reads this invocation's usage; the release calls it once the directory is confirmed quiet, and that read is the
-   * only usage the run publishes. Absent when the usage cannot be vouched for (no session, or a continued session whose
-   * baseline was never read), which publishes as empty rather than as lifetime totals.
+   * The session trees whose usage this invocation accounts for, to be read once at release: one per attempt (an overflow
+   * restart adds the replacement's). Absent when no session was started.
    */
-  readonly refreshUsage?: () => Promise<RunUsageV2>
+  readonly usageSources?: readonly UsageSource[]
 }

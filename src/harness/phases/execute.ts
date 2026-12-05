@@ -9,7 +9,7 @@ import type {
 } from '@fro-bot/runtime'
 import type {LiveObservationV2} from '../../features/agent/live-observation-v2.js'
 import type {ExecutionConfig, PromptOptions} from '../../features/agent/types.js'
-import type {RunUsageV2} from '../../features/agent/usage-v2.js'
+import type {UsageSource} from '../../features/agent/usage-v2.js'
 import type {MetricsCollector} from '../../features/observability/index.js'
 import type {LifecycleSpan} from '../../shared/lifecycle-tracer.js'
 import type {Logger} from '../../shared/logger.js'
@@ -25,7 +25,6 @@ import * as core from '@actions/core'
 import {createOwnershipLedger} from '@fro-bot/runtime'
 import {resolveOutputMode} from '../../features/agent/index.js'
 import {inspectResponseFile, resolveResponseSurface} from '../../features/agent/response-file.js'
-import {BOUNDED_USAGE_READ_MS, combineRunUsageV2, readUsageWithin} from '../../features/agent/usage-v2.js'
 import {BOT_LOGIN_FALLBACK} from '../../services/github/client.js'
 import {createLogger} from '../../shared/logger.js'
 import {STATE_KEYS} from '../config/state-keys.js'
@@ -59,10 +58,10 @@ export interface ExecutePhaseResult {
    */
   readonly liveObservation?: LiveObservationV2
   /**
-   * V2 only. Re-reads this phase's usage; the release calls it once the directory is quiet and publishes only that read.
-   * After an overflow recovery it covers both attempts. Absent when no usage can be vouched for.
+   * V2 only. The session trees whose usage this invocation accounts for, read once by the release. After an overflow
+   * recovery it holds both attempts' roots.
    */
-  readonly refreshUsage?: () => Promise<RunUsageV2>
+  readonly usageSources?: readonly UsageSource[]
   /**
    * V2 only. The prompt POST failed after it may have reached the server (see `AttemptResultV2.sendUncertain`): it was not
    * resent, the run failed, and what the session holds cannot be vouched for. `run.ts` declines the save and vetoes
@@ -193,15 +192,6 @@ async function recoverFromContextOverflow(options: ContextOverflowRecoveryOption
     return {...overflowedResult, recoveryBoundaryUnresolved: true}
   }
 
-  // The overflowed attempt's usage, settled: its work is stopped, so this is its final figure. The replacement's own
-  // refresh reads only the replacement, so the run's usage is the two together. Started here and not awaited: the restart
-  // and its time budget must not wait on a read. It is bounded, and a read still pending then is unreadable (`null`),
-  // which blanks the totals.
-  const overflowedUsage =
-    overflowedResult.refreshUsage === undefined
-      ? Promise.resolve(null)
-      : readUsageWithin(overflowedResult.refreshUsage, BOUNDED_USAGE_READ_MS)
-
   const archiveSucceeded = await backend.archive(overflowedSessionId, execLogger)
   if (archiveSucceeded === false) {
     execLogger.warning('Overflowed session archive failed; next run may re-continue it', {
@@ -278,7 +268,6 @@ async function recoverFromContextOverflow(options: ContextOverflowRecoveryOption
     recoveryLedger,
   )
   const recoverySessionId = recoveryExecResult.sessionId
-  const recoveredRefresh = recoveryExecResult.refreshUsage
 
   if (recoveryExecResult.llmError?.type === 'context_overflow' && recoverySessionId != null) {
     const recoveryArchiveSucceeded = await backend.archive(recoverySessionId, execLogger)
@@ -295,9 +284,10 @@ async function recoverFromContextOverflow(options: ContextOverflowRecoveryOption
     resolvedOutputMode: overflowedResult.resolvedOutputMode,
     outputModeMigration: overflowedResult.outputModeMigration,
     ownershipLedger: recoveryLedger,
-    ...(recoveredRefresh === undefined
-      ? {}
-      : {refreshUsage: async () => combineRunUsageV2(await overflowedUsage, await recoveredRefresh())}),
+    // Both attempts' trees are read at release, from the root ids kept here: the archived first one stays readable.
+    ...(overflowedResult.usageSources === undefined || recoveryExecResult.usageSources === undefined
+      ? {usageSources: undefined}
+      : {usageSources: [...overflowedResult.usageSources, ...recoveryExecResult.usageSources]}),
     // The overflowed session's own observation gap and unresolved ownership facts must not
     // be erased by this boundary -- see this field's doc comment and recoveryBoundaryUnresolved's.
     observationGap: overflowedResult.observationGap || recoveryExecResult.observationGap,

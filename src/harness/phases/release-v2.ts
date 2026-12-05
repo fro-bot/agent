@@ -1,6 +1,6 @@
 import type {OpenCodeV2ServerHandle, OwnershipLedger} from '@fro-bot/runtime'
 import type {LiveObservationV2} from '../../features/agent/live-observation-v2.js'
-import type {RunUsageV2} from '../../features/agent/usage-v2.js'
+import type {RunUsageV2, UsageSource} from '../../features/agent/usage-v2.js'
 import type {Logger} from '../../shared/logger.js'
 import type {DrainOutcome, ExecutePhaseResult} from './execute.js'
 import type {ObservedTurnV2} from './observed-turn-v2.js'
@@ -8,6 +8,7 @@ import {DEFAULT_PRUNING_CONFIG} from '@fro-bot/runtime'
 import {PRE_SHUTDOWN_REQUEST_TIMEOUT_MS, releaseRunV2} from '../../features/agent/drain-v2.js'
 import {createActionClientV2} from '../../features/agent/execution-v2.js'
 import {getObservedFailureV2} from '../../features/agent/streaming-v2.js'
+import {collectRunUsageV2, USAGE_READ_BUDGET_MS} from '../../features/agent/usage-v2.js'
 import {pruneSessionsV2} from './prune-v2.js'
 import {createSessionReaderV2} from './session-v2.js'
 
@@ -33,7 +34,8 @@ export interface RunReleaseV2Options {
   readonly logger: Logger
   /** The event observation the execute phase kept open (`ExecutePhaseResult.liveObservation`): stopped here, once. */
   readonly liveObservation?: LiveObservationV2 | undefined
-  /** `ExecutePhaseResult.refreshUsage`: read once the directory is confirmed quiet. Absent means no usage can be vouched for. */
+  /** `ExecutePhaseResult.usageSources`: read once the directory is confirmed quiet. Absent means no usage to read. */
+  readonly usageSources?: readonly UsageSource[] | undefined
   readonly refreshUsage?: (() => Promise<RunUsageV2>) | undefined
 }
 
@@ -97,7 +99,7 @@ export function releaseOptionsFromExecution(
     rootSessionId: execution.sessionId,
     ledger: execution.ownershipLedger,
     liveObservation: execution.liveObservation,
-    refreshUsage: execution.refreshUsage,
+    usageSources: execution.usageSources,
   }
 }
 
@@ -116,15 +118,25 @@ export async function runReleaseV2(options: RunReleaseV2Options): Promise<RunRel
     logger,
     // The observation kept running through the wait stops here, once the directory has been decided and before the
     // server can emit anything for shutdown (a stream that dies with the server would read as a gap).
-    onSettled: async quiet => {
+    onSettled: async (quiet, signal) => {
+      // The observation is saved before anything is read for accounting: a read that fails or runs long costs the usage
+      // and nothing else, never the terminal turn the outcome rests on.
       const live = options.liveObservation
-      const stopped = live === undefined ? undefined : await live.stop()
-      // Usage only from a quiet directory: a turn that may still be running has not finished adding to it. Read for a
-      // failed or timed-out run too: the stop that confirmed the directory quiet can end work that was still spending.
-      seen.usage = quiet && options.refreshUsage !== undefined ? await options.refreshUsage() : null
-      if (live === undefined || stopped === undefined) return
-      const failure = getObservedFailureV2(live.tracker)
-      seen.observed = {result: stopped, rootTerminal: live.tracker.rootTerminal, failure: failure?.error ?? null}
+      if (live !== undefined) {
+        const result = await live.stop()
+        const failure = getObservedFailureV2(live.tracker)
+        seen.observed = {result, rootTerminal: live.tracker.rootTerminal, failure: failure?.error ?? null}
+      }
+      // Usage only from a quiet directory: a turn that may still be running has not finished adding to it. One read, one
+      // deadline, for the whole of it; the hook's own signal ends it too.
+      if (quiet && options.usageSources !== undefined) {
+        seen.usage = await collectRunUsageV2({
+          fetchRoute: serverHandle.fetch,
+          sources: options.usageSources,
+          ...(options.ledger === undefined ? {} : {ledger: options.ledger}),
+          signal: AbortSignal.any([signal, AbortSignal.timeout(USAGE_READ_BUDGET_MS)]),
+        }).catch(() => null)
+      }
     },
     beforeShutdown: async signal => {
       const fetchRoute = boundRequests(serverHandle.fetch, signal)

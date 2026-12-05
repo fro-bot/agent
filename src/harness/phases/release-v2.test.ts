@@ -1,10 +1,13 @@
 import type {OpenCodeV2ServerHandle} from '@fro-bot/runtime'
 import type {ReleaseOutcomeV2} from '../../features/agent/drain-v2.js'
+import type {ExecutePhaseResult} from './execute.js'
 import {createOwnershipLedger} from '@fro-bot/runtime'
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest'
 import {PRE_SHUTDOWN_REQUEST_TIMEOUT_MS} from '../../features/agent/drain-v2.js'
 import {createActivityTrackerV2} from '../../features/agent/streaming-v2.js'
+import {USAGE_READ_BUDGET_MS} from '../../features/agent/usage-v2.js'
 import {createMockLogger} from '../../shared/test-helpers.js'
+import {mergeObservedTurn, withSettledUsage} from './observed-turn-v2.js'
 import {boundRequests} from './release-v2.js'
 
 const mocks = vi.hoisted(() => ({
@@ -72,7 +75,6 @@ function liveFor(order: string[]) {
     commentsPosted: 0,
     llmError: null,
   }
-  const refreshUsage = vi.fn(async () => ({tokens: null, cost: 0.2, model: null}))
   const observation = {
     tracker,
     snapshot: () => result,
@@ -81,7 +83,66 @@ function liveFor(order: string[]) {
       return result
     },
   }
-  return {observation, refreshUsage}
+  return {observation}
+}
+
+const SOURCE = {rootSessionId: 'ses_root', baseline: null, since: 1_000, vouched: true} as const
+
+/** The server's answers for one tree: `ses_root`'s record, and an empty list of children. */
+function serveTree(
+  record: unknown = {
+    data: {
+      id: 'ses_root',
+      cost: 0.2,
+      tokens: {input: 10, output: 5, reasoning: 0, cache: {read: 1, write: 2}},
+      model: {providerID: 'p', id: 'm'},
+    },
+  },
+) {
+  return vi.fn(async (path: string, _init?: RequestInit): Promise<Response> =>
+    path.startsWith('/api/session?')
+      ? new Response(JSON.stringify({data: [], cursor: {}}), {status: 200})
+      : new Response(JSON.stringify(record), {status: 200}),
+  )
+}
+
+/** A request that hangs until it is aborted, like a stalled server. */
+function hangUntilAborted(): ReturnType<typeof serveTree> {
+  return vi.fn(
+    async (_path: string, init?: RequestInit): Promise<Response> =>
+      new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => reject(new Error('aborted')), {once: true})
+      }),
+  )
+}
+
+function settledOnce(quiet = true, signal: AbortSignal = new AbortController().signal) {
+  return async (options: {onSettled?: (quiet: boolean, signal: AbortSignal) => Promise<void>}) => {
+    await options.onSettled?.(quiet, signal)
+    return outcome()
+  }
+}
+
+function executed(overrides: Partial<ExecutePhaseResult> = {}): ExecutePhaseResult {
+  return {
+    success: true,
+    exitCode: 0,
+    sessionId: 'ses_root',
+    error: null,
+    tokenUsage: null,
+    model: null,
+    cost: null,
+    prsCreated: [],
+    commitsCreated: [],
+    commentsPosted: 0,
+    llmError: null,
+    resolvedOutputMode: 'working-dir',
+    outputModeMigration: {requested: 'omitted', resolved: 'working-dir'},
+    observationGap: false,
+    recoveryBoundaryUnresolved: false,
+    executionDurationMs: 10,
+    ...overrides,
+  }
 }
 
 describe('runReleaseV2', () => {
@@ -220,7 +281,7 @@ describe('runReleaseV2', () => {
     it('stops after the directory is decided, before the server goes down, and reports the last root turn', async () => {
       // #given an observation handed over in the execute result
       const order: string[] = []
-      const {observation, refreshUsage} = liveFor(order)
+      const {observation} = liveFor(order)
       mocks.releaseRunV2.mockImplementation(
         async (options: {onSettled?: (quiet: boolean, signal: AbortSignal) => Promise<void>}) => {
           order.push('decided')
@@ -231,7 +292,7 @@ describe('runReleaseV2', () => {
       )
 
       // #when
-      const result = await release({liveObservation: observation, refreshUsage})
+      const result = await release({liveObservation: observation})
 
       // #then
       expect(order).toEqual(['decided', 'stop', 'shutdown'])
@@ -239,38 +300,97 @@ describe('runReleaseV2', () => {
         rootTerminal: {kind: 'failed'},
         failure: {message: 'notice turn failed'},
       })
-      expect(result.usage).toMatchObject({cost: 0.2})
-      expect(refreshUsage).toHaveBeenCalledTimes(1)
     })
 
-    it('does not re-read usage from a directory that was not confirmed quiet', async () => {
+    it('reports nothing observed for a run that handed nothing over', async () => {
       // #given
-      const {observation, refreshUsage} = liveFor([])
+      mocks.releaseRunV2.mockImplementation(settledOnce())
+
+      // #when
+      const result = await release()
+
+      // #then
+      expect(result.observed).toBeUndefined()
+    })
+  })
+
+  describe('the accounting read', () => {
+    afterEach(() => {
+      vi.restoreAllMocks()
+    })
+
+    it('reads the settled tree once the directory is quiet, for a run with no observation too', async () => {
+      // #given a failed run: nothing to stop, one session tree to read
+      const fetch = serveTree()
+      vi.mocked(handle.fetch).mockImplementation(fetch)
+      mocks.releaseRunV2.mockImplementation(settledOnce())
+
+      // #when
+      const result = await release({executionSucceeded: false, usageSources: [SOURCE]})
+
+      // #then
+      expect(result.usage).toEqual({
+        tokens: {input: 10, output: 5, reasoning: 0, cache: {read: 1, write: 2}},
+        cost: 0.2,
+        model: 'p/m',
+      })
+      expect(result.observed).toBeUndefined()
+    })
+
+    it('reads nothing from a directory that was not confirmed quiet, or when there is nothing to read', async () => {
+      // #given
+      const fetch = serveTree()
+      vi.mocked(handle.fetch).mockImplementation(fetch)
+
+      // #when / #then
+      mocks.releaseRunV2.mockImplementation(settledOnce(false))
+      expect((await release({usageSources: [SOURCE]})).usage).toBeNull()
+      mocks.releaseRunV2.mockImplementation(settledOnce(true))
+      expect((await release()).usage).toBeNull()
+      expect(fetch).not.toHaveBeenCalled()
+    })
+
+    it('saves the observation before it reads: a read that never finishes cannot cost the terminal turn', async () => {
+      // #given a failed final turn captured by the observer, a server that never answers and ignores aborts, and a
+      // hook that gives up on its step as the real one does when its bound passes
+      const {observation} = liveFor([])
+      vi.mocked(handle.fetch).mockImplementation(async () => new Promise<Response>(() => undefined))
       mocks.releaseRunV2.mockImplementation(
         async (options: {onSettled?: (quiet: boolean, signal: AbortSignal) => Promise<void>}) => {
-          await options.onSettled?.(false, new AbortController().signal)
-          return outcome({quiet: false, declineReason: 'not quiet'})
+          await Promise.race([
+            options.onSettled?.(true, new AbortController().signal),
+            new Promise(resolve => {
+              setTimeout(resolve, 20)
+            }),
+          ])
+          return outcome()
         },
       )
 
       // #when
-      const result = await release({liveObservation: observation, refreshUsage})
+      const result = await release({liveObservation: observation, usageSources: [SOURCE]})
 
-      // #then
-      expect(refreshUsage).not.toHaveBeenCalled()
+      // #then the failure is there for the harness, and the usage is simply unknown
       expect(result.usage).toBeNull()
+      expect(result.observed).toMatchObject({rootTerminal: {kind: 'failed'}, failure: {message: 'notice turn failed'}})
+      const merged = mergeObservedTurn(executed(), result.observed as NonNullable<typeof result.observed>)
+      expect(merged).toMatchObject({success: false, exitCode: 1, error: 'notice turn failed'})
     })
 
-    it('reads usage after the stop for a run with no observation, such as a failed or timed-out one', async () => {
-      // #given a failed run: no observation to stop, but a refresh the execution handed over
+    it('ends the whole read at the shared deadline, with blank usage, shutdown going on and the failure kept as the outcome', async () => {
+      // #given a failed final turn, a server whose requests hang until aborted, and a deadline that fires mid-read
+      const deadline = new AbortController()
+      // Only the budget (the first timeout the release makes) is ours to fire; every request keeps its own real bound.
+      const timeoutSpy = vi.spyOn(AbortSignal, 'timeout').mockImplementationOnce(() => deadline.signal)
+      const fetch = hangUntilAborted()
+      vi.mocked(handle.fetch).mockImplementation(fetch)
+      setTimeout(() => {
+        deadline.abort()
+      }, 10)
       const order: string[] = []
-      const refreshUsage = vi.fn(async () => {
-        order.push('refresh')
-        return {tokens: null, cost: 0.4, model: 'p/m'}
-      })
+      const {observation} = liveFor(order)
       mocks.releaseRunV2.mockImplementation(
         async (options: {onSettled?: (quiet: boolean, signal: AbortSignal) => Promise<void>}) => {
-          order.push('stopped-directory')
           await options.onSettled?.(true, new AbortController().signal)
           order.push('shutdown')
           return outcome()
@@ -278,41 +398,20 @@ describe('runReleaseV2', () => {
       )
 
       // #when
-      const result = await release({executionSucceeded: false, refreshUsage})
+      const startedAt = Date.now()
+      const result = await release({liveObservation: observation, usageSources: [SOURCE]})
 
-      // #then the read happens once the directory is quiet and before shutdown
-      expect(order).toEqual(['stopped-directory', 'refresh', 'shutdown'])
-      expect(result.usage).toEqual({tokens: null, cost: 0.4, model: 'p/m'})
-      expect(result.observed).toBeUndefined()
-    })
+      // #then the read ended with the shared deadline (not a request's own bound, seconds later)
+      expect(Date.now() - startedAt).toBeLessThan(2_000)
 
-    it('reports no usage when the execution handed over nothing to read', async () => {
-      // #given
-      mocks.releaseRunV2.mockImplementation(
-        async (options: {onSettled?: (quiet: boolean, signal: AbortSignal) => Promise<void>}) => {
-          await options.onSettled?.(true, new AbortController().signal)
-          return outcome()
-        },
-      )
-
-      // #when / #then
-      expect((await release()).usage).toBeNull()
-    })
-
-    it('reports nothing observed for a run that handed nothing over', async () => {
-      // #given
-      mocks.releaseRunV2.mockImplementation(
-        async (options: {onSettled?: (quiet: boolean, signal: AbortSignal) => Promise<void>}) => {
-          await options.onSettled?.(true, new AbortController().signal)
-          return outcome()
-        },
-      )
-
-      // #when
-      const result = await release()
-
-      // #then
-      expect(result.observed).toBeUndefined()
+      // #and the budget was the declared one, the read ended with it, and shutdown and the outcome were unaffected
+      expect(timeoutSpy).toHaveBeenCalledWith(USAGE_READ_BUDGET_MS)
+      expect(fetch).toHaveBeenCalled()
+      expect(result.usage).toEqual({tokens: null, cost: null, model: null})
+      expect(order).toEqual(['stop', 'shutdown'])
+      const merged = mergeObservedTurn(executed(), result.observed as NonNullable<typeof result.observed>)
+      expect(merged).toMatchObject({success: false, error: 'notice turn failed'})
+      expect(withSettledUsage(merged, result.usage ?? null)).toMatchObject({tokenUsage: null, cost: null})
     })
   })
 
@@ -334,14 +433,12 @@ describe('runReleaseV2', () => {
 
     // #when
     const [a, b] = await Promise.all([
-      release({liveObservation: first.observation, refreshUsage: first.refreshUsage}),
-      release({liveObservation: second.observation, refreshUsage: second.refreshUsage}),
+      release({liveObservation: first.observation}),
+      release({liveObservation: second.observation}),
     ])
 
     // #then
     expect(order).toEqual(['stop', 'stop'])
-    expect(first.refreshUsage).toHaveBeenCalledTimes(1)
-    expect(second.refreshUsage).toHaveBeenCalledTimes(1)
     expect(a.observed).not.toBe(b.observed)
   })
 
