@@ -70,7 +70,7 @@ try {
 
 `O_NOFOLLOW` makes `open` fail if the final path component is a symlink, so a symlink swap is rejected at open time rather than checked and then re-followed. Once the handle is open it refers to a specific inode; `handle.stat()` and `handle.readFile()` both operate on that inode, so there is no second path resolution to race against. The `finally` close releases the descriptor on every path, including the size rejection.
 
-Executable files are regular files, so they pass the same checks and keep their mode: a tracked path carries the mode git reports in the raw diff (`100644` or `100755`), and an untracked file takes it from the owner execute bit of the opened handle. Symlinks (`120000`) and gitlinks (`160000`) are still refused, both by the raw-diff mode check and by `O_NOFOLLOW`.
+Executable files are regular files, so they pass the same checks and keep their mode: a tracked path carries the mode git reports in the raw diff (`100644` or `100755`), and an untracked file takes it from the owner execute bit of the opened handle, unless git's effective `core.fileMode` is false, where it is `100644` as `git add` would stage it. Symlinks (`120000`) and gitlinks (`160000`) are refused by the raw-diff mode check; `O_NOFOLLOW` guards against a symlink in the final path component.
 
 ## Recurrence (2026-08-07): the synchronous shape in a second module
 

@@ -136,6 +136,16 @@ export async function reconstructChanges(
       return ok({kind: 'nothing-to-deliver'})
     }
 
+    // Only an untracked file takes its mode from the execute bit, and only when git itself would honor that bit.
+    let trustExecutableBit = true
+    if (entries.some(entry => entry.newMode === null)) {
+      const fileMode = await readTrustExecutableBit(execAdapter, repoRoot, logger)
+      if (fileMode.success === false) {
+        return err(fileMode.error)
+      }
+      trustExecutableBit = fileMode.data
+    }
+
     const changes: FileChange[] = []
     for (const entry of entries) {
       const mode = validateEntryModes(entry)
@@ -147,7 +157,7 @@ export async function reconstructChanges(
         continue
       }
 
-      changes.push(await readContentChange(repoRoot, entry.path, mode))
+      changes.push(await readContentChange(repoRoot, entry.path, mode, trustExecutableBit))
     }
 
     const validation = validateFiles(changes)
@@ -163,6 +173,35 @@ export async function reconstructChanges(
     logger.warning('Brokered push reconstruction failed', {error: normalizedError.message})
     return err(normalizedError)
   }
+}
+
+/**
+ * Git's effective `core.fileMode`: whether the execute bit on disk is a mode at all. Unset means true. When it is false,
+ * `git add` stages a new file as 100644 whatever its bit, so an untracked file must be read the same way or the mode
+ * would depend on whether the agent staged it.
+ */
+async function readTrustExecutableBit(
+  execAdapter: ExecAdapter,
+  repoRoot: string,
+  logger: Logger,
+): Promise<Result<boolean, Error>> {
+  const configResult = await runTrustedGit(execAdapter, ['config', '--type=bool', '--get', 'core.fileMode'], repoRoot, {
+    timeoutMs: RECONSTRUCT_GIT_TIMEOUT_MS,
+  })
+  if (configResult.kind === 'timed-out') {
+    logger.warning('Brokered push reconstruction core.fileMode lookup timed out and was killed')
+    return err(new Error('Unable to read core.fileMode: git timed out'))
+  }
+  // `git config --get` exits 1 when the key is unset.
+  if (configResult.kind === 'completed' && configResult.exitCode === 1) {
+    return ok(true)
+  }
+  if (configResult.kind === 'unavailable' || configResult.exitCode !== 0) {
+    const detail = configResult.kind === 'completed' ? configResult.stderr.trim() : 'git was unavailable'
+    logger.warning('Brokered push reconstruction core.fileMode lookup failed', {error: detail})
+    return err(new Error(`Unable to read core.fileMode: ${detail}`.trim()))
+  }
+  return ok(configResult.stdout.trim() !== 'false')
 }
 
 function parseUntrackedPaths(stdout: string): string[] {
@@ -331,12 +370,14 @@ function validateWorkspacePath(relativePath: string): void {
 
 /**
  * Read one workspace file as a content change. `gitMode` is the mode git reported for it; null (an untracked file) takes
- * the mode from the opened handle, as `git add` would: executable when the owner execute bit is set.
+ * the mode from the opened handle, as `git add` would: executable when the owner execute bit is set and git honors it
+ * (`trustExecutableBit`, from `core.fileMode`).
  */
 async function readContentChange(
   repoRoot: string,
   relativePath: string,
   gitMode: RegularFileMode | null,
+  trustExecutableBit: boolean,
 ): Promise<FileChange> {
   const workspaceRoot = resolve(repoRoot)
   const filePath = resolve(workspaceRoot, relativePath)
@@ -359,7 +400,7 @@ async function readContentChange(
     if (stats.isFile() === false) {
       throw new Error(`${relativePath}: only regular files may be reconstructed`)
     }
-    const isExecutable = typeof stats.mode === 'number' && (stats.mode & 0o100) !== 0
+    const isExecutable = trustExecutableBit && typeof stats.mode === 'number' && (stats.mode & 0o100) !== 0
     const mode: FileChangeMode = gitMode ?? (isExecutable ? EXECUTABLE_FILE_MODE : REGULAR_FILE_MODE)
 
     // Reject oversized files by their on-disk size before reading, so a single

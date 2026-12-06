@@ -28,10 +28,14 @@ function createMockExecAdapter(
   stderr = '',
   untrackedStdout = '',
   stageStdout = '',
+  fileModeConfig: {readonly stdout: string; readonly exitCode: number} = {stdout: '', exitCode: 1},
 ): ExecAdapter {
   return {
     exec: vi.fn().mockResolvedValue(0),
     getExecOutput: vi.fn().mockImplementation(async (_command: string, args?: string[]) => {
+      if (args?.includes('config') === true) {
+        return {stdout: fileModeConfig.stdout, stderr: '', exitCode: fileModeConfig.exitCode}
+      }
       if (args?.includes('--stage') === true) {
         return {stdout: stageStdout, stderr: '', exitCode: 0}
       }
@@ -384,6 +388,68 @@ describe('reconstructChanges', () => {
     })
   })
 
+  it('gives an untracked owner-executable file 100644 when core.fileMode is false', async () => {
+    // #given git's effective core.fileMode is false and the untracked file has its owner execute bit
+    const execAdapter = createMockExecAdapter('', 0, '', 'src/new-script.sh\0', '', {stdout: 'false\n', exitCode: 0})
+    vi.mocked(fs.lstat).mockResolvedValue({isFile: () => true, isSymbolicLink: () => false, mode: 0o100755} as Stats)
+    vi.mocked(fs.readFile).mockResolvedValue(Buffer.from('#!/bin/sh\n', 'utf8'))
+
+    // #when reconstruction runs
+    const result = await reconstructChanges(execAdapter, TRUSTED_HEAD_SHA, '/workspace', logger)
+
+    // #then the execute bit is ignored, as `git add` would ignore it
+    expect(result).toEqual({
+      success: true,
+      data: {kind: 'changes', changes: [{path: 'src/new-script.sh', content: '#!/bin/sh\n', mode: '100644'}]},
+    })
+    const configCall = vi.mocked(execAdapter.getExecOutput).mock.calls.find(([, args]) => args?.includes('config'))
+    expect(configCall?.[1]).toEqual(expect.arrayContaining(['--type=bool', '--get', 'core.fileMode']))
+  })
+
+  it('trusts the execute bit when core.fileMode is true, and reads the setting once per reconstruction', async () => {
+    // #given core.fileMode is true and two untracked executables
+    const execAdapter = createMockExecAdapter('', 0, '', 'a.sh\0b.sh\0', '', {stdout: 'true\n', exitCode: 0})
+    vi.mocked(fs.lstat).mockResolvedValue({isFile: () => true, isSymbolicLink: () => false, mode: 0o100755} as Stats)
+    vi.mocked(fs.readFile).mockResolvedValue(Buffer.from('x\n', 'utf8'))
+
+    // #when reconstruction runs
+    const result = await reconstructChanges(execAdapter, TRUSTED_HEAD_SHA, '/workspace', logger)
+
+    // #then both are 100755 and git config ran once
+    expect(result.success && result.data.kind === 'changes' && result.data.changes.map(change => change.mode)).toEqual([
+      '100755',
+      '100755',
+    ])
+    const configCalls = vi.mocked(execAdapter.getExecOutput).mock.calls.filter(([, args]) => args?.includes('config'))
+    expect(configCalls).toHaveLength(1)
+  })
+
+  it('does not read core.fileMode when nothing is untracked', async () => {
+    // #given only a tracked change
+    const execAdapter = createMockExecAdapter(rawDiffEntry('100755', '100755', 'M', 'run.sh'))
+    vi.mocked(fs.readFile).mockResolvedValue(Buffer.from('x\n', 'utf8'))
+
+    // #when reconstruction runs
+    await reconstructChanges(execAdapter, TRUSTED_HEAD_SHA, '/workspace', logger)
+
+    // #then git config is not consulted
+    const calls = vi.mocked(execAdapter.getExecOutput).mock.calls
+    expect(calls.some(([, args]) => args?.includes('config'))).toBe(false)
+  })
+
+  it('fails when git cannot report core.fileMode', async () => {
+    // #given an untracked file and a git config failure other than unset
+    const execAdapter = createMockExecAdapter('', 0, '', 'a.sh\0', '', {stdout: '', exitCode: 128})
+
+    // #when reconstruction runs
+    const result = await reconstructChanges(execAdapter, TRUSTED_HEAD_SHA, '/workspace', logger)
+
+    // #then no mode is guessed
+    expect(result.success).toBe(false)
+    expect(result.success === false && result.error.message).toContain('core.fileMode')
+    expect(fs.open).not.toHaveBeenCalled()
+  })
+
   it('keeps 100755 on both sides of a modified executable', async () => {
     // #given a raw diff entry for a content change to a file that is executable on the trusted base
     const execAdapter = createMockExecAdapter(
@@ -584,6 +650,40 @@ describe('reconstructChanges', () => {
           ],
         },
       })
+    } finally {
+      rmSync(repoRoot, {recursive: true, force: true})
+    }
+  })
+
+  it('gives an untracked owner-executable file 100644 before and after `git add` when core.fileMode is false', async () => {
+    // #given a real repository with core.fileMode=false
+    const repoRoot = mkdtempSync(path.join(os.tmpdir(), 'reconstruct-changes-filemode-'))
+    try {
+      execFileSync('git', ['init', '-b', 'main'], {cwd: repoRoot})
+      execFileSync('git', ['config', 'user.name', 'Reconstruction Test'], {cwd: repoRoot})
+      execFileSync('git', ['config', 'user.email', 'reconstruction@example.test'], {cwd: repoRoot})
+      execFileSync('git', ['config', 'core.fileMode', 'false'], {cwd: repoRoot})
+      writeFileSync(path.join(repoRoot, 'tracked.txt'), 'tracked\n')
+      execFileSync('git', ['add', '.'], {cwd: repoRoot})
+      execFileSync('git', ['commit', '-m', 'anchor'], {cwd: repoRoot})
+      const anchorSha = execFileSync('git', ['rev-parse', 'HEAD'], {cwd: repoRoot, encoding: 'utf8'}).trim()
+      writeFileSync(path.join(repoRoot, 'new.sh'), '#!/bin/sh\necho new\n', {mode: 0o755})
+      chmodSync(path.join(repoRoot, 'new.sh'), 0o755)
+      vi.mocked(fs.lstat).mockImplementation(async filePath => lstatSync(String(filePath)))
+      vi.mocked(fs.readFile).mockImplementation(async filePath => readFileSync(String(filePath)))
+      const expected = {
+        success: true,
+        data: {kind: 'changes', changes: [{path: 'new.sh', content: '#!/bin/sh\necho new\n', mode: '100644'}]},
+      }
+
+      // #when the file is reconstructed untracked, then again after the agent runs `git add`
+      const untracked = await reconstructChanges(createExecAdapter(), anchorSha, repoRoot, logger)
+      execFileSync('git', ['add', 'new.sh'], {cwd: repoRoot})
+      const staged = await reconstructChanges(createExecAdapter(), anchorSha, repoRoot, logger)
+
+      // #then the delivered mode does not depend on staging
+      expect(untracked).toEqual(expected)
+      expect(staged).toEqual(expected)
     } finally {
       rmSync(repoRoot, {recursive: true, force: true})
     }
