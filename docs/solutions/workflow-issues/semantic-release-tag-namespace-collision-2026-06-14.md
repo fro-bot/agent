@@ -47,7 +47,7 @@ If a repo runs semantic-release with `v${version}` and also publishes other rele
 + 1.17.3+harness.94c10df9    # invisible to /^v(.+)/, isolated namespace
 ```
 
-Verified anchors: `.github/workflows/harness-release.yaml` (`RELEASE_TAG="${BASE_VERSION}-harness.${SHORT_SHA}"`, no `v`); `src/services/setup/opencode.ts` derives the release tag from the `+harness.` version form via `toHarnessReleaseTag()` while `buildDownloadUrl()` keeps the `v` for stock `anomalyco/opencode` downloads (separate path, regression-tested).
+The harness release workflow (`harness-release.yaml`, which set `RELEASE_TAG="${BASE_VERSION}-harness.${SHORT_SHA}"` with no `v`) and `toHarnessReleaseTag()` went away when the Action moved to OpenCode V2 only. What remains on main: the `+harness` tag filters in `.github/workflows/auto-release.yaml`, `prepare-release-pr.yaml` and `ci.yaml`, and `buildDownloadUrl()` in `src/services/setup/opencode.ts`, which keeps the `v` for stock `anomalyco/opencode` downloads (regression-tested).
 
 #### 1a. The tag has a second, adversarial consumer: version datasources
 

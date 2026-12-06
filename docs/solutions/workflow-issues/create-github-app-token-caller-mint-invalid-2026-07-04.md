@@ -20,6 +20,8 @@ tags:
   - credential-minting
 ---
 
+> Superseded in part: `harness-release.yaml` and `harness-integrate.yaml` were removed in #2152, when the Action stopped building its own OpenCode. The GitHub Actions rule below does not depend on them and still applies.
+
 # You cannot caller-mint a GitHub App token and pass it into a reusable workflow
 
 ## Context

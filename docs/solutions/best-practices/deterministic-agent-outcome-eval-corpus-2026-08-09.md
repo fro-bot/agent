@@ -18,6 +18,8 @@ tags:
   - diagnostic-redaction
 ---
 
+> Superseded: the `evals/` corpus and `evaluateGates()` described below were removed with the OpenCode V1 path (`docs/plans/2026-11-07-001-refactor-opencode-v1-removal-plan.md`), and no `evals/` directory remains. The guidance on outcome-based gates, tri-state results, deterministic fault tests and independent provenance is general and still applies to a new corpus.
+
 # Build agent eval corpora around observable outcomes
 
 ## Context

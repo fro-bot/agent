@@ -27,6 +27,8 @@ tags:
   - test-assertions
 ---
 
+> Superseded in part: the `evals/` corpus described here was removed with the OpenCode V1 path (`docs/plans/2026-11-07-001-refactor-opencode-v1-removal-plan.md`). The lesson does not depend on that code and still applies to any eval or gate.
+
 # An eval never provisioned session retrieval, and filesystem assertions hid it through two invalid runs
 
 ## Problem

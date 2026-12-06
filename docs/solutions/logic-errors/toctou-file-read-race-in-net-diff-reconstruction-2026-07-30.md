@@ -70,7 +70,7 @@ try {
 
 ## Recurrence (2026-08-07): the synchronous shape in a second module
 
-The same alert reappeared in `evals/runner.ts`, which captures agent-written diagnostic logs. The mechanism is identical; only the API surface differed, which is why the original fix did not prevent it:
+The same alert reappeared in `evals/runner.ts` (removed with the V1 `evals/` corpus), which captures agent-written diagnostic logs. The mechanism is identical; only the API surface differed, which is why the original fix did not prevent it:
 
 ```ts
 // Before — statSync and openSync each resolve the path independently (racy)

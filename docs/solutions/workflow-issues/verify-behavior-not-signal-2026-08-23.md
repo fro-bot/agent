@@ -108,7 +108,7 @@ The assertion that matters is that the pending permission settles, not that the 
 Done by re-sourcing, not deletion. `metrics.incrementComments()` fires at
 `src/harness/phases/finalize.ts:347` once the file-convention response is
 delivered, and `detectArtifacts`/`detectArtifactsFromMessageParts` stay in
-`src/features/agent/streaming.ts` for autonomous flows that self-post via
+`src/features/agent/streaming-v2.ts` for autonomous flows that self-post via
 `gh`. The two sources are mutually exclusive per run.
 ```
 
