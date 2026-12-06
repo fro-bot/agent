@@ -91,7 +91,7 @@ const persisted = await readFile(path.join(target, "b.jsonl"), "utf8")
 expect(persisted.startsWith(DIAGNOSTIC_TRUNCATION_MARKER)).toBe(true)
 ```
 
-After — symmetric fixtures, and the assertion finds whichever file was truncated (`evals/diagnostics.test.ts`):
+After — symmetric fixtures, and the assertion finds whichever file was truncated (`evals/diagnostics.test.ts`, removed with the V1 `evals/` corpus):
 
 ```ts
 const persistedLogs = ["a.log", "b.jsonl"].map(fileName => readPersistedFile(diagnosticsPath, fileName))
@@ -141,7 +141,7 @@ Before — direction hardcoded inside the function:
 function boundDiagnostic(content: string, maxBytes: number): string
 ```
 
-After — every caller states which end it needs, with no default (`evals/diagnostics.ts`):
+After — every caller states which end it needs, with no default (`evals/diagnostics.ts`, removed with the V1 `evals/` corpus):
 
 ```ts
 function boundDiagnostic(

@@ -16,6 +16,8 @@ severity: high
 tags: [permission-asked, sse, subagent, deadlock, ownership-ledger, silent-hang]
 ---
 
+> Superseded in part: the `src/features/agent/streaming.ts` handler cited below was removed with the OpenCode V1 path; the V2 stream is `src/features/agent/streaming-v2.ts`. The lesson, never filter an ask the surface must answer, still applies.
+
 # An ownership filter on a permission ask stalled the child waiting for the answer
 
 ## Problem

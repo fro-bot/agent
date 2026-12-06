@@ -61,7 +61,7 @@ Record the correction in the plan before implementation. The amended plan become
 
 ### 3. Prefer the strongest available signal, and describe it honestly
 
-When a structured field exists, consume it directly rather than infer the same decision from prose. The provider error work found that `ApiError.data.isRetryable` was required by the SDK but ignored by the harness. The classification became `api_error`, not `llm_fetch_error`: the retryability signal was real, but the provider did not report a network-fetch cause. Stronger evidence should narrow the claim, not inflate it. Source: `src/features/agent/streaming.ts`.
+When a structured field exists, consume it directly rather than infer the same decision from prose. The provider error work found that `ApiError.data.isRetryable` was required by the SDK but ignored by the harness. The classification became `api_error`, not `llm_fetch_error`: the retryability signal was real, but the provider did not report a network-fetch cause. Stronger evidence should narrow the claim, not inflate it. Source (V1, since removed): `src/features/agent/streaming.ts`; the V2 equivalent is `classifyV2Error` in `src/features/agent/streaming-v2.ts`.
 
 ### 4. Verify every parallel data path, not only the primary one
 
@@ -108,7 +108,7 @@ Without the over-read, `fetched > kept` is structurally false because the endpoi
 
 ### 6. Verify dependency behavior against the version actually shipped
 
-Negative claims such as “this event does not exist” age silently and are easy to reach with an incomplete search. The cloned OpenCode source was initially pinned behind the harness base, then re-pinned to `v1.18.14`, matching `packages/harness/harness.config.json`. A later code-focused review still found `server.heartbeat` emitters that the original audit missed in the instance and global HTTP event handlers.
+Negative claims such as “this event does not exist” age silently and are easy to reach with an incomplete search. The cloned OpenCode source was initially pinned behind the harness base, then re-pinned to `v1.18.14`, the harness base at the time. The clone now tracks the V2 pin in `.slim/clonedeps.json`. A later code-focused review still found `server.heartbeat` emitters that the original audit missed in the instance and global HTTP event handlers.
 
 Dependency source is evidence only when its ref matches the consumed version, but a correct ref is not enough: absence claims must search the actual producers and transport handlers, not only SDK event unions or the consumers already known to the harness.
 

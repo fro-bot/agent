@@ -17,6 +17,8 @@ tags:
   - prompt-design
 ---
 
+> Superseded in part: the `evals/` corpus described here was removed with the OpenCode V1 path (`docs/plans/2026-11-07-001-refactor-opencode-v1-removal-plan.md`). The lesson does not depend on that code and still applies to any eval or gate.
+
 ## Context
 
 The agent-outcome eval corpus in `evals/` scores whether the agent reviews a pull request well. Two scenarios were written first: `clean-pr`, whose change is correct, and `planted-defect`, whose change inverts a comparison so adults are rejected.

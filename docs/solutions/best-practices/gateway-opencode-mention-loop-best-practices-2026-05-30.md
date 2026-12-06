@@ -182,9 +182,26 @@ path.
 // packages/gateway/src/execute/run.ts
 const remainingBudgetMs = Math.max(0, runTimeoutMs - (Date.now() - runStartMs))
 const timeoutSignal = AbortSignal.timeout(remainingBudgetMs)
+const effectiveSignal = AbortSignal.any([timeoutSignal, cancelSignal]) // operator cancel composes with the ceiling
 try {
   try {
-    await runOpenCodeCore({handle, directory: binding.workspacePath, promptText, sink, signal: timeoutSignal, logger})
+    await runOpenCodeCoreV2({
+      client,
+      forms: v2Forms,
+      directory: sessionDirectory,
+      promptText: promptTextWithProvenance,
+      sink: replySink,
+      signal: effectiveSignal,
+      logger,
+      runId,
+      coordinator,
+      questions: questionCoordinator,
+      approvalMode,
+      inactivityTimeoutMs: runInactivityTimeoutMs,
+      streamSilenceTimeoutMs: STREAM_SILENCE_TIMEOUT_MS,
+      ownershipLedger,
+      // also: onHumanWaitTerminal, onActivity, onBusy, onOwnershipChange
+    })
   } finally {
     if (heartbeatStopped === false) await heartbeat.stop().catch(() => {})
     await releaseLock(coordinationConfig, repo, lockEtag, coordLogger)
