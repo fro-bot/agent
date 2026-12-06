@@ -17,8 +17,8 @@ resolution_type: code_fix
 related_components:
   - evals/runner.ts
   - evals/presearch-differential.ts
-  - packages/runtime/src/agent/session-tools.ts
-  - src/services/setup/session-tools-config.ts
+  - packages/opencode-plugin/src/session-tools.ts
+  - packages/opencode-plugin/src/setup.ts
 tags:
   - eval-validity
   - session-retrieval
@@ -51,7 +51,7 @@ The scenario's required signal existed only inside the fixture's `priorWork` str
 
 Three gaps combined to produce this, all in the isolated eval setup:
 
-- The native `session_*` tools were never provisioned. Production installs them by writing a tool file into the OpenCode config directory via `writeSessionToolsFile` (`src/services/setup/session-tools-config.ts`), but the eval's config builder wrote only model, optional auth plugin, and permissions.
+- The native `session_*` tools were never provisioned. Production gets them from the OpenCode plugin, which registers the four tools (`createSessionTools` in `packages/opencode-plugin/src/session-tools.ts`, wired in `packages/opencode-plugin/src/setup.ts`), but the eval's config builder wrote only model, optional auth plugin, and permissions.
 - Scenario prior work was never persisted as a session. Fixture creation copied `scenario.files` and nothing else.
 - `continueSessionId` never reached the execution config, so every scenario silently started a fresh session even while reporting a continuation identifier as accounting.
 
@@ -67,7 +67,7 @@ Checked against the pinned OpenCode source for the shipped harness base:
 - The `storage/` directory does still exist, but it is a generic key-value area. Its only migration operates on that key-value layout and does not import session data into the database.
 - Every seeded object shape was wrong independently: the tables expect DB columns with payloads nested under a `data` field, not the flat JSON objects written.
 
-Most decisively, `session_search` never touches the filesystem or the database directly. It goes through the SDK client — `packages/runtime/src/agent/session-tools.ts` calls `searchSessions` (`packages/runtime/src/session/search.ts`), which calls `client.session.list()` and `client.session.messages()`.
+Most decisively, `session_search` never touches the filesystem or the database directly. It goes through the SDK client — `packages/opencode-plugin/src/session-tools.ts` calls `searchSessionsV2` (`packages/runtime/src/session/search-v2.ts`), which lists and reads sessions through the session client.
 
 Writing SQLite rows directly was considered and rejected. It would couple the eval corpus to a private, migration-versioned schema with no compatibility contract, so any harness base bump could silently return the experiment to a tautology.
 
@@ -75,12 +75,7 @@ Writing SQLite rows directly was considered and rejected. It would couple the ev
 
 Seed the prior session through the same public interface the consumer reads from, and provision the real tool surface.
 
-Provision the native tools with the production writer rather than a copy of its logic:
-
-```ts
-const sessionToolsAsset = path.resolve(import.meta.dirname, '..', 'dist', 'session-tools.js')
-await writeSessionToolsFile(configDir, logger, () => pathToFileURL(sessionToolsAsset))
-```
+Provision the native tools by loading the production plugin (`packages/opencode-plugin`), not a copy of its tool definitions, so the eval gets the same four `session_*` tools production registers.
 
 Create the prior session through the SDK, scoped to the fixture repository, and persist the message without invoking inference:
 
@@ -127,9 +122,9 @@ With the seam corrected, both modes passed both scenarios with no stable differe
 
 `session_search` resolves sessions through the SDK, so only sessions that entered the store through that surface are visible. Files placed under `storage/` never become rows, are never indexed, and never appear in `session.list()` or `session.messages()`.
 
-Scoping is partial, and knowing which half is scoped matters. Session *discovery* is directory-scoped: `listSessionsForProject` passes `query: {directory: workspacePath}` (`packages/runtime/src/session/storage.ts:12`) and `searchSessions` supplies `process.cwd()`, so a session created against a different directory is never discovered. Seeding therefore has to pass `query: {directory: repoPath}` for the same fixture repository the runner switches into.
+Scoping is partial, and knowing which half is scoped matters. Session *discovery* is directory-scoped: `listSessionsForProject` passes `query: {directory: workspacePath}` (`packages/runtime/src/session/storage.ts`) and `searchSessions` supplies `process.cwd()`, so a session created against a different directory is never discovered. Seeding therefore has to pass `query: {directory: repoPath}` for the same fixture repository the runner switches into.
 
-Message *retrieval* is not scoped. `getSessionMessages` calls `client.session.messages({path: {id: sessionID}})` with no directory at all (`packages/runtime/src/session/storage.ts:41`). Retrieval works here because the seeding server and the execution server share one isolated `XDG_DATA_HOME` and therefore address the same store. That shared-store dependency is load-bearing and undocumented at the seam: giving the execution server its own data home would silently break retrieval while every directory-scoping assertion continued to pass.
+Message *retrieval* is not scoped. `getSessionMessages` calls `client.session.messages({path: {id: sessionID}})` with no directory at all (`packages/runtime/src/session/storage.ts`). Retrieval works here because the seeding server and the execution server share one isolated `XDG_DATA_HOME` and therefore address the same store. That shared-store dependency is load-bearing and undocumented at the seam: giving the execution server its own data home would silently break retrieval while every directory-scoping assertion continued to pass.
 
 Fail-loud behavior matters as much as the mechanism. Seeding now throws when a scenario declares continuation but yields no session, when a logical key is missing, and when the API returns an error. The original defect survived precisely because every one of those conditions was a silent no-op.
 

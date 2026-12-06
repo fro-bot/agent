@@ -174,9 +174,20 @@ await sendMessage(thread, {content: userMessage}, logger)
 
 Thread `AbortSignal.timeout(remainingBudgetMs)` into the event loop so a hung stream can't run
 forever. `remainingBudgetMs` is the run timeout minus the time spent since run start, so the hard
-abort and the approval deadline share one origin and the approval deadline fires first. Release resources in nested `finally` blocks: inner releases the lock + stops the
-heartbeat, outer **always** releases the concurrency slot — both survive the timeout/throw
-path.
+abort and the approval deadline share one origin and the approval deadline fires first. Release resources in nested `finally` blocks: inner stops the heartbeat and releases the
+lock, outer hands the concurrency slot to the next queued task or releases it — both survive the
+timeout/throw path.
+
+The outer `finally` is an atomic hand-off, never a bare release. While the slot is still held it
+calls `queue.takeNext(channelId)`: an empty queue releases the slot; a queued task starts on the
+held slot through `executeWorkOnHeldSlot`, so no moment exists where `tryAcquire` could succeed
+for a channel with pending work. A graceful shutdown skips the hand-off and releases the slot.
+
+A **quarantined** run (its background work could not be confirmed stopped) keeps its lock,
+heartbeat and slot through `QUARANTINE_HOLD_WINDOW_MS`: both `finally` blocks skip their release
+steps. `scheduleQuarantineRelease` ends the hold: it stops the heartbeat, then runs the same
+hand-off-or-release on the slot. It never calls `releaseLock`; the lease lapses by TTL or a
+corroborated takeover.
 
 ```ts
 // packages/gateway/src/execute/run.ts
@@ -203,11 +214,17 @@ try {
       // also: onHumanWaitTerminal, onActivity, onBusy, onOwnershipChange
     })
   } finally {
-    if (heartbeatStopped === false) await heartbeat.stop().catch(() => {})
-    await releaseLock(coordinationConfig, repo, lockEtag, coordLogger)
+    // Skipped while quarantined: the lease keeps renewing and the lock stays held
+    if (quarantined === false && heartbeatStopped === false) await heartbeat.stop().catch(() => {})
+    if (quarantined === false) await releaseLock(coordinationConfig, repo, lockEtag, coordLogger)
   }
 } finally {
-  concurrency.release(channelId) // always, even on throw
+  // Hand-off or release, even on throw. A quarantined run keeps the slot; scheduleQuarantineRelease ends the hold.
+  if (quarantined === false) {
+    const nextTask = queue.takeNext(channelId)
+    if (nextTask === undefined) concurrency.release(channelId)
+    else void executeWorkOnHeldSlot(nextTask) // the slot transfers; do not release
+  }
 }
 ```
 
@@ -243,7 +260,8 @@ root already succeeded. See "Drain-completion gate" in [ARCHITECTURE.md](../../.
 - **Failure-path flush** preserves the only useful output in exactly the cases users care about
   most (timeouts, mid-run failures).
 - **Dual-finally + AbortSignal.timeout** make hangs and throws non-catastrophic instead of
-  slot/lock leaks that wedge a channel until the next restart.
+  slot/lock leaks that wedge a channel until the next restart. The quarantine hold is bounded
+  by `scheduleQuarantineRelease`, so a run that cannot confirm settlement still frees its slot.
 - **Terminal-signal correctness** stops dropped streams from masquerading as completed work;
   **numeric auth classification** avoids false "workspace unreachable" replies.
 
@@ -271,7 +289,8 @@ leaves run and lock untouched; never delete the lock (it lapses by TTL, takeover
 never let a flush failure hide the real error.
 
 **Lifecycle** — `AbortSignal.timeout(remainingBudgetMs)`; inner finally = heartbeat stop + lock
-release; outer finally = concurrency slot release.
+release; outer finally = slot hand-off to the next queued task, or release when the queue is empty
+(a quarantined run's slot is handed off or released by `scheduleQuarantineRelease` after the hold window).
 
 **Stream correctness** — the root's `session.execution.succeeded` starts the drain and success waits for directory quiescence (drain-completion gate, see `ARCHITECTURE.md`); EOF before drain admission = `stream-ended` (throw);
 auth detection by `401/403` status, not message text.
