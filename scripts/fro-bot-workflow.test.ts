@@ -564,18 +564,36 @@ describe('fro-bot workflow — agent step routing', () => {
   })
 
   it.each([
-    ['a direct run', DIRECT_WORKFLOW_REF, 'issue_comment,issues,pull_request_review_comment,discussion_comment'],
+    ['a direct run', DIRECT_WORKFLOW_REF, 'issue_comment,pull_request_review_comment,discussion_comment'],
     ['a reusable caller in this repository', CALLER_WORKFLOW_REF, ''],
     ['a reusable caller in another repository', 'other/repo/.github/workflows/caller.yaml@refs/heads/main', ''],
   ])('resolves credential-events for %s', (_name, workflowRef, expected) => {
     // #given the parsed Fro Bot job and the run's workflow ref
     const job = loadFroBotJob()
 
-    // #then only this repository's own workflow opts the four mention events in; schedule and dispatch always provision and
+    // #then only this repository's own workflow opts the three comment events in; schedule and dispatch always provision and
     // are not listed, and a caller of the reusable workflow gets the empty default
     expect(
       resolveStepInput(localAgentStep(job).with?.['credential-events'], 'credential-events', scenario({workflowRef})),
     ).toBe(expected)
+  })
+
+  it('does not opt issue opens and edits in: they stay credential-withheld triage', () => {
+    // #given the parsed Fro Bot job, for this repository's own run
+    const job = loadFroBotJob()
+    const resolved = resolveStepInput(
+      localAgentStep(job).with?.['credential-events'],
+      'credential-events',
+      scenario({workflowRef: DIRECT_WORKFLOW_REF}),
+    )
+
+    // #then `issues` is not listed, whatever else is
+    expect(resolved.split(',')).not.toContain('issues')
+    expect(resolved.split(',').toSorted()).toEqual([
+      'discussion_comment',
+      'issue_comment',
+      'pull_request_review_comment',
+    ])
   })
 
   it.each(OUTPUT_MODE_ROUTES)('requests $outputMode for $name', ({input, outputMode}) => {
