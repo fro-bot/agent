@@ -88,4 +88,75 @@ describe('detectArtifacts', () => {
     expect(onCommentPosted).not.toHaveBeenCalled()
     expect(commentsPostedUrls).toEqual([])
   })
+
+  describe('discussion replies posted with the addDiscussionComment mutation', () => {
+    const COMMAND =
+      "gh api graphql -f query='mutation($id:ID!,$body:String!){addDiscussionComment(input:{discussionId:$id,body:$body}){comment{id url}}}' -f id=D_1 -F body=@- <<'EOF'\nhi\nEOF"
+    const SUCCESS = JSON.stringify({
+      data: {
+        addDiscussionComment: {
+          comment: {id: 'DC_1', url: 'https://github.com/owner/repo/discussions/9#discussioncomment-1'},
+        },
+      },
+    })
+
+    it('counts a successful mutation once, by the created comment', () => {
+      const onCommentPosted = vi.fn()
+      const commentsPostedUrls: string[] = []
+
+      detectArtifacts(COMMAND, SUCCESS, [], [], onCommentPosted, commentsPostedUrls)
+      detectArtifacts(COMMAND, SUCCESS, [], [], onCommentPosted, commentsPostedUrls)
+
+      expect(onCommentPosted).toHaveBeenCalledTimes(1)
+      expect(commentsPostedUrls).toEqual(['https://github.com/owner/repo/discussions/9#discussioncomment-1'])
+    })
+
+    it('counts a result that names only the comment id', () => {
+      const onCommentPosted = vi.fn()
+
+      detectArtifacts(
+        COMMAND,
+        JSON.stringify({data: {addDiscussionComment: {comment: {id: 'DC_2'}}}}),
+        [],
+        [],
+        onCommentPosted,
+      )
+
+      expect(onCommentPosted).toHaveBeenCalledTimes(1)
+    })
+
+    it.each([
+      ['a GraphQL error', JSON.stringify({data: null, errors: [{message: 'Could not resolve to a node'}]})],
+      ['a null mutation', JSON.stringify({data: {addDiscussionComment: null}})],
+      ['output that is not JSON', 'gh: Resource not accessible by personal access token (HTTP 403)'],
+      ['an empty result', ''],
+    ])('does not count %s', (_label, output) => {
+      const onCommentPosted = vi.fn()
+
+      detectArtifacts(COMMAND, output, [], [], onCommentPosted)
+
+      expect(onCommentPosted).not.toHaveBeenCalled()
+    })
+
+    it.each([
+      [
+        'a query',
+        'gh api graphql -f query=\'query{repository(owner:"o",name:"r"){discussion(number:9){id}}}\'',
+        JSON.stringify({data: {repository: {discussion: {id: 'D_1'}}}}),
+      ],
+      [
+        'another mutation',
+        "gh api graphql -f query='mutation{addReaction(input:{}){reaction{id}}}'",
+        JSON.stringify({data: {addReaction: {reaction: {id: 'R_1'}}}}),
+      ],
+      ['a mutation echoed without the command', 'echo addDiscussionComment', SUCCESS],
+      ['a plain gh api call', 'gh api repos/o/r/issues/1', SUCCESS],
+    ])('does not count %s', (_label, command, output) => {
+      const onCommentPosted = vi.fn()
+
+      detectArtifacts(command, output, [], [], onCommentPosted)
+
+      expect(onCommentPosted).not.toHaveBeenCalled()
+    })
+  })
 })

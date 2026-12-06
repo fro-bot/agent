@@ -9,7 +9,7 @@ import type {ActionTracingSource} from '../../services/setup/tracing.js'
 import type {KeyProxyProbeResult} from './key-proxy-probe.js'
 import type {KeyProxyProcess} from './key-proxy-process.js'
 import type {StartActionOpenCodeV2Deps, StartActionOpenCodeV2Options} from './v2-server.js'
-import {execFileSync} from 'node:child_process'
+import {execFileSync, spawnSync} from 'node:child_process'
 import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
@@ -685,6 +685,92 @@ describe('startActionOpenCodeV2', () => {
   })
 
   describe('the git credential helper of a provisioned run without isolation', () => {
+    const GIT_AVAILABLE = process.platform !== 'win32' && spawnSync('git', ['--version']).status === 0
+
+    it.skipIf(!GIT_AVAILABLE)(
+      'lets a real git ask the helper for github.com only, and leaves the repository config alone',
+      async () => {
+        // #given a real start (the runtime builds the child env) of a binary that records its environment, with a fake `gh`
+        // first on PATH that answers the credential protocol with known credentials
+        const fakeBin = path.join(root, 'fake-bin')
+        fs.mkdirSync(fakeBin)
+        fs.writeFileSync(
+          path.join(fakeBin, 'gh'),
+          `#!/bin/sh\n[ "$1 $2" = "auth git-credential" ] || exit 1\ncat > /dev/null\nprintf 'username=helper-user\\npassword=helper-secret\\n'\n`,
+          {mode: 0o755},
+        )
+        const envFile = path.join(root, 'child-env.txt')
+        const binaryPath = path.join(root, 'env-recording-opencode')
+        fs.writeFileSync(binaryPath, `#!/bin/sh\n/usr/bin/env > '${envFile}'\nexit 0\n`, {mode: 0o755})
+        const {startOpenCodeV2Server} = await import('@fro-bot/runtime')
+        const deps = recordingDeps(fakeServer(), {
+          startServer: async (spawnOptions, spawnLogger) =>
+            startOpenCodeV2Server({...spawnOptions, timeouts: {agentReadyTimeoutMs: 2000}}, spawnLogger),
+        })
+        const env = {
+          RUNNER_TEMP: runnerTemp,
+          PATH: `${fakeBin}:${process.env.PATH ?? '/usr/bin:/bin'}`,
+          XDG_CACHE_HOME: cacheHome,
+          // What a job might set: the runtime must drop it, so it cannot add a helper or a config file of its own
+          GIT_CONFIG_GLOBAL: path.join(root, 'job.gitconfig'),
+        }
+
+        // #when started provisioned and not isolated
+        const outcome = await startActionOpenCodeV2(
+          options({deps, binaryPath, workspacePath: root, env, credential: 'provision'}),
+        )
+        if (!fs.existsSync(envFile)) throw new Error(`the child was never spawned: ${JSON.stringify(outcome)}`)
+        const childEnv = Object.fromEntries(
+          fs
+            .readFileSync(envFile, 'utf8')
+            .split('\n')
+            .filter(line => line.includes('='))
+            .map(line => [line.slice(0, line.indexOf('=')), line.slice(line.indexOf('=') + 1)]),
+        )
+        expect(childEnv.GIT_CONFIG_COUNT).toBe('2')
+        expect(childEnv).not.toHaveProperty('GIT_CONFIG_GLOBAL')
+
+        // #and a repository, with no user or system git config in the way
+        const home = path.join(root, 'home')
+        fs.mkdirSync(home)
+        const repo = path.join(root, 'repo')
+        fs.mkdirSync(repo)
+        execFileSync('git', ['init', '-q'], {cwd: repo, env: {...process.env, HOME: home, GIT_CONFIG_NOSYSTEM: '1'}})
+        const configBefore = fs.readFileSync(path.join(repo, '.git', 'config'), 'utf8')
+        const gitEnv = {
+          ...Object.fromEntries(Object.entries(childEnv).filter(([name]) => name.startsWith('GIT_CONFIG_'))),
+          PATH: childEnv.PATH ?? '',
+          HOME: home,
+          XDG_CONFIG_HOME: home,
+          GIT_CONFIG_NOSYSTEM: '1',
+          GIT_TERMINAL_PROMPT: '0',
+        }
+        const fill = (host: string) =>
+          spawnSync('git', ['credential', 'fill'], {
+            cwd: repo,
+            env: gitEnv,
+            input: `protocol=https\nhost=${host}\n\n`,
+            encoding: 'utf8',
+          })
+
+        // #when git asks for github.com and for another host
+        const github = fill('github.com')
+        const other = fill('example.com')
+
+        // #then github.com resolves through the helper
+        expect(github.status).toBe(0)
+        expect(github.stdout).toContain('username=helper-user')
+        expect(github.stdout).toContain('password=helper-secret')
+        // #and another host does not: git has no credential to give and prompts are off
+        expect(other.status).not.toBe(0)
+        expect(other.stdout).not.toContain('helper-secret')
+        // #and the repository's own config is untouched
+        const configAfter = fs.readFileSync(path.join(repo, '.git', 'config'), 'utf8')
+        expect(configAfter).toBe(configBefore)
+        expect(configAfter).not.toContain('git-credential')
+      },
+    )
+
     const HELPER = [
       {key: 'credential.https://github.com.helper', value: ''},
       {key: 'credential.https://github.com.helper', value: '!gh auth git-credential'},

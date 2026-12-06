@@ -275,6 +275,7 @@ Without `isolate-agent`, the checkout holds no credential, so a plain `git push`
 What listing an event accepts:
 
 - The model holds the token on that event. It reads issue bodies, other comments, review threads and repository files that the author gate does not authenticate: the gate decides who can start a run, not who wrote what the model reads. A prompt injection in that content acts with the token, so use a narrowly scoped one.
+- A checkout that persisted a credential fails the run before the model starts, because git sends a persisted `extraheader` before it asks the helper. Set `persist-credentials: false` on `actions/checkout`. This check now covers every provisioned run, `schedule` and `workflow_dispatch` included.
 - Without `isolate-agent` the agent can also read the token from the Action's environment, as described next.
 - `mcp` in `opencode-config` is used as written on those runs. Remote MCP servers, their `headers` and `{env:}` references reach a model that reads untrusted text; the filter that cuts a withheld run to static local servers does not apply (see [Caller MCP servers](#caller-mcp-servers)). With `isolate-agent`, the key proxy holds the `headers`.
 
@@ -513,6 +514,8 @@ Under `infer`, the agent is told to write a receipt as its last step: a JSON arr
 - A bare PR URL verifies a creation only. A PR edited during the run, but created earlier, fails. PR review URLs (`#pullrequestreview-…`) and any other fragment are not accepted in this release, so a PR review can't be proven under `infer`: the agent is told that what the run must prove has to be a comment, a created issue or PR, or an issue-body edit.
 
 `infer` does not judge content. It catches a run that delivered nothing, left its report as assistant text, or stopped before its write. It does not catch a run that wrote the wrong thing and listed it.
+
+Infer receipts accept only issue and pull request URLs, so `infer` cannot verify a discussion reply: on discussion events leave the check off, or use `comment:`/`update:` for an issue or PR the run also writes to.
 
 A failed check ends the job with exit 1 and one message that names the reason and the kind of target, never a URL or content. The reason also lands on the trace root as `fro_bot.reason`, next to a `delivery.check` event that lists each checked target's kind and result:
 

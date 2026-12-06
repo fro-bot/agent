@@ -209,6 +209,8 @@ inputs:
       A title edit proves nothing, and infer does not judge content. A failed check fails the job with
       not-delivered, wrong-target or unverifiable. A write counts at or after the run's start, give or take clock
       skew. The first release supports PAT credentials only. Ignored with a warning for other delivery modes.
+      Infer receipts accept only issue and pull request URLs, so infer cannot verify a discussion reply: on discussion
+      events leave the check off, or use comment:/update: for an issue or PR the run also writes to.
     required: false
     default: ''
   review-skip-label:

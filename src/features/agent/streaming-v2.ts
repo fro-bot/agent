@@ -889,7 +889,8 @@ export function observeClassification(classification: ProviderFailureClassificat
  * via `gh`/`git` (PR URLs, commit SHAs, posted-comment URLs).
  *
  * The comment-URL branch only fires when the model itself ran `gh issue
- * comment`/`gh pr comment` — true for autonomous flows (`workflow_dispatch`,
+ * comment`/`gh pr comment`, or posted a discussion reply with `gh api graphql` and the
+ * `addDiscussionComment` mutation (the result must carry the created comment) — true for autonomous flows (`workflow_dispatch`,
  * `schedule`) that keep the GitHub credential and self-post. For flows that
  * post through the action-owned response-file convention, the model never
  * runs those `gh` commands (the credential is withheld and the prompt tells
@@ -931,4 +932,35 @@ export function detectArtifacts(
       }
     }
   }
+
+  if (command.includes('gh api graphql') && command.includes('addDiscussionComment')) {
+    const reply = readDiscussionReply(output)
+    if (reply !== null && (commentsPostedUrls == null || !commentsPostedUrls.includes(reply))) {
+      commentsPostedUrls?.push(reply)
+      onCommentPosted()
+    }
+  }
+}
+
+/**
+ * The created comment of a successful `addDiscussionComment` result, as its URL (else its id), or `null`.
+ * A query, another mutation, a GraphQL error (`data` is null) or output that is not that JSON reads as `null`.
+ */
+function readDiscussionReply(output: string): string | null {
+  const start = output.indexOf('{')
+  const end = output.lastIndexOf('}')
+  if (start === -1 || end <= start) return null
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(output.slice(start, end + 1))
+  } catch {
+    return null
+  }
+  const data = (parsed as {data?: unknown} | null)?.data
+  const mutation = (data as {addDiscussionComment?: unknown} | null | undefined)?.addDiscussionComment
+  const comment = (mutation as {comment?: unknown} | null | undefined)?.comment
+  const url = getStringProperty(comment, 'url')
+  if (url !== null && url.length > 0) return url
+  const id = getStringProperty(comment, 'id')
+  return id !== null && id.length > 0 ? id : null
 }

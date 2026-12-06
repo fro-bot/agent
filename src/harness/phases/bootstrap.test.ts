@@ -776,19 +776,62 @@ describe('runBootstrap git-credential-check wiring', () => {
     expect(mocks.ensureOpenCodeAvailable).not.toHaveBeenCalled()
   })
 
-  it('skips the credential check entirely for a provisioned (autonomous) trigger', async () => {
-    // #given workflow_dispatch, which provisions the credential rather than withholding it
-    mocks.githubContext.eventName = 'workflow_dispatch'
-    mocks.parseActionInputs.mockReturnValue({success: true, data: createActionInputs({responseMode: 'github'})})
-    const {runBootstrap} = await import('./bootstrap.js')
+  it.each([
+    ['workflow_dispatch', []],
+    ['schedule', []],
+    ['issue_comment', ['issue_comment']],
+  ] as const)(
+    'runs the credential check for a provisioned %s run without isolation, and passes when nothing is persisted',
+    async (eventName, credentialEvents) => {
+      // #given a provisioned trigger without isolation, and a checkout with no persisted credential
+      mocks.githubContext.eventName = eventName
+      vi.stubEnv('GITHUB_WORKSPACE', path.join(runnerTempDir, 'repo'))
+      mocks.parseActionInputs.mockReturnValue({
+        success: true,
+        data: createActionInputs({responseMode: 'github', credentialEvents: [...credentialEvents]}),
+      })
+      const {runBootstrap} = await import('./bootstrap.js')
 
-    // #when
-    const result = await runBootstrap(createMockLogger())
+      // #when
+      const result = await runBootstrap(createMockLogger())
 
-    // #then the boundary is never invoked when nothing needs withholding
-    expect(result).not.toBeNull()
-    expect(mocks.assertNoPersistedGitCredentials).not.toHaveBeenCalled()
-  })
+      // #then the check ran on the workspace, and the run goes on
+      expect(result).not.toBeNull()
+      expect(result?.credential).toBe('provision')
+      expect(mocks.assertNoPersistedGitCredentials).toHaveBeenCalledTimes(1)
+      expect(mocks.setFailed).not.toHaveBeenCalled()
+    },
+  )
+
+  it.each([
+    ['workflow_dispatch', []],
+    ['issue_comment', ['issue_comment']],
+  ] as const)(
+    'fails closed on a provisioned %s run without isolation when the checkout persisted a credential',
+    async (eventName, credentialEvents) => {
+      // #given a provisioned trigger without isolation, and a checkout that kept its extraheader
+      mocks.githubContext.eventName = eventName
+      vi.stubEnv('GITHUB_WORKSPACE', path.join(runnerTempDir, 'repo'))
+      mocks.parseActionInputs.mockReturnValue({
+        success: true,
+        data: createActionInputs({isolateAgent: false, credentialEvents: [...credentialEvents]}),
+      })
+      mocks.assertNoPersistedGitCredentials.mockResolvedValue(err('http.extraheader found'))
+      const {runBootstrap} = await import('./bootstrap.js')
+
+      // #when
+      const result = await runBootstrap(createMockLogger())
+
+      // #then it aborts before setup, so the model never starts, and the message names the fix
+      expect(result).toBeNull()
+      expect(mocks.setFailed).toHaveBeenCalledWith(
+        expect.stringContaining('Refusing to proceed with a provisioned credential') as string,
+      )
+      expect(mocks.setFailed).toHaveBeenCalledWith(expect.stringContaining('persist-credentials: false') as string)
+      expect(mocks.setFailed).toHaveBeenCalledWith(expect.stringContaining('http.extraheader found') as string)
+      expect(mocks.ensureOpenCodeAvailable).not.toHaveBeenCalled()
+    },
+  )
 
   it('still runs the credential check for an affected trigger even when responseMode is none', async () => {
     // #given an affected trigger with responseMode none — delivery is 'none' but credential stays withheld
@@ -897,19 +940,6 @@ describe('runBootstrap isolate-agent preflight', () => {
     expect(mocks.setFailed).toHaveBeenCalledWith(expect.stringContaining('persist-credentials: false') as string)
     expect(mocks.setFailed).toHaveBeenCalledWith(expect.stringContaining('isolate-agent') as string)
     expect(mocks.ensureOpenCodeAvailable).not.toHaveBeenCalled()
-  })
-
-  it('still skips the credential check on a provision trigger when isolation is off', async () => {
-    // #given the same trigger without isolation
-    mocks.githubContext.eventName = 'workflow_dispatch'
-    mocks.parseActionInputs.mockReturnValue({success: true, data: createActionInputs({isolateAgent: false})})
-    const {runBootstrap} = await import('./bootstrap.js')
-
-    // #when
-    await runBootstrap(createMockLogger())
-
-    // #then behavior is unchanged
-    expect(mocks.assertNoPersistedGitCredentials).not.toHaveBeenCalled()
   })
 
   it('creates the sandbox lifecycle here, so the run owns it before the server starts, and records its state', async () => {

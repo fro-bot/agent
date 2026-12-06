@@ -2095,6 +2095,32 @@ describe('runFinalize quota_exceeded llmError handling', () => {
     expect(mocks.setFailed).toHaveBeenCalledTimes(1)
   })
 
+  it('posts no second comment after a discussion reply the model already posted, and reports the comment', async () => {
+    // #given model-gh delivery on a discussion, a quota_exceeded llmError, and one reply the stream counted (the
+    // addDiscussionComment mutation the model ran itself)
+    const bootstrap = createBootstrap({delivery: 'model-gh', responseFilePath: null})
+    const routing = createRouting({
+      triggerResult: {context: {eventType: 'discussion_comment'}} as TriggerResultProcess,
+    })
+    const execution = createQuotaExecution({commentsPosted: 1})
+
+    // #when runFinalize runs
+    const exitCode = await runFinalize(
+      bootstrap,
+      routing,
+      cacheRestore,
+      execution,
+      createMetrics(),
+      Date.now(),
+      createMockLogger(),
+    )
+
+    // #then the fallback error comment is skipped, so the thread gets one reply, and the run still fails closed
+    expect(mocks.postComment).not.toHaveBeenCalled()
+    expect(exitCode).toBe(1)
+    expect(mocks.setFailed).toHaveBeenCalledTimes(1)
+  })
+
   it('makes zero postComment calls and fails closed when no comment target is resolvable', async () => {
     // #given no resolvable issue/PR/discussion number
     const bootstrap = createBootstrap({delivery: 'model-gh', responseFilePath: null})

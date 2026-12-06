@@ -841,6 +841,37 @@ describe('processEventStreamV2', () => {
       expect(outcome.prsCreated).toEqual(['https://github.com/fro-bot/agent/pull/42'])
       expect(consoleMock.outputToolExecution).toHaveBeenCalledWith('shell', 'gh pr create --title t')
     })
+
+    it('counts a discussion reply posted with the addDiscussionComment mutation', async () => {
+      // #given a shell call that runs the mutation and returns the created comment
+      const reply = {
+        data: {
+          addDiscussionComment: {
+            comment: {id: 'DC_1', url: 'https://github.com/fro-bot/agent/discussions/9#discussioncomment-1'},
+          },
+        },
+      }
+      const items = [
+        frame('session.tool.input.started', {sessionID: TEXT_SESSION_ID, id: 'c1', name: 'shell'}),
+        frame('session.tool.called', {
+          sessionID: TEXT_SESSION_ID,
+          id: 'c1',
+          input: {command: "gh api graphql -f query='mutation{addDiscussionComment(input:{}){comment{id url}}}'"},
+        }),
+        frame('session.tool.success', {
+          sessionID: TEXT_SESSION_ID,
+          id: 'c1',
+          content: [{type: 'text', text: JSON.stringify(reply)}],
+          metadata: {},
+        }),
+      ]
+
+      // #when
+      const outcome = await run(items).result
+
+      // #then the reply counts, so finalize's fallback comment does not post a second one
+      expect(outcome.commentsPosted).toBe(1)
+    })
   })
 
   describe('transcript tool arguments', () => {

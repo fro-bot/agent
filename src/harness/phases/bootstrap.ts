@@ -167,17 +167,20 @@ export async function runBootstrap(
   // With `isolate-agent` the check runs on every trigger: the checkout is handed to the sandbox user with read access, so
   // an `http.*.extraheader` left in `.git/config` by `actions/checkout` is readable by the model even when the trigger
   // provisions a credential on purpose (that credential is a different, narrower grant than the checkout's token).
-  if (credential === 'withhold' || inputs.isolateAgent) {
-    const workspaceDir = process.env.GITHUB_WORKSPACE ?? process.cwd()
-    const credentialCheck = await assertNoPersistedGitCredentials(createExecAdapter(), workspaceDir, logger)
-    if (credentialCheck.success === false) {
-      core.setFailed(
-        credential === 'withhold'
-          ? `Refusing to proceed with credential withheld: ${credentialCheck.error}`
-          : `Refusing to proceed with isolate-agent: the checkout carries a persisted git credential the agent user could read (${credentialCheck.error}). Set \`persist-credentials: false\` on actions/checkout.`,
-      )
-      return null
-    }
+  //
+  // A provisioned run without isolation runs it too: git sends a persisted `extraheader` before it asks any credential
+  // helper, so the checkout's token would beat the `gh` helper the agent's `git push` relies on.
+  const workspaceDir = process.env.GITHUB_WORKSPACE ?? process.cwd()
+  const credentialCheck = await assertNoPersistedGitCredentials(createExecAdapter(), workspaceDir, logger)
+  if (credentialCheck.success === false) {
+    core.setFailed(
+      credential === 'withhold'
+        ? `Refusing to proceed with credential withheld: ${credentialCheck.error}`
+        : inputs.isolateAgent
+          ? `Refusing to proceed with isolate-agent: the checkout carries a persisted git credential the agent user could read (${credentialCheck.error}). Set \`persist-credentials: false\` on actions/checkout.`
+          : `Refusing to proceed with a provisioned credential: the checkout carries a persisted git credential that git would send instead of the credential helper the agent's \`git push\` uses (${credentialCheck.error}). Set \`persist-credentials: false\` on actions/checkout.`,
+    )
+    return null
   }
 
   let expectDelivery = inputs.expectDelivery

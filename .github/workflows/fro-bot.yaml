@@ -556,9 +556,9 @@ jobs:
           # GitHub: the narrator edits the release body directly, so suppression is
           # enforced here, not left to prompt compliance.
           response-mode: ${{ (github.event.inputs.correlation-id != '' && 'none') || inputs.response-mode || 'github' }}
-          # Mentions can ask for work: on these events the model holds github-token (FRO_BOT_PAT) so it can push a
-          # branch and open a PR. It reads issue bodies and other comments that the author gate does not authenticate.
-          credential-events: issue_comment,issues,pull_request_review_comment,discussion_comment
+          # Mentions can ask for work: on this repository's own runs the model holds github-token on these events so it can
+          # push a branch and open a PR. A reusable caller does not inherit the opt-in.
+          credential-events: ${{ github.workflow_ref == format('{0}/.github/workflows/fro-bot.yaml@{1}', github.repository, github.ref) && 'issue_comment,issues,pull_request_review_comment,discussion_comment' || '' }}
           # Release-notes narration runs get a tight bound (still 10 minutes, unrelated to the
           # job-wide deadline math below) so an unroutable model or provider stall fails fast
           # (the successCmd then soft-warns) instead of hanging the run. It used to be the fixed
