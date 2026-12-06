@@ -1319,6 +1319,97 @@ describe('runBootstrap GitHub authentication loss (#2414)', () => {
     expect(setupOptions?.onGhChildAuthUnavailable).toBeTypeOf('function')
   })
 
+  describe('a mention event listed in credential-events (provision + file-convention)', () => {
+    const MENTION_EVENTS = ['issue_comment', 'issues', 'pull_request_review_comment', 'discussion_comment'] as const
+
+    function arrangeListed(
+      eventName: (typeof MENTION_EVENTS)[number],
+      overrides: {responseMode?: 'github' | 'none'} = {},
+    ) {
+      mocks.githubContext.eventName = eventName
+      vi.stubEnv('GITHUB_WORKSPACE', path.join(runnerTempDir, 'repo'))
+      vi.stubEnv('RUNNER_TEMP', os.tmpdir())
+      mocks.parseActionInputs.mockReturnValue({
+        success: true,
+        data: createActionInputs({responseMode: overrides.responseMode ?? 'github', credentialEvents: [eventName]}),
+      })
+    }
+
+    afterEach(() => {
+      vi.unstubAllEnvs()
+    })
+
+    it.each(MENTION_EVENTS)(
+      'reports a failed gh login on a listed %s as unable to reach GitHub, so the run stops before the model',
+      async eventName => {
+        // #given a listed mention event and a `gh` login that failed
+        arrangeListed(eventName)
+        arrangeSetup(true)
+        const {runBootstrap} = await import('./bootstrap.js')
+
+        // #when bootstrap runs
+        const result = await runBootstrap(createMockLogger())
+
+        // #then setup was listening, and the run is told (it fails after routing, before a server or the model starts)
+        expect(setupOptions?.onGhChildAuthUnavailable).toBeTypeOf('function')
+        expect(result).not.toBeNull()
+        expect(result?.credential).toBe('provision')
+        expect(result?.delivery).toBe('file-convention')
+        expect(result?.githubAuthUnavailable).toBe(true)
+        expect(mocks.setFailed).not.toHaveBeenCalled()
+      },
+    )
+
+    it.each(MENTION_EVENTS)('proceeds on a listed %s when the gh login worked', async eventName => {
+      // #given a listed mention event and a working login
+      arrangeListed(eventName)
+      arrangeSetup(false)
+      const {runBootstrap} = await import('./bootstrap.js')
+
+      // #when bootstrap runs
+      const result = await runBootstrap(createMockLogger())
+
+      // #then nothing is flagged and the run goes on with the credential provisioned
+      expect(result).not.toBeNull()
+      expect(result?.credential).toBe('provision')
+      expect(result?.githubAuthUnavailable).toBe(false)
+      expect(mocks.setFailed).not.toHaveBeenCalled()
+    })
+
+    it('keeps the warning-and-continue for a listed event with response-mode none, as for schedule', async () => {
+      // #given a listed event that delivers nothing, and the same failed login
+      arrangeListed('issue_comment', {responseMode: 'none'})
+      arrangeSetup(true)
+      const {runBootstrap} = await import('./bootstrap.js')
+
+      // #when bootstrap runs
+      const result = await runBootstrap(createMockLogger())
+
+      // #then the behaviour matches `schedule` with response-mode none: nothing to deliver, so nothing stops
+      expect(result).not.toBeNull()
+      expect(result?.delivery).toBe('none')
+      expect(result?.githubAuthUnavailable).toBe(false)
+      expect(setupOptions?.onGhChildAuthUnavailable).toBeUndefined()
+    })
+
+    it('does not flag an issue_comment that the operator did not list, even when setup reports a failed login', async () => {
+      // #given the default (empty) list
+      mocks.githubContext.eventName = 'issue_comment'
+      vi.stubEnv('GITHUB_WORKSPACE', path.join(runnerTempDir, 'repo'))
+      vi.stubEnv('RUNNER_TEMP', os.tmpdir())
+      arrangeSetup(true)
+      const {runBootstrap} = await import('./bootstrap.js')
+
+      // #when bootstrap runs
+      const result = await runBootstrap(createMockLogger())
+
+      // #then withheld behaviour is unchanged
+      expect(result?.credential).toBe('withhold')
+      expect(result?.githubAuthUnavailable).toBe(false)
+      expect(setupOptions?.onGhChildAuthUnavailable).toBeUndefined()
+    })
+  })
+
   it('keeps the warning-and-continue for a scheduled run with response-mode none', async () => {
     // #given a run that delivers nothing through GitHub, and the same failed login
     mocks.githubContext.eventName = 'schedule'

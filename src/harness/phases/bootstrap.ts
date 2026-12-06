@@ -51,8 +51,9 @@ export interface BootstrapPhaseResult {
    */
   readonly credential: CredentialDisposition
   /**
-   * `true` only for a `model-gh` run whose own `gh` ended up with no credential; absent otherwise. The run decides what that
-   * costs, after routing has said the event is worth running at all.
+   * `true` only for a run that holds the credential and has something to deliver (`model-gh`, or a mention event listed in
+   * `credential-events`) whose own `gh` ended up with no credential; absent otherwise. The run decides what that costs,
+   * after routing has said the event is worth running at all.
    */
   readonly githubAuthUnavailable?: boolean
   /**
@@ -201,10 +202,13 @@ export async function runBootstrap(
   const deliveryReceiptPath = await resolveDeliveryReceiptPath(delivery, expectDelivery, logger)
 
   // Set by setup while it runs: the model's own `gh` is left without a credential although the run was to provision one.
-  // Only a `model-gh` run listens: it is the one delivery where the model itself writes to GitHub through `gh`
-  // (`resolveResponseDelivery`: `schedule` and `workflow_dispatch` with a response mode other than `none`). Listening hands
-  // setup's decision to the run, which stops the run once it knows the run has something to deliver (`githubAuthUnavailable`).
-  // Every other delivery posts through the Action's own client, or posts nothing, and keeps setup's warning and its failures.
+  // Every run that holds the credential and has something to deliver listens: `schedule` and `workflow_dispatch` (`model-gh`,
+  // where the model writes to GitHub through `gh`) and a mention event listed in `credential-events` (`file-convention`,
+  // where the model pushes and opens a PR through `gh` and `git` while the Action posts the reply). Without a login the
+  // `gh` and the git credential helper would fall back to whatever the runner already holds. Listening hands setup's decision
+  // to the run, which stops the run once it knows the run has something to deliver (`githubAuthUnavailable`).
+  // A withheld run, or one with a response mode of `none`, delivers nothing through the model's `gh` and keeps setup's
+  // warning and its failures.
   let ghChildAuthUnavailable = false
   const opencodeResult = await ensureOpenCodeAvailable(
     {
@@ -219,7 +223,7 @@ export async function runBootstrap(
     },
     createRuntimeSetupAdapter({
       recordGhConfigDir: recordRunGhConfigDir,
-      ...(delivery === 'model-gh'
+      ...(credential === 'provision' && delivery !== 'none'
         ? {
             onGhChildAuthUnavailable: () => {
               ghChildAuthUnavailable = true

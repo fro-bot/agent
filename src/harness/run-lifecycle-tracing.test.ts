@@ -185,6 +185,8 @@ interface RunPlan {
   readonly bootstrap?: 'null' | 'real-parser' | 'real-setup' | 'forward-trace-inputs'
   /** Bootstrap hands back a run whose model `gh` has no credential, as it does when the login failed on a `model-gh` run. */
   readonly githubAuthUnavailable?: true
+  /** The bootstrap is a mention event listed in `credential-events`: the credential is provisioned, delivery is `file-convention`. */
+  readonly listedMention?: true
   /** `real`: the real router decides, from the event `real.context` holds. */
   readonly routing?: 'skip' | 'real'
   readonly repo?: {readonly owner: string; readonly repo: string}
@@ -231,6 +233,7 @@ function createBootstrap(
   sandbox?: SandboxLifecycle,
   tracing?: BootstrapPhaseResult['inputs']['tracing'],
   githubAuthUnavailable = false,
+  listedMention = false,
 ): BootstrapPhaseResult {
   return {
     inputs: {
@@ -264,10 +267,10 @@ function createBootstrap(
     },
     logger: {info: vi.fn(), debug: vi.fn(), warning: vi.fn(), error: vi.fn()},
     opencodeResult: {path: 'opencode', version: '2.2.5'},
-    delivery: 'model-gh',
+    delivery: listedMention ? 'file-convention' : 'model-gh',
     credential: 'provision',
     githubAuthUnavailable,
-    responseFilePath: null,
+    responseFilePath: listedMention ? '/runner-temp/response.md' : null,
     expectDelivery: {kind: 'off'},
     responseFilePathCandidates: null,
     trustedHeadSha: '',
@@ -361,6 +364,7 @@ async function arrange(plan: RunPlan): Promise<void> {
           ? {enabled: true, url: target.url, headers: [{name: 'Authorization', value: RELAY_CREDENTIAL}]}
           : undefined,
         plan.githubAuthUnavailable === true,
+        plan.listedMention === true,
       ),
     )
   }
@@ -805,6 +809,18 @@ describe('run with lifecycle tracing', () => {
       expect(attr(rootOf(spans), 'fro_bot.exit_code')).toBe(1)
       expect(vi.mocked(core.setFailed)).toHaveBeenCalledTimes(1)
       expect(vi.mocked(core.setFailed)).toHaveBeenCalledWith(expect.stringContaining('github-auth-unavailable'))
+      await expectNoServerOrModel()
+    })
+
+    it('a listed mention run whose gh login failed stops after routing too: no dedup, server or model, github-auth-unavailable; exit 1', async () => {
+      const {exitCode, spans} = await execute({githubAuthUnavailable: true, listedMention: true})
+      const core = await import('@actions/core')
+      expect(exitCode).toBe(1)
+      expect(phaseNames(spans)).toEqual(['bootstrap', 'routing', 'cleanup', 'report'])
+      expect(attr(rootOf(spans), 'fro_bot.reason')).toBe('github-auth-unavailable')
+      expect(vi.mocked(core.setFailed)).toHaveBeenCalledTimes(1)
+      expect(vi.mocked(core.setFailed)).toHaveBeenCalledWith(expect.stringContaining('github-auth-unavailable'))
+      // #and nothing that installs the git helper or builds the selector (the server start and the prompt) ran
       await expectNoServerOrModel()
     })
 
