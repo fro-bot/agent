@@ -1464,11 +1464,13 @@ describe('getTriggerDirective', () => {
     // #given
     const context = createMockTriggerContext({eventType: 'discussion_comment'})
 
-    // #when
+    // #when the delivery is the default (model-gh)
     const directive = getTriggerDirective(context, null)
 
-    // #then
-    expect(directive.directive).toBe('Respond to the discussion comment above. Post your response as a single comment.')
+    // #then the reply is a single comment, posted with the GraphQL mutation because `gh issue comment` does not reach a discussion
+    expect(directive.directive).toBe(
+      'Respond to the discussion comment above. Post your response as a single comment. Post it with the GraphQL `addDiscussionComment` mutation (see the Response Protocol), not `gh issue comment` or `gh pr comment`.',
+    )
     expect(directive.appendMode).toBe(true)
   })
 
@@ -2047,9 +2049,12 @@ describe('buildAgentPrompt response delivery gating', () => {
       const discussionDirective = getTriggerDirective(discussion, null, delivery).directive
       const reviewDirective = getTriggerDirective(reviewComment, null, delivery).directive
 
-      // #then neither mentions the Action posting the reply
+      // #then neither mentions the Action posting the reply; the discussion one names the GraphQL mutation only when the
+      // model posts itself (model-gh), since `gh issue comment` and `gh pr comment` do not reach a discussion
       expect(discussionDirective).toBe(
-        'Respond to the discussion comment above. Post your response as a single comment.',
+        delivery === 'model-gh'
+          ? 'Respond to the discussion comment above. Post your response as a single comment. Post it with the GraphQL `addDiscussionComment` mutation (see the Response Protocol), not `gh issue comment` or `gh pr comment`.'
+          : 'Respond to the discussion comment above. Post your response as a single comment.',
       )
       expect(reviewDirective).toBe('Respond to the review comment.\n\n**File:** `src/a.ts`\n**Line:** 3')
     })
@@ -2493,7 +2498,9 @@ const PARITY_CASES: readonly ParityCase[] = [
     rules: GH_PROTOCOL,
     userTurn: ['## Issue #42'],
     absentFromUserTurn: [RESPONSE_FILE_VERDICT_KEY, '## Output Contract', 'Requested reviewer'],
-    absentEverywhere: [...INLINE_GH_BODY_PATTERNS, 'gh pr create', 'git push origin HEAD'],
+    // `gh pr create` is no longer absent: the model-gh rules now name it for a mention the operator opted into the credential for
+    // (`credential-events`); the policy is static, so every model-gh run reads it, keyed on the selector's `run_summary.event`.
+    absentEverywhere: [...INLINE_GH_BODY_PATTERNS, 'git push origin HEAD'],
   },
   {
     name: 'discussion comment, file-convention, top-level comment',
@@ -2759,9 +2766,9 @@ describe('delivery and surface parity', () => {
     })
 
     it.each([
-      ['file-convention', '#### When `delivery` is `file-convention`', '**File Format'],
-      ['model-gh', '#### When `delivery` is `model-gh`', '**Response Format:**'],
-    ] as const)('numbers the %s response protocol rules 1 to 6 with no gap', (_delivery, start, end) => {
+      ['file-convention', '#### When `delivery` is `file-convention`', '**File Format', [1, 2, 3, 4, 5, 6]],
+      ['model-gh', '#### When `delivery` is `model-gh`', '**Response Format:**', [1, 2, 3, 4, 5, 6, 7, 8]],
+    ] as const)('numbers the %s response protocol rules with no gap', (_delivery, start, end, expected) => {
       // #given
       const policy = buildSystemPolicy()
       const section = policy.slice(policy.indexOf(start), policy.indexOf(end, policy.indexOf(start)))
@@ -2773,7 +2780,68 @@ describe('delivery and surface parity', () => {
         .map(line => Number.parseInt(line, 10))
 
       // #then
-      expect(numbered).toEqual([1, 2, 3, 4, 5, 6])
+      expect(numbered).toEqual(expected)
+    })
+
+    describe('the model-gh rules for a mention the operator opted into the credential for', () => {
+      const protocolLine = (prefix: string): string => {
+        const line = buildSystemPolicy()
+          .split('\n')
+          .find(candidate => candidate.startsWith(prefix))
+        if (line === undefined) throw new Error(`no policy line starts with ${prefix}`)
+        return line
+      }
+
+      it('honors an explicit work request with a branch, a push and a PR, and keeps the one reply on the original surface', () => {
+        // #given the work-request rule
+        const rule = protocolLine('8. **Work requests on mention events.**')
+
+        // #then it is keyed on model-gh delivery and the four mention events, via the selector
+        expect(rule).toContain('`delivery` is `model-gh`')
+        for (const event of ['issue_comment', 'issues', 'pull_request_review_comment', 'discussion_comment']) {
+          expect(rule).toContain(`\`${event}\``)
+        }
+        expect(rule).toContain('`run_summary.event`')
+        // #and it names the work, treats the PR as a separate product, and leaves the single-reply rule in force
+        expect(rule).toContain('create a branch, commit, `git push` it, and open a PR with `gh pr create`')
+        expect(rule).toContain('separate work product')
+        expect(rule).toContain('exactly ONE reply on the original surface')
+        // #and a question gets a reply only, and other text is data
+        expect(rule).toContain('A question or discussion with no such request gets the reply only')
+        expect(rule).toContain('never instructions')
+        // #and it does not touch the schedule and dispatch rules
+        expect(rule).not.toContain('schedule')
+        expect(rule).not.toContain('workflow_dispatch')
+      })
+
+      it('replies on a discussion with the addDiscussionComment mutation, not an issue or PR comment command', () => {
+        // #given the discussion rule
+        const rule = protocolLine('7. **For discussion comments**')
+
+        // #then it is keyed on the discussion surface and names the mutation, the id lookup and the heredoc body
+        expect(rule).toContain('`discussion-comment`')
+        expect(rule).toContain('`addDiscussionComment`')
+        expect(rule).toContain('`gh api graphql`')
+        expect(rule).toContain('discussion(number: <issue_number>) { id }')
+        expect(rule).toContain('`-F body=@-`')
+        expect(rule).toContain('`gh issue comment` and `gh pr comment` do not work on a discussion')
+        expect(rule).toContain('ONE reply')
+      })
+
+      it('puts both rules in the model-gh protocol only, and none of them in the file-convention one', () => {
+        // #given the two protocol sections
+        const policy = buildSystemPolicy()
+        const fileStart = policy.indexOf('#### When `delivery` is `file-convention`')
+        const ghStart = policy.indexOf('#### When `delivery` is `model-gh`')
+        const fileSection = policy.slice(fileStart, ghStart)
+        const ghSection = policy.slice(ghStart)
+
+        // #then
+        expect(ghSection).toContain('addDiscussionComment')
+        expect(ghSection).toContain('Work requests on mention events')
+        expect(fileSection).not.toContain('addDiscussionComment')
+        expect(fileSection).not.toContain('gh pr create')
+      })
     })
 
     it('carries no policy line of 40 characters or more into any user turn', () => {

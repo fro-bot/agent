@@ -80,4 +80,63 @@ describe('resolveResponseDelivery', () => {
       expect(decision).toStrictEqual({delivery: 'none', credential: 'withhold'})
     },
   )
+
+  describe('with credentialEvents (the credential-events input)', () => {
+    const MENTION_EVENTS = ['issue_comment', 'issues', 'pull_request_review_comment', 'discussion_comment'] as const
+
+    it.each(MENTION_EVENTS)('delivers via model-gh and provisions the credential for a listed %s', eventName => {
+      // #given the operator listed the event
+      // #when resolving delivery with github response mode
+      const decision = resolveResponseDelivery(eventName, 'github', [eventName])
+
+      // #then the model posts through gh and holds the credential
+      expect(decision).toStrictEqual({delivery: 'model-gh', credential: 'provision'})
+    })
+
+    it.each(MENTION_EVENTS)(
+      'selects no delivery but provisions the credential for a listed %s with responseMode none',
+      eventName => {
+        // #given the operator listed the event, with response mode none
+        // #when resolving delivery
+        const decision = resolveResponseDelivery(eventName, 'none', [eventName])
+
+        // #then nothing is delivered and the credential follows the event name alone
+        expect(decision).toStrictEqual({delivery: 'none', credential: 'provision'})
+      },
+    )
+
+    it.each(MENTION_EVENTS)('still withholds %s when only the other events are listed', eventName => {
+      // #given a list that names every mention event except this one
+      const others = MENTION_EVENTS.filter(event => event !== eventName)
+
+      // #when resolving delivery
+      const decision = resolveResponseDelivery(eventName, 'github', others)
+
+      // #then only a listed event provisions
+      expect(decision).toStrictEqual({delivery: 'file-convention', credential: 'withhold'})
+    })
+
+    it('does not provision pull_request, which the input cannot list', () => {
+      // #given a list of every mention event
+      // #when resolving a pull_request run
+      const decision = resolveResponseDelivery('pull_request', 'github', MENTION_EVENTS)
+
+      // #then the credential stays withheld
+      expect(decision).toStrictEqual({delivery: 'file-convention', credential: 'withhold'})
+    })
+
+    it.each(['schedule', 'workflow_dispatch'] as const)(
+      'still provisions %s when the list is empty, and when it lists other events',
+      eventName => {
+        // #given an empty list, and a list of mention events
+        // #when resolving delivery
+        const empty = resolveResponseDelivery(eventName, 'github', [])
+        const listed = resolveResponseDelivery(eventName, 'github', ['issue_comment'])
+
+        // #then the list only adds events, so these two keep provisioning
+        expect(empty).toStrictEqual({delivery: 'model-gh', credential: 'provision'})
+        expect(listed).toStrictEqual({delivery: 'model-gh', credential: 'provision'})
+      },
+    )
+  })
 })

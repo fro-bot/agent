@@ -253,6 +253,7 @@ function createBootstrap(
       systematicConfig: null,
       dedupWindow: 0,
       responseMode: 'github',
+      credentialEvents: [],
       expectDelivery: {kind: 'off'},
       reviewSkipLabel: null,
       brokeredPushExtraPaths: [],

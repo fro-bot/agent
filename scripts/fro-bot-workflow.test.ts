@@ -557,6 +557,16 @@ describe('fro-bot workflow — agent step routing', () => {
     expect(localAgentStep(job).with).not.toHaveProperty('isolate-agent')
   })
 
+  it('opts the four mention events into the model-held credential, and nothing else', () => {
+    // #given the parsed Fro Bot job
+    const job = loadFroBotJob()
+
+    // #then the agent step lists exactly the events the owner approved; schedule and dispatch always provision and are not listed
+    expect(localAgentStep(job).with?.['credential-events']).toBe(
+      'issue_comment,issues,pull_request_review_comment,discussion_comment',
+    )
+  })
+
   it.each(OUTPUT_MODE_ROUTES)('requests $outputMode for $name', ({input, outputMode}) => {
     // #given the parsed Fro Bot job
     const job = loadFroBotJob()

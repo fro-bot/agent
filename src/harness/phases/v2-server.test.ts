@@ -128,6 +128,12 @@ function spawnedConfig(deps: Partial<StartActionOpenCodeV2Deps>): {mcp?: unknown
   return config as {mcp?: unknown}
 }
 
+/** The spawn's options, and the launcher-owned git config among them (the helper of a provisioned, non-isolated run). */
+function spawnedGitConfig(deps: Partial<StartActionOpenCodeV2Deps>) {
+  const spawn = vi.mocked(deps.startServer as StartServer).mock.calls[0]?.[0]
+  return {spawn, gitConfig: spawn?.gitConfig}
+}
+
 /** What the spawn would be given at the moment it is made: the resolver of a late setting is called, as the server start does. */
 function decisionOf(deps: Partial<StartActionOpenCodeV2Deps>): OpenCodeV2TracingDecision {
   const setting = vi.mocked(deps.startServer as StartServer).mock.calls[0]?.[0].tracingHost
@@ -636,7 +642,8 @@ describe('startActionOpenCodeV2', () => {
     // #then the spawn options carry exactly the keys they always did
     expect(result.success).toBe(true)
     const startArgs = vi.mocked(deps.startServer as StartServer).mock.calls[0]?.[0]
-    // (plus where the guard for the agent's `opencode` command goes, #2369)
+    // (plus where the guard for the agent's `opencode` command goes, #2369, and the git credential helper a provisioned run
+    // without isolation gets)
     expect(Object.keys(startArgs ?? {}).sort()).toEqual([
       'binaryPath',
       'cliShimParentDirectory',
@@ -644,6 +651,7 @@ describe('startActionOpenCodeV2', () => {
       'directory',
       'env',
       'expectedPluginIds',
+      'gitConfig',
       'tracingHost',
     ])
 
@@ -674,6 +682,75 @@ describe('startActionOpenCodeV2', () => {
     // #then no proxy was involved
     expect(startKeyProxy).not.toHaveBeenCalled()
     expect(probeKeyProxy).not.toHaveBeenCalled()
+  })
+
+  describe('the git credential helper of a provisioned run without isolation', () => {
+    const HELPER = [
+      {key: 'credential.https://github.com.helper', value: ''},
+      {key: 'credential.https://github.com.helper', value: '!gh auth git-credential'},
+    ]
+
+    it('gives the child a helper scoped to github.com that asks gh, resetting any outer helper first', async () => {
+      // #given a provisioned run without a sandbox
+      const deps = recordingDeps(fakeServer())
+
+      // #when started
+      const result = await startActionOpenCodeV2(options({deps, credential: 'provision'}))
+
+      // #then the spawn carries the helper as launcher-owned config: the empty value first, then gh
+      expect(result.success).toBe(true)
+      expect(spawnedGitConfig(deps).gitConfig).toEqual(HELPER)
+    })
+
+    it('scopes the helper to the server of a GHES run', async () => {
+      // #given a provisioned run on a GitHub Enterprise Server host
+      const deps = recordingDeps(fakeServer())
+      const env = {
+        RUNNER_TEMP: runnerTemp,
+        PATH: '/usr/bin',
+        XDG_CACHE_HOME: cacheHome,
+        GITHUB_SERVER_URL: 'https://ghe.example.com/',
+      }
+
+      // #when started
+      const result = await startActionOpenCodeV2(options({deps, env}))
+
+      // #then the key names that origin, not github.com
+      expect(result.success).toBe(true)
+      expect(spawnedGitConfig(deps).gitConfig?.map(entry => entry.key)).toEqual([
+        'credential.https://ghe.example.com.helper',
+        'credential.https://ghe.example.com.helper',
+      ])
+    })
+
+    it('gives the child no helper, and warns once, when GITHUB_SERVER_URL is not a usable URL', async () => {
+      // #given a provisioned run whose server URL is not http(s)
+      const deps = recordingDeps(fakeServer())
+      const logger = createMockLogger()
+      const env = {RUNNER_TEMP: runnerTemp, PATH: '/usr/bin', XDG_CACHE_HOME: cacheHome, GITHUB_SERVER_URL: 'not a url'}
+
+      // #when started
+      const result = await startActionOpenCodeV2(options({deps, env, logger}))
+
+      // #then no helper is guessed and the operator is told
+      expect(result.success).toBe(true)
+      expect(spawnedGitConfig(deps).spawn).not.toHaveProperty('gitConfig')
+      expect(vi.mocked(logger.warning).mock.calls.map(call => String(call[0]))).toContainEqual(
+        expect.stringContaining('no git credential helper'),
+      )
+    })
+
+    it('gives a withheld run no helper at all', async () => {
+      // #given a run whose credential is withheld
+      const deps = recordingDeps(fakeServer())
+
+      // #when started
+      const result = await startActionOpenCodeV2(options({deps, credential: 'withhold'}))
+
+      // #then the spawn has no git config: there is no gh config for a helper to answer from
+      expect(result.success).toBe(true)
+      expect(spawnedGitConfig(deps).spawn).not.toHaveProperty('gitConfig')
+    })
   })
 
   it('installs the plugins under the bound before the spawn when a matching binary meets an empty plugin cache', async () => {
@@ -1946,6 +2023,20 @@ describe('startActionOpenCodeV2 with isolate-agent', () => {
       }),
     })
   }
+
+  it('gives an isolated run no git config of its own: the sandbox user gitconfig holds its helper', async () => {
+    // #given an isolated, provisioned run
+    const server = fakeServer()
+    const deps = depsFor(server)
+    const sandbox = fakeSandbox()
+
+    // #when started
+    const result = await run(sandbox.sandbox, deps)
+
+    // #then the spawn carries no GIT_CONFIG_* source
+    expect(result.success).toBe(true)
+    expect(vi.mocked(deps.startServer).mock.calls[0]?.[0]).not.toHaveProperty('gitConfig')
+  })
 
   it('prepares the sandbox after the claim clear and before the spawn, and launches through it', async () => {
     // #given an isolated run

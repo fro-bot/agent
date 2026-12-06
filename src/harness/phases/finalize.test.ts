@@ -1518,6 +1518,36 @@ describe('runFinalize non-file-convention delivery', () => {
     expect(mocks.setFailed).not.toHaveBeenCalled()
   })
 
+  it('neither posts a response nor brokers a push for a model-gh mention run on a brokered-push-eligible PR comment', async () => {
+    // #given an issue_comment mention the operator opted into the credential for (model-gh), on a PR the brokered push would
+    // otherwise serve, with a trusted head SHA
+    const bootstrap = createBootstrap({
+      delivery: 'model-gh',
+      credential: 'provision',
+      responseFilePath: null,
+      trustedHeadSha: 'a'.repeat(40),
+    })
+    const routing = createEligibleRouting()
+    const execution = createExecution({success: true})
+
+    // #when runFinalize runs
+    const exitCode = await runFinalize(
+      bootstrap,
+      routing,
+      cacheRestore,
+      execution,
+      createMetrics(),
+      Date.now(),
+      createMockLogger(),
+    )
+
+    // #then the model delivered and pushed itself (it holds the credential): the Action does neither on its behalf
+    expect(exitCode).toBe(0)
+    expect(mocks.runResponsePost).not.toHaveBeenCalled()
+    expect(mocks.runBrokeredPush).not.toHaveBeenCalled()
+    expect(mocks.setFailed).not.toHaveBeenCalled()
+  })
+
   it('does not call runResponsePost for none delivery, preserving existing failure behavior', async () => {
     // #given none delivery with a failed execution and no recoverable llm error
     const bootstrap = createBootstrap({delivery: 'none', responseFilePath: null})

@@ -95,6 +95,7 @@ function createActionInputs(overrides: Partial<ActionInputs> = {}): ActionInputs
     systematicConfig: null,
     dedupWindow: 0,
     responseMode: 'github',
+    credentialEvents: [],
     expectDelivery: {kind: 'off'},
     reviewSkipLabel: null,
     brokeredPushExtraPaths: [],
@@ -231,6 +232,102 @@ describe('runBootstrap response-delivery wiring', () => {
     expect(result).not.toBeNull()
     expect(result?.delivery).toBe('model-gh')
     expect(result?.responseFilePath).toBeNull()
+  })
+
+  describe('credential-events opt-in', () => {
+    const MENTION_EVENTS = ['issue_comment', 'issues', 'pull_request_review_comment', 'discussion_comment'] as const
+
+    it.each(MENTION_EVENTS)('withholds the credential on %s when the list is empty (the default)', async eventName => {
+      // #given a mention event and no credential-events
+      mocks.githubContext.eventName = eventName
+      vi.stubEnv('GITHUB_WORKSPACE', path.join(runnerTempDir, 'repo'))
+      const {runBootstrap} = await import('./bootstrap.js')
+
+      // #when bootstrap runs
+      const result = await runBootstrap(createMockLogger())
+
+      // #then the credential is withheld and the reply goes through the response file
+      expect(result?.credential).toBe('withhold')
+      expect(result?.delivery).toBe('file-convention')
+      expect(result?.responseFilePath).not.toBeNull()
+      expect(mocks.ensureOpenCodeAvailable.mock.calls[0]?.[0]).toMatchObject({credential: 'withhold'})
+    })
+
+    it.each(MENTION_EVENTS)(
+      'provisions the credential and delivers via model-gh on a listed %s with response-mode github',
+      async eventName => {
+        // #given the operator listed the event
+        mocks.githubContext.eventName = eventName
+        mocks.parseActionInputs.mockReturnValue({
+          success: true,
+          data: createActionInputs({credentialEvents: [eventName]}),
+        })
+        const {runBootstrap} = await import('./bootstrap.js')
+
+        // #when bootstrap runs
+        const result = await runBootstrap(createMockLogger())
+
+        // #then the model holds the credential and posts through gh; no response file is made
+        expect(result?.credential).toBe('provision')
+        expect(result?.delivery).toBe('model-gh')
+        expect(result?.responseFilePath).toBeNull()
+        expect(mocks.ensureOpenCodeAvailable.mock.calls[0]?.[0]).toMatchObject({credential: 'provision'})
+      },
+    )
+
+    it.each(MENTION_EVENTS)(
+      'provisions the credential and delivers nothing on a listed %s with response-mode none',
+      async eventName => {
+        // #given the operator listed the event, with response-mode none
+        mocks.githubContext.eventName = eventName
+        mocks.parseActionInputs.mockReturnValue({
+          success: true,
+          data: createActionInputs({responseMode: 'none', credentialEvents: [eventName]}),
+        })
+        const {runBootstrap} = await import('./bootstrap.js')
+
+        // #when bootstrap runs
+        const result = await runBootstrap(createMockLogger())
+
+        // #then the credential follows the event and nothing is delivered
+        expect(result?.credential).toBe('provision')
+        expect(result?.delivery).toBe('none')
+      },
+    )
+
+    it('withholds an event the list does not name', async () => {
+      // #given a list that names issue_comment only, and an issues run
+      mocks.githubContext.eventName = 'issues'
+      vi.stubEnv('GITHUB_WORKSPACE', path.join(runnerTempDir, 'repo'))
+      mocks.parseActionInputs.mockReturnValue({
+        success: true,
+        data: createActionInputs({credentialEvents: ['issue_comment']}),
+      })
+      const {runBootstrap} = await import('./bootstrap.js')
+
+      // #when bootstrap runs
+      const result = await runBootstrap(createMockLogger())
+
+      // #then the listed event is the only one that provisions
+      expect(result?.credential).toBe('withhold')
+      expect(result?.delivery).toBe('file-convention')
+    })
+
+    it.each(['schedule', 'workflow_dispatch'] as const)(
+      'still provisions %s when the list is empty',
+      async eventName => {
+        // #given an autonomous trigger and no credential-events
+        mocks.githubContext.eventName = eventName
+        const {runBootstrap} = await import('./bootstrap.js')
+
+        // #when bootstrap runs
+        const result = await runBootstrap(createMockLogger())
+
+        // #then the list adds events, it never gates these two
+        expect(result?.credential).toBe('provision')
+        expect(result?.delivery).toBe('model-gh')
+      },
+    )
   })
 
   describe('expect-delivery gate', () => {

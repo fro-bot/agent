@@ -152,7 +152,11 @@ export async function runBootstrap(
   }
 
   // The one credential and delivery decision for this run, from the raw event name, before setup provisions anything.
-  const {credential, delivery} = resolveResponseDelivery(github.context.eventName, inputs.responseMode)
+  const {credential, delivery} = resolveResponseDelivery(
+    github.context.eventName,
+    inputs.responseMode,
+    inputs.credentialEvents,
+  )
 
   // Preflight fail-closed assertion: for withhold runs, the checkout must
   // carry no persisted git credentials before the model ever starts — a
@@ -189,7 +193,8 @@ export async function runBootstrap(
 
   // Set by setup while it runs: the model's own `gh` is left without a credential although the run was to provision one.
   // Only a `model-gh` run listens: it is the one delivery where the model itself writes to GitHub through `gh`
-  // (`resolveResponseDelivery`: `schedule` and `workflow_dispatch` with a response mode other than `none`). Listening hands
+  // (`resolveResponseDelivery`: `schedule`, `workflow_dispatch` and the events the operator listed in `credential-events`, with a
+  // response mode other than `none`). Listening hands
   // setup's decision to the run, which stops the run once it knows the run has something to deliver (`githubAuthUnavailable`).
   // Every other delivery posts through the Action's own client, or posts nothing, and keeps setup's warning and its failures.
   let ghChildAuthUnavailable = false

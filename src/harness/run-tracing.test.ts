@@ -148,6 +148,7 @@ function createBootstrap(sandbox?: SandboxLifecycle, tracing: TracingInputs = TR
       systematicConfig: null,
       dedupWindow: 0,
       responseMode: 'github',
+      credentialEvents: [],
       expectDelivery: {kind: 'off'},
       reviewSkipLabel: null,
       brokeredPushExtraPaths: [],

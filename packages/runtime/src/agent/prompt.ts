@@ -56,6 +56,11 @@ export function getTriggerDirective(
           ...(responseDelivery === 'file-convention'
             ? ['The Action posts your reply as a top-level comment on this discussion.']
             : []),
+          ...(responseDelivery === 'model-gh'
+            ? [
+                'Post it with the GraphQL `addDiscussionComment` mutation (see the Response Protocol), not `gh issue comment` or `gh pr comment`.',
+              ]
+            : []),
         ].join(' '),
         appendMode: true,
       }
