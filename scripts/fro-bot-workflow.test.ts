@@ -59,6 +59,8 @@ const CALLER_WORKFLOW_REF = `${REPOSITORY}/.github/workflows/caller.yaml@refs/he
 const GITHUB_TOKEN = 'github-token'
 const PAT = 'pat-token'
 const OPERATOR_CONFIG = 'operator-config'
+// What the resolve step outputs in the evaluator's scenarios.
+const RESOLVED_MODEL = 'resolver-output'
 
 function loadWorkflow(path = WORKFLOW_PATH): Workflow {
   const parsed = parse(readFileSync(path, 'utf8')) as Record<string, unknown>
@@ -247,6 +249,13 @@ function evaluateAtom(atom: string, scenario: RoutingScenario): ExpressionValue 
   }
   if (atom === '!inputs.model') {
     return scenario.model === ''
+  }
+  if (atom === 'inputs.model') {
+    return scenario.model
+  }
+  // What the resolve step outputs when it runs; any other step output stays unsupported.
+  if (atom === 'steps.agent-model.outputs.model') {
+    return RESOLVED_MODEL
   }
   if (atom === 'github.token') {
     return GITHUB_TOKEN
@@ -674,6 +683,16 @@ const MODEL_TIER_CASES: readonly {name: string; input: RoutingScenario; tier: st
     input: scenario({eventName: 'workflow_dispatch', releaseTag: 'v1.2.3', correlationId: 'release-123'}),
     tier: 'light',
   },
+  {
+    name: 'a dispatch that sets only a correlation id',
+    input: scenario({eventName: 'workflow_dispatch', correlationId: 'release-123'}),
+    tier: 'act',
+  },
+  {
+    name: 'a dispatch that sets only a release tag',
+    input: scenario({eventName: 'workflow_dispatch', releaseTag: 'v1.2.3'}),
+    tier: 'act',
+  },
   {name: 'daily schedule', input: scenario({eventName: 'schedule', schedule: '30 15 * * *'}), tier: 'act'},
   {name: 'weekly wiki schedule', input: scenario({eventName: 'schedule', schedule: '0 20 * * 0'}), tier: 'act'},
   {name: 'manual dispatch', input: scenario({eventName: 'workflow_dispatch', prompt: 'do it'}), tier: 'act'},
@@ -721,6 +740,38 @@ describe('fro-bot workflow — agent model tiers', () => {
     // #then it runs without an override and is skipped with one
     expect(isTruthy(evaluateExpression(condition, scenario({})))).toBe(true)
     expect(isTruthy(evaluateExpression(condition, scenario({model: 'anthropic/claude-haiku-4-5'})))).toBe(false)
+  })
+
+  it('skips the resolver and passes the override through on a narration dispatch that sets the model input', () => {
+    // #given a release-notes narration dispatch (both fields set) that also sets the model input
+    const job = loadFroBotJob()
+    const override = 'anthropic/claude-haiku-4-5'
+    const input = scenario({
+      eventName: 'workflow_dispatch',
+      releaseTag: 'v1.2.3',
+      correlationId: 'release-123',
+      model: override,
+    })
+
+    // #when the resolver's condition and the agent step's model input are evaluated for the route
+    const resolverRuns = isTruthy(evaluateExpression(expressionFrom(agentModelStep(job).if, 'condition'), input))
+    const model = resolveStepInput(localAgentStep(job).with?.model, 'model', input)
+
+    // #then the resolver is skipped and the agent step gets the override, never the resolver's output
+    expect(resolverRuns).toBe(false)
+    expect(model).toBe(override)
+    expect(resolveStepInput(localAgentStep(job).with?.model, 'model', scenario({}))).toBe(RESOLVED_MODEL)
+  })
+
+  it('rejects an expression atom it does not support', () => {
+    // #given an atom the bounded evaluator does not know, including another step's output
+    // #then evaluating it throws, so a new expression cannot pass unchecked
+    expect(() => evaluateExpression('steps.other.outputs.model', scenario({}))).toThrow(
+      'unsupported workflow expression atom',
+    )
+    expect(() => evaluateExpression("github.event.inputs.unknown != ''", scenario({}))).toThrow(
+      'unsupported workflow expression atom',
+    )
   })
 
   it('resolves the model before the agent step, which reads the override or the resolver output only', () => {
