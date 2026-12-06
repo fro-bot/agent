@@ -3,7 +3,7 @@ import type {ToolCallBefore} from './task-reuse-guard.js'
 
 import {afterEach, describe, expect, it, vi} from 'vitest'
 
-import plugin, {FRO_BOT_PLUGIN_ID} from './index.js'
+import plugin, * as entry from './index.js'
 import {SESSION_TOOL_NAMES} from './session-tools.js'
 import {setupFroBotPlugin} from './setup.js'
 import {TASK_REUSE_REJECTION} from './task-reuse-guard.js'
@@ -79,9 +79,26 @@ describe('plugin identity', () => {
   it('has a stable, explicit id and a setup function', () => {
     // #given the default export the host loads
     // #when / #then
-    expect(FRO_BOT_PLUGIN_ID).toBe('fro-bot.opencode-plugin')
-    expect(plugin.id).toBe(FRO_BOT_PLUGIN_ID)
+    expect(entry.FRO_BOT_PLUGIN_ID).toBe('fro-bot.opencode-plugin')
+    expect(plugin.id).toBe(entry.FRO_BOT_PLUGIN_ID)
     expect(typeof plugin.setup).toBe('function')
+  })
+})
+
+describe('entry module export shape', () => {
+  it('exports exactly the default plugin and the plugin id', () => {
+    // #given the module namespace the host imports
+    // #when / #then a new or removed export is a deliberate change: the host reads `default`, and the V2 loader checks
+    // only that key (OpenCode 2.4.5 `PluginModule`, a `Schema.Struct` that ignores extra keys), so the named id is
+    // tolerated today but would break a V1-style loader that rejects any named export
+    expect(Object.keys(entry).sort()).toEqual(['FRO_BOT_PLUGIN_ID', 'default'])
+  })
+
+  it('keeps the default export a definition of exactly an id and a setup function', () => {
+    // #given the default export
+    // #when / #then the loader accepts `{id, setup}` or `{id, effect}`; this package defines the first form
+    expect(Object.keys(plugin).sort()).toEqual(['id', 'setup'])
+    expect(entry.default).toBe(plugin)
   })
 })
 
