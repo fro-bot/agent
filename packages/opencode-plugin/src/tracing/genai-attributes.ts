@@ -317,8 +317,12 @@ function invokeSpan(record: InvokeRecord, options: AttributeOptions): PendingSpa
       const message = extractPromptMessage(prompt.content)
       return message === undefined ? [] : [message]
     })
-    if (messages.length > 0)
+    // Langfuse's OTLP ingestion reads input and output from one attribute family: once `langfuse.observation.output` is set it
+    // never consults `gen_ai.input.messages`. The brief goes under both names, so the observation keeps its input beside its output.
+    if (messages.length > 0) {
       attributes['gen_ai.input.messages'] = contentAttribute(messages, CONTENT_MAX_CHARS.prompt, true)
+      attributes['langfuse.observation.input'] = contentAttribute(messages, CONTENT_MAX_CHARS.prompt, true)
+    }
   }
   const outputKey = 'langfuse.observation.output'
   if (record.outputOmission !== undefined) omitted.push(`${outputKey}:${record.outputOmission}`)

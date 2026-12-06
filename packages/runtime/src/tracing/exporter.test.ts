@@ -1058,6 +1058,37 @@ describe('a request never exceeds the collector’s body limit', () => {
     )
   }, 30_000)
 
+  it('omits the Langfuse input and output the same way as the GenAI content, and keeps the metadata', async () => {
+    // #given an invoke span whose brief (under both its names) and answer are each over the limit on their own
+    const target = await sink()
+    const exporter = exporterFor({url: target.url, limits: {...FAST, requestTimeoutMs: 20_000}})
+    exporter.export(
+      span({
+        attributes: {
+          'gen_ai.input.messages': '\u0001'.repeat(700_000),
+          'langfuse.observation.input': '\u0001'.repeat(710_000),
+          'langfuse.observation.output': '\u0001'.repeat(720_000),
+          'gen_ai.operation.name': 'invoke_agent',
+          'fro_bot.outcome': 'ok',
+        },
+      }),
+    )
+
+    // #when
+    const counts = await exporter.close(15_000)
+
+    // #then every content attribute went, the metadata stayed, and the marker names each omission
+    expect(counts).toEqual({exported: 1, dropped: 0})
+    const [sent] = target.accepted().flatMap(request => spansOf(request))
+    for (const name of ['gen_ai.input.messages', 'langfuse.observation.input', 'langfuse.observation.output']) {
+      expect(attr(sent as Decoded, name)).toBeUndefined()
+      expect(JSON.stringify(attr(sent as Decoded, 'fro_bot.content.omitted'))).toContain(`${name}:span-too-large`)
+    }
+    expect(attr(sent as Decoded, 'gen_ai.operation.name')).toBe('invoke_agent')
+    expect(attr(sent as Decoded, 'fro_bot.outcome')).toBe('ok')
+    expect(Math.max(...target.accepted().map(bytesOf))).toBeLessThanOrEqual(LIMIT)
+  }, 30_000)
+
   it('omits the content attribute that costs the most on the wire, not the metadata that is longest in characters', async () => {
     // #given a span over the limit whose longest attribute by characters is metadata (800,000 plain characters, 800 KB encoded), and
     // whose costliest is content: 700,000 control characters are 4.2 MB encoded (six bytes each) in fewer characters
