@@ -161,14 +161,14 @@ The removed push-only flow also ran checked-out code (`packages/harness/src/cli.
 No step in `fro-bot.yaml` exchanges an App key, and no App secret reaches the agent job. Every request runs through the one `Run Fro Bot` step, and the credential is chosen by one expression, used for both checkout and the action:
 
 ```yaml
-# .github/workflows/fro-bot.yaml:381-382 (checkout), :511-512 (Run Fro Bot)
+# .github/workflows/fro-bot.yaml: `Checkout repository` token and `Run Fro Bot` github-token
 token / github-token: ${{ github.event.inputs.release-tag != '' && github.token || secrets.FRO_BOT_PAT }}
 ```
 
 - Release-tag narration gets `github.token` (read-only generate job). Every other trigger, including direct `schedule` and `workflow_dispatch`, gets `FRO_BOT_PAT`, a durable credential in front of the prompt-injectable agent. #2547 accepted that so custom-prompt and wiki dispatches can use `output-mode: branch-pr`.
-- The budget step has one ceiling: `max_budget_ms=3600000` (60 minutes) for every run, with the 600000 ms narration ceiling unchanged (`:446-447`). `app_token_max_budget_ms` and `MINT_APP_TOKEN` no longer exist; the 60-minute ceiling no longer has to fit inside a token TTL.
-- `scripts/fro-bot-workflow.test.ts` now pins the routing (`ROUTING_CASES`, `:346-398`, checkout and action token per event), the release-narration read-only and apply-job isolation (`:401`), the single agent step and its output-mode table (`:528`), and the budget derivation (`:1123` onward).
-- The same-job lesson above still applies. The PAT reaches the job through the `Checkout repository` step's `token:` input (`persist-credentials: false`), the daily-schedule collector step's own `GH_TOKEN` env (`:398`) and `Run Fro Bot`'s `github-token` input, so the agent step holds it directly.
+- The budget step has one ceiling: `max_budget_ms=3600000` (60 minutes) for every run, with the 600000 ms narration ceiling (`narration_max_budget_ms`) unchanged. `app_token_max_budget_ms` and `MINT_APP_TOKEN` no longer exist; the 60-minute ceiling no longer has to fit inside a token TTL.
+- `scripts/fro-bot-workflow.test.ts` now pins the routing (`ROUTING_CASES`, checkout and action token per event), the release-narration read-only and apply-job isolation (the `keeps release narration read-only` case), the single agent step and its output-mode table (`OUTPUT_MODE_ROUTES`), and the budget derivation (the `action execution budget derivation` suite).
+- The same-job lesson above still applies. The PAT reaches the job through the `Checkout repository` step's `token:` input (`persist-credentials: false`), the daily-schedule collector step's own `GH_TOKEN` env and `Run Fro Bot`'s `github-token` input, so the agent step holds it directly.
 
 ## Related
 

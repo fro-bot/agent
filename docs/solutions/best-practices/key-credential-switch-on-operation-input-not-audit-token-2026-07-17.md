@@ -58,9 +58,9 @@ that can be set independently.
 token: ${{ github.event.inputs.release-tag != '' && github.token || secrets.FRO_BOT_PAT }}
 ```
 
-This is the **checkout** token (`.github/workflows/fro-bot.yaml:381-382`). The token
+This is the **checkout** token (the `Checkout repository` step in `.github/workflows/fro-bot.yaml`). The token
 passed to the agent action is a separate, textually identical expression (the
-`Run Fro Bot` step's `github-token`, `:511-512`):
+`Run Fro Bot` step's `github-token`):
 
 ```yaml
 github-token: ${{ github.event.inputs.release-tag != '' && github.token || secrets.FRO_BOT_PAT }}
@@ -73,7 +73,7 @@ resolve the same way:
 
 - **Checkout token** (the `Checkout repository` step in the generate job) and **action token** (the `Run Fro Bot` step): `release-tag` set → `github.token`; everything else (direct `schedule`/`workflow_dispatch`, reusable callers, mention and comment events) → PAT.
 
-A dispatch that carries `correlation-id` without `release-tag` therefore skips the apply job but receives `FRO_BOT_PAT` in both checkout and the action. The read-only guarantee holds for a dispatch with `release-tag` set and `correlation-id` absent: the apply job is skipped, and both the checkout and the action get `github.token`. It does not hold for a dispatch that sets only `correlation-id`. (`output-mode` is `working-dir` for such a dispatch, `:520`, but that is a delivery mode, not a credential boundary.)
+A dispatch that carries `correlation-id` without `release-tag` therefore skips the apply job but receives `FRO_BOT_PAT` in both checkout and the action. The read-only guarantee holds for a dispatch with `release-tag` set and `correlation-id` absent: the apply job is skipped, and both the checkout and the action get `github.token`. It does not hold for a dispatch that sets only `correlation-id`. (`output-mode` is `working-dir` for such a dispatch, but that is a delivery mode, not a credential boundary.)
 
 The operation arm is the whole switch: `secrets.FRO_BOT_PAT` is the fallback for every
 run that is not release narration.
