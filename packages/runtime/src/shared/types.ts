@@ -76,6 +76,20 @@ export interface OutputModeMigrationState {
 export type ResponseMode = 'github' | 'none'
 
 /**
+ * The raw event names an operator can opt into the model-held credential with the `credential-events` input. These are the
+ * mention-driven events; `schedule` and `workflow_dispatch` always provision and are not listed. Exact names only: no
+ * wildcards, no other event.
+ */
+export const CREDENTIAL_EVENTS = [
+  'issue_comment',
+  'issues',
+  'pull_request_review_comment',
+  'discussion_comment',
+] as const
+
+export type CredentialEvent = (typeof CREDENTIAL_EVENTS)[number]
+
+/**
  * The parsed `expect-delivery` input: what a `model-gh` run owes GitHub. `off` is the default and changes nothing.
  * `comment` and `update` name an existing issue or PR by number; `infer` makes the agent list what it delivered.
  */
@@ -129,6 +143,9 @@ export interface ActionInputs {
   readonly dedupWindow: number
   // Response mode: controls whether the agent posts GitHub comments/reviews (default: 'github')
   readonly responseMode: ResponseMode
+  // Opt-in: raw event names, beyond `schedule` and `workflow_dispatch`, on which the model holds the GitHub credential (the
+  // `credential-events` input). Empty by default, so the default behaviour is unchanged.
+  readonly credentialEvents: readonly CredentialEvent[]
   // Opt-in delivery check for `model-gh` runs (the `expect-delivery` input). `off` unless the caller declared a deliverable.
   readonly expectDelivery: DeliveryExpectation
   // Label name that suppresses automatic PR-event reviews when present (case-insensitive at

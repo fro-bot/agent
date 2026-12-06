@@ -343,6 +343,14 @@ export interface PromptOptions {
    * rendered under `file-convention` delivery. Defaults to `false`.
    */
   readonly brokeredPushActive?: boolean
+  /**
+   * `true` when the run holds the GitHub credential although its reply is delivered through the response file (a mention
+   * event the operator listed in `credential-events`). Adds the `credential: provisioned` selector line, which tells the
+   * model `gh` and `git` work for the requested changes but never for posting its reply. Only rendered under
+   * `file-convention` delivery: a `model-gh` run always holds the credential. Defaults to `false`, which leaves the
+   * selector exactly as it was.
+   */
+  readonly credentialProvisioned?: boolean
 }
 
 export interface ReferenceFile {

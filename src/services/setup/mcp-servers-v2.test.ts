@@ -413,6 +413,24 @@ describe('applyOperatorMcpV2', () => {
       expect(resolveResponseDelivery(eventName, 'github').credential).toBe('withhold')
     })
 
+    it.each(['issue_comment', 'issues', 'pull_request_review_comment', 'discussion_comment'] as const)(
+      '%s provisions the credential, and the MCP filter drops nothing, when the operator lists it in credential-events',
+      eventName => {
+        // #given a mention event the operator opted in, and a remote server the withheld filter would drop
+        const credential = resolveResponseDelivery(eventName, 'github', [eventName]).credential
+        const logger = createMockLogger()
+        const operator = {mcp: {remote: {type: 'remote', url: 'https://mcp.example.com/mcp'}}}
+
+        // #when
+        const result = unwrapOk(applyOperatorMcpV2(operator, credential, logger))
+
+        // #then provisioned: the caller's workflow is trusted and the server stays
+        expect(credential).toBe('provision')
+        expect(result).toEqual(operator)
+        expect(warnings(logger)).toHaveLength(0)
+      },
+    )
+
     describe.each(['pull_request', 'issue_comment', 'issues'])('on %s', eventName => {
       const credential = resolveResponseDelivery(eventName, 'github').credential
 

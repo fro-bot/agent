@@ -919,7 +919,8 @@ describe('buildCIConfigV2', () => {
   })
 
   describe('{env:} references in opencode-config', () => {
-    const RULE = /\{env:\} references.*credential-withheld.*every trigger except schedule and workflow_dispatch/s
+    const RULE =
+      /\{env:\} references.*credential-withheld.*every trigger except schedule, workflow_dispatch and the events listed in credential-events/s
 
     it.each([
       ['a value', {share: '{env:SHARE}'}],
@@ -953,6 +954,24 @@ describe('buildCIConfigV2', () => {
       expect(error).toMatch(RULE)
       expect(error).not.toContain('pull_request, issue_comment, issues')
     })
+
+    it.each(['issue_comment', 'issues', 'pull_request_review_comment', 'discussion_comment'] as const)(
+      'does not refuse {env:} on the %s event when the operator listed it in credential-events',
+      eventName => {
+        // #given a mention event the operator opted into the credential for
+        const credential = resolveResponseDelivery(eventName, 'github', [eventName]).credential
+
+        // #when an {env:} reference is in the operator config
+        const result = buildCIConfigV2(
+          {...BASE_INPUTS, credential, opencodeConfig: JSON.stringify({share: '{env:SHARE}'})},
+          createMockLogger(),
+        )
+
+        // #then it is a provisioned run and setup accepts the config, as it does for schedule
+        expect(credential).toBe('provision')
+        expect(result.success).toBe(true)
+      },
+    )
 
     it('matches the way upstream does: after JSON decoding, so an escaped brace does not hide it', () => {
       // #given: the text is `\u007benv:X}` in the input and `{env:X}` once the server sees our serialized config
@@ -1277,6 +1296,23 @@ describe('buildCIConfigV2', () => {
       expect(content.mcp).toEqual(mcp)
       expect(vi.mocked(logger.warning)).not.toHaveBeenCalled()
     })
+
+    it.each(['issue_comment', 'issues', 'pull_request_review_comment', 'discussion_comment'] as const)(
+      'keeps a local server and a credentialed remote server on the %s event when the operator listed it in credential-events',
+      eventName => {
+        // #given a mention event opted into the credential, and a config the withheld filter would cut
+        const credential = resolveResponseDelivery(eventName, 'github', [eventName]).credential
+        const mcp = {docs: LOCAL, authed: {...REMOTE, headers: {Authorization: 'Bearer abc'}}}
+
+        // #when
+        const {content, logger} = withMcp(mcp, {credential})
+
+        // #then it is provisioned, so the caller's workflow is trusted and nothing is dropped
+        expect(credential).toBe('provision')
+        expect(content.mcp).toEqual(mcp)
+        expect(vi.mocked(logger.warning)).not.toHaveBeenCalled()
+      },
+    )
 
     it('leaves the real permission gate passing with servers configured', async () => {
       // #given

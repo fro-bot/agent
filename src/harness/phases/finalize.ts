@@ -449,7 +449,10 @@ export async function runFinalizeWithResult(
       // A known execution veto withholds the brokered push entirely -- it is an
       // irreversible commit, and this invocation already knows before delivery that its
       // own execution was not fully observed. See `FinalizePhaseOptions.knownExecutionVeto`.
-      if (execution.success === true && knownExecutionVeto === false) {
+      //
+      // The broker serves a run that holds no credential. A provisioned run (a listed mention event) pushed for itself,
+      // so the Action neither reconstructs nor pushes a second copy of its changes.
+      if (execution.success === true && knownExecutionVeto === false && bootstrap.credential === 'withhold') {
         const triggerContext = routing.triggerResult.context
         const [owner = '', repo = ''] = routing.agentContext.repo.split('/')
         const eventFacts = {

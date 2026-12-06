@@ -3,6 +3,7 @@ import type {
   BuiltConfigV2,
   CredentialDisposition,
   KeyProxyMcpRouteConfig,
+  OpenCodeV2GitConfigEntry,
   OpenCodeV2SandboxLaunch,
   OpenCodeV2ServerHandle,
   OpenCodeV2TracingDecision,
@@ -69,7 +70,7 @@ import {createAgentTmpDirectory} from './agent-tmp-dir.js'
 import {logDefaultModelNotice, suppliedProviderIds, verifyDefaultModelProvider} from './default-model.js'
 import {probeKeyProxy} from './key-proxy-probe.js'
 import {startKeyProxyProcess} from './key-proxy-process.js'
-import {SIGNAL_BEFORE_KILL_BOUND_MS, type SandboxLifecycle} from './sandbox-lifecycle.js'
+import {gitServerOrigin, SIGNAL_BEFORE_KILL_BOUND_MS, type SandboxLifecycle} from './sandbox-lifecycle.js'
 import {readV1DatabaseFacts, waitForV1Import} from './v1-import-wait.js'
 
 /**
@@ -683,6 +684,9 @@ export async function startActionOpenCodeV2(
     return {host: ACTION_TRACING_OFF}
   }
 
+  // Provisioned and not isolated: the model's `git push` needs a credential helper, and nothing else gives it one. Decided once.
+  const gitConfig = options.sandbox == null ? provisionedGitConfig(options, logger) : []
+
   const spawnOptions = (extra: {
     readonly sandbox?: OpenCodeV2SandboxLaunch
     readonly signal?: AbortSignal
@@ -693,6 +697,7 @@ export async function startActionOpenCodeV2(
     expectedPluginIds: [SYSTEMATIC_V2_PLUGIN_ID, FRO_BOT_PLUGIN_ID],
     config: builtUntraced.content,
     env: childEnv,
+    ...(gitConfig.length === 0 ? {} : {gitConfig}),
     // Where the guard for the agent's `opencode` command goes when the spawn makes it (no sandbox; #2369): the runner's temp
     // directory, which the runner removes with the job. Unset: the spawn's default.
     ...(options.env.RUNNER_TEMP === undefined || options.env.RUNNER_TEMP === ''
@@ -889,6 +894,36 @@ export async function startActionOpenCodeV2(
     await stopAfterFailure()
     throw error
   }
+}
+
+/**
+ * The git credential helper for a provisioned run that is not isolated, as launcher-owned config for the server child (the
+ * runtime puts it in `GIT_CONFIG_*`). Empty when the credential is withheld: no `gh` config exists then, so there is nothing
+ * for a helper to answer from, and the run must not look as if there were.
+ *
+ * `gh auth git-credential` answers git from the `gh` token in the run-scoped `GH_CONFIG_DIR` that setup gave the child (the
+ * same token `gh pr create` uses), so nothing new is written to disk and `.git/config` is not involved. The helper is scoped
+ * to the server's own host (`GITHUB_SERVER_URL`: github.com, or a GHES host). The empty value first drops any helper an outer
+ * config named for that host, so `gh` is the only one asked. The isolated launch does the same in the sandbox user's global
+ * gitconfig (`writeSandboxGitConfig`).
+ */
+function provisionedGitConfig(
+  options: StartActionOpenCodeV2Options,
+  logger: Logger,
+): readonly OpenCodeV2GitConfigEntry[] {
+  if (options.credential !== 'provision') return []
+  const origin = gitServerOrigin(options.env.GITHUB_SERVER_URL)
+  if (origin === null) {
+    logger.warning(
+      'GITHUB_SERVER_URL is not a usable URL; the agent gets no git credential helper (git push will fail)',
+    )
+    return []
+  }
+  const key = `credential.${origin}.helper`
+  return [
+    {key, value: ''},
+    {key, value: '!gh auth git-credential'},
+  ]
 }
 
 /**

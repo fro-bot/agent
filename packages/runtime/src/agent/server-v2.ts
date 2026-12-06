@@ -247,6 +247,12 @@ export interface OpenCodeV2SandboxView {
   }
 }
 
+/** One launcher-owned `git config` entry for the server child (see `StartOpenCodeV2ServerOptions.gitConfig`). */
+export interface OpenCodeV2GitConfigEntry {
+  readonly key: string
+  readonly value: string
+}
+
 export interface StartOpenCodeV2ServerOptions {
   /** The verified stock binary. */
   readonly binaryPath: string
@@ -290,6 +296,13 @@ export interface StartOpenCodeV2ServerOptions {
    * directory), and not made on Windows, where the shim, a POSIX `sh` script, cannot run.
    */
   readonly cliShimParentDirectory?: string
+  /**
+   * Git configuration the launcher sets for the child, and for the shell and tools it spawns, through the environment:
+   * `GIT_CONFIG_COUNT` and one `GIT_CONFIG_KEY_n` / `GIT_CONFIG_VALUE_n` pair per entry, in order. Nothing is written to
+   * disk and no repository config is touched. The environment filter drops every inherited `GIT_CONFIG_*`, so these entries are
+   * the only ones: a job cannot add to or override them. Absent or empty: the child gets no `GIT_CONFIG_*` at all.
+   */
+  readonly gitConfig?: readonly OpenCodeV2GitConfigEntry[]
   readonly timeouts?: Partial<OpenCodeV2Timeouts>
   /**
    * The caller's deadline, honoured for the server's whole life. Aborting during startup fails the start. Aborting
@@ -684,6 +697,15 @@ export async function startOpenCodeV2Server(
   childEnv.OPENCODE_DISABLE_PROJECT_CONFIG = '1'
   // A self-update would replace the digest-verified binary mid-run.
   childEnv.OPENCODE_DISABLE_AUTOUPDATE = '1'
+  // After the filter, which drops every `GIT_CONFIG_*` the job set: only the launcher's own entries reach git.
+  const gitConfig = options.gitConfig ?? []
+  if (gitConfig.length > 0) {
+    childEnv.GIT_CONFIG_COUNT = String(gitConfig.length)
+    for (const [index, entry] of gitConfig.entries()) {
+      childEnv[`GIT_CONFIG_KEY_${index}`] = entry.key
+      childEnv[`GIT_CONFIG_VALUE_${index}`] = entry.value
+    }
+  }
 
   // The agent's shell inherits this PATH. A directory first on it holds an `opencode` that refuses every use of the CLI that
   // would start or look for a server (#2369): the CLI's own autostart would run a second server on this state. The sandbox
