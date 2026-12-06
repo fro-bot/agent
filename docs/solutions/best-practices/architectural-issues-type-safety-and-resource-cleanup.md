@@ -140,9 +140,9 @@ The `mapSdkToolState()` function already returns `ToolState`, which is exactly w
 
 ## Solution
 
-### Fix #1: Accept SessionBackend Parameter
+### Fix #1: Accept the Session Client as a Parameter
 
-**Change `pruneSessions()` to accept `SessionBackend` as first parameter:**
+**Change `pruneSessions()` to take the OpenCode client as its first parameter** (`packages/runtime/src/session/prune.ts`):
 
 ```typescript
 // Before
@@ -155,31 +155,34 @@ export async function pruneSessions(directory: string, config: PruningConfig, lo
 
 // After
 export async function pruneSessions(
-  backend: SessionBackend,
+  client: SessionClient,
+  workspacePath: string,
   config: PruningConfig,
   logger: Logger,
 ): Promise<PruneResult> {
-  const {workspacePath} = backend
-  const project = await findProjectByDirectory(workspacePath, logger)
-  const allSessions = await listSessionsForProject(backend, project.id, logger)
+  const project = await findProjectByWorkspace(client, workspacePath, logger)
+  const allSessions = await listSessionsForProject(client, workspacePath, logger)
   // ...
+  await deleteSession(client, sessionId, logger)
 }
 ```
 
-**Update callsite in `main.ts`:**
+**The callsite** passes the client the run already holds, so pruning acts on the server's own storage. On OpenCode V2 the same retention rule runs as `pruneSessionsV2`, called from the `beforeShutdown` hook in `runReleaseV2` (`src/harness/phases/release-v2.ts`):
 
 ```typescript
-// Before
-const workspaceForPrune = getGitHubWorkspace()
-const pruneResult = await pruneSessions(workspaceForPrune, DEFAULT_PRUNING_CONFIG, pruneLogger)
-
-// After
-const finalWorkspace = getGitHubWorkspace()
-const pruneBackend: SessionBackend = backend ?? {type: "json", workspacePath: finalWorkspace}
-const pruneResult = await pruneSessions(pruneBackend, DEFAULT_PRUNING_CONFIG, pruneLogger)
+beforeShutdown: async signal => {
+  const fetchRoute = boundRequests(serverHandle.fetch, signal)
+  await pruneSessionsV2({
+    reader: createSessionReaderV2(fetchRoute),
+    fetchRoute,
+    directory: serverHandle.directory,
+    config: {...DEFAULT_PRUNING_CONFIG, maxSessions: options.sessionRetention ?? DEFAULT_PRUNING_CONFIG.maxSessions},
+    logger,
+  })
+},
 ```
 
-**Why it works:** By accepting `SessionBackend` as a parameter, `pruneSessions()` now respects the actual storage medium (JSON or SQLite). The function routes deletions to the correct backend: SDK sessions delete via API client, JSON sessions delete via filesystem. The fallback ensures graceful degradation if no backend was established.
+**Why it works:** Listing and deletion both go through the client, so `pruneSessions()` follows whatever storage the server uses (JSON or SQLite) and holds no storage-medium branch of its own. Nothing in the function constructs a backend.
 
 ### Fix #2: Shut the Server Down Before the Cache Save, in Its Own Try/Catch
 

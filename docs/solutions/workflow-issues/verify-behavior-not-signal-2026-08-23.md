@@ -89,15 +89,17 @@ if (parsed === null) return {outcome: 'accepted', owner, repo}
 
 A `204` with no body now degrades the reply to omit the run link rather than claiming the dispatch was refused.
 
-**Permission settlement.** `query: {directory}` is required for the route to settle the permission rather than silently succeed (`src/features/agent/execution.ts:170-175`):
+**Permission settlement.** The V2 reply (`replyToPermissionAskV2` in `src/features/agent/execution-v2.ts`) names the session and the request and sends no directory query. It counts as settled only when the result reports success; a failed or thrown reply is retried, and exhausting the retries throws:
 
 ```ts
-await sessionClient.postSessionIdPermissionsPermissionId({
-  path: {id: request.sessionID, permissionID: request.requestID},
-  body: {response: 'reject'},
-  query: {directory},
-  signal: deadline.signal,
+const reply = await client.replyPermission({
+  sessionId: request.sessionId,
+  requestId: request.requestId,
+  decision: 'reject',
+  message: PERMISSION_REJECT_MESSAGE,
+  signal: AbortSignal.timeout(PERMISSION_REPLY_TIMEOUT_MS),
 })
+if (reply.success) return
 ```
 
 The assertion that matters is that the pending permission settles, not that the method was called.
