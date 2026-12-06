@@ -190,7 +190,8 @@ inputs:
     description: >-
       Opt in to giving the model the GitHub credential (the github-token) on mention-driven events, so it can do work a
       mention asks for: branch, commit, push, open a PR. Comma-separated exact names from: issue_comment, issues,
-      pull_request_review_comment, discussion_comment. Whitespace and empty entries are ignored; an unknown name or a
+      pull_request_review_comment, discussion_comment. Listing issues provisions the credential on ordinary issue opens
+      even when the body has no mention; edits still need a mention. Whitespace and empty entries are ignored; an unknown name or a
       wildcard fails the run. Default: empty (those events withhold the credential). The reply or review is still posted
       by the Action from the response file, with the same guards; the model never posts it. schedule and
       workflow_dispatch always provision the credential and are not affected. A listed event on a pull request whose head

@@ -1,7 +1,28 @@
 import type {NormalizedEvent} from '../../services/github/types.js'
-import {describe, expect, it, vi} from 'vitest'
+import {beforeEach, describe, expect, it, vi} from 'vitest'
 import {createMockLogger} from '../../shared/test-helpers.js'
-import {decideMentionCredential} from './mention-credential.js'
+import {decideMentionCredential, resolveMentionCredential} from './mention-credential.js'
+
+// The only mock is the GitHub boundary: the context the Action runs in, and the client `getOctokit` builds. Everything
+// between them (`parseGitHubContext`, `createClient`, the bounded head lookup, the decision) is the real code.
+const github = vi.hoisted(() => ({
+  context: {
+    eventName: 'issue_comment',
+    payload: {},
+    repo: {owner: 'fro-bot', repo: 'agent'},
+    ref: 'refs/heads/main',
+    sha: 'a'.repeat(40),
+    runId: 1,
+    actor: 'maintainer',
+    serverUrl: 'https://github.com',
+  },
+  pullsGet: vi.fn(),
+}))
+
+vi.mock('@actions/github', () => ({
+  context: github.context,
+  getOctokit: vi.fn(() => ({rest: {pulls: {get: github.pullsGet}}})),
+}))
 
 const REPO = {owner: 'fro-bot', repo: 'agent'}
 
@@ -122,5 +143,77 @@ describe('decideMentionCredential', () => {
     expect(credential).toBe('provision')
     expect(lookupPullRequestHeadRepo).not.toHaveBeenCalled()
     expect(logger.info).not.toHaveBeenCalled()
+  })
+})
+
+describe('resolveMentionCredential (the real wiring, mocked only at the GitHub client)', () => {
+  beforeEach(() => {
+    github.pullsGet.mockReset()
+    // A comment by a maintainer on pull request 7 (`issue.pull_request` present), as GitHub delivers it
+    github.context.eventName = 'issue_comment'
+    github.context.payload = {
+      action: 'created',
+      issue: {number: 7, title: 'T', body: null, locked: false, pull_request: {url: 'https://api.github.com/pulls/7'}},
+      comment: {id: 1, body: '@fro-bot hi', user: {login: 'maintainer'}, author_association: 'MEMBER'},
+    }
+  })
+
+  it('withholds when the pulls.get lookup fails', async () => {
+    // #given a pull request read that errors, as an API outage or a rate limit does
+    github.pullsGet.mockRejectedValue(new Error('HTTP 502'))
+    const logger = createMockLogger()
+
+    // #when the credential is resolved
+    const credential = await resolveMentionCredential({githubToken: 'ghp_test', logger})
+
+    // #then the run fails closed, and it asked about pull request 7 of this repository
+    expect(credential).toBe('withhold')
+    expect(github.pullsGet).toHaveBeenCalledTimes(1)
+    expect(github.pullsGet).toHaveBeenCalledWith(
+      expect.objectContaining({owner: 'fro-bot', repo: 'agent', pull_number: 7}),
+    )
+    expect(logger.info).toHaveBeenCalledWith(
+      expect.stringContaining('could not be resolved'),
+      expect.objectContaining({reason: 'head-repository-unknown'}),
+    )
+  })
+
+  it('withholds when the pull request has no head repository (a deleted fork)', async () => {
+    github.pullsGet.mockResolvedValue({data: {head: {repo: null}}})
+
+    expect(await resolveMentionCredential({githubToken: 'ghp_test', logger: createMockLogger()})).toBe('withhold')
+  })
+
+  it('provisions when the head is in this repository', async () => {
+    // #given a pull request whose head repository is this one
+    github.pullsGet.mockResolvedValue({data: {head: {repo: {full_name: 'fro-bot/agent'}}}})
+    const logger = createMockLogger()
+
+    // #when
+    const credential = await resolveMentionCredential({githubToken: 'ghp_test', logger})
+
+    // #then
+    expect(credential).toBe('provision')
+    expect(github.pullsGet).toHaveBeenCalledWith(expect.objectContaining({pull_number: 7}))
+    expect(logger.info).not.toHaveBeenCalled()
+  })
+
+  it('withholds when the head is another repository', async () => {
+    github.pullsGet.mockResolvedValue({data: {head: {repo: {full_name: 'attacker/agent'}}}})
+
+    expect(await resolveMentionCredential({githubToken: 'ghp_test', logger: createMockLogger()})).toBe('withhold')
+  })
+
+  it('provisions a comment on a plain issue without reading any pull request', async () => {
+    // #given the same event without `issue.pull_request`
+    github.context.payload = {
+      action: 'created',
+      issue: {number: 7, title: 'T', body: null, locked: false},
+      comment: {id: 1, body: '@fro-bot hi', user: {login: 'maintainer'}, author_association: 'MEMBER'},
+    }
+
+    // #then
+    expect(await resolveMentionCredential({githubToken: 'ghp_test', logger: createMockLogger()})).toBe('provision')
+    expect(github.pullsGet).not.toHaveBeenCalled()
   })
 })

@@ -274,6 +274,7 @@ Without `isolate-agent`, the checkout holds no credential, so a plain `git push`
 
 What listing an event accepts:
 
+- Listing `issues` provisions the credential on ordinary issue opens, even when the body has no mention. Edits still need a mention.
 - The model holds the token on that event. It reads issue bodies, other comments, review threads and repository files that the author gate does not authenticate: the gate decides who can start a run, not who wrote what the model reads. A prompt injection in that content acts with the token, so use a narrowly scoped one.
 - A checkout that persisted a credential fails a listed mention event before the model starts, because git sends a persisted `extraheader` before it asks the helper. Set `persist-credentials: false` on `actions/checkout`. `schedule` and `workflow_dispatch` runs are not checked.
 - Without `isolate-agent` the agent can also read the token from the Action's environment, as described next.
