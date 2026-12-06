@@ -221,9 +221,13 @@ try {
 } finally {
   // Hand-off or release, even on throw. A quarantined run keeps the slot; scheduleQuarantineRelease ends the hold.
   if (quarantined === false) {
-    const nextTask = queue.takeNext(channelId)
-    if (nextTask === undefined) concurrency.release(channelId)
-    else void executeWorkOnHeldSlot(nextTask) // the slot transfers; do not release
+    if (deps.isShuttingDown?.() === true) {
+      concurrency.release(channelId) // shutdown: drop queued work, release the slot
+    } else {
+      const nextTask = queue.takeNext(channelId)
+      if (nextTask === undefined) concurrency.release(channelId)
+      else void executeWorkOnHeldSlot(nextTask) // the slot transfers; do not release
+    }
   }
 }
 ```

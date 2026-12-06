@@ -51,7 +51,7 @@ The scenario's required signal existed only inside the fixture's `priorWork` str
 
 Three gaps combined to produce this, all in the isolated eval setup:
 
-- The native `session_*` tools were never provisioned. Production gets them from the OpenCode plugin, which registers the four tools (`createSessionTools` in `packages/opencode-plugin/src/session-tools.ts`, wired in `packages/opencode-plugin/src/setup.ts`), but the eval's config builder wrote only model, optional auth plugin, and permissions.
+- The native `session_*` tools were never provisioned. On the V1 path, production installed them by writing a tool file into the OpenCode config directory via `writeSessionToolsFile` (`src/services/setup/session-tools-config.ts`, since removed), but the eval's config builder wrote only model, optional auth plugin, and permissions.
 - Scenario prior work was never persisted as a session. Fixture creation copied `scenario.files` and nothing else.
 - `continueSessionId` never reached the execution config, so every scenario silently started a fresh session even while reporting a continuation identifier as accounting.
 
@@ -73,9 +73,16 @@ Writing SQLite rows directly was considered and rejected. It would couple the ev
 
 ## Solution
 
+The fix below was validated on the V1 eval and retired with it. It is kept as the record of what made the experiment valid.
+
 Seed the prior session through the same public interface the consumer reads from, and provision the real tool surface.
 
-Provision the native tools by loading the production plugin (`packages/opencode-plugin`), not a copy of its tool definitions, so the eval gets the same four `session_*` tools production registers.
+Provision the native tools with the production writer rather than a copy of its logic (V1, retired):
+
+```ts
+const sessionToolsAsset = path.resolve(import.meta.dirname, '..', 'dist', 'session-tools.js')
+await writeSessionToolsFile(configDir, logger, () => pathToFileURL(sessionToolsAsset))
+```
 
 Create the prior session through the SDK, scoped to the fixture repository, and persist the message without invoking inference:
 
@@ -117,6 +124,10 @@ const executionConfig: ExecutionConfig = {
 The seeding server runs on the isolated data home and is closed in a `finally`; the execution server that follows reads the same store.
 
 With the seam corrected, both modes passed both scenarios with no stable differences. The original result was entirely an artifact of unreachable data.
+
+### Current state (V2)
+
+The `session_*` tools are now registered by the OpenCode plugin: `createSessionTools` in `packages/opencode-plugin/src/session-tools.ts`, wired in `packages/opencode-plugin/src/setup.ts`. The eval above was not ported to V2; the V1 evals were retired, and a V2 eval would need a new seeding design (see `docs/plans/2026-11-07-001-refactor-opencode-v1-removal-plan.md`).
 
 ## Why This Works
 
