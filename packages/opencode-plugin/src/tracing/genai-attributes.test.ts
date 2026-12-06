@@ -3,7 +3,7 @@ import type {ChatRecord, InvokeRecord, SpanRecord, ToolRecord} from './turn-mode
 
 import {describe, expect, it} from 'vitest'
 
-import {CONTENT_ATTRIBUTE_NAMES, createScrubber, MARKER} from './content.js'
+import {CONTENT_ATTRIBUTE_NAMES, CONTENT_MAX_CHARS, createScrubber, MARKER} from './content.js'
 import {GENAI_SEMCONV_REVISION, toExportSpan, toPendingSpan} from './genai-attributes.js'
 import {omittedContent, snapshotPrompt, snapshotRequest, snapshotToolArguments, snapshotToolResult} from './snapshot.js'
 import {recordedFixtures} from './turn-model.fixtures.js'
@@ -400,6 +400,72 @@ describe('agent spans', () => {
       {role: 'user', parts: [{type: 'text', content: 'second'}]},
     ])
     expect(JSON.stringify(span)).not.toContain('file:///x')
+  })
+
+  it('send the brief as Langfuse input too, since Langfuse skips the GenAI input once an observation output is set', () => {
+    // #given a root with two prompts
+    const span = exported(
+      invoke({
+        prompts: [
+          {messageId: 'm1', at: 1, content: {text: 'first'}, midTurn: false},
+          {messageId: 'm2', at: 2, content: {text: 'second'}, midTurn: true},
+        ],
+      }),
+    )
+
+    // #then the Langfuse input is the same messages as the GenAI input, which stays
+    expect(span.attributes['langfuse.observation.input']).toBe(span.attributes['gen_ai.input.messages'])
+    expect(parse(span, 'langfuse.observation.input')).toEqual([
+      {role: 'user', parts: [{type: 'text', content: 'first'}]},
+      {role: 'user', parts: [{type: 'text', content: 'second'}]},
+    ])
+  })
+
+  it('scrub the Langfuse input like the GenAI input', () => {
+    // #given a prompt carrying a configured literal secret
+    const secret = 's3cr3t-test-value'
+    const span = toExportSpan(
+      invoke({prompts: [{messageId: 'm', at: 1, content: {text: `token ${secret} here`}, midTurn: false}]}),
+      {},
+      createScrubber({extraSecrets: [secret]}),
+    )
+
+    // #then the secret is in neither attribute, and both read alike
+    expect(String(span.attributes['langfuse.observation.input'])).not.toContain(secret)
+    expect(String(span.attributes['langfuse.observation.input'])).toContain('[REDACTED]')
+    expect(span.attributes['langfuse.observation.input']).toBe(span.attributes['gen_ai.input.messages'])
+  })
+
+  it('hold the Langfuse input to the prompt cap, dropping the oldest prompts first', () => {
+    // #given prompts far over the prompt bound
+    const prompts = Array.from({length: 20}, (_, index) => ({
+      messageId: `m${index}`,
+      at: index,
+      content: {text: `p${index}-${'z'.repeat(20_000)}`},
+      midTurn: index > 0,
+    }))
+
+    // #when
+    const span = exported(invoke({prompts}))
+
+    // #then the input is valid JSON within the cap, keeps the newest prompt, and names how many it dropped
+    const raw = String(span.attributes['langfuse.observation.input'])
+    const kept = JSON.parse(raw) as {parts: {content: string}[]}[]
+    expect(raw.length).toBeLessThanOrEqual(CONTENT_MAX_CHARS.prompt)
+    expect(kept.at(-1)?.parts[0]?.content.startsWith('p19-')).toBe(true)
+    expect(Number(span.attributes[MARKER.dropped('langfuse.observation.input')])).toBe(20 - kept.length)
+    expect(span.attributes['langfuse.observation.input']).toBe(span.attributes['gen_ai.input.messages'])
+  })
+
+  it('set no Langfuse input when the span has no prompt content', () => {
+    // #given a continuation with no prompts, and a prompt whose text was too large to snapshot
+    const prompt = snapshotPrompt({text: 'x'.repeat(100)}, {limits: {valueChars: 10}})
+    const continuation = exported(invoke({prompts: [], marks: ['continuation'], continuationOf: 'trace-0'}))
+    const omitted = exported(invoke({prompts: [{messageId: 'm', at: 1, content: prompt, midTurn: false}]}))
+
+    // #then neither carries a Langfuse input
+    expect(continuation.attributes).not.toHaveProperty(['langfuse.observation.input'])
+    expect(omitted.attributes).not.toHaveProperty(['langfuse.observation.input'])
   })
 
   it('carry the turn’s marks, continuation and where its report went', () => {
