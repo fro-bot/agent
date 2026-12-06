@@ -87,7 +87,7 @@ export const TRACE_RELAY_STOP_WAIT_MS = 6000
 /** The root outcome reason, and the first word of the failure message, of a run stopped because the model cannot reach GitHub. */
 const GITHUB_AUTH_UNAVAILABLE = 'github-auth-unavailable'
 
-const GITHUB_AUTH_UNAVAILABLE_MESSAGE = `${GITHUB_AUTH_UNAVAILABLE}: the Action could not provision the supplied \`github-token\` for this run, and this run must deliver its result through GitHub. An earlier step's \`gh\` login is not used as a fallback. The run stopped before the agent started. Check that the \`github-token\` input holds a valid token.`
+const GITHUB_AUTH_UNAVAILABLE_MESSAGE = `${GITHUB_AUTH_UNAVAILABLE}: the Action could not provision the supplied \`github-token\` for this run, and this run needs it to act on GitHub through \`gh\` and \`git\`. An earlier step's \`gh\` login is not used as a fallback. The run stopped before the agent started. Check that the \`github-token\` input holds a valid token.`
 
 const TRACE_IDENTITY_WARNING =
   'Tracing is off: the run identity (repository, run, attempt, job and trigger) is incomplete'
@@ -497,8 +497,9 @@ async function runWithTrace(trace: RunTrace, startTime: number, bootstrapLogger:
     githubClient = routing.githubClient
     triggerContext = routing.triggerResult.context
 
-    // A run that delivers through the model's own `gh` (`schedule` or `workflow_dispatch` with a response mode other than
-    // `none`) and whose `gh` has no credential can deliver nothing, so it stops here: after routing, which decides whether
+    // A run that holds the credential and has something to deliver (`schedule` or `workflow_dispatch` with a response mode
+    // other than `none`, or a mention event listed in `credential-events`) and whose `gh` has no credential can deliver
+    // nothing or leave the model on the runner's own login, so it stops here: after routing, which decides whether
     // there was anything to do (no effective prompt is a skip with exit 0, not a failure), and before anything that starts a
     // server or the model. Bootstrap only reports the loss, so setup's own failures cannot hide it.
     if (bootstrap.githubAuthUnavailable === true) {

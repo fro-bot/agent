@@ -6,6 +6,7 @@ export type {
   AgentIdentity,
   AuthorAssociation,
   CacheResult,
+  CredentialEvent,
   DeliveryExpectation,
   Err,
   ModelConfig,

@@ -3,6 +3,7 @@ import type {ObjectStoreConfig} from '@fro-bot/runtime'
 import type {SecretRegistry} from '../../shared/secret-registry.js'
 import type {
   ActionInputs,
+  CredentialEvent,
   DeliveryExpectation,
   ModelConfig,
   OutputMode,
@@ -13,7 +14,7 @@ import {Buffer} from 'node:buffer'
 import process from 'node:process'
 import * as core from '@actions/core'
 import * as github from '@actions/github'
-import {parseObjectStoreSettings, selectOpenCodeGeneration} from '@fro-bot/runtime'
+import {CREDENTIAL_EVENTS, parseObjectStoreSettings, selectOpenCodeGeneration} from '@fro-bot/runtime'
 import {parseBrokeredPushExtraPaths} from '../../shared/brokered-push-paths.js'
 import {
   DEFAULT_DEDUP_WINDOW_MS,
@@ -217,6 +218,8 @@ export function parseActionInputs(options: ParseActionInputsOptions = {}): Resul
     const responseModeRaw = core.getInput('response-mode').trim().toLowerCase()
     const responseMode: ResponseMode = responseModeRaw.length > 0 ? parseResponseMode(responseModeRaw) : 'github'
 
+    const credentialEvents = parseCredentialEvents(core.getInput('credential-events'))
+
     const expectDelivery = parseExpectDelivery(core.getInput('expect-delivery'))
 
     const reviewSkipLabelRaw = core.getInput('review-skip-label').trim()
@@ -336,6 +339,7 @@ export function parseActionInputs(options: ParseActionInputsOptions = {}): Resul
       systemPromptAppend,
       outputMode,
       responseMode,
+      credentialEvents,
       expectDelivery,
       sessionRetention,
       storeConfig,
@@ -493,6 +497,28 @@ export function parseResponseMode(input: string): ResponseMode {
     default:
       throw new Error(`Invalid response-mode value: "${input}". Valid values: ${VALID_RESPONSE_MODES.join(', ')}`)
   }
+}
+
+/**
+ * Parses `credential-events`: a comma-separated list of the exact event names in `CREDENTIAL_EVENTS`. Whitespace around a
+ * name and empty entries are ignored, and a repeated name counts once. Anything else (an unknown event, a wildcard) is an
+ * input error, so a typo can never read as "provision on every event".
+ */
+export function parseCredentialEvents(raw: string): readonly CredentialEvent[] {
+  const known: readonly string[] = CREDENTIAL_EVENTS
+  const events: CredentialEvent[] = []
+  for (const entry of raw.split(',')) {
+    const name = entry.trim()
+    if (name.length === 0) continue
+    const event = CREDENTIAL_EVENTS.find(candidate => candidate === name)
+    if (event === undefined) {
+      throw new Error(
+        `Invalid credential-events value: "${name}". Valid values (comma-separated, exact names, no wildcards): ${known.join(', ')}`,
+      )
+    }
+    if (!events.includes(event)) events.push(event)
+  }
+  return events
 }
 
 const EXPECT_DELIVERY_FORM = /^(comment|update):([1-9]\d*)$/

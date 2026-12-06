@@ -9,9 +9,9 @@ import {resolveBrokeredPushPlan} from './brokered-push-plan.js'
 const TRUSTED_HEAD_SHA = 'a'.repeat(40)
 
 function createBootstrap(
-  overrides: Partial<Pick<BootstrapPhaseResult, 'delivery' | 'trustedHeadSha'>> = {},
-): Pick<BootstrapPhaseResult, 'delivery' | 'trustedHeadSha'> {
-  return {delivery: 'file-convention', trustedHeadSha: TRUSTED_HEAD_SHA, ...overrides}
+  overrides: Partial<Pick<BootstrapPhaseResult, 'credential' | 'delivery' | 'trustedHeadSha'>> = {},
+): Pick<BootstrapPhaseResult, 'credential' | 'delivery' | 'trustedHeadSha'> {
+  return {delivery: 'file-convention', credential: 'withhold', trustedHeadSha: TRUSTED_HEAD_SHA, ...overrides}
 }
 
 interface RoutingOverrides {
@@ -78,6 +78,19 @@ describe('resolveBrokeredPushPlan', () => {
 
   it.each(['model-gh', 'none'] as const)('is ineligible under %s delivery', delivery => {
     expect(resolveBrokeredPushPlan(createBootstrap({delivery}), createRouting()).eligible).toBe(false)
+  })
+
+  it('is ineligible when the credential is provisioned, although everything else qualifies', () => {
+    // #given a trusted same-repo PR mention whose delivery is file-convention, on an event the operator listed
+    const withheld = resolveBrokeredPushPlan(createBootstrap({credential: 'withhold'}), createRouting())
+    const provisioned = resolveBrokeredPushPlan(createBootstrap({credential: 'provision'}), createRouting())
+
+    // #then the agent pushes for itself, so the Action promises no push and the prompt says the agent may push
+    expect(withheld).toEqual({eligible: true})
+    expect(provisioned).toEqual({
+      eligible: false,
+      reason: 'The credential is provisioned, so the agent pushes for itself',
+    })
   })
 
   it('is ineligible for a comment on a plain issue', () => {

@@ -79,7 +79,7 @@ import {freeText} from '../../shared/lifecycle-tracer.js'
  * The origin git is pushing to: `GITHUB_SERVER_URL` (set by the runner, `https://github.com` or a GHES host), else
  * github.com. `null` when it is set but is not an http(s) URL, so no host is guessed.
  */
-function gitServerOrigin(serverUrl: string | undefined): string | null {
+export function gitServerOrigin(serverUrl: string | undefined): string | null {
   const raw = serverUrl === undefined || serverUrl.length === 0 ? 'https://github.com' : serverUrl
   try {
     const parsed = new URL(raw)

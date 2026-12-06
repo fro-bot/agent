@@ -186,6 +186,23 @@ inputs:
       Use 'none' for non-posting automation runs (e.g., LLM merge, code generation).
     required: false
     default: github
+  credential-events:
+    description: >-
+      Opt in to giving the model the GitHub credential (the github-token) on mention-driven events, so it can do work a
+      mention asks for: branch, commit, push, open a PR. Comma-separated exact names from: issue_comment, issues,
+      pull_request_review_comment, discussion_comment. Whitespace and empty entries are ignored; an unknown name or a
+      wildcard fails the run. Default: empty (those events withhold the credential). The reply or review is still posted
+      by the Action from the response file, with the same guards; the model never posts it. schedule and
+      workflow_dispatch always provision the credential and are not affected. A listed event on a pull request whose head
+      is a fork, or whose head cannot be resolved, runs with the credential withheld, as an unlisted event does. A failed
+      gh login on a listed event stops the run in any response mode. You accept that on a listed event the model
+      holds the token and reads content the author gate does not authenticate (issue bodies, other comments), so a
+      prompt injection in that content acts with the token, and that remote MCP servers in opencode-config are used as
+      written on those runs. Without isolate-agent, the agent can also read the token from the action's environment.
+      The git credential helper it uses works for the host gh is logged in to (github.com, or the host gh was logged in
+      for). Use a narrowly scoped token.
+    required: false
+    default: ''
   expect-delivery:
     description: >-
       Opt in to a delivery check for runs where the agent posts to GitHub itself (schedule and
