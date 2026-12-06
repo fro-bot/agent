@@ -81,6 +81,7 @@ If the agent does not react to a mention or event:
 - **Check the trigger condition** — for comment triggers, `@fro-bot` must appear in the comment body, and the workflow `if:` guard must match the event.
 - **Confirm mention identity** — `@fro-bot` mentions require a token whose login matches the mention. `GITHUB_TOKEN` posts as `@github-actions`, so a PAT or GitHub App token is required to answer `@fro-bot`.
 - **Review access control** — only `OWNER`, `MEMBER`, and `COLLABORATOR` authors are processed; bot accounts and fork pull requests are skipped by design. A skipped run names its reason in a `Fro Bot skipped this event (<reason>)` notice and in the job summary's Invocation Outcome section. For a pull request from an unauthorized or bot author, see [Review Access and the Review-Request Path](#review-access-and-the-review-request-path).
+- **Check for a failed `gh` login** — on a run for an event listed in `credential-events`, a failed `gh` login stops the run before the agent starts, with `github-auth-unavailable`; see [`github-auth-unavailable`](#github-auth-unavailable).
 
 ## Review Access and the Review-Request Path
 
