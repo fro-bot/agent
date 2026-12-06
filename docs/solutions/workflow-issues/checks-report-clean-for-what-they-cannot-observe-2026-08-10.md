@@ -36,7 +36,7 @@ The tell was available the whole time: `state=fixed` returned 78. The pipeline w
 
 **A redaction fix landed on one of two identical loggers.** `makeLogger` in `packages/gateway/src/program.ts` spread caller context straight into `JSON.stringify`. It was fixed. `CONSOLE_GATEWAY_LOGGER` in `packages/gateway/src/discord/client.ts` had the same defect and was initially dismissed as an incidental console call, though it is reachable in production through the ping command. Review caught it. Half a fix would have left one logger redacting beside a twin that did not, which is worse than neither — it makes the whole package look handled.
 
-**A baseline validated itself against a copy of itself.** `evals/baselines/u1.test.ts` compared the committed baseline JSON against hardcoded constants that had been copied out of that same JSON. It stayed green while all six prompt hashes drifted.
+**A baseline validated itself against a copy of itself.** `evals/baselines/u1.test.ts` (removed with the V1 `evals/` corpus) compared the committed baseline JSON against hardcoded constants that had been copied out of that same JSON. It stayed green while all six prompt hashes drifted.
 
 One more instance came from reading an API response rather than a codebase. `gh api repos/OWNER/REPO/vulnerability-alerts` returns 404 when the calling token lacks admin, not 403. That 404 was read — by me, and independently by a delegated research lane — as _the feature is disabled_, and a wrong root cause was reported with confidence. Alerts had been enabled the entire time.
 

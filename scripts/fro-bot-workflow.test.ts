@@ -29,20 +29,21 @@ interface RoutingScenario {
   readonly eventName: string
   readonly releaseTag: string
   readonly correlationId: string
+  // `inputs.prompt` (a reusable caller) and `github.event.inputs.prompt` (a manual dispatch).
   readonly prompt: string
+  readonly eventPrompt: string
   readonly useWikiPrompt: boolean
+  readonly useSchedulePrompt: boolean
   readonly schedule: string
   readonly workflowRef: string
-  // The person or app that started the run (stays the original on a re-run), and who clicked the latest (re-)run.
-  readonly actor: string
-  readonly triggeringActor: string
-  readonly repository: string
-  readonly ref: string
+  // Whether an issue_comment event's issue is a pull request.
+  readonly issueIsPullRequest: boolean
+  // The workflow's `model` input, empty when unset.
+  readonly model: string
 }
 
 interface RoutingResult {
   readonly checkoutToken: string
-  readonly mint: boolean
   readonly actionToken: string
 }
 
@@ -52,22 +53,14 @@ const WORKFLOW_PATH = process.env.FRO_BOT_WORKFLOW_TEST_PATH ?? '.github/workflo
 const CI_WORKFLOW_PATH = '.github/workflows/ci.yaml'
 const EXAMPLE_WORKFLOW_PATH = 'docs/examples/fro-bot.yaml'
 const REPOSITORY = 'fro-bot/agent'
-const DIRECT_REF = 'refs/heads/main'
-const DIRECT_WORKFLOW_REF = `${REPOSITORY}/.github/workflows/fro-bot.yaml@${DIRECT_REF}`
+const DIRECT_WORKFLOW_REF = `${REPOSITORY}/.github/workflows/fro-bot.yaml@refs/heads/main`
 // Any workflow that calls fro-bot.yaml through `workflow_call`: only its path differs from DIRECT_WORKFLOW_REF.
-const CALLER_WORKFLOW_REF = `${REPOSITORY}/.github/workflows/caller.yaml@${DIRECT_REF}`
+const CALLER_WORKFLOW_REF = `${REPOSITORY}/.github/workflows/caller.yaml@refs/heads/main`
 const GITHUB_TOKEN = 'github-token'
-const MINTED_TOKEN = 'minted-token'
 const PAT = 'pat-token'
-// The heading line of the receipt contract that fro-bot/.github's dispatcher appends to every dispatched
-// prompt (`buildDispatchPrompt` in packages/dispatch/src/dispatch-plan.ts). The workflow classifies a run as a
-// cross-repo dispatch by this line, not by the generic receipt marker.
-const DISPATCH_CONTRACT_HEADING = '--- fro-bot cross-repo receipt contract (machine-readable, do not omit) ---'
-const DISPATCH_PROMPT = `Pin the lint action.\n\n${DISPATCH_CONTRACT_HEADING}\ncorrelation_id: abc\nnonce: n`
-// The App identity that runs the dispatcher; a person quoting the heading is not a dispatch.
-const DISPATCHER = 'fro-bot[bot]'
-const BRANCH_REF = 'refs/heads/feature'
-const BRANCH_WORKFLOW_REF = `${REPOSITORY}/.github/workflows/fro-bot.yaml@${BRANCH_REF}`
+const OPERATOR_CONFIG = 'operator-config'
+// What the resolve step outputs in the evaluator's scenarios.
+const RESOLVED_MODEL = 'resolver-output'
 
 function loadWorkflow(path = WORKFLOW_PATH): Workflow {
   const parsed = parse(readFileSync(path, 'utf8')) as Record<string, unknown>
@@ -229,36 +222,49 @@ function sameText(left: string | undefined, right: string | undefined): boolean 
   return (left ?? '').toLowerCase() === (right ?? '').toLowerCase()
 }
 
-function evaluateAtom(atom: string, scenario: RoutingScenario, mintOutput: string): ExpressionValue {
+function evaluateAtom(atom: string, scenario: RoutingScenario): ExpressionValue {
   if (atom === "github.event.inputs.release-tag != ''") {
     return scenario.releaseTag !== ''
-  }
-  if (atom === "github.event.inputs.release-tag == ''") {
-    return scenario.releaseTag === ''
   }
   if (atom === "github.event.inputs.correlation-id != ''") {
     return scenario.correlationId !== ''
   }
-  if (atom === "github.event.inputs.correlation-id == ''") {
-    return scenario.correlationId === ''
-  }
   if (atom === "inputs.prompt != ''") {
     return scenario.prompt !== ''
+  }
+  if (atom === "github.event.inputs.prompt != ''") {
+    return scenario.eventPrompt !== ''
   }
   if (atom === "github.event.inputs.use-wiki-prompt == 'true'") {
     return scenario.useWikiPrompt
   }
-  if (atom === "github.event.schedule == '0 20 * * 0'") {
-    return scenario.schedule === '0 20 * * 0'
+  if (atom === "github.event.inputs.use-schedule-prompt == 'true'") {
+    return scenario.useSchedulePrompt
+  }
+  if (atom === "github.event.schedule != '0 20 * * 0'") {
+    return scenario.schedule !== '0 20 * * 0'
+  }
+  if (atom === 'github.event.issue.pull_request != null') {
+    return scenario.issueIsPullRequest
+  }
+  if (atom === '!inputs.model') {
+    return scenario.model === ''
+  }
+  if (atom === 'inputs.model') {
+    return scenario.model
+  }
+  // What the resolve step outputs when it runs; any other step output stays unsupported.
+  if (atom === 'steps.agent-model.outputs.model') {
+    return RESOLVED_MODEL
   }
   if (atom === 'github.token') {
     return GITHUB_TOKEN
   }
-  if (atom === 'steps.mint-app-token.outputs.github-token') {
-    return mintOutput
-  }
   if (atom === 'secrets.FRO_BOT_PAT') {
     return PAT
+  }
+  if (atom === 'secrets.OPENCODE_CONFIG') {
+    return OPERATOR_CONFIG
   }
 
   const stringLiteralMatch = /^'([^']*)'$/.exec(atom)
@@ -266,85 +272,47 @@ function evaluateAtom(atom: string, scenario: RoutingScenario, mintOutput: strin
     return stringLiteralMatch[1] ?? ''
   }
 
-  const literalComparisonMatch = /^'([^']*)' (==|!=) '([^']*)'$/.exec(atom)
-  if (literalComparisonMatch !== null) {
-    return sameText(literalComparisonMatch[1], literalComparisonMatch[3]) === (literalComparisonMatch[2] === '==')
-  }
-
-  const promptContainsMatch = /^contains\(github\.event\.inputs\.prompt, '([^']*)'\)$/.exec(atom)
-  if (promptContainsMatch !== null) {
-    return scenario.prompt.toLowerCase().includes((promptContainsMatch[1] ?? '').toLowerCase())
-  }
-
-  const mainWorkflowRefMatch =
-    /^github\.workflow_ref == format\('\{0\}\/\.github\/workflows\/fro-bot\.yaml@refs\/heads\/main', github\.repository\)$/.exec(
-      atom,
-    )
-  if (mainWorkflowRefMatch !== null) {
-    return sameText(scenario.workflowRef, `${scenario.repository}/.github/workflows/fro-bot.yaml@refs/heads/main`)
-  }
-
   const eventNameMatch = /^github\.event_name == '([^']*)'$/.exec(atom)
   if (eventNameMatch !== null) {
     return sameText(scenario.eventName, eventNameMatch[1])
-  }
-
-  const actorMatch = /^github\.actor == '([^']*)'$/.exec(atom)
-  if (actorMatch !== null) {
-    return sameText(scenario.actor, actorMatch[1])
-  }
-
-  const triggeringActorMatch = /^github\.triggering_actor == '([^']*)'$/.exec(atom)
-  if (triggeringActorMatch !== null) {
-    return sameText(scenario.triggeringActor, triggeringActorMatch[1])
-  }
-
-  const workflowRefMatch =
-    /^github\.workflow_ref == format\('\{0\}\/\.github\/workflows\/fro-bot\.yaml@\{1\}', github\.repository, github\.ref\)$/.exec(
-      atom,
-    )
-  if (workflowRefMatch !== null) {
-    return sameText(scenario.workflowRef, `${scenario.repository}/.github/workflows/fro-bot.yaml@${scenario.ref}`)
   }
 
   throw new TypeError(`unsupported workflow expression atom: ${atom}`)
 }
 
 /**
- * Deliberately bounded evaluator for the token-routing expressions in this
- * workflow. It supports only literals, comparisons, &&, ||, and grouping
- * used by the checked-in checkout, mint, and action expressions.
+ * Deliberately bounded evaluator for the token-routing and output-mode expressions in this
+ * workflow. It supports only literals, comparisons, &&, ||, and grouping used by the checked-in
+ * checkout, action-token, output-mode, and timeout expressions; any other atom fails loudly.
  */
-function evaluateExpression(expression: string, scenario: RoutingScenario, mintOutput: string): ExpressionValue {
+function evaluateExpression(expression: string, scenario: RoutingScenario): ExpressionValue {
   const normalized = stripOuterParens(expression)
   const orParts = splitTopLevel(normalized, '||')
   if (orParts.length > 1) {
-    let result = evaluateExpression(orParts[0] ?? '', scenario, mintOutput)
+    let result = evaluateExpression(orParts[0] ?? '', scenario)
     for (const part of orParts.slice(1)) {
       if (isTruthy(result)) {
         return result
       }
-      result = evaluateExpression(part, scenario, mintOutput)
+      result = evaluateExpression(part, scenario)
     }
     return result
   }
 
   const andParts = splitTopLevel(normalized, '&&')
   if (andParts.length > 1) {
-    let result = evaluateExpression(andParts[0] ?? '', scenario, mintOutput)
+    let result = evaluateExpression(andParts[0] ?? '', scenario)
     for (const part of andParts.slice(1)) {
       if (!isTruthy(result)) {
         return false
       }
-      result = evaluateExpression(part, scenario, mintOutput)
+      result = evaluateExpression(part, scenario)
     }
     return result
   }
 
-  return evaluateAtom(normalized, scenario, mintOutput)
+  return evaluateAtom(normalized, scenario)
 }
-
-const ISOLATED_AGENT_USES = /^fro-bot\/agent@[0-9a-f]{40}$/
 
 function isAgentStep(step: WorkflowStep): boolean {
   return step.uses === './' || step.uses?.startsWith('fro-bot/agent@') === true
@@ -358,73 +326,25 @@ function localAgentStep(job: WorkflowJob): WorkflowStep {
   return findStep(job, step => step.uses === './')
 }
 
-function isolatedAgentStep(job: WorkflowJob): WorkflowStep {
-  return findStep(job, step => step.uses?.startsWith('fro-bot/agent@') === true)
-}
-
-function isCrossRepoDispatch(job: WorkflowJob, routingScenario: RoutingScenario): boolean {
-  const expression = expressionFrom(job.env?.CROSS_REPO_DISPATCH, 'CROSS_REPO_DISPATCH')
-  return isTruthy(evaluateExpression(expression, routingScenario, ''))
-}
-
-/** The agent steps whose own `if` lets them run, given the job-level CROSS_REPO_DISPATCH classification. */
-function agentStepsThatRun(job: WorkflowJob, routingScenario: RoutingScenario): WorkflowStep[] {
-  const flag = isCrossRepoDispatch(job, routingScenario) ? 'true' : 'false'
-  return agentSteps(job).filter(step => {
-    if (step.if === undefined) {
-      return true
-    }
-    const condition = expressionFrom(step.if, 'agent step condition').replaceAll('env.CROSS_REPO_DISPATCH', `'${flag}'`)
-    return isTruthy(evaluateExpression(condition, routingScenario, ''))
-  })
-}
-
-function runningAgentStep(job: WorkflowJob, routingScenario: RoutingScenario): WorkflowStep {
-  const running = agentStepsThatRun(job, routingScenario)
-  const [only] = running
-  if (running.length !== 1 || only === undefined) {
-    throw new TypeError(`expected exactly one agent step to run, got ${running.length}`)
-  }
-  return only
-}
-
 /** A step input is either a GitHub expression or a literal. */
-function resolveStepInput(value: unknown, label: string, routingScenario: RoutingScenario, mintOutput: string): string {
+function resolveStepInput(value: unknown, label: string, routingScenario: RoutingScenario): string {
   if (typeof value === 'string' && !value.trim().startsWith('${{')) {
     return value
   }
-  return String(evaluateExpression(expressionFrom(value, label), routingScenario, mintOutput))
+  return String(evaluateExpression(expressionFrom(value, label), routingScenario))
 }
 
-function resolveRouting(job: WorkflowJob, scenario: RoutingScenario): RoutingResult {
+function resolveRouting(job: WorkflowJob, routingScenario: RoutingScenario): RoutingResult {
   const checkout = findStep(job, step => step.uses?.startsWith('actions/checkout@') === true)
-  const mint = findStep(job, step => step.id === 'mint-app-token')
-  const runFroBot = runningAgentStep(job, scenario)
-  const checkoutExpression = expressionFrom(checkout.with?.token, 'checkout token')
-  const mintExpression = expressionFrom(mint.if, 'mint condition')
-  const mintEnabled = isTruthy(evaluateExpression(mintExpression, scenario, ''))
-  const actionMintOutput = mintEnabled ? MINTED_TOKEN : ''
 
   return {
-    checkoutToken: String(evaluateExpression(checkoutExpression, scenario, '')),
-    mint: mintEnabled,
-    actionToken: resolveStepInput(runFroBot.with?.['github-token'], 'action token', scenario, actionMintOutput),
+    checkoutToken: resolveStepInput(checkout.with?.token, 'checkout token', routingScenario),
+    actionToken: resolveStepInput(localAgentStep(job).with?.['github-token'], 'action token', routingScenario),
   }
 }
 
-function resolveOutputModeCaller(job: WorkflowJob, routingScenario: RoutingScenario): string {
-  const runFroBot = runningAgentStep(job, routingScenario)
-  return resolveStepInput(runFroBot.with?.['output-mode'], 'output-mode', routingScenario, '')
-}
-
-function dispatchScenario(overrides: Partial<RoutingScenario> = {}): RoutingScenario {
-  return scenario({
-    eventName: 'workflow_dispatch',
-    prompt: DISPATCH_PROMPT,
-    actor: DISPATCHER,
-    triggeringActor: DISPATCHER,
-    ...overrides,
-  })
+function resolveOutputMode(job: WorkflowJob, routingScenario: RoutingScenario): string {
+  return resolveStepInput(localAgentStep(job).with?.['output-mode'], 'output-mode', routingScenario)
 }
 
 function scenario(overrides: Partial<RoutingScenario>): RoutingScenario {
@@ -433,71 +353,61 @@ function scenario(overrides: Partial<RoutingScenario>): RoutingScenario {
     releaseTag: '',
     correlationId: '',
     prompt: '',
+    eventPrompt: '',
     useWikiPrompt: false,
+    useSchedulePrompt: false,
     schedule: '',
     workflowRef: DIRECT_WORKFLOW_REF,
-    actor: 'marcusrbrown',
-    triggeringActor: 'marcusrbrown',
-    repository: REPOSITORY,
-    ref: DIRECT_REF,
+    issueIsPullRequest: false,
+    model: '',
     ...overrides,
   }
 }
 
 const ROUTING_CASES = [
   {
-    name: 'direct schedule with empty release-tag',
+    name: 'direct schedule',
     input: scenario({eventName: 'schedule'}),
-    expected: {checkoutToken: GITHUB_TOKEN, mint: true, actionToken: MINTED_TOKEN},
+    expected: {checkoutToken: PAT, actionToken: PAT},
   },
   {
-    name: 'direct workflow_dispatch with empty release-tag',
+    name: 'direct workflow_dispatch',
     input: scenario({eventName: 'workflow_dispatch'}),
-    expected: {checkoutToken: GITHUB_TOKEN, mint: true, actionToken: MINTED_TOKEN},
-  },
-  {
-    name: 'cross-repo dispatch (workflow_dispatch with the dispatcher contract heading)',
-    input: dispatchScenario(),
-    expected: {checkoutToken: GITHUB_TOKEN, mint: true, actionToken: PAT},
+    expected: {checkoutToken: PAT, actionToken: PAT},
   },
   {
     name: 'workflow_dispatch release narration',
     input: scenario({eventName: 'workflow_dispatch', releaseTag: 'v1.2.3'}),
-    expected: {checkoutToken: GITHUB_TOKEN, mint: false, actionToken: GITHUB_TOKEN},
+    expected: {checkoutToken: GITHUB_TOKEN, actionToken: GITHUB_TOKEN},
   },
   {
     name: 'reusable caller originating from workflow_dispatch',
     input: scenario({eventName: 'workflow_dispatch', workflowRef: CALLER_WORKFLOW_REF}),
-    expected: {checkoutToken: PAT, mint: false, actionToken: PAT},
-  },
-  {
-    name: 'reusable caller originating from schedule',
-    input: scenario({eventName: 'schedule', workflowRef: CALLER_WORKFLOW_REF}),
-    expected: {checkoutToken: PAT, mint: false, actionToken: PAT},
+    expected: {checkoutToken: PAT, actionToken: PAT},
   },
   {
     name: 'issue_comment',
     input: scenario({eventName: 'issue_comment'}),
-    expected: {checkoutToken: PAT, mint: false, actionToken: PAT},
+    expected: {checkoutToken: PAT, actionToken: PAT},
   },
   {
     name: 'issues',
     input: scenario({eventName: 'issues'}),
-    expected: {checkoutToken: PAT, mint: false, actionToken: PAT},
+    expected: {checkoutToken: PAT, actionToken: PAT},
   },
   {
     name: 'pull_request',
     input: scenario({eventName: 'pull_request'}),
-    expected: {checkoutToken: PAT, mint: false, actionToken: PAT},
+    expected: {checkoutToken: PAT, actionToken: PAT},
   },
   {
     name: 'pull_request_review_comment',
     input: scenario({eventName: 'pull_request_review_comment'}),
-    expected: {checkoutToken: PAT, mint: false, actionToken: PAT},
+    expected: {checkoutToken: PAT, actionToken: PAT},
   },
 ] as const
 
-describe('fro-bot workflow — owner-wide App token routing', () => {
+describe('fro-bot workflow — credential routing', () => {
   it.each(ROUTING_CASES)('routes $name from the checked-in expressions', ({input, expected}) => {
     // #given the parsed Fro Bot job and one supported GitHub event context
     const job = loadFroBotJob()
@@ -505,75 +415,8 @@ describe('fro-bot workflow — owner-wide App token routing', () => {
     // #when the bounded evaluator runs the actual workflow expressions
     const result = resolveRouting(job, input)
 
-    // #then checkout, mint, and action auth follow the confirmed contract
+    // #then checkout and action auth are the PAT, except release narration, which keeps github.token
     expect(result).toEqual(expected)
-  })
-
-  it('checks out before minting and runs Fro Bot after minting', () => {
-    // #given the ordered Fro Bot job steps
-    const job = loadFroBotJob()
-    const checkout = stepIndex(job, step => step.uses?.startsWith('actions/checkout@') === true)
-    const mint = stepIndex(job, step => step.id === 'mint-app-token')
-    const agentIndexes = agentSteps(job).map(step => job.steps.indexOf(step))
-
-    // #then the checked-out script exists before it is invoked, and minting precedes every agent step
-    expect(checkout).toBeLessThan(mint)
-    expect(agentIndexes).toHaveLength(2)
-    for (const index of agentIndexes) {
-      expect(mint).toBeLessThan(index)
-    }
-  })
-
-  it('rejects a broadened mint guard for a reusable caller', () => {
-    // #given an in-memory neutralization of the direct-workflow guard
-    const job = loadFroBotJob()
-    const broadenedJob: WorkflowJob = {
-      ...job,
-      steps: job.steps.map(step =>
-        step.id === 'mint-app-token'
-          ? {
-              ...step,
-              if: ['${{', "github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'", '}}'].join(
-                ' ',
-              ),
-            }
-          : step,
-      ),
-    }
-
-    // #when a reusable workflow caller has a workflow_dispatch event name
-    const result = resolveRouting(
-      broadenedJob,
-      scenario({eventName: 'workflow_dispatch', workflowRef: CALLER_WORKFLOW_REF}),
-    )
-
-    // #then the neutralized expression demonstrably violates the PAT fallback contract
-    expect(result).toEqual({checkoutToken: PAT, mint: true, actionToken: MINTED_TOKEN})
-    expect(result).not.toEqual({checkoutToken: PAT, mint: false, actionToken: PAT})
-  })
-
-  it('keeps credential ownership explicit', () => {
-    // #given the mint step and every Fro Bot job step
-    const job = loadFroBotJob()
-    const mintStep = findStep(job, step => step.id === 'mint-app-token')
-    const checkout = findStep(job, step => step.uses?.startsWith('actions/checkout@') === true)
-    const checkoutToken = String(checkout.with?.token)
-
-    // #then minting is a plain checked-in script with only the App credentials
-    expect(mintStep.run).toBe('node --experimental-strip-types scripts/harness/mint-app-token.ts')
-    expect(mintStep.env).toEqual({
-      APPLICATION_ID: `\${{ secrets.APPLICATION_ID }}`,
-      APPLICATION_PRIVATE_KEY: `\${{ secrets.APPLICATION_PRIVATE_KEY }}`,
-    })
-
-    // #then checkout cannot depend on an output from the later mint step
-    expect(checkoutToken).not.toContain('steps.mint-app-token.outputs.github-token')
-    expect(checkout.with?.['persist-credentials']).toBe(false)
-
-    const appCredentialSteps = job.steps.filter(step =>
-      Object.keys(step.env ?? {}).some(name => ['APPLICATION_ID', 'APPLICATION_PRIVATE_KEY'].includes(name)),
-    )
-    expect(appCredentialSteps).toEqual([mintStep])
   })
 
   it('keeps release narration read-only and trusted apply isolated to FRO_BOT_PAT', () => {
@@ -590,7 +433,7 @@ describe('fro-bot workflow — owner-wide App token routing', () => {
 
     // #then the generate action remains github.token for release narration
     const releaseResult = resolveRouting(generate, scenario({eventName: 'workflow_dispatch', releaseTag: 'v1.2.3'}))
-    expect(releaseResult).toEqual({checkoutToken: GITHUB_TOKEN, mint: false, actionToken: GITHUB_TOKEN})
+    expect(releaseResult).toEqual({checkoutToken: GITHUB_TOKEN, actionToken: GITHUB_TOKEN})
 
     // #then only the trusted apply command receives FRO_BOT_PAT in its job
     expect(applyPatSteps).toHaveLength(1)
@@ -632,320 +475,94 @@ describe('fro-bot workflow — owner-wide App token routing', () => {
     expect(String(skip?.run)).toContain('::notice::')
     expect(String(skip?.run)).not.toContain('::error')
   })
-
-  it('keeps confirmed manual output-mode callers explicit in the checked-in expression', () => {
-    // #given the actual Fro Bot action call and representative manual trigger contexts
-    const job = loadFroBotJob()
-
-    // #when the workflow expression is evaluated for each confirmed caller path
-    const wikiDispatch = resolveOutputModeCaller(job, scenario({eventName: 'workflow_dispatch', useWikiPrompt: true}))
-    const wikiSchedule = resolveOutputModeCaller(job, scenario({eventName: 'schedule', schedule: '0 20 * * 0'}))
-    const correlationDispatch = resolveOutputModeCaller(
-      job,
-      scenario({eventName: 'workflow_dispatch', correlationId: 'release-123'}),
-    )
-    const customPromptDispatch = resolveOutputModeCaller(
-      job,
-      scenario({eventName: 'workflow_dispatch', prompt: 'write a release summary'}),
-    )
-    const ordinaryManualDispatch = resolveOutputModeCaller(job, scenario({eventName: 'workflow_dispatch'}))
-
-    // #then wiki paths request branch-pr, controlled local paths request working-dir, and fallback stays auto
-    expect(wikiDispatch).toBe('branch-pr')
-    expect(wikiSchedule).toBe('branch-pr')
-    expect(correlationDispatch).toBe('working-dir')
-    expect(customPromptDispatch).toBe('working-dir')
-    expect(ordinaryManualDispatch).toBe('auto')
-  })
 })
 
-interface AgentRoute {
-  readonly name: string
-  readonly input: RoutingScenario
-  readonly agent: 'local' | 'isolated'
-  readonly outputMode: string
-  readonly crossRepoDispatch: boolean
-}
-
-const AGENT_ROUTES: readonly AgentRoute[] = [
+const OUTPUT_MODE_ROUTES = [
   {
-    name: 'cross-repo dispatch',
-    input: dispatchScenario(),
-    agent: 'isolated',
-    outputMode: 'branch-pr',
-    crossRepoDispatch: true,
-  },
-  {
-    name: 'cross-repo dispatch whose prompt heading differs only in case',
-    input: dispatchScenario({prompt: DISPATCH_PROMPT.toUpperCase()}),
-    agent: 'isolated',
-    outputMode: 'branch-pr',
-    crossRepoDispatch: true,
-  },
-  {
-    name: 'cross-repo dispatch whose workflow_ref and actor differ only in case',
-    input: dispatchScenario({
-      workflowRef: DIRECT_WORKFLOW_REF.toUpperCase(),
-      actor: DISPATCHER.toUpperCase(),
-    }),
-    agent: 'isolated',
-    outputMode: 'branch-pr',
-    crossRepoDispatch: true,
-  },
-  {
-    name: 'maintainer re-run of a genuine bot dispatch (actor stays the dispatcher)',
-    input: dispatchScenario({triggeringActor: 'marcusrbrown'}),
-    agent: 'isolated',
-    outputMode: 'branch-pr',
-    crossRepoDispatch: true,
-  },
-  {
-    name: 'bot re-run of an operator dispatch that quotes the contract heading',
-    input: dispatchScenario({actor: 'marcusrbrown', triggeringActor: DISPATCHER}),
-    agent: 'local',
+    name: 'release-notes narration',
+    input: scenario({eventName: 'workflow_dispatch', releaseTag: 'v1.2.3', correlationId: 'release-123'}),
     outputMode: 'working-dir',
-    crossRepoDispatch: false,
   },
   {
-    name: 'manual dispatch by the operator quoting the full contract heading',
-    input: dispatchScenario({actor: 'marcusrbrown', triggeringActor: 'marcusrbrown'}),
-    agent: 'local',
+    name: 'use-schedule-prompt dispatch',
+    input: scenario({eventName: 'workflow_dispatch', useSchedulePrompt: true}),
     outputMode: 'working-dir',
-    crossRepoDispatch: false,
-  },
-  {
-    name: 'dispatch by another bot quoting the full contract heading',
-    input: dispatchScenario({actor: 'renovate[bot]', triggeringActor: 'renovate[bot]'}),
-    agent: 'local',
-    outputMode: 'working-dir',
-    crossRepoDispatch: false,
-  },
-  {
-    name: 'dispatch by an actor that only resembles the dispatcher',
-    input: dispatchScenario({actor: 'fro-bot', triggeringActor: 'fro-bot'}),
-    agent: 'local',
-    outputMode: 'working-dir',
-    crossRepoDispatch: false,
-  },
-  {
-    name: 'ordinary manual prompt',
-    input: scenario({eventName: 'workflow_dispatch', prompt: 'write a release summary'}),
-    agent: 'local',
-    outputMode: 'working-dir',
-    crossRepoDispatch: false,
-  },
-  {
-    name: 'manual prompt that only mentions the generic receipt marker',
-    input: scenario({eventName: 'workflow_dispatch', prompt: 'fix it\n<!-- fro-bot:cross-repo-result -->'}),
-    agent: 'local',
-    outputMode: 'working-dir',
-    crossRepoDispatch: false,
-  },
-  {
-    name: 'dispatch contract with a correlation-id (release-notes narration shape)',
-    input: dispatchScenario({correlationId: 'release-123'}),
-    agent: 'local',
-    outputMode: 'working-dir',
-    crossRepoDispatch: false,
-  },
-  {
-    name: 'dispatch contract with a release-tag',
-    input: dispatchScenario({releaseTag: 'v1.2.3'}),
-    agent: 'local',
-    outputMode: 'working-dir',
-    crossRepoDispatch: false,
-  },
-  {
-    name: 'dispatch contract from a reusable caller',
-    input: dispatchScenario({workflowRef: CALLER_WORKFLOW_REF}),
-    agent: 'local',
-    outputMode: 'working-dir',
-    crossRepoDispatch: false,
-  },
-  {
-    name: 'dispatch contract on a branch other than main',
-    input: dispatchScenario({workflowRef: BRANCH_WORKFLOW_REF, ref: BRANCH_REF}),
-    agent: 'local',
-    outputMode: 'working-dir',
-    crossRepoDispatch: false,
-  },
-  {
-    name: 'dispatch contract prompt on a non-dispatch event',
-    input: dispatchScenario({eventName: 'schedule', schedule: '30 15 * * *'}),
-    agent: 'local',
-    outputMode: 'working-dir',
-    crossRepoDispatch: false,
-  },
-  {
-    name: 'manual dispatch with no prompt',
-    input: scenario({eventName: 'workflow_dispatch'}),
-    agent: 'local',
-    outputMode: 'auto',
-    crossRepoDispatch: false,
-  },
-  {
-    name: 'wiki dispatch',
-    input: scenario({eventName: 'workflow_dispatch', useWikiPrompt: true}),
-    agent: 'local',
-    outputMode: 'branch-pr',
-    crossRepoDispatch: false,
-  },
-  {
-    name: 'weekly wiki schedule',
-    input: scenario({eventName: 'schedule', schedule: '0 20 * * 0'}),
-    agent: 'local',
-    outputMode: 'branch-pr',
-    crossRepoDispatch: false,
   },
   {
     name: 'daily schedule',
     input: scenario({eventName: 'schedule', schedule: '30 15 * * *'}),
-    agent: 'local',
-    outputMode: 'auto',
-    crossRepoDispatch: false,
-  },
-  {
-    name: 'release-notes narration',
-    input: scenario({eventName: 'workflow_dispatch', releaseTag: 'v1.2.3', correlationId: 'release-123'}),
-    agent: 'local',
     outputMode: 'working-dir',
-    crossRepoDispatch: false,
   },
   {
-    name: 'PR review comment',
-    input: scenario({eventName: 'pull_request_review_comment'}),
-    agent: 'local',
-    outputMode: 'auto',
-    crossRepoDispatch: false,
+    name: 'weekly wiki schedule',
+    input: scenario({eventName: 'schedule', schedule: '0 20 * * 0'}),
+    outputMode: 'branch-pr',
   },
   {
-    name: 'issue mention',
-    input: scenario({eventName: 'issue_comment'}),
-    agent: 'local',
-    outputMode: 'auto',
-    crossRepoDispatch: false,
+    name: 'wiki dispatch',
+    input: scenario({eventName: 'workflow_dispatch', useWikiPrompt: true}),
+    outputMode: 'branch-pr',
+  },
+  {
+    name: 'custom-prompt dispatch',
+    input: scenario({eventName: 'workflow_dispatch', eventPrompt: 'write a release summary'}),
+    outputMode: 'branch-pr',
+  },
+  {
+    name: 'custom-prompt dispatch that also sets use-schedule-prompt',
+    input: scenario({eventName: 'workflow_dispatch', eventPrompt: 'write a release summary', useSchedulePrompt: true}),
+    outputMode: 'branch-pr',
+  },
+  {
+    name: 'wiki dispatch that also sets use-schedule-prompt',
+    input: scenario({eventName: 'workflow_dispatch', useWikiPrompt: true, useSchedulePrompt: true}),
+    outputMode: 'branch-pr',
+  },
+  {
+    name: 'release-notes narration with a prompt',
+    input: scenario({eventName: 'workflow_dispatch', correlationId: 'release-123', eventPrompt: 'narrate it'}),
+    outputMode: 'working-dir',
+  },
+  {
+    name: 'manual dispatch with no prompt',
+    input: scenario({eventName: 'workflow_dispatch'}),
+    outputMode: 'branch-pr',
   },
   {
     name: 'reusable caller with a prompt',
     input: scenario({eventName: 'push', workflowRef: CALLER_WORKFLOW_REF, prompt: 'review this'}),
-    agent: 'local',
-    outputMode: 'working-dir',
-    crossRepoDispatch: false,
+    outputMode: 'branch-pr',
   },
-]
+  {
+    name: 'issue mention',
+    input: scenario({eventName: 'issue_comment'}),
+    outputMode: 'branch-pr',
+  },
+  {
+    name: 'PR review comment',
+    input: scenario({eventName: 'pull_request_review_comment'}),
+    outputMode: 'branch-pr',
+  },
+] as const
 
-// A cross-repo dispatch runs the published, isolated agent in branch-pr mode so its edits land in a pull
-// request; every other route keeps the local `uses: ./` install and its existing output mode. Exactly one
-// agent step may run on any route.
-describe('fro-bot workflow — cross-repo dispatch routing', () => {
-  it.each(AGENT_ROUTES)('runs exactly one agent step for $name', ({input, agent, outputMode, crossRepoDispatch}) => {
+// Every route runs the one local `uses: ./` agent step; only the output mode differs by route.
+describe('fro-bot workflow — agent step routing', () => {
+  it('runs exactly one agent step, the local install, with no condition on every route', () => {
     // #given the parsed Fro Bot job
     const job = loadFroBotJob()
 
-    // #when the checked-in conditions are evaluated for the route
-    const running = agentStepsThatRun(job, input)
-
-    // #then exactly one agent step runs, and it is the one the route is meant to use
-    expect(isCrossRepoDispatch(job, input)).toBe(crossRepoDispatch)
-    expect(running).toHaveLength(1)
-    expect(running[0]).toBe(agent === 'isolated' ? isolatedAgentStep(job) : localAgentStep(job))
-    expect(running[0]?.env?.OPENCODE_PROMPT_ARTIFACT).toBe(agent === 'isolated' ? undefined : 'true')
-    expect(resolveOutputModeCaller(job, input)).toBe(outputMode)
-  })
-
-  it('gives the isolated dispatch agent FRO_BOT_PAT, as every other dispatch target does, not the minted token', () => {
-    // #given the routes classified as a cross-repo dispatch
-    const job = loadFroBotJob()
-    const dispatchRoutes = AGENT_ROUTES.filter(route => route.crossRepoDispatch)
-
-    // #when routing is resolved for each
-    const results = dispatchRoutes.map(route => resolveRouting(job, route.input))
-
-    // #then the agent token is the PAT on every one
-    expect(dispatchRoutes.length).toBeGreaterThan(0)
-    expect(results.map(result => result.actionToken)).toEqual(dispatchRoutes.map(() => PAT))
-  })
-
-  it('decides the classification from GitHub context only', () => {
-    // #given the job-level flag with string literals removed
-    const job = loadFroBotJob()
-    const flag = expressionFrom(job.env?.CROSS_REPO_DISPATCH, 'CROSS_REPO_DISPATCH').replaceAll(/'[^']*'/g, "''")
-
-    // #then it reads no `env`, `steps`, `secrets` or `vars`, which an earlier step could influence
-    const contexts = new Set([...flag.matchAll(/(?<![\w.])([A-Z_]+)\.[A-Z_]/gi)].map(match => match[1]))
-    expect([...contexts]).toEqual(['github'])
-  })
-
-  it("matches the dispatcher's whole contract heading line and the main workflow ref, not a marker", () => {
-    // #given the classification expression
-    const job = loadFroBotJob()
-    const flag = expressionFrom(job.env?.CROSS_REPO_DISPATCH, 'CROSS_REPO_DISPATCH')
-
-    // #then it requires the full heading and this repository's workflow on main
-    expect(flag).toContain(`contains(github.event.inputs.prompt, '${DISPATCH_CONTRACT_HEADING}')`)
-    expect(flag).toContain("github.workflow_ref == format('{0}/.github/workflows/fro-bot.yaml@refs/heads/main'")
-    expect(flag).not.toContain('cross-repo-result')
-    // #then it is a direct dispatch with no narration inputs
-    expect(flag).toContain("github.event_name == 'workflow_dispatch'")
-    expect(flag).toContain("github.actor == 'fro-bot[bot]'")
-    expect(flag).not.toContain('triggering_actor')
-    expect(flag).toContain("github.event.inputs.release-tag == ''")
-    expect(flag).toContain("github.event.inputs.correlation-id == ''")
-  })
-
-  it('runs the isolated step from a SHA-pinned published release, never the local install', () => {
-    // #given the isolated agent step and the raw workflow text
-    const job = loadFroBotJob()
-    const step = isolatedAgentStep(job)
-
-    // #then it is pinned by commit SHA with a version comment, and sets the isolation and delivery inputs literally
-    expect(step.uses).toMatch(ISOLATED_AGENT_USES)
-    expect(readFileSync(WORKFLOW_PATH, 'utf8')).toMatch(/uses: fro-bot\/agent@[0-9a-f]{40} # v\d+\.\d+\.\d+\n/)
-    expect(step.with?.['isolate-agent']).toBe('true')
-    expect(step.with?.['output-mode']).toBe('branch-pr')
-    expect(step.with?.['response-mode']).toBe('github')
-    expect(step.with?.['github-token']).toBe('${' + '{ secrets.FRO_BOT_PAT }}')
-    // #then isolate-agent is only ever combined with the published action, never `uses: ./`
+    // #then the only agent step is the local one and nothing gates it
+    expect(agentSteps(job)).toEqual([localAgentStep(job)])
+    expect(localAgentStep(job).if).toBeUndefined()
     expect(localAgentStep(job).with).not.toHaveProperty('isolate-agent')
-    expect(step.if).toBe('${' + "{ env.CROSS_REPO_DISPATCH == 'true' }}")
-    expect(localAgentStep(job).if).toBe('${' + "{ env.CROSS_REPO_DISPATCH != 'true' }}")
   })
 
-  it('carries every other input and env of the local step over to the isolated step', () => {
-    // #given both agent steps
+  it.each(OUTPUT_MODE_ROUTES)('requests $outputMode for $name', ({input, outputMode}) => {
+    // #given the parsed Fro Bot job
     const job = loadFroBotJob()
-    const local = localAgentStep(job)
-    const isolated = isolatedAgentStep(job)
-    const deliberatelyDifferent = new Set([
-      'github-token',
-      'opencode-config',
-      'output-mode',
-      'response-mode',
-      'timeout',
-    ])
-    const inherited = (step: WorkflowStep): Record<string, unknown> =>
-      Object.fromEntries(Object.entries(step.with ?? {}).filter(([name]) => !deliberatelyDifferent.has(name)))
 
-    // #then the isolated step adds isolate-agent and drops nothing
-    expect(Object.keys(isolated.with ?? {}).sort()).toEqual([...Object.keys(local.with ?? {}), 'isolate-agent'].sort())
-    expect({...inherited(isolated), 'isolate-agent': undefined}).toEqual({
-      ...inherited(local),
-      'isolate-agent': undefined,
-    })
-    // #then the env is identical except the prompt artifact: the dispatch prompt carries the raw receipt nonce
-    const {OPENCODE_PROMPT_ARTIFACT: localArtifact, ...localEnv} = local.env ?? {}
-    expect(localArtifact).toBe('true')
-    expect(isolated.env).toEqual(localEnv)
-    expect(isolated.env).not.toHaveProperty('OPENCODE_PROMPT_ARTIFACT')
-  })
-
-  it('keeps checkout credentials out of the checkout the isolated agent can write', () => {
-    // #given the job's checkout
-    const job = loadFroBotJob()
-    const checkout = findStep(job, step => step.uses?.startsWith('actions/checkout@') === true)
-
-    // #then isolate-agent's preflight is satisfied
-    expect(checkout.with?.['persist-credentials']).toBe(false)
+    // #then the checked-in output-mode expression resolves to the route's mode
+    expect(resolveOutputMode(job, input)).toBe(outputMode)
   })
 })
 
@@ -956,35 +573,32 @@ function tracesMcpStep(job: WorkflowJob): WorkflowStep {
   return findStep(job, step => step.uses?.startsWith('fro-bot/.github/.github/actions/traces-mcp-config@') === true)
 }
 
-/** Whether a non-agent step's own `if` lets it run, given the job-level CROSS_REPO_DISPATCH classification. */
-function stepRuns(job: WorkflowJob, step: WorkflowStep, routingScenario: RoutingScenario): boolean {
-  if (step.if === undefined) {
-    return true
-  }
-  const flag = isCrossRepoDispatch(job, routingScenario) ? 'true' : 'false'
-  const condition = expressionFrom(step.if, 'step condition').replaceAll('env.CROSS_REPO_DISPATCH', `'${flag}'`)
-  return isTruthy(evaluateExpression(condition, routingScenario, ''))
-}
-
 function workflowFiles(): string[] {
   return readdirSync(WORKFLOWS_DIR)
     .filter(name => name.endsWith('.yaml') || name.endsWith('.yml'))
     .map(name => join(WORKFLOWS_DIR, name))
 }
 
-// The trace reader token reaches only the dispatch route, through a pinned composite whose output the isolated
-// agent consumes; the local install and every other step never see the token or the trace config.
-describe('fro-bot workflow — cross-repo dispatch trace MCP config', () => {
-  it.each(AGENT_ROUTES)('runs the trace step only on a cross-repo dispatch: $name', ({input, crossRepoDispatch}) => {
-    // #given the parsed Fro Bot job
-    const job = loadFroBotJob()
+// The pinned composite builds the trace MCP config from the operator config on schedule and workflow_dispatch,
+// the only triggers whose remote MCP servers reach the agent. The agent falls back to the raw operator config
+// when the step is skipped. A failed step fails the job. The reader token reaches only that step.
+describe('fro-bot workflow — trace MCP config', () => {
+  const TRACE_CONFIG = 'traces-config'
 
-    // #when the checked-in condition is evaluated for the route
-    const runs = stepRuns(job, tracesMcpStep(job), input)
-
-    // #then it runs exactly on the dispatch route
-    expect(runs).toBe(crossRepoDispatch)
-  })
+  // Evaluates the step's own `if`, then the agent's `opencode-config` with the step output (or its absence) filled in.
+  const resolveOpencodeConfig = (
+    job: WorkflowJob,
+    routingScenario: RoutingScenario,
+  ): {ran: boolean; config: string} => {
+    const ran = isTruthy(
+      evaluateExpression(expressionFrom(tracesMcpStep(job).if, 'trace step condition'), routingScenario),
+    )
+    const expression = expressionFrom(localAgentStep(job).with?.['opencode-config'], 'opencode-config').replace(
+      'steps.traces-mcp.outputs.opencode-config',
+      ran ? `'${TRACE_CONFIG}'` : "''",
+    )
+    return {ran, config: String(evaluateExpression(expression, routingScenario))}
+  }
 
   it('pins the composite by commit SHA and merges into the operator config', () => {
     // #given the trace step
@@ -1001,29 +615,40 @@ describe('fro-bot workflow — cross-repo dispatch trace MCP config', () => {
     expect(step.env).toBeUndefined()
   })
 
-  it('runs the trace step after the budget and before the mint, so the mint stays next to the agent steps', () => {
+  it.each([
+    {eventName: 'schedule', ran: true, config: TRACE_CONFIG},
+    {eventName: 'workflow_dispatch', ran: true, config: TRACE_CONFIG},
+    {eventName: 'issue_comment', ran: false, config: OPERATOR_CONFIG},
+    {eventName: 'pull_request', ran: false, config: OPERATOR_CONFIG},
+    {eventName: 'issues', ran: false, config: OPERATOR_CONFIG},
+  ])('on $eventName the trace step runs: $ran, and the agent gets $config', ({eventName, ran, config}) => {
+    // #given the parsed Fro Bot job
+    const job = loadFroBotJob()
+
+    // #then the step's own condition and the agent's fallback resolve as the route needs
+    expect(resolveOpencodeConfig(job, scenario({eventName}))).toEqual({ran, config})
+  })
+
+  it('runs after the budget and immediately before the agent step', () => {
     // #given the ordered job steps
     const job = loadFroBotJob()
     const budget = stepIndex(job, step => step.id === 'budget')
-    const mint = stepIndex(job, step => step.id === 'mint-app-token')
     const trace = job.steps.indexOf(tracesMcpStep(job))
-    const isolated = job.steps.indexOf(isolatedAgentStep(job))
+    const agent = job.steps.indexOf(localAgentStep(job))
 
-    // #then a trace failure stops only the dispatch route, and the agent reads the step's output
+    // #then the agent reads the step's output right after it is built
     expect(budget).toBeLessThan(trace)
-    expect(trace).toBeLessThan(mint)
-    expect(mint).toBeLessThan(isolated)
+    expect(trace + 1).toBe(agent)
   })
 
-  it('feeds the isolated agent the composite output and keeps the secret on the local install', () => {
-    // #given both agent steps
+  it('gives the agent the composite output, falling back to the operator config when the step is skipped', () => {
+    // #given the agent step
     const job = loadFroBotJob()
 
-    // #then the dispatch agent consumes the composite output, the local install the raw secret
-    expect(isolatedAgentStep(job).with?.['opencode-config']).toBe(
-      '${' + `{ steps.${String(tracesMcpStep(job).id)}.outputs.opencode-config }}`,
+    // #then the input is exactly the composite output or the raw secret, in that order
+    expect(localAgentStep(job).with?.['opencode-config']).toBe(
+      '${' + '{ steps.traces-mcp.outputs.opencode-config || secrets.OPENCODE_CONFIG }}',
     )
-    expect(localAgentStep(job).with?.['opencode-config']).toBe('${' + '{ secrets.OPENCODE_CONFIG }}')
   })
 
   it('keeps the trace reader token in the trace step alone, across every workflow', () => {
@@ -1040,6 +665,146 @@ describe('fro-bot workflow — cross-repo dispatch trace MCP config', () => {
     const otherJobs = Object.entries(loadWorkflow().jobs).filter(([name]) => name !== 'fro-bot')
     expect(otherJobs.filter(([, other]) => JSON.stringify(other).includes('TRACES_READER_TOKEN'))).toEqual([])
     expect(JSON.stringify(loadRawWorkflow(WORKFLOW_PATH).env ?? {})).not.toContain('TRACES_READER_TOKEN')
+  })
+})
+
+const AGENT_MODEL_USES = /^fro-bot\/\.github\/\.github\/actions\/agent-model@[0-9a-f]{40}$/
+const AGENT_MODEL_OUTPUT = '${' + '{ steps.agent-model.outputs.model }}'
+
+const MODEL_TIER_CASES: readonly {name: string; input: RoutingScenario; tier: string}[] = [
+  {name: 'PR mention', input: scenario({eventName: 'issue_comment', issueIsPullRequest: true}), tier: 'review'},
+  {name: 'PR review comment', input: scenario({eventName: 'pull_request_review_comment'}), tier: 'review'},
+  {name: 'reusable caller on a pull request', input: scenario({eventName: 'pull_request'}), tier: 'review'},
+  {name: 'issue mention', input: scenario({eventName: 'issue_comment'}), tier: 'light'},
+  {name: 'opened issue', input: scenario({eventName: 'issues'}), tier: 'light'},
+  {name: 'discussion mention', input: scenario({eventName: 'discussion_comment'}), tier: 'light'},
+  {
+    name: 'release-notes narration',
+    input: scenario({eventName: 'workflow_dispatch', releaseTag: 'v1.2.3', correlationId: 'release-123'}),
+    tier: 'light',
+  },
+  {
+    name: 'a dispatch that sets only a correlation id',
+    input: scenario({eventName: 'workflow_dispatch', correlationId: 'release-123'}),
+    tier: 'act',
+  },
+  {
+    name: 'a dispatch that sets only a release tag',
+    input: scenario({eventName: 'workflow_dispatch', releaseTag: 'v1.2.3'}),
+    tier: 'act',
+  },
+  {name: 'daily schedule', input: scenario({eventName: 'schedule', schedule: '30 15 * * *'}), tier: 'act'},
+  {name: 'weekly wiki schedule', input: scenario({eventName: 'schedule', schedule: '0 20 * * 0'}), tier: 'act'},
+  {name: 'manual dispatch', input: scenario({eventName: 'workflow_dispatch', prompt: 'do it'}), tier: 'act'},
+  {
+    name: 'reusable caller on push',
+    input: scenario({eventName: 'push', workflowRef: CALLER_WORKFLOW_REF}),
+    tier: 'act',
+  },
+]
+
+function agentModelStep(job: WorkflowJob): WorkflowStep {
+  return findStep(job, step => step.id === 'agent-model')
+}
+
+// The agent step takes its model from the shared agent-model composite, which picks FRO_BOT_MODEL_REVIEW,
+// FRO_BOT_MODEL_ACT or FRO_BOT_MODEL_LIGHT by the kind of work and falls back to FRO_BOT_MODEL.
+describe('fro-bot workflow — agent model tiers', () => {
+  it.each(MODEL_TIER_CASES)('resolves the $tier tier for $name', ({input, tier}) => {
+    // #given the parsed Fro Bot job
+    const job = loadFroBotJob()
+
+    // #when the tier expression is evaluated for the route
+    const resolved = resolveStepInput(agentModelStep(job).with?.tier, 'tier', input)
+
+    // #then the route gets the tier for its kind of work
+    expect(resolved).toBe(tier)
+  })
+
+  it('passes every tier variable and the fallback to a SHA-pinned composite', () => {
+    // #given the resolve step
+    const step = agentModelStep(loadFroBotJob())
+
+    // #then it is pinned and reads each repository variable
+    expect(step.uses).toMatch(AGENT_MODEL_USES)
+    expect(step.with?.review).toBe('${' + '{ vars.FRO_BOT_MODEL_REVIEW }}')
+    expect(step.with?.act).toBe('${' + '{ vars.FRO_BOT_MODEL_ACT }}')
+    expect(step.with?.light).toBe('${' + '{ vars.FRO_BOT_MODEL_LIGHT }}')
+    expect(step.with?.fallback).toBe('${' + '{ vars.FRO_BOT_MODEL }}')
+  })
+
+  it('skips the resolver only when the model input overrides it', () => {
+    // #given the resolve step's condition
+    const condition = expressionFrom(agentModelStep(loadFroBotJob()).if, 'agent-model condition')
+
+    // #then it runs without an override and is skipped with one
+    expect(isTruthy(evaluateExpression(condition, scenario({})))).toBe(true)
+    expect(isTruthy(evaluateExpression(condition, scenario({model: 'anthropic/claude-haiku-4-5'})))).toBe(false)
+  })
+
+  it('skips the resolver and passes the override through on a narration dispatch that sets the model input', () => {
+    // #given a release-notes narration dispatch (both fields set) that also sets the model input
+    const job = loadFroBotJob()
+    const override = 'anthropic/claude-haiku-4-5'
+    const input = scenario({
+      eventName: 'workflow_dispatch',
+      releaseTag: 'v1.2.3',
+      correlationId: 'release-123',
+      model: override,
+    })
+
+    // #when the resolver's condition and the agent step's model input are evaluated for the route
+    const resolverRuns = isTruthy(evaluateExpression(expressionFrom(agentModelStep(job).if, 'condition'), input))
+    const model = resolveStepInput(localAgentStep(job).with?.model, 'model', input)
+
+    // #then the resolver is skipped and the agent step gets the override, never the resolver's output
+    expect(resolverRuns).toBe(false)
+    expect(model).toBe(override)
+    expect(resolveStepInput(localAgentStep(job).with?.model, 'model', scenario({}))).toBe(RESOLVED_MODEL)
+  })
+
+  it('rejects an expression atom it does not support', () => {
+    // #given an atom the bounded evaluator does not know, including another step's output
+    // #then evaluating it throws, so a new expression cannot pass unchecked
+    expect(() => evaluateExpression('steps.other.outputs.model', scenario({}))).toThrow(
+      'unsupported workflow expression atom',
+    )
+    expect(() => evaluateExpression("github.event.inputs.unknown != ''", scenario({}))).toThrow(
+      'unsupported workflow expression atom',
+    )
+  })
+
+  it('resolves the model before the agent step, which reads the override or the resolver output only', () => {
+    // #given the job's steps
+    const job = loadFroBotJob()
+    const resolver = job.steps.indexOf(agentModelStep(job))
+    const agent = localAgentStep(job)
+
+    // #then the agent step comes after the resolver and reads no `vars.` model
+    expect(resolver).toBeLessThan(job.steps.indexOf(agent))
+    expect(agent.with?.model).toBe('${' + '{ inputs.model || steps.agent-model.outputs.model }}')
+    expect(readFileSync(WORKFLOW_PATH, 'utf8')).not.toMatch(/model: \$\{\{[^}]*vars\.FRO_BOT_MODEL/)
+  })
+
+  it('resolves the CI Test GitHub Action model as review on pull requests and light otherwise', () => {
+    // #given the CI test-action steps
+    const steps = stepsFor(CI_WORKFLOW_PATH, 'test-action')
+    const resolver = stepById(steps, 'agent-model')
+    const runIndex = steps.findIndex(step => step.name === 'Test main action')
+    const runStep = steps[runIndex] as WorkflowStep
+
+    // #then the resolver is pinned, precedes the action, and picks the tier by event
+    expect(resolver.uses).toMatch(AGENT_MODEL_USES)
+    expect(steps.indexOf(resolver)).toBeLessThan(runIndex)
+    expect(runStep.with?.model).toBe(AGENT_MODEL_OUTPUT)
+    for (const [eventName, expected] of [
+      ['pull_request', 'review'],
+      ['merge_group', 'light'],
+      ['workflow_dispatch', 'light'],
+    ] as const) {
+      const value = resolveStepInput((resolver.with as Record<string, unknown>).tier, 'tier', scenario({eventName}))
+      expect(value).toBe(expected)
+    }
   })
 })
 
@@ -1433,8 +1198,8 @@ describe('fro-bot workflow — #1598 runtime-verification sweep prompt', () => {
 })
 
 // The collector step gathers #1598 runtime-verification evidence across all four owners the roster
-// spans, using FRO_BOT_PAT because the minted App token is scoped to a single owner. These
-// tests pin the daily-only gate and the credential isolation so the PAT never leaks job-wide.
+// spans, using FRO_BOT_PAT in the collector's own env. These tests pin the daily-only gate and the
+// credential isolation so the PAT never leaks job-wide.
 describe('fro-bot workflow — #1598 runtime-verification collector step', () => {
   const COLLECTOR_STEP_NAME = 'Gather #1598 runtime-verification evidence'
 
@@ -1530,61 +1295,17 @@ describe('fro-bot workflow — action execution budget derivation', () => {
     const job = loadFroBotJob()
     const jobStart = stepIndex(job, step => step.id === 'job-start')
     const prehead = stepIndex(job, step => step.id === 'prehead')
-    const mintAppToken = stepIndex(job, step => step.id === 'mint-app-token')
     const collector = stepIndex(job, step => step.name === 'Gather #1598 runtime-verification evidence')
     const budget = stepIndex(job, step => step.id === 'budget')
-    const agentIndexes = agentSteps(job).map(step => job.steps.indexOf(step))
+    const agent = job.steps.indexOf(localAgentStep(job))
 
     // #then every pre-action step this budget accounts for -- including the daily-only
     // collector, the one most likely to run long -- happens before the budget is computed,
-    // and the budget is computed immediately before the action runs
+    // and the budget is computed before the action runs
     expect(jobStart).toBeLessThan(prehead)
     expect(prehead).toBeLessThan(collector)
     expect(collector).toBeLessThan(budget)
-    expect(budget).toBeLessThan(mintAppToken)
-    for (const index of agentIndexes) {
-      expect(mintAppToken).toBeLessThan(index)
-    }
-  })
-
-  it('mints the App token immediately before the agent, with a budget cap that fits its 60-minute lifetime', () => {
-    // #given the ordered job steps and the budget step's ceiling
-    const job = loadFroBotJob()
-    const mintAppToken = stepIndex(job, step => step.id === 'mint-app-token')
-    const agentIndexes = agentSteps(job).map(step => job.steps.indexOf(step))
-    const appTokenMaxBudgetMs = extractIntLiteral(budgetRunScript(), 'app_token_max_budget_ms')
-
-    // #then only the agent steps sit after the mint (the one that does not run is skipped), so the token clock
-    // starts as late as possible on either route
-    expect(agentIndexes).toEqual([mintAppToken + 1, mintAppToken + 2])
-    // #then the App-token ceiling leaves room for action setup and reporting inside the 60-minute token lifetime
-    expect(appTokenMaxBudgetMs).toBeLessThanOrEqual(45 * 60 * 1000)
-  })
-
-  it('authorizes the credential-bearing mint from GitHub event and workflow metadata only', () => {
-    // #given the mint step's condition with string literals removed
-    const job = loadFroBotJob()
-    const mint = findStep(job, step => step.id === 'mint-app-token')
-    const condition = expressionFrom(mint.if, 'mint condition').replaceAll(/'[^']*'/g, "''")
-
-    // #then every context it reads is `github`: no `env`, `steps`, `secrets` or `vars`, which an
-    // earlier step running checked-out code could influence
-    const contexts = new Set([...condition.matchAll(/(?<![\w.])([A-Z_]+)\.[A-Z_]/gi)].map(match => match[1]))
-    expect([...contexts]).toEqual(['github'])
-  })
-
-  it("uses the mint step's own condition for the budget step's App-token flag", () => {
-    // #given the mint step and the budget step
-    const job = loadFroBotJob()
-    const mint = findStep(job, step => step.id === 'mint-app-token')
-    const budget = findStep(job, step => step.id === 'budget')
-
-    // #then the flag is the same condition, by equality, since the two steps cannot share a variable safely
-    const normalize = (expression: string): string => expression.replaceAll(/\s+/g, ' ')
-    expect(normalize(expressionFrom(budget.env?.MINT_APP_TOKEN, 'budget flag'))).toBe(
-      normalize(expressionFrom(mint.if, 'mint condition')),
-    )
-    expect(budgetRunScript()).toContain(`"\${MINT_APP_TOKEN}" = 'true'`)
+    expect(budget).toBeLessThan(agent)
   })
 
   it("derives job_cap_ms from the job's own timeout-minutes, not a re-typed literal", () => {
@@ -1628,8 +1349,6 @@ describe('fro-bot workflow — action execution budget derivation', () => {
     const runFroBot = steps.find(step => step.uses === './')
     if (runFroBot === undefined) throw new TypeError('Run Fro Bot step is missing')
     const timeoutExpression = expressionFrom((runFroBot.with as Record<string, unknown>).timeout, 'action timeout')
-    const dispatchStep = steps.find(step => String(step.uses).startsWith('fro-bot/agent@'))
-    if (dispatchStep === undefined) throw new TypeError('cross-repo dispatch step is missing')
 
     // #then the release-notes narration branch now uses its own computed output -- still
     // ceilinged at 10 minutes inside the budget step, but no longer blind to how much job
@@ -1639,10 +1358,6 @@ describe('fro-bot workflow — action execution budget derivation', () => {
     // #then ...and every other path uses the dynamically computed budget, not a re-typed literal
     expect(timeoutExpression).toContain('steps.budget.outputs.timeout-ms')
     expect(timeoutExpression).not.toContain("'3600000'")
-    // #then the cross-repo dispatch step takes the same computed budget
-    expect(expressionFrom((dispatchStep.with as Record<string, unknown>).timeout, 'dispatch timeout')).toBe(
-      'steps.budget.outputs.timeout-ms',
-    )
   })
 
   it("derives the exact admission boundary from the script's own literals: 55 minutes elapsed", () => {
@@ -1672,7 +1387,7 @@ interface BudgetScriptResult {
   readonly outputs: Record<string, string>
 }
 
-function runBudgetScript(elapsedMs: number, mintAppToken = false): BudgetScriptResult {
+function runBudgetScript(elapsedMs: number): BudgetScriptResult {
   const script = budgetRunScript()
   const nowMs = 10_000_000_000_000
   const startMs = nowMs - elapsedMs
@@ -1695,7 +1410,6 @@ function runBudgetScript(elapsedMs: number, mintAppToken = false): BudgetScriptR
           ...process.env,
           GITHUB_OUTPUT: outputPath,
           JOB_START_EPOCH_MS: String(startMs),
-          MINT_APP_TOKEN: String(mintAppToken),
         },
       })
     } catch (error) {
@@ -1718,7 +1432,7 @@ function runBudgetScript(elapsedMs: number, mintAppToken = false): BudgetScriptR
 
 describe('fro-bot workflow — action execution budget: boundary execution', () => {
   it('at 0 minutes elapsed, admits the run at the 60-minute ceiling and 10-minute narration ceiling', () => {
-    // #given no pre-action time spent and no App token
+    // #given no pre-action time spent
     const result = runBudgetScript(0)
 
     // #then the run is admitted and both ceilings apply unclipped by elapsed time
@@ -1727,45 +1441,30 @@ describe('fro-bot workflow — action execution budget: boundary execution', () 
     expect(result.outputs['narration-timeout-ms']).toBe('600000')
   })
 
-  it('at 0 minutes elapsed, caps an App-token run at 45 minutes and leaves the narration ceiling alone', () => {
-    // #given no pre-action time spent and a minted App token
-    const result = runBudgetScript(0, true)
-
-    // #then only the execution ceiling drops
-    expect(result.exitCode).toBe(0)
-    expect(result.outputs['timeout-ms']).toBe('2700000')
-    expect(result.outputs['narration-timeout-ms']).toBe('600000')
-  })
-
   it.each([
     {
-      name: 'an App-backed scheduled run (45 minutes)',
+      name: 'a scheduled run (60 minutes)',
       input: scenario({eventName: 'schedule'}),
-      expected: '2700000',
+      expected: '3600000',
     },
     {
-      name: 'an App-backed run with 16 minutes elapsed (44 minutes: 75 - 15 reserve - 16)',
+      name: 'a scheduled run with 16 minutes elapsed (44 minutes: 75 - 15 reserve - 16)',
       input: scenario({eventName: 'schedule'}),
       elapsedMinutes: 16,
       expected: '2640000',
     },
     {
-      name: 'an App-backed dispatch run (45 minutes)',
+      name: 'a dispatch run (60 minutes)',
       input: scenario({eventName: 'workflow_dispatch'}),
-      expected: '2700000',
+      expected: '3600000',
     },
     {
-      name: 'a cross-repo dispatch run (45 minutes)',
-      input: dispatchScenario(),
-      expected: '2700000',
-    },
-    {
-      name: 'a PAT-backed issue-comment run (60 minutes)',
+      name: 'an issue-comment run (60 minutes)',
       input: scenario({eventName: 'issue_comment'}),
       expected: '3600000',
     },
     {
-      name: 'a PAT-backed reusable caller dispatch (60 minutes)',
+      name: 'a reusable caller dispatch (60 minutes)',
       input: scenario({eventName: 'workflow_dispatch', workflowRef: CALLER_WORKFLOW_REF}),
       expected: '3600000',
     },
@@ -1775,24 +1474,21 @@ describe('fro-bot workflow — action execution budget: boundary execution', () 
       expected: '600000',
     },
   ])('passes the action $name', ({input, expected, elapsedMinutes = 0}) => {
-    // #given the scenario's real mint gate decides whether the budget script sees an App token
-    const job = loadFroBotJob()
-    const mintEnabled = resolveRouting(job, input).mint
-    const outputs = runBudgetScript(elapsedMinutes * 60 * 1000, mintEnabled).outputs
-    const runFroBot = runningAgentStep(job, input)
-    const timeoutExpression = expressionFrom(runFroBot.with?.timeout, 'action timeout')
+    // #given the budget script's outputs for the elapsed pre-action time
+    const outputs = runBudgetScript(elapsedMinutes * 60 * 1000).outputs
+    const timeoutExpression = expressionFrom(localAgentStep(loadFroBotJob()).with?.timeout, 'action timeout')
       .replace('steps.budget.outputs.narration-timeout-ms', `'${outputs['narration-timeout-ms']}'`)
       .replace('steps.budget.outputs.timeout-ms', `'${outputs['timeout-ms']}'`)
 
     // #then the timeout the action receives is the one that run's ceiling allows
-    expect(evaluateExpression(timeoutExpression, input, '')).toBe(expected)
+    expect(evaluateExpression(timeoutExpression, input)).toBe(expected)
   })
 
   it('at 54 minutes elapsed, admits the run with 6 minutes of budget left (below both ceilings)', () => {
     // #given 54 minutes of pre-action time, one minute inside the admission boundary
     const result = runBudgetScript(54 * 60 * 1000)
 
-    // #then available_ms = 75 - 15 - 54 = 6 minutes, under both the 45- and 10-minute ceilings,
+    // #then available_ms = 75 - 15 - 54 = 6 minutes, under both the 60- and 10-minute ceilings,
     // so both outputs equal the raw available budget rather than either ceiling
     expect(result.exitCode).toBe(0)
     expect(result.outputs['timeout-ms']).toBe('360000')

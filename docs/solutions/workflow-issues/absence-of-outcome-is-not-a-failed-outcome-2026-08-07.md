@@ -17,6 +17,8 @@ tags:
   - safety-gates
 ---
 
+> Superseded in part: the `evals/` corpus described here was removed with the OpenCode V1 path (`docs/plans/2026-11-07-001-refactor-opencode-v1-removal-plan.md`). The lesson does not depend on that code and still applies to any eval or gate.
+
 ## Context
 
 The eval corpus in `evals/` scores each agent run against a list of gates. "Execution completed" was originally one of those gates.
