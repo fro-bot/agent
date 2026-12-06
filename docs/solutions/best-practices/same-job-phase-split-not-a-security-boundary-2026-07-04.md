@@ -1,7 +1,7 @@
 ---
 title: Sequential steps in one GitHub Actions job are not a security boundary
 date: 2026-07-04
-last_updated: 2026-10-12
+last_updated: 2026-12-05
 category: best-practices
 module: ci-workflows
 problem_type: best_practice
@@ -115,13 +115,15 @@ Consequence: any step that must hold a genuinely sensitive key (e.g. a GitHub Ap
 
 ## Mint before the agent, not after (2026-10-12)
 
-In `.github/workflows/harness-integrate.yaml` (removed in #2152; the mint now lives in `.github/workflows/fro-bot.yaml`) the App token mint step used to run after the prompt-injectable `Run Fro Bot` step. Both steps run as the same user on the same runner. The agent step could therefore change the checked-in `scripts/harness/mint-app-token.ts`, or anything it imports, and the next step would run that code with `APPLICATION_ID` and `APPLICATION_PRIVATE_KEY` in its environment. The App private key reaches every repository the App is installed on, with the App's full permissions, until it is revoked. Untrusted content can reach the agent through the allowlisted carry PR refs, which are fetched by the mutable `refs/pull/N/head`.
+> Superseded in part (#2547): `.github/workflows/fro-bot.yaml` no longer mints an App token, so there is no mint step to order. The ordering rule below still holds for any workflow that exchanges a long-lived secret before an untrusted step. The 45-minute budget cap and the `Current flow` snippet describe the removed flow; the flow on main is under `Current flow (after #2547)`.
+
+In `.github/workflows/harness-integrate.yaml` (removed in #2152; #1792's mint then moved into `.github/workflows/fro-bot.yaml`, where #2547 removed it) the App token mint step used to run after the prompt-injectable `Run Fro Bot` step. Both steps run as the same user on the same runner. The agent step could therefore change the checked-in `scripts/harness/mint-app-token.ts`, or anything it imports, and the next step would run that code with `APPLICATION_ID` and `APPLICATION_PRIVATE_KEY` in its environment. The App private key reaches every repository the App is installed on, with the App's full permissions, until it is revoked. Untrusted content can reach the agent through the allowlisted carry PR refs, which are fetched by the mutable `refs/pull/N/head`.
 
 The fix was an ordering change, not a redesign. In #1792 the mint step runs immediately before `Run Fro Bot`. From the agent step onward, no step receives the App secrets. The rule:
 
 - In a job that runs untrusted or agent code, exchange any long-lived secret for a short-lived, narrowly scoped token **before** the untrusted step.
 - Pass only that token downstream, through a masked step output. Never use `GITHUB_ENV` or job-level `env` for it.
-- The token has to outlive every operation that uses it. It expires after about an hour, and a GitHub call made with it after expiry fails. The job cap is `timeout-minutes: 75` in `.github/workflows/fro-bot.yaml`; the `Run Fro Bot` step has no `timeout-minutes` of its own. The action's `timeout:` input comes from the `budget` step (job cap minus a teardown reserve minus the elapsed pre-action time, at most 3600000 ms, or 2700000 ms (45 minutes) when the App token is minted). It covers execution, not Action-internal setup (bootstrap, cache restore, session prep), which runs before that deadline starts. So the mint step sits after the `budget` step, immediately before `Run Fro Bot`, and the 45-minute App-token cap leaves room for setup and post-run reporting inside the token's roughly 60-minute lifetime.
+- The token has to outlive every operation that uses it. It expires after about an hour, and a GitHub call made with it after expiry fails. The job cap is `timeout-minutes: 75` in `.github/workflows/fro-bot.yaml`; the `Run Fro Bot` step has no `timeout-minutes` of its own. The action's `timeout:` input comes from the `budget` step (job cap minus a teardown reserve minus the elapsed pre-action time, at most 3600000 ms; until #2547 it was 2700000 ms (45 minutes) when the App token was minted). It covers execution, not Action-internal setup (bootstrap, cache restore, session prep), which runs before that deadline starts. So the mint step sat after the `budget` step, immediately before `Run Fro Bot`, and the 45-minute App-token cap (#2520) left room for setup and post-run reporting inside the token's roughly 60-minute lifetime.
 
 **Historical example (the removed push-only flow).** The mint exchanged the App secrets for a scoped token that only a trusted push step after the agent received:
 
@@ -134,7 +136,7 @@ The fix was an ordering change, not a redesign. In #1792 the mint step runs imme
     APPLICATION_PRIVATE_KEY: ${{ secrets.APPLICATION_PRIVATE_KEY }}
 ```
 
-**Current flow.** On direct autonomous `schedule` and `workflow_dispatch` runs (not release narration, not reusable callers) the mint step produces an owner-wide token, and `Run Fro Bot` receives it directly as `github-token`:
+**Removed flow (#1792 to #2547).** On direct autonomous `schedule` and `workflow_dispatch` runs (not release narration, not reusable callers) the mint step produced an owner-wide token, and `Run Fro Bot` received it directly as `github-token`:
 
 ```yaml
 - name: Run Fro Bot
@@ -144,21 +146,29 @@ The fix was an ordering change, not a redesign. In #1792 the mint step runs imme
     timeout: ${{ github.event.inputs.correlation-id != '' && steps.budget.outputs.narration-timeout-ms || steps.budget.outputs.timeout-ms }}
 ```
 
-`scripts/fro-bot-workflow.test.ts` pins the ordering and the credential ownership:
+`scripts/fro-bot-workflow.test.ts` pinned the ordering and the credential ownership while the mint existed: the mint ran after checkout and before the agent, was a plain `run:` of the checked-in script, and was the only step whose `env` carried `APPLICATION_ID` or `APPLICATION_PRIVATE_KEY`. #2547 deleted those cases together with `scripts/harness/mint-app-token.ts`.
 
-- the mint runs after checkout and before the agent;
-- the mint is a plain `run:` of the checked-in script with no `uses:`, and its `env` is exactly the two secrets;
-- the mint is the only step whose `env` carries `APPLICATION_ID` or `APPLICATION_PRIVATE_KEY`;
-- the checkout token cannot depend on the mint's output, and checkout persists no credentials;
-- the `budget` step's `job_cap_ms` equals the job's `timeout-minutes`, and the action's `timeout` input is wired to that step's outputs.
+This ordering closed the escalation to the App private key. It deliberately left these open:
 
-This ordering closes the escalation to the App private key. It deliberately leaves these open:
-
-- The minted token is written to the runner's `$GITHUB_OUTPUT` file and handed to the agent step, so the agent can use it. Masking only keeps it out of logs, and the token's owner-wide reach lasts until it expires.
+- The minted token was written to the runner's `$GITHUB_OUTPUT` file and handed to the agent step, so the agent could use it. Masking only keeps it out of logs, and the token's owner-wide reach lasted until it expired.
 - The agent step still receives its model credential through `auth-json`, supplied from `secrets.OPENCODE_AUTH_JSON`.
-- A malicious integration candidate can still ship.
+- A malicious integration candidate could still ship.
 
 The removed push-only flow also ran checked-out code (`packages/harness/src/cli.ts`) with its token in the trusted push step.
+
+### Current flow (after #2547)
+
+No step in `fro-bot.yaml` exchanges an App key, and no App secret reaches the agent job. Every request runs through the one `Run Fro Bot` step, and the credential is chosen by one expression, used for both checkout and the action:
+
+```yaml
+# .github/workflows/fro-bot.yaml:381-382 (checkout), :511-512 (Run Fro Bot)
+token / github-token: ${{ github.event.inputs.release-tag != '' && github.token || secrets.FRO_BOT_PAT }}
+```
+
+- Release-tag narration gets `github.token` (read-only generate job). Every other trigger, including direct `schedule` and `workflow_dispatch`, gets `FRO_BOT_PAT`, a durable credential in front of the prompt-injectable agent. #2547 accepted that so custom-prompt and wiki dispatches can use `output-mode: branch-pr`.
+- The budget step has one ceiling: `max_budget_ms=3600000` (60 minutes) for every run, with the 600000 ms narration ceiling unchanged (`:446-447`). `app_token_max_budget_ms` and `MINT_APP_TOKEN` no longer exist; the 60-minute ceiling no longer has to fit inside a token TTL.
+- `scripts/fro-bot-workflow.test.ts` now pins the routing (`ROUTING_CASES`, `:346-398`, checkout and action token per event), the release-narration read-only and apply-job isolation (`:401`), the single agent step and its output-mode table (`:528`), and the budget derivation (`:1123` onward).
+- The same-job lesson above still applies. The PAT reaches the job through the `Checkout repository` step's `token:` input (`persist-credentials: false`), the daily-schedule collector step's own `GH_TOKEN` env (`:398`) and `Run Fro Bot`'s `github-token` input, so the agent step holds it directly.
 
 ## Related
 

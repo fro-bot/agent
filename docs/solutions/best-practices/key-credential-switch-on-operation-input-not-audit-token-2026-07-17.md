@@ -1,7 +1,7 @@
 ---
 title: Key a CI credential switch on the operation input, not an audit token
 date: 2026-07-17
-last_updated: 2026-11-23
+last_updated: 2026-12-05
 category: best-practices
 module: release-notes
 problem_type: best_practice
@@ -54,31 +54,29 @@ that can be set independently.
 #   (b) an old dispatcher (checked out from a released tag) that sets
 #       correlation-id but not release-tag is not classified as the release
 #       operation, so an audit label never selects its credential.
-# Direct autonomous schedule/dispatch and release-tag narration use
-# github.token. Reusable callers and all other triggers retain the PAT.
-# This expression selects the CHECKOUT token only.
-token: ${{ github.event.inputs.release-tag != '' && github.token || ((github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && github.workflow_ref == format('{0}/.github/workflows/fro-bot.yaml@{1}', github.repository, github.ref) && github.token) || secrets.FRO_BOT_PAT }}
+# Release-tag narration uses github.token; everything else uses the PAT.
+token: ${{ github.event.inputs.release-tag != '' && github.token || secrets.FRO_BOT_PAT }}
 ```
 
-This expression selects the **checkout** token only. The token passed to the
-agent action is a separate expression (the `Run Fro Bot` step's `github-token`):
+This is the **checkout** token (`.github/workflows/fro-bot.yaml:381-382`). The token
+passed to the agent action is a separate, textually identical expression (the
+`Run Fro Bot` step's `github-token`, `:511-512`):
 
 ```yaml
-github-token: ${{ steps.mint-app-token.outputs.github-token || (github.event.inputs.release-tag != '' && github.token) || secrets.FRO_BOT_PAT }}
+github-token: ${{ github.event.inputs.release-tag != '' && github.token || secrets.FRO_BOT_PAT }}
 ```
 
-The two paths are independent:
+Keep the two in step. Until #2547 they differed: direct `schedule`/`workflow_dispatch`
+runs of `fro-bot.yaml` got `github.token` at checkout and a minted owner-wide App token
+in the action. #2547 removed the mint and that extra checkout arm, so both paths now
+resolve the same way:
 
-- **Checkout token** (the `Checkout repository` step in the generate job): `release-tag` set → `github.token`; direct `schedule`/`workflow_dispatch` of `fro-bot.yaml` → `github.token`; everything else → PAT.
-- **Action token** (the `Run Fro Bot` step): the minted owner-wide App token when the mint step ran → else `github.token` when `release-tag` is set → else PAT. The mint step runs for direct `schedule`/`workflow_dispatch` runs with `release-tag` empty (the `Mint owner-wide workflow App token` step).
+- **Checkout token** (the `Checkout repository` step in the generate job) and **action token** (the `Run Fro Bot` step): `release-tag` set → `github.token`; everything else (direct `schedule`/`workflow_dispatch`, reusable callers, mention and comment events) → PAT.
 
-A direct dispatch that carries `correlation-id` without `release-tag` therefore skips the apply job but still receives the minted owner-wide App token in the action, which carries write permissions (`contents`, `pull_requests`, `issues`: write). The read-only guarantee holds for a dispatch with `release-tag` set and `correlation-id` absent: the apply job is skipped, the mint step is skipped, and both the checkout and the action get `github.token`. It does not hold for a dispatch that sets only `correlation-id`.
+A dispatch that carries `correlation-id` without `release-tag` therefore skips the apply job but receives `FRO_BOT_PAT` in both checkout and the action. The read-only guarantee holds for a dispatch with `release-tag` set and `correlation-id` absent: the apply job is skipped, and both the checkout and the action get `github.token`. It does not hold for a dispatch that sets only `correlation-id`. (`output-mode` is `working-dir` for such a dispatch, `:520`, but that is a delivery mode, not a credential boundary.)
 
-The first arm of the checkout expression is the operation switch. The second arm gives direct `schedule` and
-`workflow_dispatch` runs of `fro-bot.yaml` itself the workflow token too; the
-`workflow_ref` comparison excludes reusable callers, whose `workflow_ref` names the
-caller's workflow. `secrets.FRO_BOT_PAT` remains the fallback for reusable callers
-and the other triggers.
+The operation arm is the whole switch: `secrets.FRO_BOT_PAT` is the fallback for every
+run that is not release narration.
 
 The mutating apply job requires **both** inputs, so a manual dispatch with
 `release-tag` set and `correlation-id` absent degrades to a read-only generate run
@@ -93,13 +91,11 @@ if: ${{ github.event.inputs.release-tag != '' && github.event.inputs.correlation
 
 Null-coercion note: for non-`workflow_dispatch` events (`mention`/`comment`/
 `schedule`/`workflow_call`), `github.event.inputs.release-tag` is null and
-`null != ''` evaluates false, so the operation arm never fires for them. Which
-credential such a run gets is then decided by the remaining arms: direct
-`schedule`/`workflow_dispatch` runs of `fro-bot.yaml` get the workflow token, while
-mention/comment events and reusable callers keep the write-capable PAT. A future
-refactor to strict comparison on the operation arm would classify every event
-without the input as a release run and silently downgrade those PAT paths to the
-read-only token — the coercion behavior is load-bearing.
+`null != ''` evaluates false, so the operation arm never fires for them, and the
+write-capable PAT fallback applies. A future refactor to strict comparison on the
+operation arm would classify every event without the input as a release run and
+silently downgrade those PAT paths to the read-only token — the coercion behavior is
+load-bearing.
 
 ## Why This Matters
 
@@ -108,14 +104,14 @@ read-only token — the coercion behavior is load-bearing.
 generation agent the write-capable PAT while it processes prompt-injectable,
 contributor-authored PR bodies. Keying on the operation input decouples the
 write credential from a non-security field that an attacker or a misdispatch can
-set on its own. The checkout credential, and the action credential on release-narration runs, track the operation, not a diagnostic label.
+set on its own. The checkout credential and the action credential both track the operation, not a diagnostic label.
 
 **Stale callers are not misclassified.** `@semantic-release/exec` runs its
 `successCmd` from the checkout of the **released tag**, not from `main`, so an
 *older* dispatcher can dispatch a *newer* workflow and set `correlation-id` without
 `release-tag`. Because the operation arm keys on `release-tag`, that dispatcher is
 not treated as the release operation, and the audit label never selects its
-credential; the other arms of the expression decide it.
+credential; the PAT fallback decides it.
 
 ## When to Apply
 
@@ -139,7 +135,7 @@ token: ${{ github.event.inputs.correlation-id != '' && github.token || secrets.F
 ### Good: credential keyed on the operation input
 
 ```yaml
-# operation arm of the real expression (full form under Guidance):
+# the real expression (same form under Guidance):
 token: ${{ github.event.inputs.release-tag != '' && github.token || secrets.FRO_BOT_PAT }}
 # mutating apply job additionally requires BOTH inputs:
 if: ${{ github.event.inputs.release-tag != '' && github.event.inputs.correlation-id != '' }}
@@ -159,7 +155,8 @@ if: ${{ github.event.inputs.release-tag != '' && github.event.inputs.correlation
   — same problem space (isolate a write credential from a prompt-injectable step),
   different mechanism (cross-job vs input-selector).
 - [`inline-scoped-app-token-mint-2026-07-12.md`](./inline-scoped-app-token-mint-2026-07-12.md)
-  — a neighboring rung on the credential-minimization ladder.
+  — a neighboring rung on the credential-minimization ladder; the inline mint it
+  describes was removed from `fro-bot.yaml` in #2547.
 - [`../workflow-issues/isolate-ci-credential-via-oidc-broker-2026-07-01.md`](../workflow-issues/isolate-ci-credential-via-oidc-broker-2026-07-01.md)
   — same trust-boundary discipline applied to credential issuance; the prohibition
   generalizes to credential-selector inputs.

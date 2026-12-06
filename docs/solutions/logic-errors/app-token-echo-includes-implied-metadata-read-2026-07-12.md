@@ -23,6 +23,8 @@ tags:
 
 # App installation token responses echo an implied metadata:read grant, breaking strict echo validation
 
+> **Superseded in part (#2547).** The mint step and `scripts/harness/mint-app-token.ts` this doc debugged no longer exist; `fro-bot.yaml` now uses `FRO_BOT_PAT` instead of a minted token. The finding is unchanged for any validator that checks an App installation token's permissions echo: the API adds `metadata: read` to every token.
+
 ## Problem
 
 Minting a scoped GitHub App installation token (`POST /app/installations/{id}/access_tokens`) with a request body of `permissions: { contents: "write" }` succeeded against every unit test fixture but failed on every real invocation.
@@ -61,6 +63,6 @@ When validating a third-party API's echo under all-or-nothing semantics, pin the
 
 ## Related
 
-- `docs/solutions/best-practices/inline-scoped-app-token-mint-2026-07-12.md` — the inline mint pattern this validator is part of.
+- `docs/solutions/best-practices/inline-scoped-app-token-mint-2026-07-12.md` — the inline mint pattern this validator was part of (removed from `fro-bot.yaml` in #2547).
 - `docs/solutions/workflow-issues/isolate-ci-credential-via-oidc-broker-2026-07-01.md` — the all-or-nothing validation precedent this echo check follows.
 - PRs #1179, #1182.
