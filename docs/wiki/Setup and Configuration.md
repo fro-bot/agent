@@ -275,7 +275,7 @@ Without `isolate-agent`, the checkout holds no credential, so a plain `git push`
 What listing an event accepts:
 
 - The model holds the token on that event. It reads issue bodies, other comments, review threads and repository files that the author gate does not authenticate: the gate decides who can start a run, not who wrote what the model reads. A prompt injection in that content acts with the token, so use a narrowly scoped one.
-- A checkout that persisted a credential fails the run before the model starts, because git sends a persisted `extraheader` before it asks the helper. Set `persist-credentials: false` on `actions/checkout`. This check now covers every provisioned run, `schedule` and `workflow_dispatch` included.
+- A checkout that persisted a credential fails a listed mention event before the model starts, because git sends a persisted `extraheader` before it asks the helper. Set `persist-credentials: false` on `actions/checkout`. `schedule` and `workflow_dispatch` runs are not checked.
 - Without `isolate-agent` the agent can also read the token from the Action's environment, as described next.
 - `mcp` in `opencode-config` is used as written on those runs. Remote MCP servers, their `headers` and `{env:}` references reach a model that reads untrusted text; the filter that cuts a withheld run to static local servers does not apply (see [Caller MCP servers](#caller-mcp-servers)). With `isolate-agent`, the key proxy holds the `headers`.
 

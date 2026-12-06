@@ -168,19 +168,25 @@ export async function runBootstrap(
   // an `http.*.extraheader` left in `.git/config` by `actions/checkout` is readable by the model even when the trigger
   // provisions a credential on purpose (that credential is a different, narrower grant than the checkout's token).
   //
-  // A provisioned run without isolation runs it too: git sends a persisted `extraheader` before it asks any credential
-  // helper, so the checkout's token would beat the `gh` helper the agent's `git push` relies on.
-  const workspaceDir = process.env.GITHUB_WORKSPACE ?? process.cwd()
-  const credentialCheck = await assertNoPersistedGitCredentials(createExecAdapter(), workspaceDir, logger)
-  if (credentialCheck.success === false) {
-    core.setFailed(
-      credential === 'withhold'
-        ? `Refusing to proceed with credential withheld: ${credentialCheck.error}`
-        : inputs.isolateAgent
-          ? `Refusing to proceed with isolate-agent: the checkout carries a persisted git credential the agent user could read (${credentialCheck.error}). Set \`persist-credentials: false\` on actions/checkout.`
-          : `Refusing to proceed with a provisioned credential: the checkout carries a persisted git credential that git would send instead of the credential helper the agent's \`git push\` uses (${credentialCheck.error}). Set \`persist-credentials: false\` on actions/checkout.`,
-    )
-    return null
+  // A provisioned run without isolation on a mention event the operator listed in `credential-events` runs it too: git sends
+  // a persisted `extraheader` before it asks any credential helper, so the checkout's token would beat the `gh` helper the
+  // agent's `git push` relies on. `schedule` and `workflow_dispatch` keep the credential provisioned as before and are not
+  // checked: a default checkout works there today.
+  const listedEvents: readonly string[] = inputs.credentialEvents
+  const listedMentionEvent = listedEvents.includes(github.context.eventName)
+  if (credential === 'withhold' || inputs.isolateAgent || listedMentionEvent) {
+    const workspaceDir = process.env.GITHUB_WORKSPACE ?? process.cwd()
+    const credentialCheck = await assertNoPersistedGitCredentials(createExecAdapter(), workspaceDir, logger)
+    if (credentialCheck.success === false) {
+      core.setFailed(
+        credential === 'withhold'
+          ? `Refusing to proceed with credential withheld: ${credentialCheck.error}`
+          : inputs.isolateAgent
+            ? `Refusing to proceed with isolate-agent: the checkout carries a persisted git credential the agent user could read (${credentialCheck.error}). Set \`persist-credentials: false\` on actions/checkout.`
+            : `Refusing to proceed on a mention event listed in credential-events: the checkout carries a persisted git credential that git would send instead of the credential helper the agent's \`git push\` uses (${credentialCheck.error}). Set \`persist-credentials: false\` on actions/checkout.`,
+      )
+      return null
+    }
   }
 
   let expectDelivery = inputs.expectDelivery

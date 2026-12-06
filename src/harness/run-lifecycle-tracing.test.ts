@@ -688,17 +688,10 @@ describe('run with lifecycle tracing', () => {
 
     beforeEach(() => {
       real.execAdapter.execWithTimeout.mockResolvedValue(1)
-      // Every other `git` call fails (no identity). The persisted-credential check, which a provisioned run now passes through
-      // too, reads a clean checkout: no `extraheader` (exit 1 is "no match"), a repository, and a plain origin URL.
-      const cleanCheckout: Record<string, {readonly exitCode: number; readonly stdout: string}> = {
-        'rev-parse': {exitCode: 0, stdout: '/runner/work/agent/agent/.git'},
-        remote: {exitCode: 0, stdout: 'https://github.com/fro-bot/agent'},
-      }
-      real.execAdapter.getExecOutput.mockImplementation(async (command: string, args?: readonly string[]) => ({
+      real.execAdapter.getExecOutput.mockImplementation(async (command: string) => ({
         exitCode: command === 'git' ? 1 : 0,
         stdout: '',
         stderr: '',
-        ...(command === 'git' ? cleanCheckout[args?.[0] ?? ''] : undefined),
       }))
     })
 
