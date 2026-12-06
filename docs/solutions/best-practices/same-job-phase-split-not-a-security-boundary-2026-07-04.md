@@ -115,7 +115,7 @@ Consequence: any step that must hold a genuinely sensitive key (e.g. a GitHub Ap
 
 ## Mint before the agent, not after (2026-10-12)
 
-> Superseded in part (#2547): `.github/workflows/fro-bot.yaml` no longer mints an App token, so there is no mint step to order. The ordering rule below still holds for any workflow that exchanges a long-lived secret before an untrusted step. The 45-minute budget cap and the `Current flow` snippet describe the removed flow; the flow on main is under `Current flow (after #2547)`.
+> Superseded in part (#2547): `.github/workflows/fro-bot.yaml` no longer mints an App token, so there is no mint step to order. The ordering rule below still holds for any workflow that exchanges a long-lived secret before an untrusted step. The 45-minute budget cap and the `Removed flow` snippet describe the removed flow; the flow on main is under `Current flow (after #2547)`.
 
 In `.github/workflows/harness-integrate.yaml` (removed in #2152; #1792's mint then moved into `.github/workflows/fro-bot.yaml`, where #2547 removed it) the App token mint step used to run after the prompt-injectable `Run Fro Bot` step. Both steps run as the same user on the same runner. The agent step could therefore change the checked-in `scripts/harness/mint-app-token.ts`, or anything it imports, and the next step would run that code with `APPLICATION_ID` and `APPLICATION_PRIVATE_KEY` in its environment. The App private key reaches every repository the App is installed on, with the App's full permissions, until it is revoked. Untrusted content can reach the agent through the allowlisted carry PR refs, which are fetched by the mutable `refs/pull/N/head`.
 
