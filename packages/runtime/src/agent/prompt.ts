@@ -56,11 +56,6 @@ export function getTriggerDirective(
           ...(responseDelivery === 'file-convention'
             ? ['The Action posts your reply as a top-level comment on this discussion.']
             : []),
-          ...(responseDelivery === 'model-gh'
-            ? [
-                'Post it with the GraphQL `addDiscussionComment` mutation (see the Response Protocol), not `gh issue comment` or `gh pr comment`.',
-              ]
-            : []),
         ].join(' '),
         appendMode: true,
       }
@@ -238,6 +233,9 @@ function buildDeliverySelectorSection(options: PromptOptions): string {
     `response_file: ${fileConvention ? (options.responseFilePath ?? 'none') : 'none'}`,
     `brokered_push: ${fileConvention && options.brokeredPushActive === true ? 'true' : 'false'}`,
   ]
+
+  // Present only when a `file-convention` run holds the credential: a withheld run's selector is unchanged.
+  if (fileConvention && options.credentialProvisioned === true) lines.push('credential: provisioned')
 
   const expected = options.expectDelivery ?? {kind: 'off'}
   if (expected.kind !== 'off') {

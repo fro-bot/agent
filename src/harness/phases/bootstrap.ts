@@ -202,8 +202,7 @@ export async function runBootstrap(
 
   // Set by setup while it runs: the model's own `gh` is left without a credential although the run was to provision one.
   // Only a `model-gh` run listens: it is the one delivery where the model itself writes to GitHub through `gh`
-  // (`resolveResponseDelivery`: `schedule`, `workflow_dispatch` and the events the operator listed in `credential-events`, with a
-  // response mode other than `none`). Listening hands
+  // (`resolveResponseDelivery`: `schedule` and `workflow_dispatch` with a response mode other than `none`). Listening hands
   // setup's decision to the run, which stops the run once it knows the run has something to deliver (`githubAuthUnavailable`).
   // Every other delivery posts through the Action's own client, or posts nothing, and keeps setup's warning and its failures.
   let ghChildAuthUnavailable = false

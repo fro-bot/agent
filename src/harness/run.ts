@@ -497,8 +497,8 @@ async function runWithTrace(trace: RunTrace, startTime: number, bootstrapLogger:
     githubClient = routing.githubClient
     triggerContext = routing.triggerResult.context
 
-    // A run that delivers through the model's own `gh` (`schedule`, `workflow_dispatch` or a `credential-events` event, with a
-    // response mode other than `none`) and whose `gh` has no credential can deliver nothing, so it stops here: after routing, which decides whether
+    // A run that delivers through the model's own `gh` (`schedule` or `workflow_dispatch` with a response mode other than
+    // `none`) and whose `gh` has no credential can deliver nothing, so it stops here: after routing, which decides whether
     // there was anything to do (no effective prompt is a skip with exit 0, not a failure), and before anything that starts a
     // server or the model. Bootstrap only reports the loss, so setup's own failures cannot hide it.
     if (bootstrap.githubAuthUnavailable === true) {

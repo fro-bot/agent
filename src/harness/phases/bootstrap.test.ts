@@ -254,7 +254,7 @@ describe('runBootstrap response-delivery wiring', () => {
     })
 
     it.each(MENTION_EVENTS)(
-      'provisions the credential and delivers via model-gh on a listed %s with response-mode github',
+      'provisions the credential and keeps file-convention delivery on a listed %s with response-mode github',
       async eventName => {
         // #given the operator listed the event
         mocks.githubContext.eventName = eventName
@@ -267,10 +267,11 @@ describe('runBootstrap response-delivery wiring', () => {
         // #when bootstrap runs
         const result = await runBootstrap(createMockLogger())
 
-        // #then the model holds the credential and posts through gh; no response file is made
+        // #then the model holds the credential for work (setup is told to provision it), and the reply still goes through
+        // the response file the Action posts
         expect(result?.credential).toBe('provision')
-        expect(result?.delivery).toBe('model-gh')
-        expect(result?.responseFilePath).toBeNull()
+        expect(result?.delivery).toBe('file-convention')
+        expect(result?.responseFilePath).not.toBeNull()
         expect(mocks.ensureOpenCodeAvailable.mock.calls[0]?.[0]).toMatchObject({credential: 'provision'})
       },
     )

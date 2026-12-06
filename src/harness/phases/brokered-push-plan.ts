@@ -16,11 +16,16 @@ import {evaluateBrokeredPushEarlyGate} from '../../features/delegated/brokered-p
 export type BrokeredPushPlan = {readonly eligible: true} | {readonly eligible: false; readonly reason: string}
 
 export function resolveBrokeredPushPlan(
-  bootstrap: Pick<BootstrapPhaseResult, 'delivery' | 'trustedHeadSha'>,
+  bootstrap: Pick<BootstrapPhaseResult, 'delivery' | 'credential' | 'trustedHeadSha'>,
   routing: Pick<RoutingPhaseResult, 'triggerResult' | 'agentContext'>,
 ): BrokeredPushPlan {
   if (bootstrap.delivery !== 'file-convention') {
     return {eligible: false, reason: 'Response delivery is not file-convention'}
+  }
+
+  // A run that holds the credential (a listed mention event) pushes for itself; the Action never pushes on its behalf.
+  if (bootstrap.credential === 'provision') {
+    return {eligible: false, reason: 'The credential is provisioned, so the agent pushes for itself'}
   }
 
   const triggerContext = routing.triggerResult.context

@@ -361,6 +361,7 @@ export async function runExecute(
     deliveryReceiptPath: bootstrap.deliveryReceiptPath ?? null,
     responseSurface: resolveResponseSurface(routing.agentContext, routing.triggerResult.context),
     brokeredPushActive: brokeredPushPlan.eligible,
+    credentialProvisioned: bootstrap.credential === 'provision',
   }
 
   const skipExecution = process.env.SKIP_AGENT_EXECUTION === 'true'

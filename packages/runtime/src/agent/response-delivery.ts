@@ -36,12 +36,21 @@ function provisionsCredential(eventName: string, credentialEvents: readonly Cred
 }
 
 /**
+ * Only the autonomous triggers post for themselves: the model there runs `gh` to deliver its own result. A mention event
+ * the operator listed holds the credential for work but is delivered like every other mention: the Action posts the reply
+ * from the response file, with its guards (fork approval, reviewed-head pin, one comment per run).
+ */
+function postsItself(eventName: string): boolean {
+  return eventName === 'schedule' || eventName === 'workflow_dispatch'
+}
+
+/**
  * Resolves the credential disposition and the response delivery mechanism for a raw GitHub event name.
  *
  * - `credential` depends only on the event name and the operator's `credentialEvents`; `responseMode` never changes it,
  *   so a withheld trigger stays withheld when nothing will be delivered.
- * - `delivery` is `none` whenever `responseMode` is `none`; otherwise `model-gh` when the credential is provisioned and
- *   `file-convention` when it is withheld.
+ * - `delivery` is `none` whenever `responseMode` is `none`; otherwise `model-gh` for `schedule` and `workflow_dispatch`,
+ *   and `file-convention` for everything else, whether the credential is provisioned (a listed mention event) or withheld.
  */
 export function resolveResponseDelivery(
   eventName: string,
@@ -54,5 +63,5 @@ export function resolveResponseDelivery(
     return {delivery: 'none', credential}
   }
 
-  return {delivery: credential === 'provision' ? 'model-gh' : 'file-convention', credential}
+  return {delivery: postsItself(eventName) ? 'model-gh' : 'file-convention', credential}
 }

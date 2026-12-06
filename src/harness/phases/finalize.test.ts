@@ -1044,6 +1044,118 @@ describe('runFinalize file-convention delivery', () => {
     expect(mocks.runBrokeredPush).toHaveBeenCalledTimes(1)
   })
 
+  describe('a listed mention event that holds the credential (provision + file-convention)', () => {
+    it('skips the broker and still delivers the reply through the guarded response path', async () => {
+      // #given the same trusted PR mention that gets a brokered push when the credential is withheld
+      const trustedHeadSha = 'a'.repeat(40)
+      mocks.runResponsePost.mockResolvedValue({delivered: true, kind: 'comment'})
+      const withheld = createBootstrap({trustedHeadSha, credential: 'withhold'})
+      const provisioned = createBootstrap({trustedHeadSha, credential: 'provision'})
+
+      // #when finalize runs for each
+      await runFinalize(
+        withheld,
+        createEligibleRouting(),
+        cacheRestore,
+        createExecution({success: true}),
+        createMetrics(),
+        Date.now(),
+        createMockLogger(),
+      )
+      const withheldBrokerCalls = mocks.runBrokeredPush.mock.calls.length
+      mocks.runBrokeredPush.mockClear()
+      mocks.runResponsePost.mockClear()
+      const exitCode = await runFinalize(
+        provisioned,
+        createEligibleRouting(),
+        cacheRestore,
+        createExecution({success: true}),
+        createMetrics(),
+        Date.now(),
+        createMockLogger(),
+      )
+
+      // #then the withheld run is brokered and the provisioned run is not: it pushed for itself
+      expect(withheldBrokerCalls).toBe(1)
+      expect(mocks.runBrokeredPush).not.toHaveBeenCalled()
+      // #and the reply is the Action's, delivered once from the response file with the same inputs as any mention
+      expect(mocks.runResponsePost).toHaveBeenCalledTimes(1)
+      expect(mocks.runResponsePost).toHaveBeenCalledWith(
+        expect.objectContaining({responseFilePath: provisioned.responseFilePath, botLogin: 'fro-bot[bot]'}),
+        expect.anything(),
+      )
+      expect(mocks.runResponsePost.mock.calls[0]?.[0]).not.toHaveProperty('deliveryFooter')
+      expect(exitCode).toBe(0)
+    })
+
+    it('still applies the fork-approval guard to an approving mention review, which the model never posts itself', async () => {
+      // #given a listed issue_comment on a fork PR, a provisioned run, and a response file that approves
+      const responseFilePath = path.join(
+        await fs.mkdtemp(path.join(os.tmpdir(), 'finalize-provisioned-')),
+        'response.md',
+      )
+      await fs.writeFile(responseFilePath, '---\nverdict: approve\n---\n\nLGTM.')
+      const actual = await vi.importActual<typeof import('../../features/agent/response-post.js')>(
+        '../../features/agent/response-post.js',
+      )
+      mocks.runResponsePost.mockImplementation(actual.runResponsePost)
+      const createReview = vi
+        .fn()
+        .mockResolvedValue({data: {id: 1, state: 'APPROVED', html_url: 'https://example.test/r'}})
+      const createComment = vi.fn().mockResolvedValue({data: {id: 1, html_url: 'https://example.test/c'}})
+      const githubClient = {
+        rest: {
+          issues: {createComment, get: vi.fn(), listComments: vi.fn().mockResolvedValue({data: []})},
+          pulls: {
+            get: vi.fn().mockResolvedValue({
+              data: {
+                head: {sha: 'head-sha', repo: {full_name: 'attacker/repo'}},
+                base: {repo: {full_name: 'owner/repo'}},
+                user: {login: 'pr-author'},
+              },
+            }),
+            createReview,
+            listFiles: vi.fn().mockResolvedValue({data: []}),
+          },
+        },
+        graphql: vi.fn(),
+      } as unknown as Octokit
+      const eligible = createEligibleRouting()
+      const routing = createRouting({
+        ...eligible,
+        githubClient,
+        agentContext: {
+          ...eligible.agentContext,
+          hydratedContext: {
+            type: 'pull_request',
+            headBranch: 'feature/brokered-fix',
+            headSha: 'head-sha',
+            isFork: true,
+          } as AgentContext['hydratedContext'],
+        },
+      })
+      const bootstrap = createBootstrap({credential: 'provision', responseFilePath, trustedHeadSha: 'a'.repeat(40)})
+
+      // #when finalize runs
+      const exitCode = await runFinalize(
+        bootstrap,
+        routing,
+        cacheRestore,
+        createExecution({success: true}),
+        createMetrics(),
+        Date.now(),
+        createMockLogger(),
+      )
+
+      // #then the shared guard blocked the approval: no review was submitted, and the body went out as one plain comment
+      expect(createReview).not.toHaveBeenCalled()
+      expect(createComment).toHaveBeenCalledTimes(1)
+      expect(mocks.runBrokeredPush).not.toHaveBeenCalled()
+      expect(exitCode).toBe(0)
+      await fs.rm(path.dirname(responseFilePath), {recursive: true, force: true})
+    })
+  })
+
   it('posts exactly one normal response for a nothing-to-deliver brokered outcome', async () => {
     // #given an eligible successful run with no workspace changes
     const bootstrap = createBootstrap({trustedHeadSha: 'a'.repeat(40)})
@@ -1515,36 +1627,6 @@ describe('runFinalize non-file-convention delivery', () => {
     // #then the run succeeds without touching the response-post path
     expect(exitCode).toBe(0)
     expect(mocks.runResponsePost).not.toHaveBeenCalled()
-    expect(mocks.setFailed).not.toHaveBeenCalled()
-  })
-
-  it('neither posts a response nor brokers a push for a model-gh mention run on a brokered-push-eligible PR comment', async () => {
-    // #given an issue_comment mention the operator opted into the credential for (model-gh), on a PR the brokered push would
-    // otherwise serve, with a trusted head SHA
-    const bootstrap = createBootstrap({
-      delivery: 'model-gh',
-      credential: 'provision',
-      responseFilePath: null,
-      trustedHeadSha: 'a'.repeat(40),
-    })
-    const routing = createEligibleRouting()
-    const execution = createExecution({success: true})
-
-    // #when runFinalize runs
-    const exitCode = await runFinalize(
-      bootstrap,
-      routing,
-      cacheRestore,
-      execution,
-      createMetrics(),
-      Date.now(),
-      createMockLogger(),
-    )
-
-    // #then the model delivered and pushed itself (it holds the credential): the Action does neither on its behalf
-    expect(exitCode).toBe(0)
-    expect(mocks.runResponsePost).not.toHaveBeenCalled()
-    expect(mocks.runBrokeredPush).not.toHaveBeenCalled()
     expect(mocks.setFailed).not.toHaveBeenCalled()
   })
 
@@ -2091,32 +2173,6 @@ describe('runFinalize quota_exceeded llmError handling', () => {
     expect(mocks.postComment).toHaveBeenCalledTimes(1)
     const [, target] = mocks.postComment.mock.calls[0] as [unknown, CommentTarget]
     expect(target).toEqual({type: 'discussion', number: 1, owner: 'owner', repo: 'repo'})
-    expect(exitCode).toBe(1)
-    expect(mocks.setFailed).toHaveBeenCalledTimes(1)
-  })
-
-  it('posts no second comment after a discussion reply the model already posted, and reports the comment', async () => {
-    // #given model-gh delivery on a discussion, a quota_exceeded llmError, and one reply the stream counted (the
-    // addDiscussionComment mutation the model ran itself)
-    const bootstrap = createBootstrap({delivery: 'model-gh', responseFilePath: null})
-    const routing = createRouting({
-      triggerResult: {context: {eventType: 'discussion_comment'}} as TriggerResultProcess,
-    })
-    const execution = createQuotaExecution({commentsPosted: 1})
-
-    // #when runFinalize runs
-    const exitCode = await runFinalize(
-      bootstrap,
-      routing,
-      cacheRestore,
-      execution,
-      createMetrics(),
-      Date.now(),
-      createMockLogger(),
-    )
-
-    // #then the fallback error comment is skipped, so the thread gets one reply, and the run still fails closed
-    expect(mocks.postComment).not.toHaveBeenCalled()
     expect(exitCode).toBe(1)
     expect(mocks.setFailed).toHaveBeenCalledTimes(1)
   })

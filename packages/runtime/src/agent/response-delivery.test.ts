@@ -84,14 +84,17 @@ describe('resolveResponseDelivery', () => {
   describe('with credentialEvents (the credential-events input)', () => {
     const MENTION_EVENTS = ['issue_comment', 'issues', 'pull_request_review_comment', 'discussion_comment'] as const
 
-    it.each(MENTION_EVENTS)('delivers via model-gh and provisions the credential for a listed %s', eventName => {
-      // #given the operator listed the event
-      // #when resolving delivery with github response mode
-      const decision = resolveResponseDelivery(eventName, 'github', [eventName])
+    it.each(MENTION_EVENTS)(
+      'provisions the credential but keeps file-convention delivery for a listed %s, so the Action posts the reply',
+      eventName => {
+        // #given the operator listed the event
+        // #when resolving delivery with github response mode
+        const decision = resolveResponseDelivery(eventName, 'github', [eventName])
 
-      // #then the model posts through gh and holds the credential
-      expect(decision).toStrictEqual({delivery: 'model-gh', credential: 'provision'})
-    })
+        // #then the model holds the credential for work, and the reply still goes through the Action's guarded response file
+        expect(decision).toStrictEqual({delivery: 'file-convention', credential: 'provision'})
+      },
+    )
 
     it.each(MENTION_EVENTS)(
       'selects no delivery but provisions the credential for a listed %s with responseMode none',
