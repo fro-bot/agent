@@ -47,7 +47,7 @@ on:
   workflow_call:
     inputs:
       model:
-        description: Override the model (e.g. anthropic/claude-sonnet-4-6). Falls back to vars.FRO_BOT_MODEL when omitted.
+        description: Override the model (e.g. anthropic/claude-sonnet-4-6). When omitted, the model comes from FRO_BOT_MODEL_REVIEW, FRO_BOT_MODEL_ACT or FRO_BOT_MODEL_LIGHT by the kind of work, falling back to FRO_BOT_MODEL.
         type: string
         required: false
       prompt:
@@ -461,6 +461,32 @@ jobs:
           echo "timeout-ms=${budget_ms}" >> "$GITHUB_OUTPUT"
           echo "narration-timeout-ms=${narration_budget_ms}" >> "$GITHUB_OUTPUT"
 
+      # Picks the agent's model by kind of work, from FRO_BOT_MODEL_REVIEW, FRO_BOT_MODEL_ACT or
+      # FRO_BOT_MODEL_LIGHT, with FRO_BOT_MODEL as the fallback, and fails before the agent starts when both
+      # are empty. Review for pull request work; light for issues, issue and discussion comments and
+      # release-notes narration; act for schedules, dispatches and reusable callers. Skipped when the
+      # `model` input overrides it. The agent step reads its output; it reads no `vars.` model.
+      - name: Resolve the agent model
+        id: agent-model
+        if: ${{ !inputs.model }}
+        uses: fro-bot/.github/.github/actions/agent-model@bbe9e8446cfb778460fb4b1c60b54472bf15fd34
+        with:
+          tier: >-
+            ${{
+              ((github.event_name == 'pull_request' ||
+                github.event_name == 'pull_request_review_comment' ||
+                (github.event_name == 'issue_comment' && github.event.issue.pull_request != null)) && 'review')
+              || ((github.event_name == 'issues' ||
+                github.event_name == 'issue_comment' ||
+                github.event_name == 'discussion_comment' ||
+                (github.event.inputs.release-tag != '' && github.event.inputs.correlation-id != '')) && 'light')
+              || 'act'
+            }}
+          review: ${{ vars.FRO_BOT_MODEL_REVIEW }}
+          act: ${{ vars.FRO_BOT_MODEL_ACT }}
+          light: ${{ vars.FRO_BOT_MODEL_LIGHT }}
+          fallback: ${{ vars.FRO_BOT_MODEL }}
+
       # Remote MCP servers reach the agent only on schedule and workflow_dispatch; other triggers drop them.
       - name: Build the trace MCP config
         id: traces-mcp
@@ -510,7 +536,7 @@ jobs:
           s3-sse-encryption: AES256
           # Release-tag narration uses github.token; everything else uses the PAT.
           github-token: ${{ github.event.inputs.release-tag != '' && github.token || secrets.FRO_BOT_PAT }}
-          model: ${{ inputs.model || vars.FRO_BOT_MODEL }}
+          model: ${{ inputs.model || steps.agent-model.outputs.model }}
           opencode-config: ${{ steps.traces-mcp.outputs.opencode-config || secrets.OPENCODE_CONFIG }}
           systematic-config: ${{ vars.FRO_BOT_SYSTEMATIC_CONFIG }}
           # Release-notes narration and the daily report stay in the working directory; every other
