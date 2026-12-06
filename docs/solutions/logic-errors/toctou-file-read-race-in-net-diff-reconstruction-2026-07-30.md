@@ -26,7 +26,7 @@ tags:
 
 ## Problem
 
-Reconstructing a change set from the workspace read each file with a `lstat` guard (reject symlinks / non-regular / executable) followed by a path-based `readFile`. The two operations resolve the path independently, so anything swapped in between the check and the read is acted on — a classic time-of-check-to-time-of-use race. CodeQL flagged it as `js/file-system-race` (high).
+Reconstructing a change set from the workspace read each file with a `lstat` guard (reject symlinks and non-regular files) followed by a path-based `readFile`. The two operations resolve the path independently, so anything swapped in between the check and the read is acted on — a classic time-of-check-to-time-of-use race. CodeQL flagged it as `js/file-system-race` (high).
 
 ## Symptoms
 
@@ -56,9 +56,11 @@ try {
 }
 try {
   const stats = await handle.stat()
-  if (stats.isFile() === false || isExecutable) throw new Error(...)
+  if (stats.isFile() === false) throw new Error(...)
+  // Size check, then the mode: git's mode for a tracked path, else the handle's owner execute bit
+  const mode = gitMode ?? (isExecutable ? '100755' : '100644')
   const content = await handle.readFile()
-  // …decode…
+  // …decode, return {path, content, mode}…
 } finally {
   await handle.close()
 }
@@ -66,7 +68,9 @@ try {
 
 ## Why This Works
 
-`O_NOFOLLOW` makes `open` fail if the final path component is a symlink, so a symlink swap is rejected at open time rather than checked and then re-followed. Once the handle is open it refers to a specific inode; `handle.stat()` and `handle.readFile()` both operate on that inode, so there is no second path resolution to race against. The `finally` close releases the descriptor on every path, including the size/exec-bit rejections.
+`O_NOFOLLOW` makes `open` fail if the final path component is a symlink, so a symlink swap is rejected at open time rather than checked and then re-followed. Once the handle is open it refers to a specific inode; `handle.stat()` and `handle.readFile()` both operate on that inode, so there is no second path resolution to race against. The `finally` close releases the descriptor on every path, including the size rejection.
+
+Executable files are regular files, so they pass the same checks and keep their mode: a tracked path carries the mode git reports in the raw diff (`100644` or `100755`), and an untracked file takes it from the owner execute bit of the opened handle. Symlinks (`120000`) and gitlinks (`160000`) are still refused, both by the raw-diff mode check and by `O_NOFOLLOW`.
 
 ## Recurrence (2026-08-07): the synchronous shape in a second module
 
@@ -99,7 +103,7 @@ The original prevention rule named `lstat` and `readFile`, so a reviewer scannin
 - For any security-relevant file read, prefer a single `open` + descriptor-based `stat`/`read` over a path-based check followed by a path-based read. This applies to every variant of the pattern: `lstat`/`stat`/`statSync` paired with `readFile`/`open`/`openSync`, async or sync.
 - The smell is **two filesystem calls that each take a path**, where the second acts on what the first checked. Match on that shape, not on a list of function names.
 - Apply it wherever the path is attacker- or model-influenceable — including files written by an agent under test, not only files from an untrusted checkout.
-- Pin the behavior with a test that a symlink at the path fails `open` (rejected as "only regular files may be reconstructed"), and that oversized/exec files are rejected from the handle stat before the read is ever issued.
+- Pin the behavior with a test that a symlink at the path fails `open` (rejected as "only regular files may be reconstructed"), and that oversized files are rejected from the handle stat before the read is ever issued. A separate test pins that an executable is accepted and carries `100755`.
 
 ## Related Issues
 
