@@ -510,13 +510,14 @@ describe('the content attribute list', () => {
         }),
       ),
       exported(tool({input: {path: 'a'}, result: {content: 'body'}})),
+      exported(invoke({outputTexts: ['answer']})),
     ]
 
-    // #then every `gen_ai.*` content attribute they set is in the list, and every one in the list was set by one of them (the agent span sets only the prompt, the same input attribute)
+    // #then every `gen_ai.*` and Langfuse input/output content attribute they set is in the list, and every one in the list was set by one of them (the agent span sets the prompt under both input names, and its answer as the Langfuse output)
     const contentLike = new Set(
       spans.flatMap(span =>
         Object.keys(span.attributes).filter(name =>
-          /^gen_ai\.(?:input\.messages|output\.messages|system_instructions|tool\.definitions|tool\.call\.(?:arguments|result))$/.test(
+          /^(?:gen_ai\.(?:input\.messages|output\.messages|system_instructions|tool\.definitions|tool\.call\.(?:arguments|result))|langfuse\.observation\.(?:input|output))$/.test(
             name,
           ),
         ),
