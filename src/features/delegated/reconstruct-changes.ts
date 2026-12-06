@@ -1,7 +1,7 @@
 import type {Result} from '@bfra.me/es/result'
 import type {ExecAdapter} from '../../services/setup/types.js'
 import type {Logger} from '../../shared/logger.js'
-import type {FileChange} from './types.js'
+import type {FileChange, FileChangeMode} from './types.js'
 
 import {Buffer} from 'node:buffer'
 import {constants as fsConstants} from 'node:fs'
@@ -16,13 +16,18 @@ import {FILE_VALIDATION} from './types.js'
 const SHA1_PATTERN = /^[0-9a-f]{40}$/i
 const ZERO_MODE = '000000'
 const REGULAR_FILE_MODE = '100644'
+const EXECUTABLE_FILE_MODE = '100755'
 const UTF8_DECODER = new TextDecoder('utf-8', {fatal: true})
 /** Bound on each reconstruction git call. A stalled git is killed (its process group), not abandoned. */
 export const RECONSTRUCT_GIT_TIMEOUT_MS = 60_000
 
+/** The only blob modes a reconstructed change may carry; symlinks and gitlinks are refused. */
+type RegularFileMode = typeof REGULAR_FILE_MODE | typeof EXECUTABLE_FILE_MODE
+
 interface RawDiffEntry {
   readonly oldMode: string
-  readonly newMode: string
+  /** Null for an untracked file: git has not seen it, so its mode is read from the workspace file. */
+  readonly newMode: string | null
   readonly status: string
   readonly path: string
 }
@@ -133,15 +138,16 @@ export async function reconstructChanges(
 
     const changes: FileChange[] = []
     for (const entry of entries) {
-      validateEntryModes(entry)
+      const mode = validateEntryModes(entry)
       validateWorkspacePath(entry.path)
 
       if (entry.status === 'D') {
-        changes.push({path: entry.path, deleted: true})
+        // A deletion keeps the mode the path had on the trusted base; `validateEntryModes` always yields one for it.
+        changes.push({path: entry.path, deleted: true, ...(mode === null ? {} : {mode})})
         continue
       }
 
-      changes.push(await readContentChange(repoRoot, entry.path))
+      changes.push(await readContentChange(repoRoot, entry.path, mode))
     }
 
     const validation = validateFiles(changes)
@@ -187,12 +193,7 @@ function mergeRawDiffAndUntracked(
 
   for (const path of untrackedPaths) {
     if (entriesByPath.has(path) === false) {
-      entriesByPath.set(path, {
-        oldMode: ZERO_MODE,
-        newMode: REGULAR_FILE_MODE,
-        status: 'A',
-        path,
-      })
+      entriesByPath.set(path, {oldMode: ZERO_MODE, newMode: null, status: 'A', path})
     }
   }
 
@@ -249,19 +250,9 @@ function parseRawDiff(stdout: string): RawDiffEntry[] {
       throw new Error('Malformed git diff output: missing changed path')
     }
 
+    // The diff runs with `--raw`, so every entry carries its modes. A name-status entry has none, and no mode is guessed.
     if (header.startsWith(':') === false) {
-      if (header !== 'A' && header !== 'M' && header !== 'D') {
-        throw new Error(`${path}: only added, modified, and deleted paths are supported`)
-      }
-
-      entries.push({
-        oldMode: header === 'A' ? ZERO_MODE : REGULAR_FILE_MODE,
-        newMode: header === 'D' ? ZERO_MODE : REGULAR_FILE_MODE,
-        status: header,
-        path,
-      })
-      index += 2
-      continue
+      throw new Error(`${path}: the diff entry carries no file modes`)
     }
 
     const headerParts = header.split(' ')
@@ -283,25 +274,43 @@ function parseRawDiff(stdout: string): RawDiffEntry[] {
   return entries
 }
 
-function validateEntryModes(entry: RawDiffEntry): void {
+function isRegularFileMode(mode: string | null): mode is RegularFileMode {
+  return mode === REGULAR_FILE_MODE || mode === EXECUTABLE_FILE_MODE
+}
+
+/**
+ * Refuse any entry that is not a regular file on every side it has, and return the mode the change must carry: the old
+ * mode for a deletion, the new mode for an addition or modification, or null for an untracked file (its mode comes from
+ * the workspace file).
+ */
+function validateEntryModes(entry: RawDiffEntry): RegularFileMode | null {
   if (entry.status !== 'A' && entry.status !== 'M' && entry.status !== 'D') {
     throw new Error(`${entry.path}: only added, modified, and deleted paths are supported`)
   }
 
-  const modes = [entry.oldMode, entry.newMode].filter(mode => mode !== ZERO_MODE)
-  if (modes.some(mode => mode !== REGULAR_FILE_MODE)) {
-    throw new Error(`${entry.path}: only regular file mode ${REGULAR_FILE_MODE} is supported`)
+  const modes = [entry.oldMode, entry.newMode].filter(mode => mode !== ZERO_MODE && mode !== null)
+  if (modes.some(mode => isRegularFileMode(mode) === false)) {
+    throw new Error(
+      `${entry.path}: only regular file modes ${REGULAR_FILE_MODE} and ${EXECUTABLE_FILE_MODE} are supported`,
+    )
   }
 
-  if (entry.status === 'A' && (entry.oldMode !== ZERO_MODE || entry.newMode !== REGULAR_FILE_MODE)) {
+  if (entry.status === 'A') {
+    if (entry.oldMode === ZERO_MODE && (entry.newMode === null || isRegularFileMode(entry.newMode))) {
+      return entry.newMode
+    }
     throw new Error(`${entry.path}: added entries must be regular files`)
   }
-  if (entry.status === 'M' && (entry.oldMode !== REGULAR_FILE_MODE || entry.newMode !== REGULAR_FILE_MODE)) {
+  if (entry.status === 'M') {
+    if (isRegularFileMode(entry.oldMode) && isRegularFileMode(entry.newMode)) {
+      return entry.newMode
+    }
     throw new Error(`${entry.path}: modified entries must remain regular files`)
   }
-  if (entry.status === 'D' && (entry.oldMode !== REGULAR_FILE_MODE || entry.newMode !== ZERO_MODE)) {
-    throw new Error(`${entry.path}: deleted entries must be regular files`)
+  if (isRegularFileMode(entry.oldMode) && entry.newMode === ZERO_MODE) {
+    return entry.oldMode
   }
+  throw new Error(`${entry.path}: deleted entries must be regular files`)
 }
 
 function validateWorkspacePath(relativePath: string): void {
@@ -320,7 +329,15 @@ function validateWorkspacePath(relativePath: string): void {
   }
 }
 
-async function readContentChange(repoRoot: string, relativePath: string): Promise<FileChange> {
+/**
+ * Read one workspace file as a content change. `gitMode` is the mode git reported for it; null (an untracked file) takes
+ * the mode from the opened handle, as `git add` would: executable when the owner execute bit is set.
+ */
+async function readContentChange(
+  repoRoot: string,
+  relativePath: string,
+  gitMode: RegularFileMode | null,
+): Promise<FileChange> {
   const workspaceRoot = resolve(repoRoot)
   const filePath = resolve(workspaceRoot, relativePath)
   if (filePath !== workspaceRoot && filePath.startsWith(`${workspaceRoot}${sep}`) === false) {
@@ -339,10 +356,11 @@ async function readContentChange(repoRoot: string, relativePath: string): Promis
 
   try {
     const stats = await handle.stat()
-    const isExecutable = typeof stats.mode === 'number' && (stats.mode & 0o111) !== 0
-    if (stats.isFile() === false || isExecutable) {
+    if (stats.isFile() === false) {
       throw new Error(`${relativePath}: only regular files may be reconstructed`)
     }
+    const isExecutable = typeof stats.mode === 'number' && (stats.mode & 0o100) !== 0
+    const mode: FileChangeMode = gitMode ?? (isExecutable ? EXECUTABLE_FILE_MODE : REGULAR_FILE_MODE)
 
     // Reject oversized files by their on-disk size before reading, so a single
     // large file is not pulled into memory only to be rejected by validateFiles.
@@ -352,9 +370,9 @@ async function readContentChange(repoRoot: string, relativePath: string): Promis
 
     const content = await handle.readFile()
     try {
-      return {path: relativePath, content: UTF8_DECODER.decode(content)}
+      return {path: relativePath, content: UTF8_DECODER.decode(content), mode}
     } catch {
-      return {path: relativePath, content: Buffer.from(content).toString('base64'), encoding: 'base64'}
+      return {path: relativePath, content: Buffer.from(content).toString('base64'), encoding: 'base64', mode}
     }
   } finally {
     await handle.close()
