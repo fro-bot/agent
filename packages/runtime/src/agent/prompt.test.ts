@@ -2218,11 +2218,21 @@ const FILE_PROTOCOL = [
   'The human who invoked you will ONLY see what you write to the response file',
 ] as const
 
+/** A PR or issue body passed inline reaches GitHub with its shell escapes literal (PR #2560); a quoted heredoc does not. */
+const HEREDOC_DELIMITER_CLAUSE = 'Choose a heredoc delimiter that does not appear in the body.'
+
+const PROVISIONED_PR_BODY_RULE =
+  "Pass the PR body to `gh pr create` through `--body-file -` and a quoted heredoc (`<<'EOF'` ... `EOF`), never inline in a shell argument. Choose a heredoc delimiter that does not appear in the body."
+
+const GH_OPERATIONS_CREATE_BODY_RULE =
+  "Pass the body of a PR or issue you create with `gh pr create` or `gh issue create` through `--body-file -` and a quoted heredoc (`<<'EOF'` ... `EOF`), never inline in a shell argument. Choose a heredoc delimiter that does not appear in the body."
+
 /** What a `file-convention` run that holds the credential is told: `gh` and `git` for the work, never for the reply. */
 const PROVISIONED_FILE = [
   '- **Work with a provisioned credential.**',
   'When the selector carries `credential: provisioned`, `gh` and `git` are authenticated for the work a mention asks for',
   'create a branch, commit, `git push` it, and open a PR with `gh pr create`',
+  PROVISIONED_PR_BODY_RULE,
   'Never post your reply, comment or review with `gh`',
   'your reply goes only in the response file, and the Action posts it',
   'it comes from the issue body when `run_summary.event` is `issues` (opened or edited), and from the triggering comment when it is `issue_comment`, `pull_request_review_comment` or `discussion_comment`',
@@ -2878,6 +2888,28 @@ describe('delivery and surface parity', () => {
         // #and the provisioned run gets gh and git for the work, with the reply kept in the response file
         for (const rule of PROVISIONED_FILE) expect(policy).toContain(rule)
         expect(policy).not.toContain('addDiscussionComment')
+      })
+
+      it('tells a provisioned run to pass a PR body through --body-file and a quoted heredoc, never inline', () => {
+        // #given the policy
+        const policy = buildSystemPolicy()
+
+        // #then the provisioned-credential bullet carries the body rule next to the `gh pr create` grant
+        const bullet = policy.split('\n').find(line => line.startsWith('- **Work with a provisioned credential.**'))
+        expect(bullet).toContain(PROVISIONED_PR_BODY_RULE)
+        // #and it keeps the delimiter instruction: a body line equal to the delimiter would truncate the body
+        expect(bullet).toContain(HEREDOC_DELIMITER_CLAUSE)
+      })
+
+      it('tells a model-gh run to pass a PR or issue body through --body-file and a quoted heredoc, never inline', () => {
+        // #given the policy
+        const policy = buildSystemPolicy()
+
+        // #then the GitHub Operations bullet for every other run carries the body rule
+        const bullet = policy.split('\n').find(line => line.startsWith('- In every other run:'))
+        expect(bullet).toContain(GH_OPERATIONS_CREATE_BODY_RULE)
+        // #and it keeps the delimiter instruction: a body line equal to the delimiter would truncate the body
+        expect(bullet).toContain(HEREDOC_DELIMITER_CLAUSE)
       })
     })
 
