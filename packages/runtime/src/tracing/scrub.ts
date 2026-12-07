@@ -47,8 +47,9 @@ export const DEFAULT_CONTENT_LIMITS: ContentLimits = {
 
 /**
  * The attributes that carry captured content (the model's input, output, instructions and tool definitions, and a call's
- * arguments and result), as `genai-attributes.ts` sets them. The exporter may omit one of these, and only these, to bring an
- * oversized span under the collector's body limit; identity, outcome, marker and every other attribute is never a candidate.
+ * arguments and result), as `genai-attributes.ts` sets them, and the Langfuse observation input and output that carry the same
+ * brief and answer on an agent span. The exporter may omit one of these, and only these, to bring an oversized span under the
+ * collector's body limit; identity, outcome, marker and every other attribute is never a candidate.
  */
 export const CONTENT_ATTRIBUTE_NAMES = [
   'gen_ai.input.messages',
@@ -57,6 +58,8 @@ export const CONTENT_ATTRIBUTE_NAMES = [
   'gen_ai.tool.definitions',
   'gen_ai.tool.call.arguments',
   'gen_ai.tool.call.result',
+  'langfuse.observation.input',
+  'langfuse.observation.output',
 ] as const
 
 /** Added to a cut string; counted against the bound so the result stays under it. */

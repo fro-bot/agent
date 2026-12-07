@@ -68,8 +68,8 @@ export function validateFiles(files: readonly FileChange[]): {valid: boolean; er
       errors.push(pathResult.reason)
     }
 
-    if (file.mode != null && file.mode !== '100644') {
-      errors.push(`${file.path}: only regular file mode 100644 is supported`)
+    if (file.mode != null && file.mode !== '100644' && file.mode !== '100755') {
+      errors.push(`${file.path}: only regular file modes 100644 and 100755 are supported`)
     }
 
     if (file.type != null && file.type !== 'blob') {
@@ -142,7 +142,7 @@ export async function createCommit(octokit: Octokit, options: CommitOptions, log
       if (file.deleted === true) {
         return {
           path: file.path,
-          mode: '100644' as const,
+          mode: file.mode ?? ('100644' as const),
           type: 'blob' as const,
           sha: null,
         }
@@ -162,7 +162,7 @@ export async function createCommit(octokit: Octokit, options: CommitOptions, log
 
       return {
         path: file.path,
-        mode: '100644' as const,
+        mode: file.mode ?? ('100644' as const),
         type: 'blob' as const,
         sha: blob.sha,
       }

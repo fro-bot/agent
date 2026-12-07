@@ -1,9 +1,11 @@
 ---
 type: architecture
-last-updated: "2026-11-30"
-updated-by: "b4bd0a93"
+last-updated: "2026-12-07"
+updated-by: "293b21ed"
 sources:
   - src/harness/phases/sandbox-lifecycle.ts
+  - src/harness/phases/delivery-check.ts
+  - src/harness/config/outputs.ts
   - src/services/setup/sandbox-preflight.ts
   - packages/runtime/src/agent/key-proxy.ts
   - packages/runtime/src/session/generation.ts
@@ -218,7 +220,7 @@ Configuration parsing also lives here: `settings.ts` accepts source-labelled val
 
 **Features** — `agent/` bridges the runtime prompt builder with GitHub-specific context and the output-mode resolver (see [[Prompt Architecture]]). `triggers/` implements event routing and skip-condition logic, including the PR review opt-out label handled in `skip-conditions-pr.ts` (see [[Execution Lifecycle]]). `comments/` and `reviews/` handle GitHub comment and PR review posting. `context/` hydrates issue/PR data via GraphQL. `observability/` collects metrics and generates run summaries. `attachments/` processes file attachments. `delegated/` (RFC-010) manages branch, commit, and PR operations via the GitHub Git Data API, and hosts the **brokered push** state machine that commits an agent's fix directly to a same-repo PR head branch on a trusted comment trigger, without ever handing the agent a credential (see [[Execution Lifecycle]] and [[Setup and Configuration]]).
 
-**Harness** — `run.ts` orchestrates the full execution lifecycle through discrete phases, including the lock acquisition phase and the drain step that holds teardown open until owned background work settles. `post.ts` handles the post-action cache save, gated on the persistence outcome and metadata flags that cleanup wrote to action state. `outcome.ts` reduces delivery success plus four verification facts into the run's final `invocation-outcome`, which is where the `incomplete` state — a useful result may exist, but this invocation cannot certify completion — is decided. `config/` parses action inputs, publishes outputs, and manages the state keys that cross the main-step/post-hook process boundary (see [[Execution Lifecycle]]).
+**Harness** — `run.ts` orchestrates the full execution lifecycle through discrete phases, including the lock acquisition phase and the drain step that holds teardown open until owned background work settles. `post.ts` handles the post-action cache save, gated on the persistence outcome and metadata flags that cleanup wrote to action state. `outcome.ts` reduces delivery success plus four verification facts into the run's final `invocation-outcome`, which is where the `incomplete` state — a useful result may exist, but this invocation cannot certify completion — is decided. Two later readings feed the final outputs. On a `model-gh` run that declared `expect-delivery`, `phases/delivery-check.ts` reads GitHub back after the run and fails the job unless the declared deliverable is a write by the run's own identity (see [[Prompt Architecture]]). The V2 release phase (`phases/release-v2.ts`) reads the run's token usage and cost only once the directory is confirmed quiet, because a turn still running has not finished adding to them; `run.ts` publishes those figures (including delegated subagents) and the model as step outputs, and a figure that is not known is left empty rather than reported as zero. `config/` parses action inputs, publishes outputs, and manages the state keys that cross the main-step/post-hook process boundary (see [[Execution Lifecycle]]).
 
 ## Codemap Reference
 
