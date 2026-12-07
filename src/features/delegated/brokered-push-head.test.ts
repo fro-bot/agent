@@ -1,5 +1,5 @@
 import {execFileSync} from 'node:child_process'
-import {mkdirSync, mkdtempSync, rmSync, writeFileSync} from 'node:fs'
+import {mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
 
@@ -155,6 +155,103 @@ describe('checkBrokeredPushWorkspaceHead', () => {
       'Brokered push workspace HEAD check',
       expect.objectContaining({headSha, trustedIsAncestor: false, decision: 'refused'}),
     )
+  })
+
+  it('refuses a merge stopped before its commit, although HEAD is still the trusted head', async () => {
+    // #given a clean non-fast-forward merge of main that stopped before committing
+    git(repoRoot, 'merge', '--no-commit', '--no-ff', 'main')
+    expect(git(repoRoot, 'rev-parse', 'HEAD')).toBe(trustedHeadSha)
+    expect(readFileSync(path.join(repoRoot, 'docs/main-only.md'), 'utf8')).toBe('main\n')
+
+    // #when the workspace head is checked
+    const result = await check()
+
+    // #then both ancestry checks pass, yet the in-progress merge refuses and is logged
+    expect(result.success && result.data.kind).toBe('moved')
+    expect(result.success && result.data.kind === 'moved' ? result.data.reason : '').toContain('merge')
+    expect(logger.info).toHaveBeenCalledWith(
+      'Brokered push workspace HEAD check',
+      expect.objectContaining({
+        headSha: trustedHeadSha,
+        trustedIsAncestor: true,
+        mergeCount: 0,
+        inProgress: ['MERGE_HEAD'],
+        decision: 'refused',
+      }),
+    )
+  })
+
+  it('refuses a rebase stopped on a conflict', async () => {
+    // #given a local commit that conflicts with main, rebased onto main and left stopped
+    commitFile(repoRoot, 'docs/main-only.md', 'local\n', 'local conflicting edit')
+    expect(() => git(repoRoot, 'rebase', 'main')).toThrow()
+
+    // #when the workspace head is checked
+    const result = await check()
+
+    // #then the in-progress rebase is refused and named
+    expect(result.success && result.data.kind).toBe('moved')
+    expect(logger.info).toHaveBeenCalledWith(
+      'Brokered push workspace HEAD check',
+      expect.objectContaining({inProgress: ['rebase-merge'], decision: 'refused'}),
+    )
+  })
+
+  it('refuses a cherry-pick stopped on a conflict, although HEAD descends from the trusted head', async () => {
+    // #given a local commit that conflicts with the commit being cherry-picked from main
+    commitFile(repoRoot, 'docs/main-only.md', 'local\n', 'local conflicting edit')
+    expect(() => git(repoRoot, 'cherry-pick', 'main')).toThrow()
+
+    // #when the workspace head is checked
+    const result = await check()
+
+    // #then trusted is an ancestor with no merge commit, but the in-progress cherry-pick refuses
+    expect(result.success && result.data.kind).toBe('moved')
+    expect(logger.info).toHaveBeenCalledWith(
+      'Brokered push workspace HEAD check',
+      expect.objectContaining({
+        trustedIsAncestor: true,
+        mergeCount: 0,
+        inProgress: ['CHERRY_PICK_HEAD'],
+        decision: 'refused',
+      }),
+    )
+  })
+
+  it('allows a cherry-pick that was committed on top of the trusted head', async () => {
+    // #given a clean cherry-pick of main's commit, completed
+    git(repoRoot, 'cherry-pick', 'main')
+
+    // #when the workspace head is checked
+    const result = await check()
+
+    // #then the merge-free descendant is allowed with no in-progress state
+    expect(result).toEqual({success: true, data: {kind: 'ok'}})
+    expect(logger.info).toHaveBeenCalledWith(
+      'Brokered push workspace HEAD check',
+      expect.objectContaining({inProgress: [], decision: 'allowed'}),
+    )
+  })
+
+  it('finds the in-progress state from a linked worktree', async () => {
+    // #given a linked worktree whose merge stopped before its commit
+    const linked = path.join(repoRoot, '..', `${path.basename(repoRoot)}-linked`)
+    git(repoRoot, 'worktree', 'add', '--detach', linked, trustedHeadSha)
+    try {
+      git(linked, 'merge', '--no-commit', '--no-ff', 'main')
+
+      // #when the linked worktree is checked
+      const result = await checkBrokeredPushWorkspaceHead(createExecAdapter(), trustedHeadSha, linked, logger)
+
+      // #then the per-worktree MERGE_HEAD is found
+      expect(result.success && result.data.kind).toBe('moved')
+      expect(logger.info).toHaveBeenCalledWith(
+        'Brokered push workspace HEAD check',
+        expect.objectContaining({inProgress: ['MERGE_HEAD']}),
+      )
+    } finally {
+      git(repoRoot, 'worktree', 'remove', '--force', linked)
+    }
   })
 
   it('fails closed when HEAD cannot be read', async () => {
