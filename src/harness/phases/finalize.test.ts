@@ -1215,6 +1215,40 @@ describe('runFinalize file-convention delivery', () => {
     expect(mocks.runResponsePost).not.toHaveBeenCalled()
   })
 
+  it('tells the operator the workspace moved and that nothing was pushed', async () => {
+    // #given a successful eligible execution whose workspace HEAD left the trusted head
+    const bootstrap = createBootstrap({trustedHeadSha: 'a'.repeat(40)})
+    const routing = createEligibleRouting()
+    const execution = createExecution({success: true, commentsPosted: 0})
+    const metrics = createMetrics()
+    mocks.runBrokeredPush.mockResolvedValue({
+      kind: 'fail-loud',
+      failureClass: 'workspace-moved',
+      reason: 'The workspace HEAD deadbeef is not the trusted pull request head',
+    })
+    mocks.postComment.mockResolvedValue({commentId: 1, created: true, updated: false, url: 'https://example.com/1'})
+
+    // #when finalize runs
+    const exitCode = await runFinalize(
+      bootstrap,
+      routing,
+      cacheRestore,
+      execution,
+      metrics,
+      Date.now(),
+      createMockLogger(),
+    )
+
+    // #then the comment names the class and says nothing was pushed, without the raw reason
+    expect(exitCode).toBe(1)
+    const [, , errorOptions] = mocks.postComment.mock.calls[0] as [unknown, CommentTarget, {readonly body: string}]
+    expect(errorOptions.body).toContain('Brokered push failure (workspace-moved)')
+    expect(errorOptions.body).toContain('Nothing was pushed')
+    expect(errorOptions.body).not.toContain('deadbeef')
+    expect(mocks.setFailed).toHaveBeenCalledWith(expect.stringContaining('deadbeef'))
+    expect(mocks.runResponsePost).not.toHaveBeenCalled()
+  })
+
   it('posts the validation failure class and offending paths without exposing the raw reason', async () => {
     // #given a successful eligible execution whose brokered validation rejects a changed path
     const bootstrap = createBootstrap({trustedHeadSha: 'a'.repeat(40)})
