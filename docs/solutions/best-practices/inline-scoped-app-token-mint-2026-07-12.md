@@ -1,7 +1,7 @@
 ---
 title: Mint a scoped App installation token inline when an injectable step needs a credential
 date: 2026-07-12
-last_updated: 2026-11-23
+last_updated: 2026-12-05
 category: best-practices
 module: harness-release
 problem_type: best_practice
@@ -25,11 +25,13 @@ tags:
 
 # Mint a scoped App installation token inline when an injectable step needs a credential
 
+> **Superseded in part (#2547).** No workflow in this repository mints an App token any more. #2547 deleted the mint step in `.github/workflows/fro-bot.yaml`, `scripts/harness/mint-app-token.ts` and its tests. Direct `schedule` and `workflow_dispatch` runs now use `FRO_BOT_PAT` for checkout and for the agent's `github-token` (the `Checkout repository` step's `token:` and the `Run Fro Bot` step's `github-token` in `.github/workflows/fro-bot.yaml`); only release-tag narration uses `github.token`. The pattern below still holds as guidance for a step that needs a narrower credential than a PAT. The Context, Scope and reference-implementation notes that name the script and `fro-bot.yaml` describe the removed flow.
+
 ## Context
 
-Direct autonomous Fro Bot runs hand a prompt-injectable agent step a GitHub credential. The previous credential was `FRO_BOT_PAT`, a durable, broadly-scoped personal access token. A GitHub App installation token minted inline, inside the same job and before the agent step, replaces it: the permission set is fixed and the TTL is roughly one hour. The agent gets that short-lived token through a masked step output.
+Until #2547, direct autonomous Fro Bot runs handed a prompt-injectable agent step a short-lived GitHub App installation token instead of `FRO_BOT_PAT`, a durable, broadly-scoped personal access token. The token was minted inline, inside the same job and before the agent step: the permission set was fixed and the TTL roughly one hour. The agent got it through a masked step output.
 
-The one workflow that calls the script is `.github/workflows/fro-bot.yaml`.
+#2547 went back to the PAT so that a dispatch with a custom prompt can push a branch and open a PR (`output-mode: branch-pr`); under the App-token flow it ran in `working-dir` mode and could not. The durable-PAT exposure this doc describes is therefore back for those runs. The one workflow that called the script was `.github/workflows/fro-bot.yaml`.
 
 This sits on the credential-minimization ladder: scrub copies of a credential from the environment (hygiene) → mint a short-lived, narrowly-scoped token per run (minimization) → remove the credential from the untrusted step entirely when its only use is posting a result (removal — see `docs/solutions/best-practices/response-file-is-untrusted-input-2026-07-11.md`). Inline minting is the middle rung: for use when the untrusted step genuinely needs creation/push agency, not just the ability to report a result.
 
@@ -41,15 +43,15 @@ The shipped pattern is a checklist, not just a single trick:
 - **Key scoped to the mint step's env only**, never job-level — apply `core.setSecret` immediately on reading the key, before any parsing touches it.
 - **Constant-class error messages**: never interpolate a caught error, the PEM contents, or an API response body into a thrown error or log line.
 - **All-or-nothing echo validation**: validate the response's `permissions` (the requested set plus the implied `metadata: read` grant every installation token carries — see the companion doc, `docs/solutions/logic-errors/app-token-echo-includes-implied-metadata-read-2026-07-12.md`) and `expires_at`. Any extra, missing, or different grant rejects the whole mint. A request that names `repositories` must also validate that echo (exactly the intended repository, nothing broader).
-- **Mint as late as possible, but before any untrusted step**: run checkout and setup on the default `GITHUB_TOKEN` (`contents: read` is enough for those), so the minted token's short TTL goes on the actual work rather than sitting idle. The mint still has to come before the agent step, so no step after the agent ever receives the App key. In `fro-bot.yaml` it is the step immediately before `Run Fro Bot`, after the budget computation, and the agent budget is capped at 45 minutes on those App-token runs (other runs keep 60) so the run fits inside the ~60-minute TTL. See `same-job-phase-split-not-a-security-boundary-2026-07-04.md`, "Mint before the agent, not after".
+- **Mint as late as possible, but before any untrusted step**: run checkout and setup on the default `GITHUB_TOKEN` (`contents: read` is enough for those), so the minted token's short TTL goes on the actual work rather than sitting idle. The mint still has to come before the agent step, so no step after the agent ever receives the App key. In `fro-bot.yaml` (until #2547) it was the step immediately before `Run Fro Bot`, after the budget computation, and the agent budget was capped at 45 minutes on those App-token runs (other runs kept 60) so the run fit inside the ~60-minute TTL. That cap (`app_token_max_budget_ms`, `MINT_APP_TOKEN`) went with the mint; the budget step now has the single 60-minute ceiling (`max_budget_ms` in `.github/workflows/fro-bot.yaml`). If you adopt this pattern elsewhere, size the agent deadline against the token TTL the same way. See `same-job-phase-split-not-a-security-boundary-2026-07-04.md`, "Mint before the agent, not after".
 - **Fail closed**: any mint failure stops the job before the untrusted step runs. There is no durable fallback token to fall back to.
 - **Zero new dependencies**: an RS256 App JWT is roughly 15 lines of `node:crypto` — no new library is warranted for this.
 
-Reference implementation: `scripts/harness/mint-app-token.ts`.
+Reference implementation (deleted in #2547; recover it from git history, e.g. `git show 0ad6e079^:scripts/harness/mint-app-token.ts`): `scripts/harness/mint-app-token.ts`.
 
-### Scope
+### Scope (the removed script)
 
-The script has one profile. It requests the owner-wide permission set (`contents`, `pull_requests`, `issues: write`; `security_events`, `vulnerability_alerts: read`), sends no `repositories`, and validates the permissions echo and the token's `expires_at` (non-empty, in the future, within the one-hour cap). `.github/workflows/fro-bot.yaml` runs it for direct autonomous `schedule`/`workflow_dispatch` runs and passes the minted token to the action as `github-token`. The App private key stays in the mint step's own `env:`; the action never receives it. The bound is the permission set and the ~1 hour TTL, not a single-repository scope.
+The script had one profile. It requested the owner-wide permission set (`contents`, `pull_requests`, `issues: write`; `security_events`, `vulnerability_alerts: read`), sent no `repositories`, and validated the permissions echo and the token's `expires_at` (non-empty, in the future, within the one-hour cap). `.github/workflows/fro-bot.yaml` ran it for direct autonomous `schedule`/`workflow_dispatch` runs and passed the minted token to the action as `github-token`. The App private key stayed in the mint step's own `env:`; the action never received it. The bound was the permission set and the ~1 hour TTL, not a single-repository scope.
 
 ## Why This Matters
 
@@ -63,7 +65,7 @@ A durable PAT reaching a prompt-injectable step is a standing liability: if that
 
 ## Examples
 
-Mint step shape (illustrative, not the full script):
+Mint step shape (illustrative, not the full script; the script is the one deleted in #2547):
 
 ```yaml
 - name: Mint scoped App installation token
@@ -89,7 +91,7 @@ if (!deepEqual(response.permissions, PERMISSIONS_ECHO) || !expiryOk) {
 }
 ```
 
-What this replaces:
+What this replaced, and what `fro-bot.yaml` uses again since #2547:
 
 ```yaml
 # before: a durable, broadly-scoped PAT reaching the untrusted merge step

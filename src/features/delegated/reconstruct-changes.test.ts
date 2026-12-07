@@ -4,7 +4,7 @@ import type {ExecAdapter} from '../../services/setup/types.js'
 
 import {Buffer} from 'node:buffer'
 import {execFileSync} from 'node:child_process'
-import {lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs'
+import {chmodSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs'
 import * as fs from 'node:fs/promises'
 import * as os from 'node:os'
 import * as path from 'node:path'
@@ -28,10 +28,14 @@ function createMockExecAdapter(
   stderr = '',
   untrackedStdout = '',
   stageStdout = '',
+  fileModeConfig: {readonly stdout: string; readonly exitCode: number} = {stdout: '', exitCode: 1},
 ): ExecAdapter {
   return {
     exec: vi.fn().mockResolvedValue(0),
     getExecOutput: vi.fn().mockImplementation(async (_command: string, args?: string[]) => {
+      if (args?.includes('config') === true) {
+        return {stdout: fileModeConfig.stdout, stderr: '', exitCode: fileModeConfig.exitCode}
+      }
       if (args?.includes('--stage') === true) {
         return {stdout: stageStdout, stderr: '', exitCode: 0}
       }
@@ -106,8 +110,8 @@ describe('reconstructChanges', () => {
       data: {
         kind: 'changes',
         changes: [
-          {path: 'src/added.ts', content: 'added content'},
-          {path: 'src/modified.ts', content: 'modified content'},
+          {path: 'src/added.ts', content: 'added content', mode: '100644'},
+          {path: 'src/modified.ts', content: 'modified content', mode: '100644'},
         ],
       },
     })
@@ -204,7 +208,10 @@ describe('reconstructChanges', () => {
     const result = await reconstructChanges(execAdapter, TRUSTED_HEAD_SHA, '/workspace', logger)
 
     // #then the deletion is represented explicitly and the deleted path is not read
-    expect(result).toEqual({success: true, data: {kind: 'changes', changes: [{path: 'src/removed.ts', deleted: true}]}})
+    expect(result).toEqual({
+      success: true,
+      data: {kind: 'changes', changes: [{path: 'src/removed.ts', deleted: true, mode: '100644'}]},
+    })
     expect(fs.lstat).not.toHaveBeenCalled()
     expect(fs.readFile).not.toHaveBeenCalled()
   })
@@ -234,7 +241,9 @@ describe('reconstructChanges', () => {
       success: true,
       data: {
         kind: 'changes',
-        changes: [{path: 'src/binary.bin', content: binaryContent.toString('base64'), encoding: 'base64'}],
+        changes: [
+          {path: 'src/binary.bin', content: binaryContent.toString('base64'), encoding: 'base64', mode: '100644'},
+        ],
       },
     })
   })
@@ -250,7 +259,10 @@ describe('reconstructChanges', () => {
     // #then the net difference is preserved without consulting HEAD, origin, or branch metadata
     expect(result).toEqual({
       success: true,
-      data: {kind: 'changes', changes: [{path: 'src/alternate-history.ts', content: 'workspace content'}]},
+      data: {
+        kind: 'changes',
+        changes: [{path: 'src/alternate-history.ts', content: 'workspace content', mode: '100644'}],
+      },
     })
   })
 
@@ -320,7 +332,7 @@ describe('reconstructChanges', () => {
     // #then the untracked file is delivered as a normal content addition
     expect(result).toEqual({
       success: true,
-      data: {kind: 'changes', changes: [{path: 'src/new.ts', content: 'new content'}]},
+      data: {kind: 'changes', changes: [{path: 'src/new.ts', content: 'new content', mode: '100644'}]},
     })
   })
 
@@ -346,29 +358,196 @@ describe('reconstructChanges', () => {
       data: {
         kind: 'changes',
         changes: [
-          {path: 'src/modified.ts', content: 'modified content'},
-          {path: 'src/new.ts', content: 'new content'},
+          {path: 'src/modified.ts', content: 'modified content', mode: '100644'},
+          {path: 'src/new.ts', content: 'new content', mode: '100644'},
         ],
       },
     })
   })
 
-  it('rejects an untracked executable before reading its contents', async () => {
-    // #given an untracked file whose lstat mode is executable
-    const execAdapter = createMockExecAdapter('', 0, '', 'src/executable.ts\0')
+  it.each([
+    ['an executable', 0o100755, '100755'],
+    ['a regular file', 0o100644, '100644'],
+  ])('takes the mode of an untracked file from the workspace file: %s', async (_label, onDiskMode, expectedMode) => {
+    // #given an untracked file whose handle stat carries the on-disk mode
+    const execAdapter = createMockExecAdapter('', 0, '', 'src/new-script.sh\0')
     vi.mocked(fs.lstat).mockResolvedValue({
       isFile: () => true,
       isSymbolicLink: () => false,
-      mode: 0o100755,
+      mode: onDiskMode,
     } as Stats)
+    vi.mocked(fs.readFile).mockResolvedValue(Buffer.from('#!/bin/sh\n', 'utf8'))
 
     // #when reconstruction runs
     const result = await reconstructChanges(execAdapter, TRUSTED_HEAD_SHA, '/workspace', logger)
 
-    // #then the untracked executable is rejected before content reads
+    // #then the addition carries the on-disk mode, not a constant
+    expect(result).toEqual({
+      success: true,
+      data: {kind: 'changes', changes: [{path: 'src/new-script.sh', content: '#!/bin/sh\n', mode: expectedMode}]},
+    })
+  })
+
+  it('gives an untracked owner-executable file 100644 when core.fileMode is false', async () => {
+    // #given git's effective core.fileMode is false and the untracked file has its owner execute bit
+    const execAdapter = createMockExecAdapter('', 0, '', 'src/new-script.sh\0', '', {stdout: 'false\n', exitCode: 0})
+    vi.mocked(fs.lstat).mockResolvedValue({isFile: () => true, isSymbolicLink: () => false, mode: 0o100755} as Stats)
+    vi.mocked(fs.readFile).mockResolvedValue(Buffer.from('#!/bin/sh\n', 'utf8'))
+
+    // #when reconstruction runs
+    const result = await reconstructChanges(execAdapter, TRUSTED_HEAD_SHA, '/workspace', logger)
+
+    // #then the execute bit is ignored, as `git add` would ignore it
+    expect(result).toEqual({
+      success: true,
+      data: {kind: 'changes', changes: [{path: 'src/new-script.sh', content: '#!/bin/sh\n', mode: '100644'}]},
+    })
+    const configCall = vi.mocked(execAdapter.getExecOutput).mock.calls.find(([, args]) => args?.includes('config'))
+    expect(configCall?.[1]).toEqual(expect.arrayContaining(['--type=bool', '--get', 'core.fileMode']))
+  })
+
+  it('trusts the execute bit when core.fileMode is true, and reads the setting once per reconstruction', async () => {
+    // #given core.fileMode is true and two untracked executables
+    const execAdapter = createMockExecAdapter('', 0, '', 'a.sh\0b.sh\0', '', {stdout: 'true\n', exitCode: 0})
+    vi.mocked(fs.lstat).mockResolvedValue({isFile: () => true, isSymbolicLink: () => false, mode: 0o100755} as Stats)
+    vi.mocked(fs.readFile).mockResolvedValue(Buffer.from('x\n', 'utf8'))
+
+    // #when reconstruction runs
+    const result = await reconstructChanges(execAdapter, TRUSTED_HEAD_SHA, '/workspace', logger)
+
+    // #then both are 100755 and git config ran once
+    expect(result.success && result.data.kind === 'changes' && result.data.changes.map(change => change.mode)).toEqual([
+      '100755',
+      '100755',
+    ])
+    const configCalls = vi.mocked(execAdapter.getExecOutput).mock.calls.filter(([, args]) => args?.includes('config'))
+    expect(configCalls).toHaveLength(1)
+  })
+
+  it('does not read core.fileMode when nothing is untracked', async () => {
+    // #given only a tracked change
+    const execAdapter = createMockExecAdapter(rawDiffEntry('100755', '100755', 'M', 'run.sh'))
+    vi.mocked(fs.readFile).mockResolvedValue(Buffer.from('x\n', 'utf8'))
+
+    // #when reconstruction runs
+    await reconstructChanges(execAdapter, TRUSTED_HEAD_SHA, '/workspace', logger)
+
+    // #then git config is not consulted
+    const calls = vi.mocked(execAdapter.getExecOutput).mock.calls
+    expect(calls.some(([, args]) => args?.includes('config'))).toBe(false)
+  })
+
+  it('fails when git cannot report core.fileMode', async () => {
+    // #given an untracked file and a git config failure other than unset
+    const execAdapter = createMockExecAdapter('', 0, '', 'a.sh\0', '', {stdout: '', exitCode: 128})
+
+    // #when reconstruction runs
+    const result = await reconstructChanges(execAdapter, TRUSTED_HEAD_SHA, '/workspace', logger)
+
+    // #then no mode is guessed
     expect(result.success).toBe(false)
-    expect(result.success === false && result.error.message).toContain('regular files')
+    expect(result.success === false && result.error.message).toContain('core.fileMode')
+    expect(fs.open).not.toHaveBeenCalled()
+  })
+
+  it('keeps 100755 on both sides of a modified executable', async () => {
+    // #given a raw diff entry for a content change to a file that is executable on the trusted base
+    const execAdapter = createMockExecAdapter(
+      rawDiffEntry('100755', '100755', 'M', 'docs/scripts/transform-content.ts'),
+    )
+    vi.mocked(fs.readFile).mockResolvedValue(Buffer.from('changed\n', 'utf8'))
+
+    // #when reconstruction runs
+    const result = await reconstructChanges(execAdapter, TRUSTED_HEAD_SHA, '/workspace', logger)
+
+    // #then it succeeds and the change keeps the executable mode
+    expect(result).toEqual({
+      success: true,
+      data: {
+        kind: 'changes',
+        changes: [{path: 'docs/scripts/transform-content.ts', content: 'changed\n', mode: '100755'}],
+      },
+    })
+  })
+
+  it('accepts a new executable reported by the raw diff with mode 100755', async () => {
+    // #given an added file git records as executable
+    const execAdapter = createMockExecAdapter(rawDiffEntry('000000', '100755', 'A', 'scripts/new.sh'))
+    vi.mocked(fs.readFile).mockResolvedValue(Buffer.from('#!/bin/sh\n', 'utf8'))
+
+    // #when reconstruction runs
+    const result = await reconstructChanges(execAdapter, TRUSTED_HEAD_SHA, '/workspace', logger)
+
+    // #then the addition is delivered as 100755
+    expect(result).toEqual({
+      success: true,
+      data: {kind: 'changes', changes: [{path: 'scripts/new.sh', content: '#!/bin/sh\n', mode: '100755'}]},
+    })
+  })
+
+  it.each([
+    ['gaining the executable bit', '100644', '100755'],
+    ['losing the executable bit', '100755', '100644'],
+  ])('reports a mode change as the new mode: %s', async (_label, oldMode, newMode) => {
+    // #given a modified path whose raw diff shows differing modes
+    const execAdapter = createMockExecAdapter(rawDiffEntry(oldMode, newMode, 'M', 'scripts/run.sh'))
+    vi.mocked(fs.readFile).mockResolvedValue(Buffer.from('same content\n', 'utf8'))
+
+    // #when reconstruction runs
+    const result = await reconstructChanges(execAdapter, TRUSTED_HEAD_SHA, '/workspace', logger)
+
+    // #then the change carries the mode git reports for the workspace file
+    expect(result).toEqual({
+      success: true,
+      data: {kind: 'changes', changes: [{path: 'scripts/run.sh', content: 'same content\n', mode: newMode}]},
+    })
+  })
+
+  it('carries the mode of a deleted executable', async () => {
+    // #given a deleted executable
+    const execAdapter = createMockExecAdapter(rawDiffEntry('100755', '000000', 'D', 'scripts/old.sh'))
+
+    // #when reconstruction runs
+    const result = await reconstructChanges(execAdapter, TRUSTED_HEAD_SHA, '/workspace', logger)
+
+    // #then the deletion keeps the mode the path had on the base
+    expect(result).toEqual({
+      success: true,
+      data: {kind: 'changes', changes: [{path: 'scripts/old.sh', deleted: true, mode: '100755'}]},
+    })
+  })
+
+  it.each([
+    ['a regular file becoming a symlink', rawDiffEntry('100644', '120000', 'M', 'src/link')],
+    ['an executable becoming a gitlink', rawDiffEntry('100755', '160000', 'M', 'vendor/lib')],
+    ['a modified symlink', rawDiffEntry('120000', '120000', 'M', 'src/link')],
+    ['a deleted gitlink', rawDiffEntry('160000', '000000', 'D', 'vendor/lib')],
+    ['an added symlink', rawDiffEntry('000000', '120000', 'A', 'src/link')],
+    ['a typechange', rawDiffEntry('100755', '100644', 'T', 'src/x')],
+  ])('still rejects non-regular modes: %s', async (_label, stdout) => {
+    // #given a raw diff entry that is not a regular file on at least one side
+    const execAdapter = createMockExecAdapter(stdout)
+
+    // #when reconstruction runs
+    const result = await reconstructChanges(execAdapter, TRUSTED_HEAD_SHA, '/workspace', logger)
+
+    // #then it fails without touching the workspace
+    expect(result.success).toBe(false)
+    expect(fs.open).not.toHaveBeenCalled()
     expect(fs.readFile).not.toHaveBeenCalled()
+  })
+
+  it('refuses a name-status entry, which carries no modes', async () => {
+    // #given a diff in name-status form
+    const execAdapter = createMockExecAdapter('M\0src/x.ts\0')
+
+    // #when reconstruction runs
+    const result = await reconstructChanges(execAdapter, TRUSTED_HEAD_SHA, '/workspace', logger)
+
+    // #then no mode is invented for it
+    expect(result.success).toBe(false)
+    expect(result.success === false && result.error.message).toContain('modes')
+    expect(fs.open).not.toHaveBeenCalled()
   })
 
   it('rejects oversized regular files before reading their full contents', async () => {
@@ -431,6 +610,85 @@ describe('reconstructChanges', () => {
     expect(fs.readFile).not.toHaveBeenCalled()
   })
 
+  it('carries executable modes through a real repository: modified, mode-only, and new files', async () => {
+    // #given a real repository whose anchor holds two executables and a regular file
+    const repoRoot = mkdtempSync(path.join(os.tmpdir(), 'reconstruct-changes-modes-'))
+    try {
+      execFileSync('git', ['init', '-b', 'main'], {cwd: repoRoot})
+      execFileSync('git', ['config', 'user.name', 'Reconstruction Test'], {cwd: repoRoot})
+      execFileSync('git', ['config', 'user.email', 'reconstruction@example.test'], {cwd: repoRoot})
+      execFileSync('git', ['config', 'core.fileMode', 'true'], {cwd: repoRoot})
+      writeFileSync(path.join(repoRoot, 'run.sh'), '#!/bin/sh\necho one\n', {mode: 0o755})
+      writeFileSync(path.join(repoRoot, 'flip.sh'), '#!/bin/sh\necho flip\n', {mode: 0o755})
+      writeFileSync(path.join(repoRoot, 'plain.txt'), 'plain\n', {mode: 0o644})
+      execFileSync('git', ['add', '.'], {cwd: repoRoot})
+      execFileSync('git', ['commit', '-m', 'anchor'], {cwd: repoRoot})
+      const anchorSha = execFileSync('git', ['rev-parse', 'HEAD'], {cwd: repoRoot, encoding: 'utf8'}).trim()
+
+      // #when the agent edits an executable, flips two modes, and adds an untracked executable
+      writeFileSync(path.join(repoRoot, 'run.sh'), '#!/bin/sh\necho two\n')
+      chmodSync(path.join(repoRoot, 'flip.sh'), 0o644)
+      chmodSync(path.join(repoRoot, 'plain.txt'), 0o755)
+      writeFileSync(path.join(repoRoot, 'new.sh'), '#!/bin/sh\necho new\n', {mode: 0o755})
+      writeFileSync(path.join(repoRoot, 'new.txt'), 'new\n', {mode: 0o644})
+
+      vi.mocked(fs.lstat).mockImplementation(async filePath => lstatSync(String(filePath)))
+      vi.mocked(fs.readFile).mockImplementation(async filePath => readFileSync(String(filePath)))
+      const result = await reconstructChanges(createExecAdapter(), anchorSha, repoRoot, logger)
+
+      // #then every change carries the mode git sees for the workspace file
+      expect(result).toEqual({
+        success: true,
+        data: {
+          kind: 'changes',
+          changes: [
+            {path: 'flip.sh', content: '#!/bin/sh\necho flip\n', mode: '100644'},
+            {path: 'plain.txt', content: 'plain\n', mode: '100755'},
+            {path: 'run.sh', content: '#!/bin/sh\necho two\n', mode: '100755'},
+            {path: 'new.sh', content: '#!/bin/sh\necho new\n', mode: '100755'},
+            {path: 'new.txt', content: 'new\n', mode: '100644'},
+          ],
+        },
+      })
+    } finally {
+      rmSync(repoRoot, {recursive: true, force: true})
+    }
+  })
+
+  it('gives an untracked owner-executable file 100644 before and after `git add` when core.fileMode is false', async () => {
+    // #given a real repository with core.fileMode=false
+    const repoRoot = mkdtempSync(path.join(os.tmpdir(), 'reconstruct-changes-filemode-'))
+    try {
+      execFileSync('git', ['init', '-b', 'main'], {cwd: repoRoot})
+      execFileSync('git', ['config', 'user.name', 'Reconstruction Test'], {cwd: repoRoot})
+      execFileSync('git', ['config', 'user.email', 'reconstruction@example.test'], {cwd: repoRoot})
+      execFileSync('git', ['config', 'core.fileMode', 'false'], {cwd: repoRoot})
+      writeFileSync(path.join(repoRoot, 'tracked.txt'), 'tracked\n')
+      execFileSync('git', ['add', '.'], {cwd: repoRoot})
+      execFileSync('git', ['commit', '-m', 'anchor'], {cwd: repoRoot})
+      const anchorSha = execFileSync('git', ['rev-parse', 'HEAD'], {cwd: repoRoot, encoding: 'utf8'}).trim()
+      writeFileSync(path.join(repoRoot, 'new.sh'), '#!/bin/sh\necho new\n', {mode: 0o755})
+      chmodSync(path.join(repoRoot, 'new.sh'), 0o755)
+      vi.mocked(fs.lstat).mockImplementation(async filePath => lstatSync(String(filePath)))
+      vi.mocked(fs.readFile).mockImplementation(async filePath => readFileSync(String(filePath)))
+      const expected = {
+        success: true,
+        data: {kind: 'changes', changes: [{path: 'new.sh', content: '#!/bin/sh\necho new\n', mode: '100644'}]},
+      }
+
+      // #when the file is reconstructed untracked, then again after the agent runs `git add`
+      const untracked = await reconstructChanges(createExecAdapter(), anchorSha, repoRoot, logger)
+      execFileSync('git', ['add', 'new.sh'], {cwd: repoRoot})
+      const staged = await reconstructChanges(createExecAdapter(), anchorSha, repoRoot, logger)
+
+      // #then the delivered mode does not depend on staging
+      expect(untracked).toEqual(expected)
+      expect(staged).toEqual(expected)
+    } finally {
+      rmSync(repoRoot, {recursive: true, force: true})
+    }
+  })
+
   it('uses only the trusted anchor in a real repository with diverged local history', async () => {
     // #given a real repository whose current branch has diverged from the trusted anchor
     const repoRoot = mkdtempSync(path.join(os.tmpdir(), 'reconstruct-changes-test-'))
@@ -462,8 +720,8 @@ describe('reconstructChanges', () => {
         data: {
           kind: 'changes',
           changes: [
-            {path: 'src/tracked.ts', content: 'diverged committed content\n'},
-            {path: 'src/untracked.ts', content: 'workspace-only content\n'},
+            {path: 'src/tracked.ts', content: 'diverged committed content\n', mode: '100644'},
+            {path: 'src/untracked.ts', content: 'workspace-only content\n', mode: '100644'},
           ],
         },
       })

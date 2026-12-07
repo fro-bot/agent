@@ -41,7 +41,7 @@ const filepath = path.isAbsolute(params.filePath)
   : path.join(instance.directory, params.filePath)
 ```
 
-`src/features/agent/execution.ts` sets that session directory to `GITHUB_WORKSPACE`. The response therefore landed in contributor-writable checkout space while the harness later read the `RUNNER_TEMP` path. The completed review was not delivered.
+`executeOpenCodeV2` (`src/features/agent/execution-v2.ts`) uses `serverHandle.directory` as the session directory, and the harness starts the server with `GITHUB_WORKSPACE` as that directory. The response therefore landed in contributor-writable checkout space while the harness later read the `RUNNER_TEMP` path. The completed review was not delivered.
 
 ## Symptoms
 

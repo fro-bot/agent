@@ -357,6 +357,33 @@ describe('recorded fixtures', () => {
     }
   })
 
+  it('exports each invoke’s brief as Langfuse input next to its output, scrubbed', () => {
+    // #given the quick subagent with a configured literal secret in every prompt
+    const secret = 's3cr3t-test-value'
+    const observations = fixture('subagent-quick').map(observation =>
+      observation.kind === 'prompt' ? {...observation, content: {text: `brief ${secret}`}} : observation,
+    )
+    const scrubber = createScrubber({extraSecrets: [secret]})
+
+    // #when the trace is replayed and exported
+    const {records} = replay(observations, {flush: false})
+
+    // #then the child and the root each carry a non-empty scrubbed input beside their output
+    expect(
+      invokes(records)
+        .map(invoke => invoke.role)
+        .toSorted(),
+    ).toEqual(['child', 'root'])
+    for (const invoke of invokes(records)) {
+      const {attributes} = toExportSpan(invoke, {}, scrubber)
+      const input = String(attributes['langfuse.observation.input'])
+      expect(input).toContain('brief')
+      expect(input).not.toContain(secret)
+      expect(input).toBe(attributes['gen_ai.input.messages'])
+      expect(attributes['langfuse.observation.output']).toBeDefined()
+    }
+  })
+
   it('omits invoke output when the last primary chat has no text, even after an earlier answer', () => {
     // #given the quick subagent with the parent's last answer removed
     const observations = fixture('subagent-quick').filter(

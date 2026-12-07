@@ -18,6 +18,7 @@ import {
   NODE_DEBUG_WARNING,
   NOOP_SPAN,
   parseTraceIds,
+  SUMMARY_ATTRIBUTE,
   withSpan,
 } from './lifecycle-tracer.js'
 import {createSecretRegistry} from './secret-registry.js'
@@ -359,7 +360,10 @@ describe('createLifecycleTracer', () => {
       await tracer.flush()
 
       // #then
-      for (const name of CONTENT_ATTRIBUTE_NAMES) expect(target.requests[0]?.text).not.toContain(name)
+      // The root's Markdown summary is the one deliberate use of the Langfuse input and output keys.
+      const summaryKeys = new Set<string>([SUMMARY_ATTRIBUTE.input, SUMMARY_ATTRIBUTE.output])
+      for (const name of CONTENT_ATTRIBUTE_NAMES.filter(candidate => !summaryKeys.has(candidate)))
+        expect(target.requests[0]?.text).not.toContain(name)
       expect(target.requests[0]?.text).not.toContain('gen_ai.')
     })
   })

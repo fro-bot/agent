@@ -63,7 +63,6 @@ sources:
   - packages/runtime/src/agent/error-format/types.ts
   - src/features/triggers/skip-conditions-pr.ts
   - src/features/delegated/brokered-push.ts
-  - scripts/harness/mint-app-token.ts
   - packages/harness/harness.config.json
   - apps/workspace-agent/src/main.ts
   - apps/workspace-agent/src/server.ts
@@ -189,7 +188,7 @@ The proxy ties connection lifetimes together: an upstream error or incomplete cl
 
 The Action has a separate, opt-in boundary for hosted Linux runners. `sandbox-preflight.ts` validates the published install and runner prerequisites; `sandbox-lifecycle.ts` manages an unprivileged account, a private mount namespace, path handoff, and confirmed teardown. Shared filesystem paths are read-only inside that view, while the checkout and run-owned state remain writable. A runner-owned key-proxy process holds provider keys and forwards only supported model routes. This is distinct from the workspace container's identity split: provisioned GitHub credentials and the OpenCode server password remain accessible to the Action's agent. [[Setup and Configuration]] describes the limits and toolchain access.
 
-GitHub credential provisioning is separate from the isolation switch: only scheduled and manually dispatched runs receive the Action's credential in the agent. Optional run tracing is separate again. The Fro Bot OpenCode plugin exports spans to a runner-owned loopback relay (`src/harness/phases/trace-relay-process.ts`); the relay, not the plugin, receives the collector URL and headers. The separate user protects the relay credential on isolated runs. See [[Setup and Configuration#Tracing a run]].
+GitHub credential provisioning is separate from the isolation switch: only scheduled and manually dispatched runs, and runs on events the operator lists in `credential-events`, receive the Action's credential in the agent. Optional run tracing is separate again. The Fro Bot OpenCode plugin exports spans to a runner-owned loopback relay (`src/harness/phases/trace-relay-process.ts`); the relay, not the plugin, receives the collector URL and headers. The separate user protects the relay credential on isolated runs. See [[Setup and Configuration#Tracing a run]].
 
 Cancellation normally goes straight to process take-back. When tracing is active, the isolated Action briefly lets the server exit through stdin first so it can hand off the open turn's spans before namespace teardown. This is separate from the directory release required for a successful invocation; see [[Execution Lifecycle#Isolated process take-back]].
 

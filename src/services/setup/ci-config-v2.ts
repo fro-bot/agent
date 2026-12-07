@@ -77,7 +77,8 @@ export interface CIConfigV2Inputs {
   readonly proxiedProviders?: Readonly<Record<string, {readonly baseURL: string; readonly apiKey: string}>>
   /**
    * The run's credential disposition (`resolveResponseDelivery`). Required, so a caller cannot omit it into the
-   * permissive reading. On `withhold` (every trigger except `schedule` and `workflow_dispatch`) untrusted text drives
+   * permissive reading. On `withhold` (every trigger except `schedule`, `workflow_dispatch` and the events the operator listed in
+   * `credential-events`) untrusted text drives
    * the model, so the operator's `mcp` is cut to its static local servers (`applyOperatorMcpV2`).
    */
   readonly credential: CredentialDisposition
@@ -304,7 +305,7 @@ export function prepareOperatorConfigV2(
     // inspects the operator's input alone. The message names the rule, never a value.
     if (inputs.credential === 'withhold' && containsEnvReference(parsed)) {
       return err(
-        'opencode-config must not contain {env:} references on credential-withheld runs (every trigger except schedule and workflow_dispatch): the server splices an environment value into the config text before it parses it',
+        'opencode-config must not contain {env:} references on credential-withheld runs (every trigger except schedule, workflow_dispatch and the events listed in credential-events): the server splices an environment value into the config text before it parses it',
       )
     }
     operator = stripOperatorPermissions(parsed, logger)

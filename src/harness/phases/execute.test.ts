@@ -128,6 +128,7 @@ function createBootstrap(
       systematicConfig: null,
       dedupWindow: 0,
       responseMode: 'github',
+      credentialEvents: [],
       expectDelivery: {kind: 'off'},
       reviewSkipLabel: null,
       brokeredPushExtraPaths: [],
@@ -1180,6 +1181,28 @@ describe('runExecute brokered push prompt flag', () => {
 
     // #then
     expect(promptOptions?.brokeredPushActive).toBe(false)
+  })
+
+  it('tells the prompt builder a provisioned run holds the credential, and turns the broker flag off', async () => {
+    // #given an otherwise-eligible mention whose credential is provisioned (a listed mention event)
+    const inputs = createEligibleInputs()
+    const bootstrap = {...inputs.bootstrap, credential: 'provision' as const}
+
+    // #when the phase resolves its own plan
+    const promptOptions = await runAndGetPromptOptions({...inputs, bootstrap})
+
+    // #then the prompt tells the agent it may use gh and git for work, and promises no brokered push
+    expect(promptOptions?.credentialProvisioned).toBe(true)
+    expect(promptOptions?.brokeredPushActive).toBe(false)
+    expect(promptOptions?.responseDelivery).toBe('file-convention')
+  })
+
+  it('does not mark a withheld run as provisioned', async () => {
+    // #given / #when
+    const promptOptions = await runAndGetPromptOptions(createEligibleInputs())
+
+    // #then
+    expect(promptOptions?.credentialProvisioned).toBe(false)
   })
 
   it('uses the threaded plan instead of recomputing it', async () => {

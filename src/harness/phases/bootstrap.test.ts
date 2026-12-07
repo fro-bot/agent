@@ -23,6 +23,7 @@ const mocks = vi.hoisted(() => ({
   runSandboxPreflight: vi.fn(),
   createSandboxLifecycle: vi.fn(),
   runSetup: vi.fn(),
+  resolveMentionCredential: vi.fn(),
 }))
 
 vi.mock('@actions/core', () => ({
@@ -62,6 +63,12 @@ vi.mock('../../services/setup/setup.js', () => ({
   runSetup: mocks.runSetup,
 }))
 
+// The fork and unresolved-head decision for a listed mention event has its own tests (mention-credential.test.ts). Here it
+// is stubbed, so these suites only check what bootstrap does with each answer.
+vi.mock('./mention-credential.js', () => ({
+  resolveMentionCredential: mocks.resolveMentionCredential,
+}))
+
 vi.mock('./sandbox-lifecycle.js', () => ({
   createSandboxLifecycle: mocks.createSandboxLifecycle,
 }))
@@ -95,6 +102,7 @@ function createActionInputs(overrides: Partial<ActionInputs> = {}): ActionInputs
     systematicConfig: null,
     dedupWindow: 0,
     responseMode: 'github',
+    credentialEvents: [],
     expectDelivery: {kind: 'off'},
     reviewSkipLabel: null,
     brokeredPushExtraPaths: [],
@@ -124,6 +132,7 @@ function declare(expectDelivery: ActionInputs['expectDelivery'], eventName = 'wo
 describe('runBootstrap response-delivery wiring', () => {
   beforeEach(async () => {
     vi.clearAllMocks()
+    mocks.resolveMentionCredential.mockResolvedValue('provision')
     runnerTempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'fro-bot-bootstrap-test-'))
     vi.stubEnv('RUNNER_TEMP', runnerTempDir)
     vi.stubEnv('GITHUB_RUN_ID', '555')
@@ -231,6 +240,103 @@ describe('runBootstrap response-delivery wiring', () => {
     expect(result).not.toBeNull()
     expect(result?.delivery).toBe('model-gh')
     expect(result?.responseFilePath).toBeNull()
+  })
+
+  describe('credential-events opt-in', () => {
+    const MENTION_EVENTS = ['issue_comment', 'issues', 'pull_request_review_comment', 'discussion_comment'] as const
+
+    it.each(MENTION_EVENTS)('withholds the credential on %s when the list is empty (the default)', async eventName => {
+      // #given a mention event and no credential-events
+      mocks.githubContext.eventName = eventName
+      vi.stubEnv('GITHUB_WORKSPACE', path.join(runnerTempDir, 'repo'))
+      const {runBootstrap} = await import('./bootstrap.js')
+
+      // #when bootstrap runs
+      const result = await runBootstrap(createMockLogger())
+
+      // #then the credential is withheld and the reply goes through the response file
+      expect(result?.credential).toBe('withhold')
+      expect(result?.delivery).toBe('file-convention')
+      expect(result?.responseFilePath).not.toBeNull()
+      expect(mocks.ensureOpenCodeAvailable.mock.calls[0]?.[0]).toMatchObject({credential: 'withhold'})
+    })
+
+    it.each(MENTION_EVENTS)(
+      'provisions the credential and keeps file-convention delivery on a listed %s with response-mode github',
+      async eventName => {
+        // #given the operator listed the event
+        mocks.githubContext.eventName = eventName
+        mocks.parseActionInputs.mockReturnValue({
+          success: true,
+          data: createActionInputs({credentialEvents: [eventName]}),
+        })
+        const {runBootstrap} = await import('./bootstrap.js')
+
+        // #when bootstrap runs
+        const result = await runBootstrap(createMockLogger())
+
+        // #then the model holds the credential for work (setup is told to provision it), and the reply still goes through
+        // the response file the Action posts
+        expect(result?.credential).toBe('provision')
+        expect(result?.delivery).toBe('file-convention')
+        expect(result?.responseFilePath).not.toBeNull()
+        expect(mocks.ensureOpenCodeAvailable.mock.calls[0]?.[0]).toMatchObject({credential: 'provision'})
+      },
+    )
+
+    it.each(MENTION_EVENTS)(
+      'provisions the credential and delivers nothing on a listed %s with response-mode none',
+      async eventName => {
+        // #given the operator listed the event, with response-mode none
+        mocks.githubContext.eventName = eventName
+        mocks.parseActionInputs.mockReturnValue({
+          success: true,
+          data: createActionInputs({responseMode: 'none', credentialEvents: [eventName]}),
+        })
+        const {runBootstrap} = await import('./bootstrap.js')
+
+        // #when bootstrap runs
+        const result = await runBootstrap(createMockLogger())
+
+        // #then the credential follows the event and nothing is delivered
+        expect(result?.credential).toBe('provision')
+        expect(result?.delivery).toBe('none')
+      },
+    )
+
+    it('withholds an event the list does not name', async () => {
+      // #given a list that names issue_comment only, and an issues run
+      mocks.githubContext.eventName = 'issues'
+      vi.stubEnv('GITHUB_WORKSPACE', path.join(runnerTempDir, 'repo'))
+      mocks.parseActionInputs.mockReturnValue({
+        success: true,
+        data: createActionInputs({credentialEvents: ['issue_comment']}),
+      })
+      const {runBootstrap} = await import('./bootstrap.js')
+
+      // #when bootstrap runs
+      const result = await runBootstrap(createMockLogger())
+
+      // #then the listed event is the only one that provisions
+      expect(result?.credential).toBe('withhold')
+      expect(result?.delivery).toBe('file-convention')
+    })
+
+    it.each(['schedule', 'workflow_dispatch'] as const)(
+      'still provisions %s when the list is empty',
+      async eventName => {
+        // #given an autonomous trigger and no credential-events
+        mocks.githubContext.eventName = eventName
+        const {runBootstrap} = await import('./bootstrap.js')
+
+        // #when bootstrap runs
+        const result = await runBootstrap(createMockLogger())
+
+        // #then the list adds events, it never gates these two
+        expect(result?.credential).toBe('provision')
+        expect(result?.delivery).toBe('model-gh')
+      },
+    )
   })
 
   describe('expect-delivery gate', () => {
@@ -598,6 +704,7 @@ describe('runBootstrap response-delivery wiring', () => {
 describe('runBootstrap git-credential-check wiring', () => {
   beforeEach(async () => {
     vi.clearAllMocks()
+    mocks.resolveMentionCredential.mockResolvedValue('provision')
     runnerTempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'fro-bot-bootstrap-test-'))
     vi.stubEnv('RUNNER_TEMP', runnerTempDir)
     vi.stubEnv('GITHUB_RUN_ID', '555')
@@ -679,19 +786,95 @@ describe('runBootstrap git-credential-check wiring', () => {
     expect(mocks.ensureOpenCodeAvailable).not.toHaveBeenCalled()
   })
 
-  it('skips the credential check entirely for a provisioned (autonomous) trigger', async () => {
-    // #given workflow_dispatch, which provisions the credential rather than withholding it
-    mocks.githubContext.eventName = 'workflow_dispatch'
-    mocks.parseActionInputs.mockReturnValue({success: true, data: createActionInputs({responseMode: 'github'})})
-    const {runBootstrap} = await import('./bootstrap.js')
+  it.each(['workflow_dispatch', 'schedule'] as const)(
+    'skips the credential check entirely for a provisioned %s run, even when the checkout persisted a credential',
+    async eventName => {
+      // #given an autonomous trigger, which provisions the credential rather than withholding it, and a checkout that kept its
+      // extraheader (the actions/checkout default, which works for these triggers today)
+      mocks.githubContext.eventName = eventName
+      mocks.parseActionInputs.mockReturnValue({success: true, data: createActionInputs({responseMode: 'github'})})
+      mocks.assertNoPersistedGitCredentials.mockResolvedValue(err('http.extraheader found'))
+      const {runBootstrap} = await import('./bootstrap.js')
 
-    // #when
-    const result = await runBootstrap(createMockLogger())
+      // #when
+      const result = await runBootstrap(createMockLogger())
 
-    // #then the boundary is never invoked when nothing needs withholding
-    expect(result).not.toBeNull()
-    expect(mocks.assertNoPersistedGitCredentials).not.toHaveBeenCalled()
-  })
+      // #then the boundary is never invoked, and the run proceeds exactly as it did before credential-events
+      expect(result).not.toBeNull()
+      expect(mocks.assertNoPersistedGitCredentials).not.toHaveBeenCalled()
+      expect(mocks.setFailed).not.toHaveBeenCalled()
+    },
+  )
+
+  it.each(['workflow_dispatch', 'schedule'] as const)(
+    'still skips the credential check for %s when credential-events lists other events',
+    async eventName => {
+      // #given an autonomous trigger and a list naming only mention events
+      mocks.githubContext.eventName = eventName
+      mocks.parseActionInputs.mockReturnValue({
+        success: true,
+        data: createActionInputs({responseMode: 'github', credentialEvents: ['issue_comment', 'issues']}),
+      })
+      const {runBootstrap} = await import('./bootstrap.js')
+
+      // #when
+      const result = await runBootstrap(createMockLogger())
+
+      // #then the list adds events to the check; it never adds schedule or dispatch
+      expect(result).not.toBeNull()
+      expect(mocks.assertNoPersistedGitCredentials).not.toHaveBeenCalled()
+    },
+  )
+
+  it.each(['issue_comment', 'issues', 'pull_request_review_comment', 'discussion_comment'] as const)(
+    'runs the credential check for a provisioned, listed %s run without isolation, and passes on a clean checkout',
+    async eventName => {
+      // #given a mention event the operator listed, without isolation, and a checkout with no persisted credential
+      mocks.githubContext.eventName = eventName
+      vi.stubEnv('GITHUB_WORKSPACE', path.join(runnerTempDir, 'repo'))
+      mocks.parseActionInputs.mockReturnValue({
+        success: true,
+        data: createActionInputs({responseMode: 'github', credentialEvents: [eventName]}),
+      })
+      const {runBootstrap} = await import('./bootstrap.js')
+
+      // #when
+      const result = await runBootstrap(createMockLogger())
+
+      // #then the check ran on the workspace, and the run goes on
+      expect(result).not.toBeNull()
+      expect(result?.credential).toBe('provision')
+      expect(mocks.assertNoPersistedGitCredentials).toHaveBeenCalledTimes(1)
+      expect(mocks.setFailed).not.toHaveBeenCalled()
+    },
+  )
+
+  it.each(['issue_comment', 'issues', 'pull_request_review_comment', 'discussion_comment'] as const)(
+    'fails closed on a provisioned, listed %s run without isolation when the checkout persisted a credential',
+    async eventName => {
+      // #given a listed mention event without isolation, and a checkout that kept its extraheader
+      mocks.githubContext.eventName = eventName
+      vi.stubEnv('GITHUB_WORKSPACE', path.join(runnerTempDir, 'repo'))
+      mocks.parseActionInputs.mockReturnValue({
+        success: true,
+        data: createActionInputs({isolateAgent: false, credentialEvents: [eventName]}),
+      })
+      mocks.assertNoPersistedGitCredentials.mockResolvedValue(err('http.extraheader found'))
+      const {runBootstrap} = await import('./bootstrap.js')
+
+      // #when
+      const result = await runBootstrap(createMockLogger())
+
+      // #then it aborts before setup, so the model never starts, and the message names the fix
+      expect(result).toBeNull()
+      expect(mocks.setFailed).toHaveBeenCalledWith(
+        expect.stringContaining('Refusing to proceed on a mention event listed in credential-events') as string,
+      )
+      expect(mocks.setFailed).toHaveBeenCalledWith(expect.stringContaining('persist-credentials: false') as string)
+      expect(mocks.setFailed).toHaveBeenCalledWith(expect.stringContaining('http.extraheader found') as string)
+      expect(mocks.ensureOpenCodeAvailable).not.toHaveBeenCalled()
+    },
+  )
 
   it('still runs the credential check for an affected trigger even when responseMode is none', async () => {
     // #given an affected trigger with responseMode none — delivery is 'none' but credential stays withheld
@@ -715,6 +898,7 @@ describe('runBootstrap isolate-agent preflight', () => {
 
   beforeEach(async () => {
     vi.clearAllMocks()
+    mocks.resolveMentionCredential.mockResolvedValue('provision')
     runnerTempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'fro-bot-bootstrap-iso-'))
     vi.stubEnv('RUNNER_TEMP', runnerTempDir)
     mocks.githubContext.eventName = 'issues'
@@ -1047,6 +1231,7 @@ describe('runBootstrap isolate-agent preflight', () => {
 describe('runBootstrap gh config directory recording (#2156)', () => {
   beforeEach(() => {
     vi.clearAllMocks()
+    mocks.resolveMentionCredential.mockResolvedValue('provision')
     mocks.githubContext.eventName = 'schedule'
     mocks.parseActionInputs.mockReturnValue({success: true, data: createActionInputs({responseMode: 'github'})})
     mocks.ensureOpenCodeAvailable.mockResolvedValue({path: OPENCODE_BINARY, version: DEFAULT_OPENCODE_VERSION})
@@ -1105,6 +1290,7 @@ describe('runBootstrap GitHub authentication loss (#2414)', () => {
 
   beforeEach(() => {
     vi.clearAllMocks()
+    mocks.resolveMentionCredential.mockResolvedValue('provision')
     mocks.parseActionInputs.mockReturnValue({success: true, data: createActionInputs({responseMode: 'github'})})
     mocks.assertNoPersistedGitCredentials.mockResolvedValue(ok(undefined))
   })
@@ -1143,6 +1329,193 @@ describe('runBootstrap GitHub authentication loss (#2414)', () => {
 
     // #then setup is listening: it also tolerates the identity failure that follows an auth loss
     expect(setupOptions?.onGhChildAuthUnavailable).toBeTypeOf('function')
+  })
+
+  describe('a mention event listed in credential-events (provision + file-convention)', () => {
+    const MENTION_EVENTS = ['issue_comment', 'issues', 'pull_request_review_comment', 'discussion_comment'] as const
+
+    function arrangeListed(
+      eventName: (typeof MENTION_EVENTS)[number],
+      overrides: {responseMode?: 'github' | 'none'} = {},
+    ) {
+      mocks.githubContext.eventName = eventName
+      vi.stubEnv('GITHUB_WORKSPACE', path.join(runnerTempDir, 'repo'))
+      vi.stubEnv('RUNNER_TEMP', os.tmpdir())
+      mocks.parseActionInputs.mockReturnValue({
+        success: true,
+        data: createActionInputs({responseMode: overrides.responseMode ?? 'github', credentialEvents: [eventName]}),
+      })
+    }
+
+    afterEach(() => {
+      vi.unstubAllEnvs()
+    })
+
+    it.each(MENTION_EVENTS)(
+      'reports a failed gh login on a listed %s as unable to reach GitHub, so the run stops before the model',
+      async eventName => {
+        // #given a listed mention event and a `gh` login that failed
+        arrangeListed(eventName)
+        arrangeSetup(true)
+        const {runBootstrap} = await import('./bootstrap.js')
+
+        // #when bootstrap runs
+        const result = await runBootstrap(createMockLogger())
+
+        // #then setup was listening, and the run is told (it fails after routing, before a server or the model starts)
+        expect(setupOptions?.onGhChildAuthUnavailable).toBeTypeOf('function')
+        expect(result).not.toBeNull()
+        expect(result?.credential).toBe('provision')
+        expect(result?.delivery).toBe('file-convention')
+        expect(result?.githubAuthUnavailable).toBe(true)
+        expect(mocks.setFailed).not.toHaveBeenCalled()
+      },
+    )
+
+    it.each(MENTION_EVENTS)('proceeds on a listed %s when the gh login worked', async eventName => {
+      // #given a listed mention event and a working login
+      arrangeListed(eventName)
+      arrangeSetup(false)
+      const {runBootstrap} = await import('./bootstrap.js')
+
+      // #when bootstrap runs
+      const result = await runBootstrap(createMockLogger())
+
+      // #then nothing is flagged and the run goes on with the credential provisioned
+      expect(result).not.toBeNull()
+      expect(result?.credential).toBe('provision')
+      expect(result?.githubAuthUnavailable).toBe(false)
+      expect(mocks.setFailed).not.toHaveBeenCalled()
+    })
+
+    it.each(MENTION_EVENTS)(
+      'reports a failed gh login on a listed %s even with response-mode none, because its model still pushes with gh and git',
+      async eventName => {
+        // #given a listed event that posts nothing, and a `gh` login that failed
+        arrangeListed(eventName, {responseMode: 'none'})
+        arrangeSetup(true)
+        const {runBootstrap} = await import('./bootstrap.js')
+
+        // #when bootstrap runs
+        const result = await runBootstrap(createMockLogger())
+
+        // #then the run is told, so it stops after routing in every response mode
+        expect(result).not.toBeNull()
+        expect(result?.delivery).toBe('none')
+        expect(result?.credential).toBe('provision')
+        expect(result?.githubAuthUnavailable).toBe(true)
+        expect(setupOptions?.onGhChildAuthUnavailable).toBeTypeOf('function')
+      },
+    )
+
+    it.each(MENTION_EVENTS)(
+      'proceeds on a listed %s with response-mode none when the login worked',
+      async eventName => {
+        // #given
+        arrangeListed(eventName, {responseMode: 'none'})
+        arrangeSetup(false)
+        const {runBootstrap} = await import('./bootstrap.js')
+
+        // #when
+        const result = await runBootstrap(createMockLogger())
+
+        // #then
+        expect(result).not.toBeNull()
+        expect(result?.githubAuthUnavailable).toBe(false)
+      },
+    )
+
+    it('keeps schedule with response-mode none on warn-and-continue', async () => {
+      // #given an autonomous trigger that delivers nothing through gh, and a failed login
+      mocks.githubContext.eventName = 'schedule'
+      mocks.parseActionInputs.mockReturnValue({success: true, data: createActionInputs({responseMode: 'none'})})
+      arrangeSetup(true)
+      const {runBootstrap} = await import('./bootstrap.js')
+
+      // #when
+      const result = await runBootstrap(createMockLogger())
+
+      // #then this is not widened to autonomous runs
+      expect(result?.githubAuthUnavailable).toBe(false)
+      expect(setupOptions?.onGhChildAuthUnavailable).toBeUndefined()
+    })
+
+    describe('when the pull request head decision withholds the credential (a fork, or an unresolved head)', () => {
+      it.each(MENTION_EVENTS)(
+        'a listed %s runs on the withheld path: file-convention, no gh login listener, no persisted-credential pass-through',
+        async eventName => {
+          // #given a listed event whose pull request head the decision rejected
+          arrangeListed(eventName)
+          mocks.resolveMentionCredential.mockResolvedValue('withhold')
+          arrangeSetup(true)
+          mocks.assertNoPersistedGitCredentials.mockResolvedValue(err('http.extraheader found'))
+          const {runBootstrap} = await import('./bootstrap.js')
+
+          // #when bootstrap runs on a checkout that persisted a credential
+          const result = await runBootstrap(createMockLogger())
+
+          // #then the persisted-credential check ran as a withheld run's does, and its message is the withheld one
+          expect(result).toBeNull()
+          expect(mocks.setFailed).toHaveBeenCalledWith(
+            expect.stringContaining('Refusing to proceed with credential withheld') as string,
+          )
+        },
+      )
+
+      it('hands setup the withheld credential, so no gh login runs, and never reports an unavailable login', async () => {
+        // #given a listed issue_comment on a fork PR
+        arrangeListed('issue_comment')
+        mocks.resolveMentionCredential.mockResolvedValue('withhold')
+        arrangeSetup(true)
+        const {runBootstrap} = await import('./bootstrap.js')
+
+        // #when
+        const result = await runBootstrap(createMockLogger())
+
+        // #then the run still happens, with the normal withheld delivery and credential
+        expect(result).not.toBeNull()
+        expect(result?.credential).toBe('withhold')
+        expect(result?.delivery).toBe('file-convention')
+        expect(result?.responseFilePath).not.toBeNull()
+        expect(mocks.ensureOpenCodeAvailable.mock.calls[0]?.[0]).toMatchObject({credential: 'withhold'})
+        expect(setupOptions?.onGhChildAuthUnavailable).toBeUndefined()
+        expect(result?.githubAuthUnavailable).toBe(false)
+      })
+
+      it('asks the decision only for a listed event, never for schedule, dispatch or an unlisted event', async () => {
+        // #given the autonomous triggers and an unlisted mention event
+        const {runBootstrap} = await import('./bootstrap.js')
+        for (const eventName of ['schedule', 'workflow_dispatch', 'issue_comment']) {
+          mocks.githubContext.eventName = eventName
+          vi.stubEnv('RUNNER_TEMP', os.tmpdir())
+          mocks.parseActionInputs.mockReturnValue({success: true, data: createActionInputs()})
+          arrangeSetup(false)
+
+          // #when
+          await runBootstrap(createMockLogger())
+        }
+
+        // #then nothing consulted it
+        expect(mocks.resolveMentionCredential).not.toHaveBeenCalled()
+      })
+    })
+
+    it('does not flag an issue_comment that the operator did not list, even when setup reports a failed login', async () => {
+      // #given the default (empty) list
+      mocks.githubContext.eventName = 'issue_comment'
+      vi.stubEnv('GITHUB_WORKSPACE', path.join(runnerTempDir, 'repo'))
+      vi.stubEnv('RUNNER_TEMP', os.tmpdir())
+      arrangeSetup(true)
+      const {runBootstrap} = await import('./bootstrap.js')
+
+      // #when bootstrap runs
+      const result = await runBootstrap(createMockLogger())
+
+      // #then withheld behaviour is unchanged
+      expect(result?.credential).toBe('withhold')
+      expect(result?.githubAuthUnavailable).toBe(false)
+      expect(setupOptions?.onGhChildAuthUnavailable).toBeUndefined()
+    })
   })
 
   it('keeps the warning-and-continue for a scheduled run with response-mode none', async () => {

@@ -398,9 +398,8 @@ describe('createCommit', () => {
   it.each([
     {label: 'symlink', file: {path: 'src/symlink.txt', content: 'content', mode: '120000'}},
     {label: 'gitlink', file: {path: 'src/gitlink.txt', content: 'content', mode: '160000'}},
-    {label: 'executable', file: {path: 'src/executable.txt', content: 'content', mode: '100755'}},
     {label: 'type-only change', file: {path: 'src/tree.txt', content: 'content', type: 'tree'}},
-    {label: 'mode-only change', file: {path: 'src/mode-only.txt', mode: '100644'}},
+    {label: 'metadata-only entry without content', file: {path: 'src/no-content.txt', mode: '100644'}},
   ] as const)('rejects $label entries before making an API call', async entry => {
     // #given
     const getRef = vi.fn()
@@ -421,6 +420,81 @@ describe('createCommit', () => {
       ),
     ).rejects.toThrow('File validation failed')
     expect(getRef).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    {label: 'executable', file: {path: 'scripts/run.sh', content: '#!/bin/sh\n', mode: '100755'}, expected: '100755'},
+    {
+      label: 'mode-only change to executable',
+      file: {path: 'scripts/flip.sh', content: 'unchanged\n', mode: '100755'},
+      expected: '100755',
+    },
+    {
+      label: 'mode-only change to regular',
+      file: {path: 'scripts/flip.sh', content: 'unchanged\n', mode: '100644'},
+      expected: '100644',
+    },
+    {label: 'entry without a mode', file: {path: 'src/plain.ts', content: 'plain\n'}, expected: '100644'},
+  ] as const)('writes the mode of a $label into the tree item', async ({file, expected}) => {
+    // #given a content change carrying its mode
+    const getRef = vi.fn().mockResolvedValue({data: {object: {sha: 'current-sha'}}})
+    const getCommit = vi.fn().mockResolvedValue({data: {tree: {sha: 'base-tree-sha'}}})
+    const createBlob = vi.fn().mockResolvedValue({data: {sha: 'blob-sha'}})
+    const createTree = vi.fn().mockResolvedValue({data: {sha: 'new-tree-sha'}})
+    const createCommitFn = vi.fn().mockResolvedValue({
+      data: {sha: 'new-commit-sha', html_url: 'https://github.com/...', message: 'fix: modes'},
+    })
+    const updateRef = vi.fn().mockResolvedValue({data: {}})
+    const octokit = createMockOctokit({
+      getRef,
+      getCommit,
+      createBlob,
+      createTree,
+      createCommit: createCommitFn,
+      updateRef,
+    })
+
+    // #when the commit is created
+    await createCommit(
+      octokit,
+      {owner: 'owner', repo: 'repo', branch: 'feature', message: 'fix: modes', files: [file]},
+      logger,
+    )
+
+    // #then the tree item carries that mode and is not rewritten to 100644
+    expect(createTree).toHaveBeenCalledWith(
+      expect.objectContaining({tree: [{path: file.path, mode: expected, type: 'blob', sha: 'blob-sha'}]}),
+    )
+  })
+
+  it('keeps the mode of a deleted executable in its tree item', async () => {
+    // #given a deletion that carries the mode the path had on the base
+    const getRef = vi.fn().mockResolvedValue({data: {object: {sha: 'current-sha'}}})
+    const getCommit = vi.fn().mockResolvedValue({data: {tree: {sha: 'base-tree-sha'}}})
+    const createTree = vi.fn().mockResolvedValue({data: {sha: 'new-tree-sha'}})
+    const createCommitFn = vi.fn().mockResolvedValue({
+      data: {sha: 'new-commit-sha', html_url: 'https://github.com/...', message: 'chore: remove script'},
+    })
+    const updateRef = vi.fn().mockResolvedValue({data: {}})
+    const octokit = createMockOctokit({getRef, getCommit, createTree, createCommit: createCommitFn, updateRef})
+
+    // #when the commit is created
+    await createCommit(
+      octokit,
+      {
+        owner: 'owner',
+        repo: 'repo',
+        branch: 'feature',
+        message: 'chore: remove script',
+        files: [{path: 'scripts/old.sh', deleted: true, mode: '100755'}],
+      },
+      logger,
+    )
+
+    // #then the deletion entry keeps that mode
+    expect(createTree).toHaveBeenCalledWith(
+      expect.objectContaining({tree: [{path: 'scripts/old.sh', mode: '100755', type: 'blob', sha: null}]}),
+    )
   })
 
   it('surfaces an API error when deleting a path absent from the base tree', async () => {

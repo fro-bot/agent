@@ -33,6 +33,7 @@ import {createLogger} from '../../shared/logger.js'
 import {parseActionInputs} from '../config/inputs.js'
 import {STATE_KEYS} from '../config/state-keys.js'
 import {recordRunGhConfigDir} from './gh-config.js'
+import {resolveMentionCredential} from './mention-credential.js'
 import {createSandboxLifecycle, type SandboxLifecycle, type SandboxSignalTrace} from './sandbox-lifecycle.js'
 
 export interface BootstrapPhaseResult {
@@ -51,8 +52,9 @@ export interface BootstrapPhaseResult {
    */
   readonly credential: CredentialDisposition
   /**
-   * `true` only for a `model-gh` run whose own `gh` ended up with no credential; absent otherwise. The run decides what that
-   * costs, after routing has said the event is worth running at all.
+   * `true` only for a run that holds the credential and has something to deliver (`model-gh`, or a mention event listed in
+   * `credential-events`) whose own `gh` ended up with no credential; absent otherwise. The run decides what that costs,
+   * after routing has said the event is worth running at all.
    */
   readonly githubAuthUnavailable?: boolean
   /**
@@ -152,7 +154,17 @@ export async function runBootstrap(
   }
 
   // The one credential and delivery decision for this run, from the raw event name, before setup provisions anything.
-  const {credential, delivery} = resolveResponseDelivery(github.context.eventName, inputs.responseMode)
+  const decision = resolveResponseDelivery(github.context.eventName, inputs.responseMode, inputs.credentialEvents)
+  const {delivery} = decision
+  const listedEvents: readonly string[] = inputs.credentialEvents
+  const listedMentionEvent = listedEvents.includes(github.context.eventName)
+  // A listed mention event keeps the credential unless it is about a pull request from a fork, or whose head cannot be
+  // resolved: the run still happens and the Action still replies, but the model holds no token. Decided here, before the
+  // persisted-credential check, the gh login and the git helper, so all of them key on the final credential.
+  const credential: CredentialDisposition =
+    decision.credential === 'provision' && listedMentionEvent
+      ? await resolveMentionCredential({githubToken: inputs.githubToken, logger})
+      : decision.credential
 
   // Preflight fail-closed assertion: for withhold runs, the checkout must
   // carry no persisted git credentials before the model ever starts — a
@@ -163,14 +175,21 @@ export async function runBootstrap(
   // With `isolate-agent` the check runs on every trigger: the checkout is handed to the sandbox user with read access, so
   // an `http.*.extraheader` left in `.git/config` by `actions/checkout` is readable by the model even when the trigger
   // provisions a credential on purpose (that credential is a different, narrower grant than the checkout's token).
-  if (credential === 'withhold' || inputs.isolateAgent) {
+  //
+  // A provisioned run without isolation on a mention event the operator listed in `credential-events` runs it too: git sends
+  // a persisted `extraheader` before it asks any credential helper, so the checkout's token would beat the `gh` helper the
+  // agent's `git push` relies on. `schedule` and `workflow_dispatch` keep the credential provisioned as before and are not
+  // checked: a default checkout works there today.
+  if (credential === 'withhold' || inputs.isolateAgent || listedMentionEvent) {
     const workspaceDir = process.env.GITHUB_WORKSPACE ?? process.cwd()
     const credentialCheck = await assertNoPersistedGitCredentials(createExecAdapter(), workspaceDir, logger)
     if (credentialCheck.success === false) {
       core.setFailed(
         credential === 'withhold'
           ? `Refusing to proceed with credential withheld: ${credentialCheck.error}`
-          : `Refusing to proceed with isolate-agent: the checkout carries a persisted git credential the agent user could read (${credentialCheck.error}). Set \`persist-credentials: false\` on actions/checkout.`,
+          : inputs.isolateAgent
+            ? `Refusing to proceed with isolate-agent: the checkout carries a persisted git credential the agent user could read (${credentialCheck.error}). Set \`persist-credentials: false\` on actions/checkout.`
+            : `Refusing to proceed on a mention event listed in credential-events: the checkout carries a persisted git credential that git would send instead of the credential helper the agent's \`git push\` uses (${credentialCheck.error}). Set \`persist-credentials: false\` on actions/checkout.`,
       )
       return null
     }
@@ -188,10 +207,14 @@ export async function runBootstrap(
   const deliveryReceiptPath = await resolveDeliveryReceiptPath(delivery, expectDelivery, logger)
 
   // Set by setup while it runs: the model's own `gh` is left without a credential although the run was to provision one.
-  // Only a `model-gh` run listens: it is the one delivery where the model itself writes to GitHub through `gh`
-  // (`resolveResponseDelivery`: `schedule` and `workflow_dispatch` with a response mode other than `none`). Listening hands
-  // setup's decision to the run, which stops the run once it knows the run has something to deliver (`githubAuthUnavailable`).
-  // Every other delivery posts through the Action's own client, or posts nothing, and keeps setup's warning and its failures.
+  // Every run that holds the credential and has something to deliver listens: `schedule` and `workflow_dispatch` (`model-gh`,
+  // where the model writes to GitHub through `gh`) and a mention event listed in `credential-events` (`file-convention`,
+  // where the model pushes and opens a PR through `gh` and `git` while the Action posts the reply). Without a login the
+  // `gh` and the git credential helper would fall back to whatever the runner already holds. Listening hands setup's decision
+  // to the run, which stops the run once it knows the run has something to deliver (`githubAuthUnavailable`).
+  // A listed event listens in every response mode: its model still pushes and opens PRs with `gh` and `git` under
+  // `response-mode: none`, so a missing login would leave it on the runner's own. `schedule` and `workflow_dispatch` with
+  // `none` deliver nothing through `gh` and keep setup's warning and its failures, as does a withheld run.
   let ghChildAuthUnavailable = false
   const opencodeResult = await ensureOpenCodeAvailable(
     {
@@ -206,7 +229,7 @@ export async function runBootstrap(
     },
     createRuntimeSetupAdapter({
       recordGhConfigDir: recordRunGhConfigDir,
-      ...(delivery === 'model-gh'
+      ...(credential === 'provision' && (delivery !== 'none' || listedMentionEvent)
         ? {
             onGhChildAuthUnavailable: () => {
               ghChildAuthUnavailable = true

@@ -354,6 +354,7 @@ export {
 export type {
   OpenCodeV2ExitInfo,
   OpenCodeV2ExitOutcome,
+  OpenCodeV2GitConfigEntry,
   OpenCodeV2PluginProblem,
   OpenCodeV2SandboxLaunch,
   OpenCodeV2SandboxView,

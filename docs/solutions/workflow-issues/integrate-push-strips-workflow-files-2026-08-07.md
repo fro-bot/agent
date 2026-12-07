@@ -99,6 +99,6 @@ Stripping is the least-privilege option, and it is preferred over granting the A
 
 ## Related Issues
 
-- [Mint a scoped App token inline on the integrate path](../best-practices/inline-scoped-app-token-mint-2026-07-12.md) — how this job obtains its `contents: write` token.
-- [An App token's permission echo includes an implied metadata read](../logic-errors/app-token-echo-includes-implied-metadata-read-2026-07-12.md) — companion gotcha in the same mint path.
+- [Mint a scoped App token inline on the integrate path](../best-practices/inline-scoped-app-token-mint-2026-07-12.md) — how this job obtained its `contents: write` token. `harness-integrate.yaml` went away in #2152 and the mint in #2547; the pattern remains as guidance.
+- [An App token's permission echo includes an implied metadata read](../logic-errors/app-token-echo-includes-implied-metadata-read-2026-07-12.md) — companion gotcha in the same (removed) mint path.
 - [A failed run reported success because it had no delivery surface](../logic-errors/failed-run-reported-success-with-no-delivery-surface-2026-08-07.md) — the second defect surfaced by the same release.
