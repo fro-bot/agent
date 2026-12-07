@@ -15,13 +15,14 @@ import {
   type ResponseSurfacePolicy,
 } from './response-file.js'
 
+/** A body line that equals the delimiter ends the heredoc early and truncates the body. */
+const GH_HEREDOC_DELIMITER_CLAUSE = 'Choose a heredoc delimiter that does not appear in the body.'
+
 /** A quoted heredoc reaches `gh` byte-for-byte; an inline quoted body gets its Markdown shell-expanded (#2134). */
-export const GH_BODY_DELIVERY_RULE =
-  "Deliver the body on stdin with `--body-file -` and a quoted heredoc (`<<'EOF'` ... `EOF`) so the shell cannot expand backticks, `$`, or quotes in your Markdown; never inline the body in a shell argument. Choose a heredoc delimiter that does not appear in the body."
+export const GH_BODY_DELIVERY_RULE = `Deliver the body on stdin with \`--body-file -\` and a quoted heredoc (\`<<'EOF'\` ... \`EOF\`) so the shell cannot expand backticks, \`$\`, or quotes in your Markdown; never inline the body in a shell argument. ${GH_HEREDOC_DELIMITER_CLAUSE}`
 
 /** An inline body gets its quotes and backticks escaped by the shell argument, and they land in the PR or issue literally. */
-const GH_CREATE_BODY_DELIVERY =
-  "through `--body-file -` and a quoted heredoc (`<<'EOF'` ... `EOF`), never inline in a shell argument."
+const GH_CREATE_BODY_DELIVERY = `through \`--body-file -\` and a quoted heredoc (\`<<'EOF'\` ... \`EOF\`), never inline in a shell argument. ${GH_HEREDOC_DELIMITER_CLAUSE}`
 
 /**
  * Applies only when the selector says the Action will broker a push for this invocation. The agent holds no push
