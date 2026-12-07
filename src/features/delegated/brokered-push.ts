@@ -11,6 +11,7 @@ import {
   evaluateBrokeredPushEarlyGate,
   type BrokeredPushEventFacts,
 } from './brokered-push-gate.js'
+import {checkBrokeredPushWorkspaceHead} from './brokered-push-head.js'
 import {validateBrokeredPushFiles} from './brokered-push-validation.js'
 import {resolveBrokeredPushCommitMessage} from './commit-message.js'
 import {createCommit} from './commit.js'
@@ -34,7 +35,15 @@ export interface BrokeredPushParams {
 }
 
 export type BrokeredPushFailureClass =
-  'validation' | 'reconstruction' | 'moved-head' | 'identity' | 'permission' | 'commit' | 'timeout' | 'unknown'
+  | 'validation'
+  | 'reconstruction'
+  | 'workspace-moved'
+  | 'moved-head'
+  | 'identity'
+  | 'permission'
+  | 'commit'
+  | 'timeout'
+  | 'unknown'
 
 export type BrokeredPushOutcome =
   | {readonly kind: 'bypass'}
@@ -76,6 +85,20 @@ export async function runBrokeredPush(params: BrokeredPushParams): Promise<Broke
         signal?.aborted === true ? 'timeout' : 'permission',
         logger,
       )
+    }
+
+    // Reconstruction diffs against the trusted head and never reads HEAD, so a moved HEAD must stop here.
+    const workspaceHead = await checkBrokeredPushWorkspaceHead(execAdapter, trustedHeadSha, repoRoot, logger)
+    if (workspaceHead.success === false) {
+      const timedOut = isBrokeredPushTimeout(workspaceHead.error, signal)
+      return failLoud(
+        timedOut ? BROKERED_PUSH_TIMEOUT_REASON : workspaceHead.error.message,
+        timedOut ? 'timeout' : 'reconstruction',
+        logger,
+      )
+    }
+    if (workspaceHead.data.kind === 'moved') {
+      return failLoud(workspaceHead.data.reason, 'workspace-moved', logger)
     }
 
     const reconstruction = await reconstructChanges(execAdapter, trustedHeadSha, repoRoot, logger, {

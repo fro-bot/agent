@@ -13,12 +13,17 @@ const mocks = vi.hoisted(() => ({
   checkPreWriteGate: vi.fn(),
   reconstructChanges: vi.fn(),
   validateFiles: vi.fn(),
+  checkWorkspaceHead: vi.fn(),
 }))
 
 vi.mock('./brokered-push-gate.js', () => ({
   evaluateBrokeredPushEarlyGate: mocks.evaluateEarlyGate,
   checkBrokeredPushPermission: mocks.checkPermission,
   checkBrokeredPushPreWriteGate: mocks.checkPreWriteGate,
+}))
+
+vi.mock('./brokered-push-head.js', () => ({
+  checkBrokeredPushWorkspaceHead: mocks.checkWorkspaceHead,
 }))
 
 vi.mock('./reconstruct-changes.js', () => ({
@@ -118,6 +123,53 @@ async function run(
 describe('runBrokeredPush', () => {
   beforeEach(() => {
     vi.clearAllMocks()
+    mocks.checkWorkspaceHead.mockResolvedValue({success: true, data: {kind: 'ok'}})
+  })
+
+  it('refuses with workspace-moved before reconstruction when HEAD left the trusted head', async () => {
+    // #given an eligible run whose workspace HEAD is no longer the trusted head
+    allowGateSequence([{path: 'src/fix.ts', content: 'fixed'}])
+    mocks.checkWorkspaceHead.mockResolvedValue({
+      success: true,
+      data: {kind: 'moved', reason: 'HEAD moved. Nothing was pushed.'},
+    })
+    const createCommit = createCommitMock()
+
+    // #when brokered push delivery runs
+    const outcome = await run({octokit: createDeliverableOctokit(createCommit)})
+
+    // #then it fails loud with its own class and neither reconstruction nor any write runs
+    expect(outcome).toEqual({
+      kind: 'fail-loud',
+      failureClass: 'workspace-moved',
+      reason: 'HEAD moved. Nothing was pushed.',
+    })
+    expect(mocks.checkWorkspaceHead).toHaveBeenCalledWith(
+      expect.anything(),
+      TRUSTED_HEAD_SHA,
+      '/workspace',
+      expect.anything(),
+    )
+    expect(mocks.reconstructChanges).not.toHaveBeenCalled()
+    expect(mocks.checkPreWriteGate).not.toHaveBeenCalled()
+    expect(createCommit).not.toHaveBeenCalled()
+  })
+
+  it('fails closed as a reconstruction failure when the HEAD check cannot read git', async () => {
+    // #given an eligible run whose HEAD lookup errors
+    allowGateSequence([{path: 'src/fix.ts', content: 'fixed'}])
+    mocks.checkWorkspaceHead.mockResolvedValue({success: false, error: new Error('Unable to read HEAD: git timed out')})
+
+    // #when brokered push delivery runs
+    const outcome = await run()
+
+    // #then no reconstruction happens and the failure is loud
+    expect(outcome).toEqual({
+      kind: 'fail-loud',
+      failureClass: 'reconstruction',
+      reason: 'Unable to read HEAD: git timed out',
+    })
+    expect(mocks.reconstructChanges).not.toHaveBeenCalled()
   })
 
   it('pushes reconstructed changes only after every gate passes and keeps force false', async () => {
