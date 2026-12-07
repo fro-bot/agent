@@ -1,9 +1,10 @@
 ---
 type: subsystem
-last-updated: "2026-11-30"
-updated-by: "b4bd0a93"
+last-updated: "2026-12-07"
+updated-by: "293b21ed"
 sources:
   - src/harness/phases/sandbox-lifecycle.ts
+  - src/features/agent/usage-v2.ts
   - packages/runtime/src/agent/sandbox-namespace.ts
   - packages/runtime/src/agent/drain-progress-v2.ts
   - packages/runtime/src/agent/ownership-ledger.ts
@@ -82,7 +83,7 @@ The Action's V2 release is `src/harness/phases/release-v2.ts`, backed by `src/fe
 
 The stop has a fresh 30-second confirmation budget rather than inheriting the execution signal that already expired. Shell deletion and session interruption have separate two- and three-second bounds, so a stuck deletion cannot consume the interrupt allowance. An interrupt response is a receipt, not confirmation that the writer stopped.
 
-Successful execution keeps its event observer alive through release. A notice-triggered parent turn can add a PR, a commit, usage, or a terminal failure after the initial attempt returned. Release folds those observations into the result, stops observation before server shutdown, and refreshes usage only from a quiet directory. Pruning then runs in a bounded pre-shutdown phase. V2 writes no run summary into the session: the only route that adds text to one admits it to the session inbox, where it stays queued once the server exits.
+Successful execution keeps its event observer alive through release. A notice-triggered parent turn can add a PR, a commit, usage, or a terminal failure after the initial attempt returned. Release folds those observations into the result and stops observation before server shutdown. Only then, and only when the directory was confirmed quiet, does it read the run's token usage and cost across the root and its owned sessions, under its own short deadline (`collectRunUsageV2` in `src/features/agent/usage-v2.ts`). The observation is saved first, so a slow or failed usage read costs the usage figures and nothing else; that settled reading replaces the attempt's earlier figures in the run summary and the Action's usage outputs. Pruning then runs in a bounded pre-shutdown phase. V2 writes no run summary into the session: the only route that adds text to one admits it to the session inbox, where it stays queued once the server exits.
 
 Finally, the server is shut down and its exit confirmed. An unconfirmed directory or process exit declines persistence. A lost prompt acknowledgment also declines persistence and endorsement, even if a later stop finds a quiet directory: the harness cannot account for what the accepted prompt may have done.
 
@@ -114,7 +115,9 @@ The Action rejects interactive requests rather than waiting for an absent human.
 
 An admitted resume would otherwise go untracked, because a settled ledger entry ignores a second adoption and the stream remembers which children it already saw settle. So when the stream sees the first progress frame of a `subagent` call whose input carries a `sessionID`, it reopens that child in the ledger once per call and forgets the earlier settlement, and the run waits again. A refused call never produces that frame, so it reopens nothing. The child's next report settles it as usual; on the pinned server a report is delivered once, and the parent has consumed the earlier one before it decides to resume. If the stream misses the frame, the entry stays settled and the directory stability gate still holds release while the child is active. Overlapping resumes of one child are not tracked apart from each other. Two parallel resumes of the same child can, in a window of a few milliseconds on the pinned server, leave the second prompt queued with nothing to wake the child; the run then holds until its drain deadline, or until the job times out when `timeout: 0` disables that deadline, and is never released early. Real-binary trials have not produced it.
 
-Subagent depth remains pinned to one, expressed under `experimental.subagent_depth`. Session moves and worktree creation are denied because they would weaken directory ownership.
+Subagent depth remains pinned to one, expressed under `experimental.subagent_depth`. Session moves and worktree creation are denied because they would weaken directory ownership. The generated config (`buildConfigContentV2` in `packages/runtime/src/agent/permission-rules-v2.ts`) no longer sets `default_agent`, so the host picks the root agent; with Systematic installed that is its orchestrator, which is the agent that dispatches the subagents this page accounts for. An operator's `agent` input still wins.
+
+The permission rules also let the agent read back what OpenCode spills on its behalf: long shell output and truncated tool output are written to `shell` and `tool-output` subdirectories of OpenCode's data directory, and `src/services/setup/ci-config-v2.ts` allows exactly those two directories, never the data directory itself, which holds the session database and `auth.json`. Without that grant the outside-checkout deny refused the agent's reads of its own output, isolated or not. On an isolated run the rules are built before the sandbox account exists, so `sandbox-lifecycle.ts` refuses to start unless the account's home places its temp directory and both spill directories at the fixed paths the rules allow.
 
 [[Setup and Configuration]] explains the effective-rule gate, run-attempt attachment access, and the narrow grant allowing bundled skills to read their own references outside the checkout.
 

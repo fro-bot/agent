@@ -1,7 +1,7 @@
 ---
 type: convention
-last-updated: "2026-11-30"
-updated-by: "b4bd0a93"
+last-updated: "2026-12-07"
+updated-by: "293b21ed"
 sources:
   - src/harness/phases/delivery-check.ts
   - src/features/agent/delivery-receipt.ts
@@ -65,6 +65,10 @@ sources:
   - packages/gateway/src/github/app-client.ts
   - docs/solutions/test-failures/gateway-operator-route-health-timeout-flake-2026-07-30.md
   - src/harness/post.ts
+  - src/features/agent/reactions.ts
+  - src/harness/phases/agent-tmp-dir.ts
+  - src/shared/cache-save-span.ts
+  - src/harness/run.ts
 summary: "Common failure symptoms and their causes across action execution, persistence, setup, and gateway runs"
 ---
 
@@ -81,6 +85,8 @@ If the agent does not react to a mention or event:
 - **Check the trigger condition** — for comment triggers, `@fro-bot` must appear in the comment body, and the workflow `if:` guard must match the event.
 - **Confirm mention identity** — `@fro-bot` mentions require a token whose login matches the mention. `GITHUB_TOKEN` posts as `@github-actions`, so a PAT or GitHub App token is required to answer `@fro-bot`.
 - **Review access control** — only `OWNER`, `MEMBER`, and `COLLABORATOR` authors are processed; bot accounts and fork pull requests are skipped by design. A skipped run names its reason in a `Fro Bot skipped this event (<reason>)` notice and in the job summary's Invocation Outcome section. For a pull request from an unauthorized or bot author, see [Review Access and the Review-Request Path](#review-access-and-the-review-request-path).
+
+A missing acknowledgement is not, on its own, a sign that the agent ignored the event. The eyes reaction and working label are chosen by event type (`src/features/agent/reactions.ts`). A PR review comment gets its reactions through the review-comment endpoints, because review comments have their own ids, separate from issue comments. A `discussion_comment` run gets no reaction and no label at all: GitHub supports reactions and labels on discussions only through GraphQL node ids, which the normalized event does not carry. The run still proceeds and still replies, and the skip is logged at debug level. Before this routing existed, review-comment and discussion ids were sent to the issue-comment endpoints, which reacted to the wrong item or failed.
 
 ## Review Access and the Review-Request Path
 
@@ -159,6 +165,8 @@ A V2 import wait can report an import error, a 60-second progress stall, five co
 
 `Bundled Systematic skills directory not found` means the resolver could not grant the exact installed skills directory under the outside-checkout deny. A loaded skill may then fail reading its references or scripts. The grant is intentionally version-specific; a different operator-supplied plugin version does not inherit it. [[Setup and Configuration]] explains the resolver and its edit-tool restriction.
 
+If the agent reports that it cannot work in a temp directory or cannot read back a long command's output file, look for one of two startup warnings. `Could not create the agent temp directory; the agent keeps the runner TMPDIR` means the run's private `TMPDIR` under `RUNNER_TEMP` could not be made, so the agent's scratch files land in the runner's `/tmp`, which the outside-checkout deny blocks. `Not allowing the agent to read its spilled output` means the server's data directory (`XDG_DATA_HOME`) is not a plain absolute path, so no exception was added for OpenCode's `shell` and `tool-output` spill directories. Both are deliberate fallbacks that keep the run going rather than failing it. [[Setup and Configuration]] describes the exceptions under its permissions section.
+
 In a V2 workspace, a provider credential failure before readiness often means only legacy `auth.json` was provisioned. Fresh per-spawn databases skip its import; the supervisor separately creates credentials over authenticated loopback and verifies the effective model's provider. The proxy never exposes credential enumeration. An upstream authentication failure is surfaced as `502` with `x-fro-bot-proxy-error: upstream-auth`; a server between spawns remains unavailable instead of forwarding an old password.
 
 The platform and executable-path checks still apply. The former V1 advisory Systematic-install warning is historical: current required-plugin installation failures stop setup rather than continuing without the plugin.
@@ -184,6 +192,8 @@ An isolated run without a confirmed log snapshot publishes no logs and never rea
 ### Missing or partial run traces
 
 Tracing is independent of the run result. No `Trace relay started` line can mean tracing was off or that the optional relay was unavailable. A `Trace relay stopped` line with dropped batches or incomplete counts means the collector may have received only part of the trace. Even an acknowledged batch confirms only the collector's HTTP response, not that its backend retained all the spans. See [[Setup and Configuration#Tracing a run]] for the relay's lifecycle, exporter limits, and collector configuration.
+
+A `failed` span on the lifecycle trace means its work failed. A `cache save` span reading `succeeded` with reason `store-only` is a rejected Actions cache write whose object-store copy landed. An `isolation take-back` phase reading `skipped` with reason `never-started` belongs to a run that stopped before the sandbox existed, such as a dedup skip, and does not count toward `failed_phases`. Neither is a fault. Earlier builds marked both as failed. [[Setup and Configuration#Tracing a run]] lists the phases.
 
 A cancelled isolated run can still show its interrupted turn: the Action gives a tracing-enabled server up to three seconds to exit through stdin before killing the namespace. A missing turn after cancellation can still reflect a flush that did not finish or reach the collector in time.
 
@@ -266,6 +276,7 @@ When an authorized `@fro-bot` PR comment produces workspace edits but no commit 
 - **Path outside the allowlist** — brokered pushes are limited to `src/`, package `src/`, `docs/`, and the top-level `README.md`, `ARCHITECTURE.md`, and `STRUCTURE.md`, capped at 100 files. Edits to config, scripts, or CI files are rejected and the run fails loudly. A consumer can widen the set with the `brokered-push-extra-paths` input (comma-separated prefixes), but protected surfaces stay denied no matter what is listed, and a malformed or overlapping entry fails the run at parse time on _every_ trigger rather than waiting until a push is attempted. To see what the run actually resolved, read the `brokered-push-allowlist` output — it reports the effective `defaultPaths`, `rootFiles`, and `extraPrefixes` as JSON (empty when the run exits before finalize).
 - **Live re-check failed** — the actor's write permission, the PR's open state, and the head branch and SHA are all re-verified immediately before the commit. A moved head, a renamed branch, a closed PR, or a permission lookup error all abort the push.
 - **Not a same-repo PR comment** — the step only runs for `issue_comment` events on a pull request in the same repository from an `OWNER`, `MEMBER`, or `COLLABORATOR`. Fork PRs and other event types never broker a push.
+- **Not a regular file** — only regular files are brokered. Symlinks (`120000`), submodule gitlinks (`160000`), and a path whose type changes are refused at reconstruction. Executable files are regular files: a tracked file keeps the mode git reports (`100644` or `100755`), and a new untracked file is `100755` when its owner execute bit is set, unless git's effective `core.fileMode` is false, in which case it is `100644` as `git add` would stage it (`src/features/delegated/reconstruct-changes.ts`). Earlier builds refused every executable file, so a push that touched a script failed validation even though the script was in an allowed path (#2565).
 - **Timed out** — the push has a 120-second ceiling. If it fires after the commit already landed server-side, the run reports failure but the commit exists; a re-run reconstructs a clean workspace and does nothing rather than double-committing.
 
 Since the failure paths above are hard to tell apart from a reason string alone, the brokered-push outcome now carries a closed `failureClass` discriminant — `validation`, `reconstruction`, `moved-head`, `identity`, `permission`, `commit`, `timeout`, or `unknown` — and validation rejections additionally list the offending paths. That is the field to read in the logs when diagnosing a suppressed push; the human-readable reason strings are unchanged and no caller branches on their text.
