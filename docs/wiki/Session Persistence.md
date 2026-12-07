@@ -1,7 +1,7 @@
 ---
 type: subsystem
-last-updated: "2026-11-30"
-updated-by: "b4bd0a93"
+last-updated: "2026-12-07"
+updated-by: "293b21ed"
 sources:
   - src/services/cache/paths.ts
   - src/harness/phases/log-snapshot.ts

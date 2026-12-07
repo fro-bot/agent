@@ -134,6 +134,8 @@ function failWithPrimaryExecutionError(execution: ExecutePhaseResult): number {
 const BROKERED_PUSH_FAILURE_MESSAGES: Readonly<Record<BrokeredPushFailureClass, string>> = {
   validation: 'Brokered push failure (validation): a changed file path is outside the brokered-push allowlist.',
   reconstruction: 'Brokered push failure (reconstruction): the changed files could not be reconstructed.',
+  'workspace-moved':
+    'Brokered push failure (workspace-moved): the checked-out HEAD left the pull request head (branch switch, merge or rebase). Nothing was pushed.',
   'moved-head': 'Brokered push failure (moved-head): the pull request head moved during delivery.',
   identity: 'Brokered push failure (identity): the pull request identity changed during delivery.',
   permission: 'Brokered push failure (permission): the brokered-push permission check failed.',
