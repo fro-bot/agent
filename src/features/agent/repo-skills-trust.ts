@@ -40,7 +40,7 @@ function isTrustedAssociation(association: string): boolean {
   return (ALLOWED_ASSOCIATIONS as readonly string[]).includes(association)
 }
 
-function isSameRepository(headRepoFullName: string, repository: string): boolean {
+export function isSameRepository(headRepoFullName: string, repository: string): boolean {
   // GitHub owner and repository names are case-insensitive.
   return headRepoFullName.toLowerCase() === repository.toLowerCase()
 }

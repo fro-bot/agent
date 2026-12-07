@@ -188,7 +188,7 @@ export async function runCleanup(options: CleanupPhaseOptions): Promise<CleanupS
   // e.g. SKIP_AGENT_EXECUTION=true). A run whose attachment cleanup, label removal, or
   // session pruning throws before the shutdown block below runs (and is therefore caught by
   // the outer `catch`, never reaching the confirming assignment at `quiescenceConfirmed =
-  // shutdownResult.quiesced`) must report the unconfirmed default, not a stale optimistic
+  // quiesced`) must report the unconfirmed default, not a stale optimistic
   // `true` -- that was the false-certification bug this default exists to close. See also
   // the individual try/catch around each best-effort step below, which keeps those failures
   // from skipping the shutdown attempt itself in the first place.
@@ -262,13 +262,12 @@ export async function runCleanup(options: CleanupPhaseOptions): Promise<CleanupS
     // Shut down the OpenCode server BEFORE saving the cache.
     // Shutdown does NOT itself trigger a SQLite WAL checkpoint: merging the write-ahead
     // log into the main database file is still checkpointDatabase's job, called inside
-    // saveCache below. What shutdown() now does is send the child's kill signal and then
-    // wait (bounded, best-effort, via a port-liveness poll -- the SDK exposes no pid or
-    // exit event to await directly) for the child to actually go away before returning,
+    // saveCache below. What shutdown() does is close the child's stdin, then wait (bounded) for
+    // it to exit, killing its process group and waiting again if it does not, before returning,
     // so the checkpoint that follows is not racing a writer that is still alive but idle
     // (verified: a checkpoint can report success and then have the write-ahead log grow
-    // again moments later from a write that was already in flight). A `quiesced: false`
-    // result means that wait timed out without confirming the child exited -- the run
+    // again moments later from a write that was already in flight). An `exit.outcome` of
+    // 'unconfirmed' means the child's exit could not be confirmed even after the kill -- the run
     // still proceeds, but the checkpoint right after should not be read as a guarantee.
     //
     // `quiescenceConfirmed` gates the cache save below (plan Unit 12): a server handle

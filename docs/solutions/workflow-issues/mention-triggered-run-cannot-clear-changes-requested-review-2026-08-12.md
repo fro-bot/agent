@@ -34,10 +34,11 @@ The verdict was right. Delivering it as a review was structurally impossible, an
 
 ## Guidance
 
-**The response surface is keyed off the triggering event, not the target.** That remains true — but the mapping now distinguishes three states rather than two, in `src/features/agent/response-file.ts`:
+**The response surface is keyed off the triggering event, not the target.** That remains true — but the mapping distinguishes five surfaces, in `src/features/agent/response-file.ts`: `pr-review` (required), `pr-review-permitted`, `pr-comment`, `issue-comment`, and `discussion-comment` for discussion comments. The review-required versus review-permitted split is the one this incident turned on:
 
 ```ts
 if (triggerContext?.eventType === 'pull_request') return 'pr-review'
+if (triggerContext?.eventType === 'discussion_comment') return 'discussion-comment'
 // Routing is the primary authorization boundary; repeat its comment checks here so this resolver fails closed.
 const author = triggerContext?.author
 if (
@@ -55,7 +56,7 @@ if (agentContext.issueType === 'pr') return 'pr-comment'
 return 'issue-comment'
 ```
 
-At the time of the incident the middle case did not exist, so a mention resolved to `pr-comment` and a verdict was rejected outright — the run reached a conclusion and delivered nothing at all.
+At the time of the incident the `pr-review-permitted` case did not exist, so a mention resolved to `pr-comment` and a verdict was rejected outright — the run reached a conclusion and delivered nothing at all.
 
 The association, bot, and mention checks in that middle case are deliberately redundant with the routing gate rather than trusting it. Routing remains the primary boundary — an unauthorized comment never reaches execution — but a resolver that grants review authority from event type alone is only safe by cross-file convention, and conventions are not guards. Checking against the canonical `ALLOWED_ASSOCIATIONS` rather than the caller's config also keeps it closed if routing's own allowlist were ever widened.
 

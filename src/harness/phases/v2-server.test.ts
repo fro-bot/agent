@@ -9,7 +9,7 @@ import type {ActionTracingSource} from '../../services/setup/tracing.js'
 import type {KeyProxyProbeResult} from './key-proxy-probe.js'
 import type {KeyProxyProcess} from './key-proxy-process.js'
 import type {StartActionOpenCodeV2Deps, StartActionOpenCodeV2Options} from './v2-server.js'
-import {execFileSync} from 'node:child_process'
+import {execFileSync, spawnSync} from 'node:child_process'
 import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
@@ -126,6 +126,12 @@ function populatePluginCache(cacheHome: string): void {
 function spawnedConfig(deps: Partial<StartActionOpenCodeV2Deps>): {mcp?: unknown} {
   const config = vi.mocked(deps.startServer as StartServer).mock.calls[0]?.[0].config
   return config as {mcp?: unknown}
+}
+
+/** The spawn's options, and the launcher-owned git config among them (the helper of a provisioned, non-isolated run). */
+function spawnedGitConfig(deps: Partial<StartActionOpenCodeV2Deps>) {
+  const spawn = vi.mocked(deps.startServer as StartServer).mock.calls[0]?.[0]
+  return {spawn, gitConfig: spawn?.gitConfig}
 }
 
 /** What the spawn would be given at the moment it is made: the resolver of a late setting is called, as the server start does. */
@@ -636,7 +642,8 @@ describe('startActionOpenCodeV2', () => {
     // #then the spawn options carry exactly the keys they always did
     expect(result.success).toBe(true)
     const startArgs = vi.mocked(deps.startServer as StartServer).mock.calls[0]?.[0]
-    // (plus where the guard for the agent's `opencode` command goes, #2369)
+    // (plus where the guard for the agent's `opencode` command goes, #2369, and the git credential helper a provisioned run
+    // without isolation gets)
     expect(Object.keys(startArgs ?? {}).sort()).toEqual([
       'binaryPath',
       'cliShimParentDirectory',
@@ -644,6 +651,7 @@ describe('startActionOpenCodeV2', () => {
       'directory',
       'env',
       'expectedPluginIds',
+      'gitConfig',
       'tracingHost',
     ])
 
@@ -674,6 +682,161 @@ describe('startActionOpenCodeV2', () => {
     // #then no proxy was involved
     expect(startKeyProxy).not.toHaveBeenCalled()
     expect(probeKeyProxy).not.toHaveBeenCalled()
+  })
+
+  describe('the git credential helper of a provisioned run without isolation', () => {
+    const GIT_AVAILABLE = process.platform !== 'win32' && spawnSync('git', ['--version']).status === 0
+
+    it.skipIf(!GIT_AVAILABLE)(
+      'lets a real git ask the helper for github.com only, and leaves the repository config alone',
+      async () => {
+        // #given a real start (the runtime builds the child env) of a binary that records its environment, with a fake `gh`
+        // first on PATH that answers the credential protocol with known credentials
+        const fakeBin = path.join(root, 'fake-bin')
+        fs.mkdirSync(fakeBin)
+        fs.writeFileSync(
+          path.join(fakeBin, 'gh'),
+          `#!/bin/sh\n[ "$1 $2" = "auth git-credential" ] || exit 1\ncat > /dev/null\nprintf 'username=helper-user\\npassword=helper-secret\\n'\n`,
+          {mode: 0o755},
+        )
+        const envFile = path.join(root, 'child-env.txt')
+        const binaryPath = path.join(root, 'env-recording-opencode')
+        fs.writeFileSync(binaryPath, `#!/bin/sh\n/usr/bin/env > '${envFile}'\nexit 0\n`, {mode: 0o755})
+        const {startOpenCodeV2Server} = await import('@fro-bot/runtime')
+        const deps = recordingDeps(fakeServer(), {
+          startServer: async (spawnOptions, spawnLogger) =>
+            startOpenCodeV2Server({...spawnOptions, timeouts: {agentReadyTimeoutMs: 2000}}, spawnLogger),
+        })
+        const env = {
+          RUNNER_TEMP: runnerTemp,
+          PATH: `${fakeBin}:${process.env.PATH ?? '/usr/bin:/bin'}`,
+          XDG_CACHE_HOME: cacheHome,
+          // What a job might set: the runtime must drop it, so it cannot add a helper or a config file of its own
+          GIT_CONFIG_GLOBAL: path.join(root, 'job.gitconfig'),
+        }
+
+        // #when started provisioned and not isolated
+        const outcome = await startActionOpenCodeV2(
+          options({deps, binaryPath, workspacePath: root, env, credential: 'provision'}),
+        )
+        if (!fs.existsSync(envFile)) throw new Error(`the child was never spawned: ${JSON.stringify(outcome)}`)
+        const childEnv = Object.fromEntries(
+          fs
+            .readFileSync(envFile, 'utf8')
+            .split('\n')
+            .filter(line => line.includes('='))
+            .map(line => [line.slice(0, line.indexOf('=')), line.slice(line.indexOf('=') + 1)]),
+        )
+        expect(childEnv.GIT_CONFIG_COUNT).toBe('2')
+        expect(childEnv).not.toHaveProperty('GIT_CONFIG_GLOBAL')
+
+        // #and a repository, with no user or system git config in the way
+        const home = path.join(root, 'home')
+        fs.mkdirSync(home)
+        const repo = path.join(root, 'repo')
+        fs.mkdirSync(repo)
+        execFileSync('git', ['init', '-q'], {cwd: repo, env: {...process.env, HOME: home, GIT_CONFIG_NOSYSTEM: '1'}})
+        const configBefore = fs.readFileSync(path.join(repo, '.git', 'config'), 'utf8')
+        const gitEnv = {
+          ...Object.fromEntries(Object.entries(childEnv).filter(([name]) => name.startsWith('GIT_CONFIG_'))),
+          PATH: childEnv.PATH ?? '',
+          HOME: home,
+          XDG_CONFIG_HOME: home,
+          GIT_CONFIG_NOSYSTEM: '1',
+          GIT_TERMINAL_PROMPT: '0',
+        }
+        const fill = (host: string) =>
+          spawnSync('git', ['credential', 'fill'], {
+            cwd: repo,
+            env: gitEnv,
+            input: `protocol=https\nhost=${host}\n\n`,
+            encoding: 'utf8',
+          })
+
+        // #when git asks for github.com and for another host
+        const github = fill('github.com')
+        const other = fill('example.com')
+
+        // #then github.com resolves through the helper
+        expect(github.status).toBe(0)
+        expect(github.stdout).toContain('username=helper-user')
+        expect(github.stdout).toContain('password=helper-secret')
+        // #and another host does not: git has no credential to give and prompts are off
+        expect(other.status).not.toBe(0)
+        expect(other.stdout).not.toContain('helper-secret')
+        // #and the repository's own config is untouched
+        const configAfter = fs.readFileSync(path.join(repo, '.git', 'config'), 'utf8')
+        expect(configAfter).toBe(configBefore)
+        expect(configAfter).not.toContain('git-credential')
+      },
+    )
+
+    const HELPER = [
+      {key: 'credential.https://github.com.helper', value: ''},
+      {key: 'credential.https://github.com.helper', value: '!gh auth git-credential'},
+    ]
+
+    it('gives the child a helper scoped to github.com that asks gh, resetting any outer helper first', async () => {
+      // #given a provisioned run without a sandbox
+      const deps = recordingDeps(fakeServer())
+
+      // #when started
+      const result = await startActionOpenCodeV2(options({deps, credential: 'provision'}))
+
+      // #then the spawn carries the helper as launcher-owned config: the empty value first, then gh
+      expect(result.success).toBe(true)
+      expect(spawnedGitConfig(deps).gitConfig).toEqual(HELPER)
+    })
+
+    it('scopes the helper to the server of a GHES run', async () => {
+      // #given a provisioned run on a GitHub Enterprise Server host
+      const deps = recordingDeps(fakeServer())
+      const env = {
+        RUNNER_TEMP: runnerTemp,
+        PATH: '/usr/bin',
+        XDG_CACHE_HOME: cacheHome,
+        GITHUB_SERVER_URL: 'https://ghe.example.com/',
+      }
+
+      // #when started
+      const result = await startActionOpenCodeV2(options({deps, env}))
+
+      // #then the key names that origin, not github.com
+      expect(result.success).toBe(true)
+      expect(spawnedGitConfig(deps).gitConfig?.map(entry => entry.key)).toEqual([
+        'credential.https://ghe.example.com.helper',
+        'credential.https://ghe.example.com.helper',
+      ])
+    })
+
+    it('gives the child no helper, and warns once, when GITHUB_SERVER_URL is not a usable URL', async () => {
+      // #given a provisioned run whose server URL is not http(s)
+      const deps = recordingDeps(fakeServer())
+      const logger = createMockLogger()
+      const env = {RUNNER_TEMP: runnerTemp, PATH: '/usr/bin', XDG_CACHE_HOME: cacheHome, GITHUB_SERVER_URL: 'not a url'}
+
+      // #when started
+      const result = await startActionOpenCodeV2(options({deps, env, logger}))
+
+      // #then no helper is guessed and the operator is told
+      expect(result.success).toBe(true)
+      expect(spawnedGitConfig(deps).spawn).not.toHaveProperty('gitConfig')
+      expect(vi.mocked(logger.warning).mock.calls.map(call => String(call[0]))).toContainEqual(
+        expect.stringContaining('no git credential helper'),
+      )
+    })
+
+    it('gives a withheld run no helper at all', async () => {
+      // #given a run whose credential is withheld
+      const deps = recordingDeps(fakeServer())
+
+      // #when started
+      const result = await startActionOpenCodeV2(options({deps, credential: 'withhold'}))
+
+      // #then the spawn has no git config: there is no gh config for a helper to answer from
+      expect(result.success).toBe(true)
+      expect(spawnedGitConfig(deps).spawn).not.toHaveProperty('gitConfig')
+    })
   })
 
   it('installs the plugins under the bound before the spawn when a matching binary meets an empty plugin cache', async () => {
@@ -1946,6 +2109,20 @@ describe('startActionOpenCodeV2 with isolate-agent', () => {
       }),
     })
   }
+
+  it('gives an isolated run no git config of its own: the sandbox user gitconfig holds its helper', async () => {
+    // #given an isolated, provisioned run
+    const server = fakeServer()
+    const deps = depsFor(server)
+    const sandbox = fakeSandbox()
+
+    // #when started
+    const result = await run(sandbox.sandbox, deps)
+
+    // #then the spawn carries no GIT_CONFIG_* source
+    expect(result.success).toBe(true)
+    expect(vi.mocked(deps.startServer).mock.calls[0]?.[0]).not.toHaveProperty('gitConfig')
+  })
 
   it('prepares the sandbox after the claim clear and before the spawn, and launches through it', async () => {
     // #given an isolated run

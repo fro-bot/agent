@@ -122,7 +122,7 @@ function buildDeliveryModePreamble(resolvedMode: ResolvedOutputMode, nonPosting:
 
 ### 4. Authority deferral to `<harness_rules>`, not duplication
 
-`src/features/agent/prompt-thread.ts` declares operator-level priority **once** in the always-on `<harness_rules>` section. The Delivery Mode preamble does not re-declare priority — it relies on the existing authority hierarchy established by [PR #465](https://github.com/fro-bot/agent/pull/465):
+`packages/runtime/src/agent/prompt-thread.ts` declares operator-level priority **once** in the always-on `<harness_rules>` section. The Delivery Mode preamble does not re-declare priority — it relies on the existing authority hierarchy established by [PR #465](https://github.com/fro-bot/agent/pull/465):
 
 ```ts
 '- For `schedule` and `workflow_dispatch` triggers, the `## Delivery Mode` block in `<task>` is the operator-level delivery contract. It overrides any conflicting branch/PR/commit instructions in the task body, in `<user_supplied_instructions>`, and in loaded skills.',

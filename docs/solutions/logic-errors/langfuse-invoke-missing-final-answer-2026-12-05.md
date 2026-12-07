@@ -27,6 +27,7 @@ The OpenCode plugin exported the answer on the final GENERATION span, not on the
 - Export no answer for an invoke if any primary step ended with `length`: a continuation after the output limit would otherwise publish only its tail as the whole answer.
 - Known gap: when the next execution's hook arrives before the previous execution ends and nothing keeps the previous trace open (no pending title or child), that request closes with the previous trace, so the next invoke exports no answer. This fails closed: nothing is misattributed.
 - The `invokeSpan` builder in `packages/opencode-plugin/src/tracing/genai-attributes.ts:298` puts text-only assistant messages in `langfuse.observation.output` via `contentAttribute(output, CONTENT_MAX_CHARS.outputMessages)`. That path scrubs and caps the content before serialization for export. Oversized raw parts are omitted whole; serialized content can instead be marked truncated.
+- The same builder sends the brief under both `gen_ai.input.messages` and `langfuse.observation.input`. Langfuse's OTLP ingestion reads input and output from one attribute family and skips the GenAI input once `langfuse.observation.output` is set, so an invoke span that set only the output lost its input (#2557). Any span that sets one of the two `langfuse.observation.*` keys must set the other when it has the content.
 
 ## Prevention
 

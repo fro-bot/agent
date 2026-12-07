@@ -234,6 +234,9 @@ function buildDeliverySelectorSection(options: PromptOptions): string {
     `brokered_push: ${fileConvention && options.brokeredPushActive === true ? 'true' : 'false'}`,
   ]
 
+  // Present only when a `file-convention` run holds the credential: a withheld run's selector is unchanged.
+  if (fileConvention && options.credentialProvisioned === true) lines.push('credential: provisioned')
+
   const expected = options.expectDelivery ?? {kind: 'off'}
   if (expected.kind !== 'off') {
     lines.push(`expected_delivery: ${expected.kind === 'infer' ? 'infer' : `${expected.kind}:${expected.number}`}`)

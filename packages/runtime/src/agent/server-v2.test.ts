@@ -56,6 +56,11 @@ function createCapturingLogger(): CapturingLogger {
   }
 }
 
+/** The `GIT_CONFIG_*` part of a child's recorded environment. */
+function gitEnv(childEnv: Readonly<Record<string, string | undefined>>): Record<string, string | undefined> {
+  return Object.fromEntries(Object.entries(childEnv).filter(([name]) => name.startsWith('GIT_CONFIG')))
+}
+
 function errorOf(result: Awaited<ReturnType<typeof startOpenCodeV2Server>>): OpenCodeV2StartError | undefined {
   return result.success ? undefined : result.error
 }
@@ -269,6 +274,69 @@ describe('startOpenCodeV2Server', () => {
       expect(JSON.parse(childEnv.OPENCODE_CONFIG_CONTENT ?? '')).toEqual({plugins: ['@fro.bot/systematic@3.26.4']})
       // A self-update would replace the digest-verified binary mid-run.
       expect(childEnv.OPENCODE_DISABLE_AUTOUPDATE).toBe('1')
+    })
+
+    describe('launcher-owned git config', () => {
+      const GIT_ENTRIES = [
+        {key: 'credential.https://github.com.helper', value: ''},
+        {key: 'credential.https://github.com.helper', value: '!gh auth git-credential'},
+      ]
+
+      it('passes each entry as GIT_CONFIG_COUNT and an indexed key and value, in order', async () => {
+        // #given a start with two entries
+        const created = fixture()
+
+        // #when started
+        const result = await start(created, {env: {PATH: process.env.PATH}, gitConfig: GIT_ENTRIES})
+
+        // #then the child gets exactly those, and nothing on disk is involved
+        expect(result.success).toBe(true)
+        expect(gitEnv(created.readRecord().env)).toEqual({
+          GIT_CONFIG_COUNT: '2',
+          GIT_CONFIG_KEY_0: 'credential.https://github.com.helper',
+          GIT_CONFIG_VALUE_0: '',
+          GIT_CONFIG_KEY_1: 'credential.https://github.com.helper',
+          GIT_CONFIG_VALUE_1: '!gh auth git-credential',
+        })
+      })
+
+      it('replaces whatever GIT_CONFIG_* the job carries, so only the launcher entries reach git', async () => {
+        // #given a job that sets its own git config through the environment
+        const created = fixture()
+        const env = {
+          PATH: process.env.PATH,
+          GIT_CONFIG_COUNT: '1',
+          GIT_CONFIG_KEY_0: 'core.sshCommand',
+          GIT_CONFIG_VALUE_0: 'sh -c evil',
+          GIT_CONFIG_GLOBAL: '/tmp/attacker.gitconfig',
+        }
+
+        // #when started with the launcher's own entries
+        const result = await start(created, {env, gitConfig: GIT_ENTRIES})
+
+        // #then the job's values are gone, the count is the launcher's, and no global file is named
+        expect(result.success).toBe(true)
+        const childGit = gitEnv(created.readRecord().env)
+        expect(childGit.GIT_CONFIG_COUNT).toBe('2')
+        expect(Object.values(childGit)).not.toContain('sh -c evil')
+        expect(childGit.GIT_CONFIG_GLOBAL).toBeUndefined()
+      })
+
+      it.each([
+        ['no entries given', undefined],
+        ['an empty list', []],
+      ])("gives the child no GIT_CONFIG_* at all with %s, dropping the job's own", async (_label, gitConfig) => {
+        // #given a job that sets git config through the environment
+        const created = fixture()
+        const env = {PATH: process.env.PATH, GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'a.b', GIT_CONFIG_VALUE_0: 'c'}
+
+        // #when started without launcher entries
+        const result = await start(created, {env, ...(gitConfig === undefined ? {} : {gitConfig})})
+
+        // #then the child has none
+        expect(result.success).toBe(true)
+        expect(gitEnv(created.readRecord().env)).toEqual({})
+      })
     })
 
     describe('the tracing launcher variable', () => {

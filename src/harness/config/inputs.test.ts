@@ -290,6 +290,75 @@ describe('parseActionInputs', () => {
       expect(result.success && result.data.responseMode).toBe('github')
     })
 
+    describe('credential-events', () => {
+      it.each([
+        ['unset', ''],
+        ['whitespace only', '  \n '],
+        ['only separators', ' , ,, '],
+      ])('parses %s as an empty list, so the default behaviour is unchanged', (_label, value) => {
+        // #given no event names
+        mockInputs({'credential-events': value})
+
+        // #when parsing action inputs
+        const result = parseActionInputs()
+
+        // #then the list is empty
+        expect(result.success).toBe(true)
+        expect(result.success && result.data.credentialEvents).toEqual([])
+      })
+
+      it.each(['issue_comment', 'issues', 'pull_request_review_comment', 'discussion_comment'])(
+        'accepts the exact name %s',
+        name => {
+          // #given one valid event name
+          mockInputs({'credential-events': name})
+
+          // #when parsing action inputs
+          const result = parseActionInputs()
+
+          // #then it is the whole list
+          expect(result.success).toBe(true)
+          expect(result.success && result.data.credentialEvents).toEqual([name])
+        },
+      )
+
+      it('trims whitespace, ignores empty entries and counts a repeated name once', () => {
+        // #given a messy comma-separated list
+        mockInputs({'credential-events': ' issue_comment ,, issues,\n discussion_comment , issue_comment,'})
+
+        // #when parsing action inputs
+        const result = parseActionInputs()
+
+        // #then the names come back in order, once each
+        expect(result.success).toBe(true)
+        expect(result.success && result.data.credentialEvents).toEqual([
+          'issue_comment',
+          'issues',
+          'discussion_comment',
+        ])
+      })
+
+      it.each([
+        ['an unknown event', 'issue_comment,pull_request', 'pull_request'],
+        ['schedule, which always provisions and is not listable', 'schedule', 'schedule'],
+        ['a wildcard', '*', '*'],
+        ['a glob', 'issue_*', 'issue_*'],
+        ['a different case', 'Issue_Comment', 'Issue_Comment'],
+      ])('fails with an input error for %s', (_label, value, offender) => {
+        // #given an invalid list
+        mockInputs({'credential-events': value})
+
+        // #when parsing action inputs
+        const result = parseActionInputs()
+
+        // #then parsing fails, names the input and the offending entry, and lists the valid names
+        expect(result.success).toBe(false)
+        const message = !result.success && result.error.message
+        expect(message).toContain(`Invalid credential-events value: "${offender}"`)
+        expect(message).toContain('issue_comment, issues, pull_request_review_comment, discussion_comment')
+      })
+    })
+
     it('parses review-skip-label as null when input is empty (metadata default applies at runtime)', () => {
       // #given no review-skip-label input provided (unit-test env has no action.yaml metadata defaults)
       mockInputs({})

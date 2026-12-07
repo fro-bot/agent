@@ -31,7 +31,7 @@ tags:
 
 - With `timeout: 0`, drain logs `Drain deadline reached — cancelling unsettled owned work; run reports incomplete` immediately after execution ends.
 - `recoverFromContextOverflow` returns the original failure under `timeout: 0` without retrying.
-- After the deadline fix, two kinds of entry stay `unknown` indefinitely: one whose server is dead, and one whose session is not a direct child of the parent. `runDrain` never returns.
+- After the deadline fix, two kinds of entry stay `unknown` indefinitely: one whose server is dead, and one whose session is not a direct child of the parent. `drainUntilQuietV2` never returns.
 
 ## What Didn't Work
 
@@ -39,7 +39,7 @@ tags:
 
 ## Solution
 
-`reconcileLedgerOnce` returns what the pass observed as well as what it changed, through `ReconcileObservation` in `packages/runtime/src/agent/ledger-reconcile.ts:183-190`:
+`reconcileLedgerOnce` returns what the pass observed as well as what it changed, through `ReconcileObservation` in `packages/runtime/src/agent/ledger-reconcile.ts`:
 
 ```ts
 export interface ReconcileObservation {
@@ -49,45 +49,46 @@ export interface ReconcileObservation {
 
 The set holds only unsettled entries whose session the pass saw as a live direct child of the parent. An `unknown` entry seen running stays `unknown` in the ledger, so this set is the only record that it is running.
 
-`computeDrainDeadlineMs` in `src/harness/phases/execute.ts:586` treats a non-positive total as having no deadline:
+`computeDrainDeadlineMs` in `src/harness/phases/execute.ts` treats a non-positive total as having no deadline:
 
 ```ts
 if (totalTimeoutMs <= 0) return Number.POSITIVE_INFINITY
 ```
 
-`runDrain` counts only passes that observed nothing running (`src/harness/phases/execute.ts:795-803`):
+`drainUntilQuietV2` (`src/features/agent/drain-v2.ts`) counts only passes that observed nothing running. `reconcileOwnedWorkV2` (`src/features/agent/reconcile-v2.ts`) resolves `true` when the pass saw an unsettled entry still running (a live direct child or a listed shell), and `false` when it saw none of them or the pass failed or timed out:
 
 ```ts
-const reconcilePass = async (): Promise<void> => {
-  const observedRunning = await reconcileBounded(reconcileOptions, () => waitEnded)
-  if (waitEnded) return
-  const workRemains = ledger.snapshot().some(entry => entry.state !== "settled")
-  consecutiveUnobservablePasses = workRemains && observedRunning === false ? consecutiveUnobservablePasses + 1 : 0
+const running = await reconcileOwnedWorkV2({client, ledger, directory, parentSessionId: rootSessionId, logger})
+if (signal.aborted) break
+if (!ledger.isDrainComplete()) {
+  unobservablePasses = running ? 0 : unobservablePasses + 1
+  if (!hasDeadline && unobservablePasses >= UNOBSERVABLE_PASSES_BEFORE_DRAIN_EXIT) {
+    return {kind: 'unobservable', reason: 'owned work is unsettled and no reconcile pass could see it running'}
+  }
+  await abortableDelay(pollIntervalMs, signal)
+  continue
 }
-const hasDeadline = Number.isFinite(deadlineMs)
-const unobservable = (): boolean =>
-  hasDeadline === false && consecutiveUnobservablePasses >= UNOBSERVABLE_PASSES_BEFORE_DRAIN_EXIT
 ```
 
-When there is no deadline, the wait ends after `UNOBSERVABLE_PASSES_BEFORE_DRAIN_EXIT` (3) consecutive unobserved passes. Drain then goes to `cancelOutstanding`, reports ownership as unresolved, and cleanup runs. With a finite deadline the deadline governs and the streak is ignored.
+When there is no deadline, the wait ends after `UNOBSERVABLE_PASSES_BEFORE_DRAIN_EXIT` (3) consecutive unobserved passes and returns `unobservable`. A directory that cannot be read gives up the same way after `UNREADABLE_READINGS_BEFORE_DRAIN_EXIT` (20) consecutive failed readings. The caller then stops the directory, reports it unconfirmed, and cleanup runs. With a finite deadline the deadline governs and the streak is ignored.
 
-Overflow recovery in `src/harness/phases/execute.ts:212-216` treats `timeoutMs <= 0` as unbounded, and the recovery attempt keeps `timeoutMs: 0`.
+Overflow recovery in `src/harness/phases/execute.ts` treats a non-positive `timeoutMs` as no deadline, and the recovery attempt keeps `timeoutMs: 0`.
 
 ## Why This Works
 
 - A pass observes running work when a tracked, unsettled entry is a live direct child of the parent. That is a fact about the server at that moment and does not depend on earlier failures.
 - A pass that fails, times out, or sees no tracked live child is the only evidence that the work cannot be waited on. A dead server fails every pass, and an entry that is not a child is never seen as a live child.
 - Any pass that observes running work resets the streak, so transient failures never add up to an exit.
-- After the exit, ownership is reported as unresolved. That is accurate: drain does not claim the work finished.
+- After the exit, the caller stops the directory and reports it unconfirmed. That is accurate: drain does not claim the work finished.
 
 ## Prevention
 
 - A rule that gives up waiting must use what the last pass observed, not ledger state: reconcile does not move an entry back, while `resume` can reopen a settled or unknown entry.
 - Code that derives a budget from `timeoutMs` handles `0` itself. `computeDrainDeadlineMs` and overflow recovery each check `timeoutMs <= 0`, and `createExecutionDeadline`'s caller maps it to no deadline.
-- Tests in `src/harness/phases/execute.test.ts`:
-  - `keeps waiting past 3 passes and settles it when it finishes (%s)` pins the rejected ledger-state streak.
-  - `resets the unobservable streak on a pass that observes the child running` pins the reset.
-  - `stops waiting after 3 unknown passes when every reconcile call fails, and reports unresolved ownership` pins the exit.
+- Tests in `src/features/agent/drain-v2.test.ts`, under `with no Action deadline (timeout: 0)`:
+  - `stops waiting on owned work that no pass can see running` pins the exit.
+  - `keeps waiting on work that is observed running, and releases when it ends` pins the wait on observed work.
+  - `puts no time cap on work that is observed running: it is still waited for past half an hour` pins the absent time cap.
 - The `observation` group in `packages/runtime/src/agent/ledger-reconcile.test.ts` pins `liveTrackedSessionIds`.
 
 ## Related Issues
