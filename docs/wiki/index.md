@@ -1,7 +1,7 @@
 ---
 type: architecture
-last-updated: "2026-11-30"
-updated-by: "b4bd0a93"
+last-updated: "2026-12-07"
+updated-by: "293b21ed"
 sources:
   - docs/wiki/Architecture Overview.md
   - docs/wiki/Background Subagents and Ownership.md
@@ -54,7 +54,7 @@ An Obsidian-powered project wiki maintained by Fro Bot. This vault provides huma
 
 ## About This Wiki
 
-[[Execution Lifecycle]] follows the Action from GitHub routing and head-aware deduplication through review delivery and cancellation. [[Setup and Configuration]] explains runtime pins, credentials, isolation, and optional OpenTelemetry tracing. [[Prompt Architecture]] describes the event and review facts the agent sees, and [[Session Persistence]] explains how runs share history.
+[[Execution Lifecycle]] follows the Action from GitHub routing and head-aware deduplication through review delivery, delivery verification, usage outputs, and cancellation. [[Setup and Configuration]] explains runtime pins, credentials, isolation, and optional OpenTelemetry tracing. [[Prompt Architecture]] describes the event and review facts the agent sees, and [[Session Persistence]] explains how runs share history.
 
 - **Audience:** Human developers — contributors, reviewers, and maintainers
 - **Content:** Descriptive documentation (how the system works, why decisions were made)

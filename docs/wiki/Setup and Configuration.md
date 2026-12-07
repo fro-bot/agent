@@ -1,7 +1,7 @@
 ---
 type: subsystem
-last-updated: "2026-11-30"
-updated-by: "b4bd0a93"
+last-updated: "2026-12-07"
+updated-by: "293b21ed"
 sources:
   - src/harness/phases/sandbox-lifecycle.ts
   - src/services/setup/sandbox-preflight.ts
@@ -75,6 +75,12 @@ sources:
   - RFCs/RFC-007-Observability-Run-Summary.md
   - RFCs/RFC-019-S3-Storage-Backend.md
   - ARCHITECTURE.md
+  - src/harness/phases/agent-tmp-dir.ts
+  - packages/runtime/src/agent/sandbox-identity.ts
+  - packages/opencode-plugin/src/tracing/turn-model.ts
+  - packages/opencode-plugin/src/tracing/genai-attributes.ts
+  - src/shared/cache-save-span.ts
+  - src/harness/run.ts
 summary: "Pinned V2 installation, credential and permission boundaries, hosted-runner isolation, and optional run tracing"
 ---
 
@@ -169,7 +175,9 @@ The Action also denies the native `websearch` action on V2; the workspace policy
 
 V2 uses `plugins`, an ordered top-level `permissions` list, `update: disable`, and `experimental.subagent_depth: 1` (`permission-rules-v2.ts`). These are generation-specific spellings, not the V1 config shape. The Action strips operator permission/tool overrides from top-level and agent maps before assembling the harness rules, and disables project-config loading at spawn.
 
-Outside-checkout access defaults to deny in CI. Exceptions name the run-attempt response and attachment directories, an eligible integration work directory, and the installed Systematic skills directory. Secret-shaped reads and edits are denied while `.env.example` remains accessible. `question`, session moves, and worktree creation are denied. The post-spawn permission gate inspects effective per-agent rules, so writing an intended config alone cannot establish readiness.
+Outside-checkout access defaults to deny in CI. Exceptions name the run-attempt response and attachment directories, an eligible integration work directory, the installed Systematic skills directory, the agent's own temp directory, and the two directories where OpenCode spills the agent's own output. Secret-shaped reads and edits are denied while `.env.example` remains accessible.
+
+The last two exist because the deny otherwise blocked the agent from its own work (#2440). Without them the model could not `cd` into a `mktemp` directory, and it could not read back the long shell output and truncated tool output that OpenCode writes to a file and points the model at. A run without isolation used to share the runner's `/tmp`, which no rule allows, so the Action now gives it a fresh owner-only `TMPDIR` under `RUNNER_TEMP` (`fro-bot-agent-tmp-*`, created with `mkdtemp` in `src/harness/phases/agent-tmp-dir.ts`), and both OpenCode's own temp files and the model's scratch files land inside that one allowed directory. The runner clears `RUNNER_TEMP` at each job's start and end, so the Action does not remove it. If `RUNNER_TEMP` is unset or the directory cannot be made, the agent keeps the ambient `TMPDIR` and no rule is added. An `isolate-agent` run uses the sandbox home's fixed `tmp` directory instead. The spill exceptions name only the `shell` and `tool-output` subdirectories of OpenCode's data directory, never the data directory itself, which holds the session database. On an isolated run these are fixed paths under the sandbox home, and the launch fails closed if the account's home would put them anywhere else. Without isolation they are resolved from the server's own `XDG_DATA_HOME` (or `~/.local/share`), and a data home that is not a plain absolute path gets a warning and no exception rather than a failed start (`resolveSpillDirectories` in `src/harness/phases/v2-server.ts`). Because the data directory is reused across invocations, the exceptions also cover spill files from earlier runs, which are the same agent's output. `question`, session moves, and worktree creation are denied. The post-spawn permission gate inspects effective per-agent rules, so writing an intended config alone cannot establish readiness.
 
 The bundled-skills exception fixes a precedence problem shared with V1: a catch-all outside-directory deny could shadow OpenCode's own skill grant, leaving a loaded skill unable to read its references or execute its scripts. The resolver admits only the exact installed version's `@fro.bot/systematic/skills` directory, including the newest installed V2 generation directory. It grants neither the entire package cache nor arbitrary symlink destinations. Edit tools are denied there, but this is not filesystem read-only protection: shell commands can still write within an allowed external directory. A missing resolution warns and adds no grant.
 
@@ -410,6 +418,8 @@ The Action can send an OpenTelemetry trace of each run to a collector you operat
 
 Each turn of the session is one trace. It has a span for the agent, one for each model request and one for each tool call. A subagent's spans sit under the tool call that started it. Span names and attributes follow the OpenTelemetry GenAI conventions. The agent's span carries the prompt.
 
+For Langfuse, the agent's span also carries the turn's final answer as `langfuse.observation.output`, so the agent observation shows its answer and not only the model requests beneath it (`packages/opencode-plugin/src/tracing/turn-model.ts`). The answer is the text of the last primary model request that finished without asking for tools. It is left out when the turn did not end cleanly, when a later request in the same execution makes it stale, or when any primary step stopped at the output limit, because a continuation would otherwise be exported as the whole answer. Langfuse's OTLP ingestion reads input and output from one attribute family, so once that output key is set it no longer reads `gen_ai.input.messages`. A plugin change after the release the Action currently pins also copies the prompt to `langfuse.observation.input` (#2557). Until the Action pins a release that includes it, the agent observation in Langfuse can show the answer with no input. Both keys count as content, so the exporter may leave them out to fit a span under the request limit, as it does for other content.
+
 The spans carry content:
 
 - the system instructions, the messages and the tool definitions of each model request, as the Fro Bot plugin saw them before the request was sent;
@@ -420,7 +430,7 @@ The messages of a request include the session's earlier history. So the first tr
 
 A trace can hold private repository content, text written by other people (issue and comment bodies, fetched web pages) and secrets. Treat the collector like a store of CI logs with secrets in them: limit who can read it and how long it keeps data.
 
-Every span also carries the session id, the repository, the run id and attempt, the job, the trigger and the Action step's invocation id. For Langfuse, every span carries `langfuse.session.id` and the run identity as `langfuse.trace.metadata.*`. Other backends ignore these. In an Action run the session is the conversation: `<owner>/<repo>:<key>`, where the key is the issue, pull request or discussion, or the run itself for `schedule` and `workflow_dispatch`. The id is sent as is, skipping only the scrubber's name/value rule (a repository named `tokentoilet` would otherwise read as a credential assignment), and only when it matches the session id grammar; an id that does not match, or that holds a registered secret or a credential shape, is sent as no session, never hashed. Until the Action pins the plugin release that carries this change, a repository whose name contains a word like `token` or `secret` has its turns in OpenCode's root session and its lifecycle spans in the readable session; traces already exported under a `sha256:` id keep that id. A local session uses the OpenCode root session's id. Turns exported before this release stay in Langfuse under the OpenCode root session id, while new Action turns use the qualified key, so a conversation that spans the upgrade shows as two sessions; every turn span carries `fro_bot.root_session.id`, the OpenCode root session id, to join them.
+Every span also carries the session id, the repository, the run id and attempt, the job, the trigger and the Action step's invocation id. For Langfuse, every span carries `langfuse.session.id` and the run identity as `langfuse.trace.metadata.*`. Other backends ignore these. In an Action run the session is the conversation: `<owner>/<repo>:<key>`, where the key is the issue, pull request or discussion, or the run itself for `schedule` and `workflow_dispatch`. The id is sent as is, skipping only the scrubber's name/value rule (a repository named `tokentoilet` would otherwise read as a credential assignment), and only when it matches the session id grammar; an id that does not match, or that holds a registered secret or a credential shape, is sent as no session, never hashed. The plugin release the Action pins carries this rule, so a repository whose name contains a word like `token` or `secret` keeps its turns and lifecycle spans in the same readable session; traces exported earlier under a `sha256:` id keep that id. A local session uses the OpenCode root session's id. Turns exported before this release stay in Langfuse under the OpenCode root session id, while new Action turns use the qualified key, so a conversation that spans the upgrade shows as two sessions; every turn span carries `fro_bot.root_session.id`, the OpenCode root session id, to join them.
 
 For Langfuse, the root span of each trace carries `langfuse.trace.name`, which Langfuse shows as the trace's name. The run's own trace (below) is named `fro-bot action`, and turn traces are named `fro-bot run` (a continuation trace has the same name). Both are fixed strings, and only the root span has one.
 
@@ -433,6 +443,8 @@ The Action also sends one trace per run of its own work, with service name `fro-
 - A `post` span from the post step, when it runs.
 
 Every span carries `fro_bot.outcome` (`succeeded`, `incomplete`, `failed`, `skipped` or `cancelled`) and `fro_bot.reason`. Errors set the span's error status and add an `exception` event. Decisions such as the dedup result, the lock result and each start gate are events.
+
+A span is marked `failed` only when its work actually failed, not when it had nothing to do or another tier covered it (#2473). The `cache save` span (and the post step's `cache save retry`) of a save whose Actions cache write was rejected but whose object-store copy landed is `succeeded` with reason `store-only`, matching the `cache-save-result` output, because the session state is durable (`src/shared/cache-save-span.ts`). The isolation take-back phase of a run that stopped before the sandbox account was created, such as a dedup skip, is `skipped` with reason `never-started`, so it is not counted in `failed_phases` (`src/harness/run.ts`).
 
 This trace carries what the run log shows for those phases: the repository, ref, run id, job, trigger and conversation key, outcomes, durations, and error messages. Error messages are scrubbed of every secret the Action holds and capped at 1,024 characters. If a known secret is too short or too long to match safely, the trace carries no free text at all. A secret the Action never received, such as a repository secret used by another step, is caught only if it has a recognisable shape. The trace carries no prompt, model output or tool content.
 
@@ -520,7 +532,7 @@ A failed check ends the job with exit 1 and one message that names the reason an
 
 - `not-delivered`: the read worked and found no matching write. A missing, empty or malformed receipt is also `not-delivered`, and so is a run that ended on a recoverable agent error (the Action's own error comment doesn't count).
 - `wrong-target`: a receipt item isn't an item of this repository (another repository or host, a query string, an unsupported fragment, or text that isn't a URL). The Action makes no API call for a receipt that has one.
-- `unverifiable`: the Action couldn't prove the answer either way: the run's identity couldn't be resolved, a read failed (including a repository-level `NOT_FOUND`, which says nothing about one issue), or the 15 second budget for the identity lookup and all reads ran out.
+- `unverifiable`: the Action couldn't prove the answer either way: the run's identity couldn't be resolved, a read failed (including a `NOT_FOUND` on the repository or on a field under the issue, such as its edit history, or one with no location: only a `NOT_FOUND` located exactly at the issue proves the issue is missing), or the 15 second budget for the identity lookup and all reads ran out.
 
 When more than one reason applies, `wrong-target` outranks `unverifiable`, which outranks `not-delivered`. A run that already failed keeps its own outcome and reason, and the check doesn't run.
 

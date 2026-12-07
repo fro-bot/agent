@@ -1,9 +1,12 @@
 ---
 type: subsystem
-last-updated: "2026-11-30"
-updated-by: "b4bd0a93"
+last-updated: "2026-12-07"
+updated-by: "293b21ed"
 sources:
   - src/harness/phases/brokered-push-plan.ts
+  - packages/runtime/src/agent/system-policy.ts
+  - src/harness/phases/delivery-check.ts
+  - packages/runtime/src/agent/permission-rules-v2.ts
   - src/features/agent/prompt-sender-v2.ts
   - src/features/agent/execution-v2.ts
   - src/features/agent/retry-v2.ts
@@ -57,7 +60,7 @@ The user turn uses XML tags (`<delivery_selector>`, `<environment>`, `<task>`, e
 
 The user turn is assembled in this order:
 
-1. **`<delivery_selector>`** — This run's `delivery`, `surface` and `response_mode`, plus the run values the policy's rules refer to: the issue number, the response-file path, the brokered-push flag, the Run Summary values, and on pull request runs the requested-reviewer and author-association facts. It comes before any GitHub-authored content. Only this first block governs. Later content is passed through verbatim, so a literal `<delivery_selector>` in a comment, diff or the operator `prompt` reaches the agent unchanged; the policy treats selector-like text in GitHub content as data. The exact rules each field selects are in the [System Policy](#system-policy) and vary with the [Response Delivery Modes](#response-delivery-modes).
+1. **`<delivery_selector>`** — This run's `delivery`, `surface` and `response_mode`, plus the run values the policy's rules refer to: the issue number, the response-file path, the brokered-push flag, the Run Summary values, the optional `credential: provisioned` and `expected_delivery` lines described under [Response Delivery Modes](#response-delivery-modes), and on pull request runs the requested-reviewer and author-association facts. It comes before any GitHub-authored content. Only this first block governs. Later content is passed through verbatim, so a literal `<delivery_selector>` in a comment, diff or the operator `prompt` reaches the agent unchanged; the policy treats selector-like text in GitHub content as data. The exact rules each field selects are in the [System Policy](#system-policy) and vary with the [Response Delivery Modes](#response-delivery-modes).
 
 2. **`<identity>`** — Thread identity: logical key (e.g., `issue-42` or `dispatch-12345-fro-bot-observe`, where run-scoped keys carry the job) and continuation status. Helps the agent understand whether it's continuing a prior conversation or starting fresh.
 
@@ -123,7 +126,7 @@ For model-posted comments and reviews, `packages/runtime/src/agent/prompt.ts` de
 
 How the agent is told to deliver its answer is decided in bootstrap by `resolveResponseDelivery()` (see [[Execution Lifecycle]]) and threaded into `buildPrompt` as a `ResponseDelivery` value. The selector's `delivery` field names one of three modes, and the policy holds the rules for each:
 
-- **`model-gh`** — the historical behavior, used on `schedule` and `workflow_dispatch` runs. The agent is instructed to post its own single comment (`gh issue comment` / `gh pr comment`) or submit its own review (`gh pr review --approve` / `--request-changes`) matching its verdict. These runs hold a GitHub credential.
+- **`model-gh`** — the historical behavior, used on `schedule` and `workflow_dispatch` runs. The agent is instructed to post its own single comment (`gh issue comment` / `gh pr comment`) or submit its own review (`gh pr review --approve` / `--request-changes`) matching its verdict. These runs hold a GitHub credential. When the caller sets the `expect-delivery` input, the selector also carries `expected_delivery` (`comment:<n>`, `update:<n>` or `infer`), and under `infer` a `delivery_receipt` path. The policy's Delivery Check section then replaces the one-comment-or-review limit: the agent delivers what the target names, and under `infer` it may post several items and must finish by writing a JSON receipt listing the URLs of what it wrote. The prompt alone cannot be trusted to prove delivery, so after the run `src/harness/phases/delivery-check.ts` reads GitHub back with the Action's own client and fails the job unless the named target or each receipt entry is a write made by the run's own identity since the run started. It checks that writes exist, not what they say. The receipt shares the response-file directory (`buildDeliveryReceiptPath` in `packages/runtime/src/agent/response-file.ts`), so the permissions and sandbox handover that cover that directory cover it too. Without `expect-delivery` the selector and rules are unchanged.
 
 - **`file-convention`** — used on every trigger except `schedule` and `workflow_dispatch`. The agent is not given a GitHub credential (see [[Setup and Configuration]], including why that is not an OS boundary) and is told to write its full response — analysis plus Run Summary — to the run-scoped response file rather than calling `gh`. The action reads that file after the run and posts on the agent's behalf. For PR reviews, the prompt still asks the agent to record a PASS/CONDITIONAL/REJECT verdict, which the action maps to the matching GitHub review event. When the operator lists the event in `credential-events`, the selector also carries `credential: provisioned`: the agent may use `gh` and `git` for the work a mention asks for (branch, commit, push, `gh pr create`; the request comes from the issue body on `issues` events and the triggering comment otherwise), but it still writes its reply only to the response file and never posts it with `gh`. The policy adds this as one bullet and leaves the withheld rules as they are; the brokered push is off for these runs.
 
@@ -149,7 +152,7 @@ Mismatches degrade asymmetrically, in the direction that preserves work. A verdi
 
 ### V2 session-based submission
 
-V2 keeps the XML prompt and delivery contracts above, but changes their transport. `src/features/agent/prompt-sender-v2.ts` sends text and file attachments through the native prompt route; agent and model are set on session creation or continuation in `execution-v2.ts`, rather than attached to each prompt as on V1. The event subscription must connect before submission because it has no replay.
+V2 keeps the XML prompt and delivery contracts above, but changes their transport. `src/features/agent/prompt-sender-v2.ts` sends text and file attachments through the native prompt route; agent and model are set on session creation or continuation in `execution-v2.ts`, rather than attached to each prompt as on V1. When the `agent` input is empty, no agent is sent and the generated config no longer sets `default_agent` (`buildConfigContentV2` in `packages/runtime/src/agent/permission-rules-v2.ts`), so the host chooses; with the Systematic plugin loaded that is its `orchestrator`, because Systematic makes it the default only while the key is unset. An operator-supplied `default_agent` still passes through. The event subscription must connect before submission because it has no replay.
 
 V2 retries transient provider failures itself. The Action retries eligible failures before sending, or explicit submission refusals, but never resends a prompt whose POST lost its transport acknowledgment: that request may already have started tools or GitHub writes. Such a run records `sendUncertain`, stops directory activity, and declines persistence and endorsement. Error diagnostics retain call kind and status rather than response bodies that could echo the task.
 

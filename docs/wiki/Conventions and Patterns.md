@@ -1,7 +1,7 @@
 ---
 type: convention
-last-updated: "2026-11-30"
-updated-by: "b4bd0a93"
+last-updated: "2026-12-07"
+updated-by: "293b21ed"
 sources:
   - packages/runtime/src/session/generation.ts
   - packages/runtime/src/agent/event-v2.ts
@@ -119,7 +119,7 @@ Raw GitHub webhook payloads are never accessed directly anywhere in the codebase
 
 Downstream code narrows via `event.type` before accessing variant-specific fields. All fields are `readonly`. This pattern provides type safety across the entire event-handling pipeline and makes it impossible to accidentally read a field that doesn't exist for the current event type.
 
-Normalization preserves event-time facts that a later API lookup cannot reconstruct. A pull-request event carries the head SHA and, for a synchronize event, may carry the before SHA. The router carries them forward as optional values; the prompt can report them even when live PR hydration fails. A bare `discussion` event falls into the unsupported variant; only `discussion_comment` supplies the comment payload.
+Normalization preserves event-time facts that a later API lookup cannot reconstruct. A pull-request event carries the head SHA and, for a synchronize event, may carry the before SHA. It also carries the PR author's login, distinct from the event sender, so trigger rules can tell who opened a PR from who acted on it; a missing or malformed login normalizes to `null` rather than an empty string. The router carries them forward as optional values; the prompt can report them even when live PR hydration fails. A bare `discussion` event falls into the unsupported variant; only `discussion_comment` supplies the comment payload.
 
 ## Adapter Pattern
 
@@ -137,7 +137,7 @@ All interface properties use `readonly`. This is enforced project-wide and preve
 
 The rule carries one named exception, and naming it explicitly is the point — a silent exception invites a second one. Per-invocation mutable trackers threaded through the V2 SSE event loop (`ActivityTrackerV2` in `src/features/agent/streaming-v2.ts`) hold mutable fields, because a functional update would allocate a fresh object on every token delta. The exception is bounded by scope rather than convention: these objects live for one invocation and are not shared across runs.
 
-The Action also uses discriminated unions to keep configuration states explicit. In `packages/runtime/src/shared/types.ts`, disabled tracing carries no collector URL or headers; only the enabled branch carries those values. The Action's `src/shared/types.ts` re-exports the shared type rather than defining a second version. [[Setup and Configuration#Tracing a run]] explains where those values go.
+The Action also uses discriminated unions to keep configuration states explicit. In `packages/runtime/src/shared/types.ts`, disabled tracing carries no collector URL or headers; only the enabled branch carries those values. The parsed `expect-delivery` input follows the same shape: `DeliveryExpectation` has an `off` branch with no data, `comment` and `update` branches that carry an issue or PR number, and an `infer` branch, so a target number cannot exist on a run that declared none. The Action's `src/shared/types.ts` re-exports the shared types rather than defining second versions. [[Setup and Configuration#Tracing a run]] explains where those values go.
 
 ## Veto, Not Certificate
 
