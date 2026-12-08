@@ -310,7 +310,7 @@ Early-exit span matrix (a trace never invents unreached phases):
 **Approach:**
 
 - The launcher document gains optional fields: the root span context, the session id and the invocation id. The parser accepts the document with or without them and still rejects any other key.
-- With a session id, `langfuse.session.id` is that value, used verbatim; the plugin never derives or alters it. Without one, including local sessions, it stays the OpenCode root session.
+- With a session id, `langfuse.session.id` is that value, used verbatim; the plugin never derives or alters it. Without one, including local sessions, it stays the OpenCode root session. Superseded: local sessions are prefixed with the repository when it resolves.
 - Each turn's root span gets a link to the run's root span.
 - Publish the plugin release after merge. The Action doesn't send the new fields until Unit 8.
 
@@ -318,7 +318,7 @@ Early-exit span matrix (a trace never invents unreached phases):
 
 - Happy path: a document with all three fields gives turn spans the given session id verbatim, the invocation id, and a link to the given root span.
 - Edge case: a document without the new fields behaves as today.
-- Edge case: a local session keeps the OpenCode root session.
+- Edge case: a local session keeps the OpenCode root session. Superseded: local sessions are prefixed with the repository when it resolves.
 - Error path: an unknown key or a malformed root span context turns tracing off, as an invalid document does today.
 - Integration: on the real binary, two turns in one run both link to the same root span id.
 

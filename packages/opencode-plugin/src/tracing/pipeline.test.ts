@@ -1662,15 +1662,27 @@ describe('the repository of a trace', () => {
       /** The root's own steps, in order: step n runs in `rootSteps[n]` (`undefined`: its envelope names no usable location). */
       readonly rootSteps?: readonly (string | undefined)[]
       readonly identity?: ActionIdentity
+      readonly sessionId?: string
+      readonly scrubber?: typeof scrubber
+      /** Runs after each span is exported, so a test can change what a lookup answers mid-trace. */
+      readonly onExport?: (span: ScrubbedSpan) => void
     } = {},
   ): ScrubbedSpan[] => {
-    const {sink, spans} = collectingSink()
+    const {sink: collecting, spans} = collectingSink()
+    const sink: SpanSink = {
+      ...collecting,
+      export: span => {
+        collecting.export(span)
+        options.onExport?.(span)
+      },
+    }
     const directories = options.directories ?? DIRECTORIES
     const pipeline = createTracePipeline({
       sink,
-      scrubber,
+      scrubber: options.scrubber ?? scrubber,
       repository: discovery,
       ...(options.identity === undefined ? {} : {identity: options.identity}),
+      ...(options.sessionId === undefined ? {} : {sessionId: options.sessionId}),
     })
     let rootStep = 0
     for (const observation of fixture('subagent-nested')) {
@@ -1822,5 +1834,110 @@ describe('the repository of a trace', () => {
     expect(labelled(spans)).toEqual([])
     await flush()
     expect(read).toHaveBeenCalledTimes(1)
+  })
+
+  describe('the Langfuse session id of a local session', () => {
+    const SESSION = 'langfuse.session.id'
+    const sessionIds = (spans: readonly ScrubbedSpan[]): unknown[] => [
+      ...new Set(spans.map(span => span.attributes[SESSION])),
+    ]
+
+    it('is the repository and the root session on every span, while session.id stays each span’s own', () => {
+      // #given a trace whose root checkout resolves
+      const spans = exportNested(resolved)
+
+      // #then every span, children and linked subagents included, carries the one qualified id
+      expect(spans.length).toBeGreaterThan(2)
+      expect(sessionIds(spans)).toEqual(['acme/widget:ses_1'])
+      expect(new Set(spans.map(span => span.attributes['session.id'])).size).toBeGreaterThan(1)
+      for (const span of spans) expect(span.attributes['session.id']).toMatch(/^ses_[123]$/)
+    })
+
+    it.each([
+      ['no discovery is supplied', undefined],
+      ['the lookup is not resolved', discovering(() => () => undefined)],
+      ['the slot was taken', discovering(() => undefined)],
+    ])('is the bare root session when %s', (_name, discovery) => {
+      // #given a trace whose root repository never resolves
+      const spans = exportNested(discovery)
+
+      // #then every span carries the bare root id
+      expect(spans.length).toBeGreaterThan(2)
+      expect(sessionIds(spans)).toEqual(['ses_1'])
+    })
+
+    it('is the bare root session when a read never settles', async () => {
+      const discovery = createRepositoryDiscovery({
+        read: vi.fn(async () => new Promise<never>(() => {})),
+        state: createDiscoveryState(),
+      })
+
+      const spans = exportNested(discovery)
+
+      expect(spans.length).toBeGreaterThan(2)
+      expect(sessionIds(spans)).toEqual(['ses_1'])
+      await flush()
+    })
+
+    it('stays bare for the rest of a root session when the slug resolves after its first span exported', () => {
+      // #given a lookup that answers only once the first span is out
+      let answer: string | undefined
+      const discovery = discovering(() => () => answer)
+
+      // #when the first span exports bare and the repository resolves right after
+      const spans = exportNested(discovery, {
+        directories: DIRECTORIES,
+        onExport: () => {
+          answer = 'acme/widget'
+        },
+      })
+
+      // #then the root session never changes its id: no span is qualified, so the session never shows twice
+      expect(spans.length).toBeGreaterThan(2)
+      expect(sessionIds(spans)).toEqual(['ses_1'])
+    })
+
+    it('is decided again by a fresh pipeline, which is the per-process scope of the guarantee', () => {
+      // #given a root session exported bare, because discovery had not settled in the first process
+      const first = exportNested(discovering(() => () => undefined))
+
+      // #when it is resumed in a new pipeline whose discovery resolves before its export
+      const second = exportNested(resolved)
+
+      // #then the new process qualifies it: not a bug, the choice is not persisted
+      expect(sessionIds(first)).toEqual(['ses_1'])
+      expect(sessionIds(second)).toEqual(['acme/widget:ses_1'])
+    })
+
+    it('is the bare root session, and withholds the repository, when the slug holds a registered secret', () => {
+      // #given a grammar-valid slug that contains a registered literal
+      const known = createScrubber({extraSecrets: ['payments-repo']})
+      const leaky = discovering(() => () => 'acme/payments-repo')
+
+      // #when the trace is exported
+      const spans = exportNested(leaky, {scrubber: known})
+
+      // #then no span has the qualified id, none holds the slug, and the repository metadata is withheld
+      expect(spans.length).toBeGreaterThan(2)
+      expect(sessionIds(spans)).toEqual(['ses_1'])
+      expect(JSON.stringify(spans)).not.toContain('payments-repo')
+      expect(labelled(spans)).toEqual([])
+    })
+
+    it('keeps the launcher’s id in an Action run, whatever the discovery says', () => {
+      // #given an Action run with the launcher's session id
+      const identity: ActionIdentity = {
+        repository: 'fro-bot/agent',
+        runId: '1',
+        attempt: '1',
+        job: 'j',
+        trigger: 'push',
+      }
+      const spans = exportNested(resolved, {identity, sessionId: 'fro-bot/agent:pr-1'})
+
+      // #then every span keeps it
+      expect(spans.length).toBeGreaterThan(2)
+      expect(sessionIds(spans)).toEqual(['fro-bot/agent:pr-1'])
+    })
   })
 })
