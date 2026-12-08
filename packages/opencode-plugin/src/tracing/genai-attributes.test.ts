@@ -735,7 +735,7 @@ describe('the run link', () => {
     }
   })
 
-  it('keeps the OpenCode root session in a local session, which has no launcher', () => {
+  it('keeps the OpenCode root session in a local session when no repository resolves, which has no launcher', () => {
     for (const record of [chat(), tool(), invoke()]) {
       const span = exported(record)
       expect(span.attributes['langfuse.session.id']).toBe('ses_root')

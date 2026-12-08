@@ -76,6 +76,8 @@ export interface TracePipelineOptions extends ActionRunContext {
   /**
    * Local mode: reads the `owner/repo` of a checkout in the background. Started once per session, from its first step's execution
    * directory, and never waited for: the trace's root span carries the repository only if the read had finished by its export.
+   * The same slug prefixes the Langfuse session id (`owner/repo:<root session>`) if it is known when the root session first
+   * exports; that choice is kept for the session's later spans.
    */
   readonly repository?: RepositoryDiscovery | undefined
   /** Frees each snapshot as its span leaves the pipeline. Absent: nothing is counted. */
@@ -276,6 +278,27 @@ export function createTracePipeline(options: TracePipelineOptions): TracePipelin
       if (oldest.done !== true) lookups.delete(oldest.value)
     }
   }
+  /**
+   * Local mode: a root session's Langfuse session id, decided once at its first export and never changed, so one session never
+   * shows twice in Langfuse. `owner/repo:<root>` if the slug was known then, else `undefined` (the bare root id). Bounded like
+   * `lookups`; a read refreshes its entry so an active session is not the one forgotten. Action mode keeps the launcher's id.
+   */
+  const localSessionIds = new Map<string, string | undefined>()
+  function localSessionId(rootSessionId: string, slug: string | undefined): string | undefined {
+    if (options.identity !== undefined || options.sessionId !== undefined) return undefined
+    const decided = localSessionIds.has(rootSessionId)
+      ? localSessionIds.get(rootSessionId)
+      : slug === undefined
+        ? undefined
+        : `${slug}:${rootSessionId}`
+    localSessionIds.delete(rootSessionId)
+    localSessionIds.set(rootSessionId, decided)
+    if (localSessionIds.size > MAX_SESSION_LOOKUPS) {
+      const oldest = localSessionIds.keys().next()
+      if (oldest.done !== true) localSessionIds.delete(oldest.value)
+    }
+    return decided
+  }
   /** Observations waiting for the model, each with the raw text it holds against `maxInboxChars`. */
   const inbox: {readonly observation: Observation; readonly chars: number}[] = []
   /**
@@ -449,10 +472,15 @@ export function createTracePipeline(options: TracePipelineOptions): TracePipelin
     try {
       // From the root session's own first step alone (a child's directory is never the trace's); only a root span uses it.
       const slug = lookups.get(record.rootSessionId)?.()
+      const sessionId = localSessionId(record.rootSessionId, slug)
       options.sink.export(
         toExportSpan(
           record,
-          slug === undefined ? attributeOptions : {...attributeOptions, repository: slug},
+          {
+            ...attributeOptions,
+            ...(slug === undefined ? {} : {repository: slug}),
+            ...(sessionId === undefined ? {} : {sessionId}),
+          },
           options.scrubber,
         ),
       )

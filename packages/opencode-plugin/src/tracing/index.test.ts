@@ -528,7 +528,7 @@ describe('startTracing', () => {
       }
     })
 
-    it('keeps the OpenCode session in a local session', async () => {
+    it('keeps the OpenCode session in a local session when no repository resolves', async () => {
       const {spans} = await exportTurn(LOCAL('http://unused'))
 
       // #then spans arrived (an empty export would pass the loop below), and none has a link
