@@ -104,7 +104,6 @@ eslint-typegen.d.ts
 !.opencode/
 .opencode/*
 !.opencode/themes/
-!.opencode/tui.json
 
 # Systematic skill scratch artifacts (ce:review, deepen-plan, etc.)
 .context/

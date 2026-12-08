@@ -1,0 +1,6 @@
+# Local development environment, loaded by `mise activate` (run `mise trust` once in this checkout).
+
+[env]
+# OpenCode V2 reads the TUI theme only from the global `cli.json`. This override, merged over it, selects the repository's
+# theme (`.opencode/themes/fro-bot.json`) for TUI sessions started inside this checkout.
+OPENCODE_CLI_CONFIG_CONTENT = '{"theme":{"name":"fro-bot"}}'
