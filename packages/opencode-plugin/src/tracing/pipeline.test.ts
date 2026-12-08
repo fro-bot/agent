@@ -1663,6 +1663,7 @@ describe('the repository of a trace', () => {
       readonly rootSteps?: readonly (string | undefined)[]
       readonly identity?: ActionIdentity
       readonly sessionId?: string
+      readonly scrubber?: typeof scrubber
       /** Runs after each span is exported, so a test can change what a lookup answers mid-trace. */
       readonly onExport?: (span: ScrubbedSpan) => void
     } = {},
@@ -1678,7 +1679,7 @@ describe('the repository of a trace', () => {
     const directories = options.directories ?? DIRECTORIES
     const pipeline = createTracePipeline({
       sink,
-      scrubber,
+      scrubber: options.scrubber ?? scrubber,
       repository: discovery,
       ...(options.identity === undefined ? {} : {identity: options.identity}),
       ...(options.sessionId === undefined ? {} : {sessionId: options.sessionId}),
@@ -1894,6 +1895,33 @@ describe('the repository of a trace', () => {
       // #then the root session never changes its id: no span is qualified, so the session never shows twice
       expect(spans.length).toBeGreaterThan(2)
       expect(sessionIds(spans)).toEqual(['ses_1'])
+    })
+
+    it('is decided again by a fresh pipeline, which is the per-process scope of the guarantee', () => {
+      // #given a root session exported bare, because discovery had not settled in the first process
+      const first = exportNested(discovering(() => () => undefined))
+
+      // #when it is resumed in a new pipeline whose discovery resolves before its export
+      const second = exportNested(resolved)
+
+      // #then the new process qualifies it: not a bug, the choice is not persisted
+      expect(sessionIds(first)).toEqual(['ses_1'])
+      expect(sessionIds(second)).toEqual(['acme/widget:ses_1'])
+    })
+
+    it('is the bare root session, and withholds the repository, when the slug holds a registered secret', () => {
+      // #given a grammar-valid slug that contains a registered literal
+      const known = createScrubber({extraSecrets: ['payments-repo']})
+      const leaky = discovering(() => () => 'acme/payments-repo')
+
+      // #when the trace is exported
+      const spans = exportNested(leaky, {scrubber: known})
+
+      // #then no span has the qualified id, none holds the slug, and the repository metadata is withheld
+      expect(spans.length).toBeGreaterThan(2)
+      expect(sessionIds(spans)).toEqual(['ses_1'])
+      expect(JSON.stringify(spans)).not.toContain('payments-repo')
+      expect(labelled(spans)).toEqual([])
     })
 
     it('keeps the launcher’s id in an Action run, whatever the discovery says', () => {
