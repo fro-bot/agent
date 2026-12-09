@@ -1,7 +1,17 @@
 import {describe, expect, it, vi} from 'vitest'
 
 import {TASK_REUSE_REJECTION} from '../task-reuse-guard.js'
-import {GUARD_REFUSAL_TEXT, observeEvent, observeHook, registerObservers, reportStateOf} from './record-observations.js'
+import {
+  GUARD_REFUSAL_TEXT,
+  locationKeyOf,
+  observeEvent,
+  observeHook,
+  ownershipOf,
+  registerObservers,
+  reportStateOf,
+  type LocationRef,
+  type ObserverHost,
+} from './record-observations.js'
 
 const SES = 'ses_abc'
 
@@ -11,6 +21,11 @@ const event = (type: string, data: Record<string, unknown>, created = 1_000): un
   type,
   data: {sessionID: SES, ...data},
 })
+
+const LOCATION_A: LocationRef = {directory: '/work/a'}
+const LOCATION_B: LocationRef = {directory: '/work/b'}
+/** An event as the server stamps it: the location of the instance that published it sits beside `data`. */
+const stamped = (location: unknown, value: unknown): unknown => ({...(value as object), location})
 
 describe('reportStateOf', () => {
   it('reads the state from the report header, not from metadata that says completed on an interim report', () => {
@@ -479,12 +494,13 @@ describe('observeHook', () => {
   })
 })
 
-function fakeHost() {
+function fakeHost(location: LocationRef = LOCATION_A) {
   const sessionHooks = new Map<string, (event: unknown) => void>()
   const toolHooks = new Map<string, (event: unknown) => void>()
   const events: unknown[] = []
   let release: (() => void) | undefined
   const host = {
+    location,
     session: {
       hook: vi.fn(async (name: string, callback: (event: unknown) => void) => {
         sessionHooks.set(name, callback)
@@ -513,7 +529,7 @@ describe('registerObservers', () => {
   it('registers every hook the model needs and passes observations on', async () => {
     // #given a host
     const {host, sessionHooks, toolHooks, events, release} = fakeHost()
-    events.push(event('session.execution.started', {}))
+    events.push(stamped(LOCATION_A, event('session.execution.started', {})))
     const seen: unknown[] = []
 
     // #when the observers register and the hooks and the event stream deliver
@@ -562,5 +578,228 @@ describe('registerObservers', () => {
     // #then it returns nothing, does not throw, and left the payload alone
     expect(result).toBeUndefined()
     expect(payload).toEqual(before)
+  })
+})
+
+/** One server-wide event stream, as the host hands it to every activation: each subscriber sees every event. */
+function sharedFeed() {
+  const subscribers = new Set<(event: unknown) => void>()
+  const subscribe: ObserverHost['event']['subscribe'] = options => ({
+    async *[Symbol.asyncIterator]() {
+      const queue: unknown[] = []
+      let wake: (() => void) | undefined
+      const push = (item: unknown): void => {
+        queue.push(item)
+        wake?.()
+      }
+      subscribers.add(push)
+      options?.signal?.addEventListener('abort', () => wake?.())
+      try {
+        while (options?.signal?.aborted !== true) {
+          const next = queue.shift()
+          if (next === undefined) {
+            await new Promise<void>(resolve => {
+              wake = resolve
+            })
+            continue
+          }
+          yield next
+        }
+      } finally {
+        subscribers.delete(push)
+      }
+    },
+  })
+  return {
+    subscribe,
+    publish: (item: unknown): void => {
+      for (const push of subscribers) push(item)
+    },
+    subscriberCount: (): number => subscribers.size,
+  }
+}
+
+/** A recorder for `location` on `feed`, with the hooks it registered and every observation it emitted. */
+async function recorderOn(feed: ReturnType<typeof sharedFeed>, location: LocationRef) {
+  const hooks = new Map<string, (event: unknown) => void>()
+  const seen: {kind: string; sessionId: string}[] = []
+  const host: ObserverHost = {
+    location,
+    session: {
+      hook: async (name, callback) => {
+        hooks.set(`session.${name}`, callback)
+      },
+    },
+    tool: {
+      hook: async (name, callback) => {
+        hooks.set(`tool.${name}`, callback)
+      },
+    },
+    event: {subscribe: feed.subscribe},
+  }
+  const stop = await registerObservers(host, observation => {
+    seen.push({kind: observation.kind, sessionId: 'sessionId' in observation ? observation.sessionId : ''})
+  })
+  return {seen, stop, call: (name: string, payload: unknown) => hooks.get(name)?.(payload)}
+}
+
+const settle = async (): Promise<void> => new Promise(resolve => setTimeout(resolve, 20))
+
+describe('a recorder only observes the sessions of its own location', () => {
+  it('exports only its own session’s events when two locations share one event feed', async () => {
+    // #given recorders for locations A and B on one feed, as one server with two projects open runs them
+    const feed = sharedFeed()
+    const a = await recorderOn(feed, LOCATION_A)
+    const b = await recorderOn(feed, LOCATION_B)
+
+    // #when each location's session publishes a turn, stamped with its location, and both recorders see both
+    for (const [session, location] of [
+      ['ses_a', LOCATION_A],
+      ['ses_b', LOCATION_B],
+    ] as const) {
+      feed.publish(stamped(location, event('session.inbox.delivered', {sessionID: session, inboxID: 'msg_1'})))
+      // The server leaves the execution lifecycle unstamped (it publishes it outside any location).
+      feed.publish(event('session.execution.started', {sessionID: session}))
+      feed.publish(stamped(location, event('session.tool.called', {sessionID: session, id: 'call_1'})))
+      feed.publish(event('session.execution.succeeded', {sessionID: session}))
+    }
+    await settle()
+    a.stop()
+    b.stop()
+
+    // #then each recorder observed its own session alone, lifecycle included, and nothing of the other's
+    const turn = (session: string) => [
+      {kind: 'inbox.delivered', sessionId: session},
+      {kind: 'execution.started', sessionId: session},
+      {kind: 'tool.called', sessionId: session},
+      {kind: 'execution.ended', sessionId: session},
+    ]
+    expect(a.seen).toEqual(turn('ses_a'))
+    expect(b.seen).toEqual(turn('ses_b'))
+  })
+
+  it('treats one directory in two workspaces as two locations', async () => {
+    // #given two recorders on the same directory in different workspaces
+    const feed = sharedFeed()
+    const plain = await recorderOn(feed, {directory: '/work/a'})
+    const one = await recorderOn(feed, {directory: '/work/a', workspaceID: 'wrk_1'})
+    const two = await recorderOn(feed, {directory: '/work/a', workspaceID: 'wrk_2'})
+
+    // #when a session of each publishes
+    feed.publish(stamped({directory: '/work/a'}, event('session.execution.started', {sessionID: 'ses_plain'})))
+    feed.publish(
+      stamped({directory: '/work/a', workspaceID: 'wrk_1'}, event('session.execution.started', {sessionID: 'ses_1'})),
+    )
+    feed.publish(
+      stamped({directory: '/work/a', workspaceID: 'wrk_2'}, event('session.execution.started', {sessionID: 'ses_2'})),
+    )
+    await settle()
+
+    // #then each took its own
+    expect(plain.seen.map(item => item.sessionId)).toEqual(['ses_plain'])
+    expect(one.seen.map(item => item.sessionId)).toEqual(['ses_1'])
+    expect(two.seen.map(item => item.sessionId)).toEqual(['ses_2'])
+  })
+
+  it('keeps an owned event that only arrives on the bus, with no hook behind it', async () => {
+    // #given a recorder and an event of its location that no hook ever reported
+    const feed = sharedFeed()
+    const a = await recorderOn(feed, LOCATION_A)
+
+    // #when
+    feed.publish(stamped(LOCATION_A, event('session.tool.success', {sessionID: 'ses_a', id: 'call_9'})))
+    await settle()
+
+    // #then it is observed
+    expect(a.seen).toEqual([{kind: 'tool.ended', sessionId: 'ses_a'}])
+  })
+
+  it('drops an event whose ownership cannot be established', async () => {
+    // #given a recorder, and a session it knows is its own through one hook call
+    const feed = sharedFeed()
+    const a = await recorderOn(feed, LOCATION_A)
+    a.call('session.prompt', {sessionID: 'ses_a', messageID: 'm', prompt: {text: 'x'}, delivery: 'steer'})
+    a.seen.length = 0
+
+    // #when unstamped events arrive for a session it has never seen, and events with a malformed location arrive
+    feed.publish(event('session.execution.failed', {sessionID: 'ses_unknown'}))
+    feed.publish(stamped('nope', event('session.execution.started', {sessionID: 'ses_a'})))
+    feed.publish(stamped({workspaceID: 'wrk_1'}, event('session.execution.started', {sessionID: 'ses_a'})))
+    // #and an unstamped event of the session it does know
+    feed.publish(event('session.execution.started', {sessionID: 'ses_a'}))
+    await settle()
+
+    // #then only the known session's unstamped event is taken
+    expect(a.seen).toEqual([{kind: 'execution.started', sessionId: 'ses_a'}])
+  })
+
+  it('reads a creation’s ownership from its payload, and matches a directory however it is written', async () => {
+    // #given a recorder
+    const feed = sharedFeed()
+    const a = await recorderOn(feed, LOCATION_A)
+
+    // #when a creation is stamped elsewhere but names this location, one is the reverse, and a step has a trailing slash
+    feed.publish(
+      stamped(LOCATION_B, event('session.created', {sessionID: 'ses_own', location: {directory: '/work/a'}})),
+    )
+    feed.publish(
+      stamped(LOCATION_A, event('session.created', {sessionID: 'ses_foreign', location: {directory: '/work/b'}})),
+    )
+    feed.publish(stamped({directory: '/work/a/'}, event('session.execution.started', {sessionID: 'ses_slash'})))
+    await settle()
+
+    // #then
+    expect(a.seen.map(item => item.sessionId)).toEqual(['ses_own', 'ses_slash'])
+  })
+
+  it('stops while the subscription is pending: it ends at once and observes nothing more', async () => {
+    // #given a recorder with no event to read, so its subscription waits on `next()`
+    const feed = sharedFeed()
+    const a = await recorderOn(feed, LOCATION_A)
+    await settle()
+    expect(feed.subscriberCount()).toBe(1)
+
+    // #when it stops, with nothing published to wake it
+    a.stop()
+    await settle()
+
+    // #then the subscription ended on its own, without waiting for another event
+    expect(feed.subscriberCount()).toBe(0)
+
+    // #when events and hooks arrive late
+    feed.publish(stamped(LOCATION_A, event('session.execution.started', {sessionID: 'ses_a'})))
+    a.call('session.prompt', {sessionID: 'ses_a', messageID: 'm', prompt: {text: 'late'}, delivery: 'steer'})
+    a.call('tool.execute.before', {sessionID: 'ses_a', id: 'c', tool: 'read', input: {}})
+    await settle()
+
+    // #then nothing more was observed
+    expect(a.seen).toEqual([])
+  })
+})
+
+describe('locationKeyOf and ownershipOf', () => {
+  it('names a location by its normalized directory and workspace, and nothing else', () => {
+    // #then
+    expect(locationKeyOf({directory: '/work/a/'})).toBe(locationKeyOf({directory: '/work/a'}))
+    expect(locationKeyOf({directory: '/work/a', workspaceID: null})).toBe(locationKeyOf({directory: '/work/a'}))
+    expect(locationKeyOf({directory: '/work/a', workspaceID: 'w'})).not.toBe(locationKeyOf({directory: '/work/a'}))
+    expect(locationKeyOf({directory: '/'})).toBeDefined()
+    expect(locationKeyOf({directory: ''})).toBeUndefined()
+    expect(locationKeyOf({directory: '/work/a', workspaceID: 7})).toBeUndefined()
+    expect(locationKeyOf(undefined)).toBeUndefined()
+  })
+
+  it('calls an event foreign, own or unstamped by its envelope, and everything foreign when the recorder’s own location is unusable', () => {
+    // #given
+    const key = locationKeyOf(LOCATION_A)
+    const started = event('session.execution.started', {})
+
+    // #then
+    expect(ownershipOf(stamped(LOCATION_A, started), key)).toBe('own')
+    expect(ownershipOf(stamped(LOCATION_B, started), key)).toBe('foreign')
+    expect(ownershipOf(started, key)).toBe('unstamped')
+    expect(ownershipOf(stamped('nope', started), key)).toBe('foreign')
+    expect(ownershipOf(stamped(LOCATION_A, started), undefined)).toBe('foreign')
+    expect(ownershipOf('nope', key)).toBe('foreign')
   })
 })

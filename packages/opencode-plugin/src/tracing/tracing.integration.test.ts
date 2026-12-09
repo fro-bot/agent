@@ -941,6 +941,70 @@ describe.skipIf(!runnable)('tracing in a real opencode V2', () => {
       )
     })
 
+    it('exports each location’s turn once when one server runs the plugin in two locations', async () => {
+      // #given one server with two projects open (two locations, so two activations of the one plugin entry, both handed the
+      // server-wide event stream), and a turn with a tool in each
+      const toolTurn = (tag: string): FakeStep[] => [
+        {all: [tag], none: [NOT_TOOL], tools: [readTool('README.md')]},
+        {all: [tag, NOT_TOOL], text: `answer ${tag}`},
+      ]
+      const second = (sandbox: SandboxPaths): string => path.join(sandbox.root, 'repo-b')
+      await run(
+        {
+          steps: [...toolTurn('TL-A'), ...toolTurn('TL-B')],
+          localMode: true,
+          env: () => ({}),
+          beforeStart: (sandbox, sink) => {
+            writeFile(sandbox, sink)
+            mkdirSync(second(sandbox), {recursive: true})
+            writeFileSync(path.join(second(sandbox), 'README.md'), 'second project\n')
+          },
+        },
+        async h => {
+          const repoB = second(h.sandbox)
+          const sessionA = await h.session()
+          const created = await h.api('POST', '/api/session', {body: {location: {directory: repoB}}, directory: repoB})
+          const sessionB = (created.data as {data?: {id?: string}}).data?.id
+          if (sessionB === undefined) throw new Error(`session create in the second location failed: ${created.status}`)
+          const promptIn = async (directory: string, session: string, text: string): Promise<void> => {
+            const sent = await h.api('POST', `/api/session/${session}/prompt`, {body: {text}, directory})
+            if (sent.status !== 200) throw new Error(`prompt failed: ${sent.status}`)
+          }
+          const roots = (): DecodedSpan[] => h.spans().filter(isRoot)
+          const diagnose = (): string => `${h.requests()}\nspans=${h.spans().length}\n${h.server.stderr()}`
+
+          // #when a prompt runs in location A, then one in location B, and the server stops
+          await promptIn(h.sandbox.repo, sessionA, 'TL-A hello')
+          await waitUntil('the root span of location A', () => roots().length >= 1, 60_000, diagnose)
+          await promptIn(repoB, sessionB, 'TL-B hello')
+          await waitUntil('the root span of location B', () => roots().length >= 2, 60_000, diagnose)
+          // Long enough for a twin, if one was going to be recorded, to have been exported.
+          await sleep(1_500)
+          await h.stop()
+
+          // #then each turn made one root, one copy of its tool call, and its hook-backed generations
+          const spans = h.spans()
+          saveOutline('two-locations', spans)
+          expect(roots().map(span => span.attrs['session.id'])).toHaveLength(2)
+          expect(new Set(roots().map(span => span.attrs['session.id']))).toEqual(new Set([sessionA, sessionB]))
+          const tools = spans.filter(span => span.name === 'execute_tool read')
+          expect(tools).toHaveLength(2)
+          expect(new Set(tools.map(span => span.attrs['gen_ai.tool.call.id'])).size).toBe(2)
+          for (const session of [sessionA, sessionB]) {
+            const own = spans.filter(span => span.attrs['session.id'] === session)
+            expect(own.filter(isRoot)).toHaveLength(1)
+            expect(own.filter(span => span.name === 'execute_tool read')).toHaveLength(1)
+            const generations = own.filter(
+              span =>
+                span.attrs['gen_ai.operation.name'] === 'chat' && span.attrs['fro_bot.request.kind'] === 'primary',
+            )
+            expect(generations).toHaveLength(2)
+            for (const generation of generations) expect(generation.attrs['fro_bot.content.view']).toBe('hook-time')
+          }
+        },
+      )
+    }, 120_000)
+
     it('sends nothing when OPENCODE_CONFIG_CONTENT is set, whatever the user file says', async () => {
       // #given the same server and file, but started as an SDK embedder that passes its config inline would: both headless
       // markers set (not local mode), no launcher variable

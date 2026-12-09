@@ -10,7 +10,7 @@
 import type {ErrorInfo, Observation, RequestKind, Usage} from './observation.js'
 import type {SnapshotContext} from './snapshot.js'
 
-import {isAbsolute} from 'node:path'
+import {isAbsolute, normalize, sep} from 'node:path'
 import {snapshotPrompt, snapshotRequest, snapshotSize, snapshotToolArguments, snapshotToolResult} from './snapshot.js'
 
 type Json = Record<string, unknown>
@@ -394,11 +394,57 @@ export function observeEvent(raw: unknown, snapshot: SnapshotContext = {}): Obse
 
 export type SessionHookName = 'prompt' | 'context' | 'compaction' | 'generate' | 'title' | 'retry'
 
+/** A location as the host names it: a canonical directory and the workspace behind it, if any. */
+export interface LocationRef {
+  readonly directory: string
+  readonly workspaceID?: string | null | undefined
+}
+
+/**
+ * The identity of a location, or `undefined` when `location` names none: the normalized directory and the workspace id, both,
+ * so one directory in two workspaces is two locations. Never the repository slug and never the directory alone.
+ */
+export function locationKeyOf(location: unknown): string | undefined {
+  const ref = asRecord(location)
+  const directory = asString(ref?.directory)
+  if (directory === undefined || directory === '') return undefined
+  const workspace = ref?.workspaceID
+  if (workspace !== undefined && workspace !== null && typeof workspace !== 'string') return undefined
+  const normalized = normalize(directory)
+  const trimmed = normalized.length > 1 && normalized.endsWith(sep) ? normalized.slice(0, -1) : normalized
+  return `${trimmed}\0${workspace ?? ''}`
+}
+
+/** Whose a bus event is, as far as its own envelope says. */
+export type Ownership = 'own' | 'foreign' | 'unstamped'
+
+/**
+ * Whose a bus event is, from the location the server stamps on its envelope (`location` beside `data`); for
+ * `session.created` it is the creation payload's own `location`, which names the session's home.
+ *
+ * One plugin entry is activated once per location, but the host hands every activation the server-wide event stream (the
+ * plugin context carries no location, so the bus does not filter it), while hooks are registered on the activation's own
+ * location. Without this check every location would export a bus-only twin of every other location's session.
+ *
+ * Measured on 2.4.5 and 2.5.0: the server publishes the execution lifecycle (`session.execution.started`, `.succeeded`,
+ * `.failed`, `.interrupted`) and `session.usage.updated` from its session coordinator, outside any location, so they are
+ * never stamped. They are `unstamped`, not foreign: the caller decides them by the session they name.
+ */
+export function ownershipOf(raw: unknown, ownKey: string | undefined): Ownership {
+  const event = asRecord(raw)
+  if (event === undefined || ownKey === undefined) return 'foreign'
+  const created = event.type === 'session.created' ? locationKeyOf(asRecord(event.data)?.location) : undefined
+  if (created === undefined && (event.location === undefined || event.location === null)) return 'unstamped'
+  return (created ?? locationKeyOf(event.location)) === ownKey ? 'own' : 'foreign'
+}
+
 /**
  * The slice of the plugin context the observers register on. Structural, so a fake host can stand in and the real
  * `Plugin.Context` still fits.
  */
 export interface ObserverHost {
+  /** The location this activation runs in: only its own sessions' bus events are observed. */
+  readonly location: LocationRef
   readonly session: {
     hook: (name: SessionHookName, callback: (event: unknown) => void) => Promise<unknown>
   }
@@ -406,7 +452,7 @@ export interface ObserverHost {
     hook: (name: 'execute.before' | 'execute.after', callback: (event: unknown) => void) => Promise<unknown>
   }
   readonly event: {
-    subscribe: () => AsyncIterable<unknown>
+    subscribe: (options?: {readonly signal?: AbortSignal}) => AsyncIterable<unknown>
   }
 }
 
@@ -421,6 +467,15 @@ export async function registerObservers(
   now: () => number = Date.now,
   snapshot: SnapshotContext = {},
 ): Promise<() => void> {
+  let stopped = false
+  const ownKey = locationKeyOf(host.location)
+  // Sessions of this location: seen on a hook (registered on this location alone) or on an event stamped with it. They
+  // decide the events the server leaves unstamped; an unstamped event of any other session is dropped, never taken as local.
+  const owned = new Set<string>()
+  const claim = (payload: unknown): void => {
+    const session = asString(asRecord(payload)?.sessionID)
+    if (session !== undefined) owned.add(session)
+  }
   const deliver = (observation: Observation | undefined): void => {
     if (observation === undefined) return
     try {
@@ -431,7 +486,9 @@ export async function registerObservers(
   }
   const sessionHook = async (name: SessionHookName): Promise<void> => {
     await host.session.hook(name, event => {
+      if (stopped) return
       try {
+        claim(event)
         deliver(observeHook(`session.${name}`, event, now(), snapshot))
       } catch {
         // See above.
@@ -441,7 +498,9 @@ export async function registerObservers(
   for (const name of ['prompt', 'context', 'compaction', 'generate', 'title', 'retry'] as const) await sessionHook(name)
   for (const name of ['execute.before', 'execute.after'] as const) {
     await host.tool.hook(name, event => {
+      if (stopped) return
       try {
+        claim(event)
         deliver(observeHook(`tool.${name}`, event, now(), snapshot))
       } catch {
         // See above.
@@ -449,13 +508,20 @@ export async function registerObservers(
     })
   }
 
-  let stopped = false
+  // Stop ends the subscription itself, so a pending `next()` returns at once and the pump never outlives the recorder.
+  const subscription = new AbortController()
   const pump = async (): Promise<void> => {
     try {
-      for await (const event of host.event.subscribe()) {
+      for await (const event of host.event.subscribe({signal: subscription.signal})) {
         if (stopped) break
         try {
-          deliver(observeEvent(event, snapshot))
+          // Foreign events are dropped before they are normalized or snapshotted.
+          const ownership = ownershipOf(event, ownKey)
+          const session = asString(asRecord(asRecord(event)?.data)?.sessionID)
+          if (ownership === 'own') claim(asRecord(event)?.data)
+          if (ownership === 'own' || (ownership === 'unstamped' && session !== undefined && owned.has(session))) {
+            deliver(observeEvent(event, snapshot))
+          }
         } catch {
           // See above.
         }
@@ -467,5 +533,6 @@ export async function registerObservers(
   pump().catch(() => {})
   return () => {
     stopped = true
+    subscription.abort()
   }
 }
