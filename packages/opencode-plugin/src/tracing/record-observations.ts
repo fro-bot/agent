@@ -415,6 +415,14 @@ export function locationKeyOf(location: unknown): string | undefined {
   return `${trimmed}\0${workspace ?? ''}`
 }
 
+/** The unstamped lifecycle events that decide a departing session: a start (a new execution) or an end (the open one's). */
+const DEPARTING_LIFECYCLE: ReadonlySet<string> = new Set([
+  'session.execution.started',
+  'session.execution.succeeded',
+  'session.execution.failed',
+  'session.execution.interrupted',
+])
+
 /** Whose a bus event is, as far as its own envelope says. */
 export type Ownership = 'own' | 'foreign' | 'unstamped'
 
@@ -471,10 +479,11 @@ export async function registerObservers(
   const ownKey = locationKeyOf(host.location)
   // Sessions of this location: seen on a hook (registered on this location alone) or on an event stamped with it. They
   // decide the events the server leaves unstamped; an unstamped event of any other session is dropped, never taken as local.
-  const owned = new Set<string>()
+  // `leaving` is a session that moved away while this recorder may still hold its open trace (see `shouldObserve`).
+  const sessions = new Map<string, 'own' | 'leaving'>()
   const claim = (payload: unknown): void => {
     const session = asString(asRecord(payload)?.sessionID)
-    if (session !== undefined) owned.add(session)
+    if (session !== undefined && !sessions.has(session)) sessions.set(session, 'own')
   }
   const deliver = (observation: Observation | undefined): void => {
     if (observation === undefined) return
@@ -508,6 +517,44 @@ export async function registerObservers(
     })
   }
 
+  /**
+   * Whether this recorder observes a bus event. A session keeps its id when it moves (`session.moved`, whose payload names
+   * the destination), so ownership follows the move: the destination takes the session, any other recorder lets it go.
+   * The move is read from the payload, never the envelope, which may name the source.
+   *
+   * An active move (the runner moves a session at a step boundary and the same execution carries on at the destination)
+   * leaves the source with an open trace and no further events of its own; the execution's terminal event is unstamped.
+   * So a departing session is kept just until the next lifecycle event: a terminal one is observed, so the open trace
+   * settles, and a start means a new execution that belongs to the destination. Nothing else of it is observed.
+   */
+  const shouldObserve = (event: unknown): boolean => {
+    const envelope = asRecord(event)
+    const type = asString(envelope?.type)
+    const data = asRecord(envelope?.data)
+    const session = asString(data?.sessionID)
+    if (session !== undefined && type === 'session.moved') {
+      if (locationKeyOf(data?.location) === ownKey) sessions.set(session, 'own')
+      else if (sessions.has(session)) sessions.set(session, 'leaving')
+      return false
+    }
+    if (session !== undefined && type === 'session.deleted') {
+      sessions.delete(session)
+      return false
+    }
+    const ownership = ownershipOf(event, ownKey)
+    if (ownership === 'own') {
+      claim(data)
+      return true
+    }
+    if (ownership !== 'unstamped' || session === undefined) return false
+    const state = sessions.get(session)
+    if (state === 'own') return true
+    if (state === 'leaving' && type !== undefined && DEPARTING_LIFECYCLE.has(type)) {
+      sessions.delete(session)
+      return type !== 'session.execution.started'
+    }
+    return false
+  }
   // Stop ends the subscription itself, so a pending `next()` returns at once and the pump never outlives the recorder.
   const subscription = new AbortController()
   const pump = async (): Promise<void> => {
@@ -516,12 +563,7 @@ export async function registerObservers(
         if (stopped) break
         try {
           // Foreign events are dropped before they are normalized or snapshotted.
-          const ownership = ownershipOf(event, ownKey)
-          const session = asString(asRecord(asRecord(event)?.data)?.sessionID)
-          if (ownership === 'own') claim(asRecord(event)?.data)
-          if (ownership === 'own' || (ownership === 'unstamped' && session !== undefined && owned.has(session))) {
-            deliver(observeEvent(event, snapshot))
-          }
+          if (shouldObserve(event)) deliver(observeEvent(event, snapshot))
         } catch {
           // See above.
         }

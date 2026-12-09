@@ -777,6 +777,98 @@ describe('a recorder only observes the sessions of its own location', () => {
   })
 })
 
+describe('a session’s ownership follows the session', () => {
+  /** `session.moved` as the server publishes it: the destination is in the payload; the envelope may name the source. */
+  const moved = (session: string, to: LocationRef, envelope?: LocationRef): unknown => {
+    const item = event('session.moved', {sessionID: session, location: to, projectID: 'prj_1'})
+    return envelope === undefined ? item : stamped(envelope, item)
+  }
+  const started = (session: string): unknown => event('session.execution.started', {sessionID: session})
+  const ended = (session: string): unknown => event('session.execution.succeeded', {sessionID: session})
+  const kinds = (recorder: {seen: {kind: string}[]}): string[] => recorder.seen.map(item => item.kind)
+
+  it('moves a session idle from one location to another: the destination gets the next execution, the source no second root', async () => {
+    // #given recorders for A and B, and a session created in A that has run one execution
+    const feed = sharedFeed()
+    const a = await recorderOn(feed, LOCATION_A)
+    const b = await recorderOn(feed, LOCATION_B)
+    feed.publish(
+      stamped(LOCATION_A, event('session.created', {sessionID: 'ses_m', location: LOCATION_A, projectID: 'prj_1'})),
+    )
+    feed.publish(started('ses_m'))
+    feed.publish(ended('ses_m'))
+
+    // #when it moves to B while idle, and runs again with an unstamped start and end
+    feed.publish(moved('ses_m', LOCATION_B, LOCATION_A))
+    feed.publish(started('ses_m'))
+    feed.publish(ended('ses_m'))
+    await settle()
+
+    // #then A has only the first execution, and B only the second
+    expect(kinds(a)).toEqual(['session.created', 'execution.started', 'execution.ended'])
+    expect(kinds(b)).toEqual(['execution.started', 'execution.ended'])
+  })
+
+  it('lets a session that moves away mid-execution settle the open trace, and nothing after it', async () => {
+    // #given a session of A with an execution under way
+    const feed = sharedFeed()
+    const a = await recorderOn(feed, LOCATION_A)
+    const b = await recorderOn(feed, LOCATION_B)
+    a.call('session.prompt', {sessionID: 'ses_m', messageID: 'm', prompt: {text: 'x'}, delivery: 'steer'})
+    feed.publish(started('ses_m'))
+    await settle()
+    a.seen.length = 0
+
+    // #when the runner moves it to B at a step boundary, the same execution ends, and a later one starts
+    feed.publish(moved('ses_m', LOCATION_B))
+    feed.publish(event('session.usage.updated', {sessionID: 'ses_m'}))
+    feed.publish(ended('ses_m'))
+    feed.publish(started('ses_m'))
+    feed.publish(ended('ses_m'))
+    await settle()
+
+    // #then A saw the end of the execution it had open, and neither the usage update nor the next execution
+    expect(kinds(a)).toEqual(['execution.ended'])
+    expect(kinds(b)).toEqual(['usage', 'execution.ended', 'execution.started', 'execution.ended'])
+  })
+
+  it('takes a session back when it moves to this location', async () => {
+    // #given a session that left A for B
+    const feed = sharedFeed()
+    const a = await recorderOn(feed, LOCATION_A)
+    feed.publish(stamped(LOCATION_A, event('session.inbox.delivered', {sessionID: 'ses_m', inboxID: 'i'})))
+    feed.publish(moved('ses_m', LOCATION_B))
+    await settle()
+    a.seen.length = 0
+
+    // #when it moves back
+    feed.publish(moved('ses_m', LOCATION_A))
+    feed.publish(started('ses_m'))
+    await settle()
+
+    // #then A observes its next execution
+    expect(kinds(a)).toEqual(['execution.started'])
+  })
+
+  it('lets go of a session that is deleted', async () => {
+    // #given a session of A
+    const feed = sharedFeed()
+    const a = await recorderOn(feed, LOCATION_A)
+    feed.publish(stamped(LOCATION_A, event('session.inbox.delivered', {sessionID: 'ses_m', inboxID: 'i'})))
+    feed.publish(started('ses_m'))
+    await settle()
+    a.seen.length = 0
+
+    // #when it is deleted, and an unstamped event of that id arrives
+    feed.publish(event('session.deleted', {sessionID: 'ses_m'}))
+    feed.publish(started('ses_m'))
+    await settle()
+
+    // #then nothing more is observed
+    expect(a.seen).toEqual([])
+  })
+})
+
 describe('locationKeyOf and ownershipOf', () => {
   it('names a location by its normalized directory and workspace, and nothing else', () => {
     // #then
