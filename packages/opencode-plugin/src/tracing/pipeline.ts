@@ -279,11 +279,11 @@ export function createTracePipeline(options: TracePipelineOptions): TracePipelin
     }
   }
   /**
-   * Local mode: a root session's Langfuse session id, decided at its first export and fixed for the life of this pipeline (the
-   * OpenCode process), so one session does not split in Langfuse. `owner/repo:<root>` if the slug was known then, else
-   * `undefined` (the bare root id). Not persisted: a session first exported before discovery settled, then resumed in a new
-   * process (or after its entry was evicted), can show as two Langfuse sessions. Bounded like `lookups`; a read refreshes its
-   * entry so an active session is not the one forgotten. Action mode keeps the launcher's id.
+   * Local mode: a root session's Langfuse session id, decided at its first export and stable only while that decision stays
+   * cached in this pipeline (the OpenCode process). `owner/repo:<root>` if the slug was known then, else `undefined` (the bare
+   * root id). Not persisted: a restart or an eviction decides it again, so a resumed session can land under a different id.
+   * Bounded like `lookups`; a read refreshes its entry so an active session is not the one forgotten. Action mode keeps the
+   * launcher's id.
    */
   const localSessionIds = new Map<string, string | undefined>()
   function localSessionId(rootSessionId: string, slug: string | undefined): string | undefined {
