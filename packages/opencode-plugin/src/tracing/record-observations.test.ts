@@ -12,6 +12,8 @@ import {
   type LocationRef,
   type ObserverHost,
 } from './record-observations.js'
+import {createTurnModel, type SpanRecord} from './turn-model.js'
+import {renderTrees, sequentialIds} from './turn-model.testing.js'
 
 const SES = 'ses_abc'
 
@@ -865,6 +867,115 @@ describe('a session’s ownership follows the session', () => {
     await settle()
 
     // #then nothing more is observed
+    expect(a.seen).toEqual([])
+  })
+})
+
+/** A recorder whose observations feed its own turn model, as the pipeline does. */
+async function modelRecorder(feed: ReturnType<typeof sharedFeed>, location: LocationRef) {
+  const model = createTurnModel({ids: sequentialIds()})
+  const records: SpanRecord[] = []
+  let clock = 1_000
+  const hooks = new Map<string, (event: unknown) => void>()
+  const host = {
+    location,
+    session: {
+      hook: async (name: string, callback: (event: unknown) => void) => {
+        hooks.set(`session.${name}`, callback)
+      },
+    },
+    tool: {hook: async () => {}},
+    event: {subscribe: feed.subscribe},
+  }
+  const stop = await registerObservers(
+    host,
+    observation => {
+      records.push(...model.observe(observation))
+    },
+    () => (clock += 1),
+  )
+  return {
+    model,
+    records,
+    stop,
+    call: (name: string, payload: unknown) => hooks.get(name)?.(payload),
+    tick: () => (clock += 1),
+  }
+}
+
+describe('a moved session finishes the generation it had in flight', () => {
+  const moved = (session: string, to: LocationRef): unknown =>
+    event('session.moved', {sessionID: session, location: to, projectID: 'prj_1'})
+  const usage = (session: string, created: number): unknown =>
+    event('session.usage.updated', {sessionID: session}, created)
+  const generateHook = {
+    agent: 'build',
+    model: {id: 'm', providerID: 'p'},
+    system: [{type: 'text', text: 'system'}],
+    messages: [{id: 'm1', role: 'user', content: [{type: 'text', text: 'hi'}]}],
+    tools: {},
+  }
+
+  it('exports the source’s generation as a successful trace when the session moved before its usage arrived', async () => {
+    // #given a standalone generation in A, and a session that moves to B while it is in flight
+    const feed = sharedFeed()
+    const a = await modelRecorder(feed, LOCATION_A)
+    a.call('session.generate', {sessionID: 'ses_g', ...generateHook})
+    feed.publish(moved('ses_g', LOCATION_B))
+    await settle()
+
+    // #when its completion arrives, unstamped as the server publishes it
+    feed.publish(usage('ses_g', a.tick()))
+    await settle()
+
+    // #then A settled it as one successful standalone trace, and has nothing left open
+    expect(renderTrees(a.records)).toMatch(/invoke_agent build \[root ses_g\] ok standalone=generate/)
+    expect(renderTrees(a.records)).toMatch(/chat generate ok/)
+    expect(a.model.flush(a.tick())).toEqual([])
+  })
+
+  it('never reopens a trace in the source for a later turn in the destination', async () => {
+    // #given the same, settled
+    const feed = sharedFeed()
+    const a = await modelRecorder(feed, LOCATION_A)
+    a.call('session.generate', {sessionID: 'ses_g', ...generateHook})
+    feed.publish(moved('ses_g', LOCATION_B))
+    feed.publish(usage('ses_g', a.tick()))
+    await settle()
+    const settled = a.records.length
+
+    // #when a turn then runs in B: its enqueue is stamped B, its lifecycle and usage are not
+    feed.publish(
+      stamped(
+        LOCATION_B,
+        event('session.inbox.enqueued', {sessionID: 'ses_g', inboxID: 'i2', item: {type: 'user'}}, a.tick()),
+      ),
+    )
+    feed.publish(event('session.execution.started', {sessionID: 'ses_g'}, a.tick()))
+    feed.publish(usage('ses_g', a.tick()))
+    feed.publish(event('session.execution.succeeded', {sessionID: 'ses_g'}, a.tick()))
+    feed.publish(usage('ses_g', a.tick()))
+    await settle()
+
+    // #then A exported nothing more and holds nothing open
+    expect(a.records).toHaveLength(settled)
+    expect(a.model.flush(a.tick())).toEqual([])
+  })
+
+  it('behaves as before for a move with no generation in flight: the source takes no usage', async () => {
+    // #given a session of A that moves while idle
+    const feed = sharedFeed()
+    const a = await recorderOn(feed, LOCATION_A)
+    feed.publish(stamped(LOCATION_A, event('session.inbox.delivered', {sessionID: 'ses_g', inboxID: 'i'})))
+    feed.publish(moved('ses_g', LOCATION_B))
+    await settle()
+    a.seen.length = 0
+
+    // #when usage arrives
+    feed.publish(usage('ses_g', 5_000))
+    await settle()
+
+    // #then A takes none of it
     expect(a.seen).toEqual([])
   })
 })

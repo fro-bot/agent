@@ -481,6 +481,10 @@ export async function registerObservers(
   // decide the events the server leaves unstamped; an unstamped event of any other session is dropped, never taken as local.
   // `leaving` is a session that moved away while this recorder may still hold its open trace (see `shouldObserve`).
   const sessions = new Map<string, 'own' | 'leaving'>()
+  // Sessions with a standalone `generate` request this recorder saw and no completion for yet. `Session.generate` runs outside
+  // the execution coordinator (2.4.5 and 2.5.0 alike), so a move can land while it is in flight, and its only completion
+  // signal is the unstamped `session.usage.updated` that follows it.
+  const generating = new Set<string>()
   const claim = (payload: unknown): void => {
     const session = asString(asRecord(payload)?.sessionID)
     if (session !== undefined && !sessions.has(session)) sessions.set(session, 'own')
@@ -498,6 +502,10 @@ export async function registerObservers(
       if (stopped) return
       try {
         claim(event)
+        if (name === 'generate') {
+          const session = asString(asRecord(event)?.sessionID)
+          if (session !== undefined) generating.add(session)
+        }
         deliver(observeHook(`session.${name}`, event, now(), snapshot))
       } catch {
         // See above.
@@ -539,6 +547,7 @@ export async function registerObservers(
     }
     if (session !== undefined && type === 'session.deleted') {
       sessions.delete(session)
+      generating.delete(session)
       return false
     }
     const ownership = ownershipOf(event, ownKey)
@@ -548,9 +557,11 @@ export async function registerObservers(
     }
     if (ownership !== 'unstamped' || session === undefined) return false
     const state = sessions.get(session)
+    if (type === 'session.usage.updated' && generating.delete(session)) return state !== undefined
     if (state === 'own') return true
     if (state === 'leaving' && type !== undefined && DEPARTING_LIFECYCLE.has(type)) {
       sessions.delete(session)
+      generating.delete(session)
       return type !== 'session.execution.started'
     }
     return false
