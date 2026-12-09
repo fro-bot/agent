@@ -1729,28 +1729,44 @@ describe('the repository of a trace', () => {
     expect(asked).toEqual(['/work/widget', '/work/other', '/work/other'])
   })
 
-  it.each([
-    ['its first step names no usable location', [undefined, '/work/widget'], resolved],
-    [
-      'the slot is taken at its first step',
-      ['/work/other', '/work/widget'],
-      discovering(d => (d === '/work/other' ? undefined : () => REPOSITORIES[d])),
-    ],
-  ])('never takes the repository from a later root step when %s', (_name, rootSteps, discovery) => {
-    // #given a root whose first step has no answer and whose later steps ran in a real checkout
+  it('never takes the repository from a later root step when its first step names no usable location', () => {
+    // #given a root whose first step has no directory and whose later step ran in a real checkout
     const asked: string[] = []
     const spans = exportNested(
       discovering(directory => {
         asked.push(directory)
-        return discovery.discover(directory)
+        return resolved.discover(directory)
       }),
-      {rootSteps},
+      {rootSteps: [undefined, '/work/widget']},
     )
 
     // #then the root stays unset, and the later step's checkout was never even looked up
     expect(spans.length).toBeGreaterThan(2)
     expect(labelled(spans)).toEqual([])
     expect(asked).not.toContain('/work/widget')
+  })
+
+  it('tries again at the root’s next step when the discovery slot was busy at its first, and stops once a lookup started', () => {
+    // #given a discovery that has no slot for the root's first step and starts a lookup for its second
+    const asked: string[] = []
+    let calls = 0
+    const discovery = discovering(directory => {
+      asked.push(directory)
+      if (directory !== '/work/widget') return resolved.discover(directory)
+      calls += 1
+      return calls === 1 ? undefined : () => REPOSITORIES[directory]
+    })
+
+    // #when the root's two steps, both with a directory, come before its span exports
+    const spans = exportNested(discovery, {rootSteps: ['/work/widget', '/work/widget']})
+
+    // #then the root span names the repository, every span carries the qualified session id, and the retry stopped at the first answer
+    expect(labelled(spans).map(span => [span.parentSpanId, span.attributes[REPOSITORY]])).toEqual([
+      [undefined, 'acme/widget'],
+    ])
+    expect(spans.length).toBeGreaterThan(2)
+    for (const span of spans) expect(span.attributes['langfuse.session.id']).toMatch(/^acme\/widget:ses_/)
+    expect(asked.filter(directory => directory === '/work/widget')).toHaveLength(2)
   })
 
   it('does not start discovery for a step the inbox refused, or whose session id is too long', () => {
@@ -1788,7 +1804,7 @@ describe('the repository of a trace', () => {
 
   it.each([
     ['not resolved (pending, failed or timed out)', discovering(() => () => undefined)],
-    ['never started (the slot was taken)', discovering(() => undefined)],
+    ['never started (the slot stayed taken)', discovering(() => undefined)],
   ])('leaves the root unlabelled when the lookup is %s', (_name, discovery) => {
     expect(labelled(exportNested(discovery))).toEqual([])
   })
@@ -1856,7 +1872,7 @@ describe('the repository of a trace', () => {
     it.each([
       ['no discovery is supplied', undefined],
       ['the lookup is not resolved', discovering(() => () => undefined)],
-      ['the slot was taken', discovering(() => undefined)],
+      ['the slot stayed taken', discovering(() => undefined)],
     ])('is the bare root session when %s', (_name, discovery) => {
       // #given a trace whose root repository never resolves
       const spans = exportNested(discovery)

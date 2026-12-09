@@ -242,7 +242,7 @@ export function createTracePipeline(options: TracePipelineOptions): TracePipelin
     serverUrl: options.serverUrl,
     traceName: options.traceName,
   }
-  /** A session whose first step gave no usable directory, or found the discovery slot taken: no repository, for good. */
+  /** A session whose first step gave no usable directory, or whose discovery threw: no repository, for good. */
   const NO_REPOSITORY: RepositoryLookup = () => undefined
   /** A step's directory and session, taken off the step: the model has no use for a path. */
   interface StepStart {
@@ -260,15 +260,21 @@ export function createTracePipeline(options: TracePipelineOptions): TracePipelin
     }
   }
   /**
-   * A session's first step decides its repository, once: its directory is looked up in the background, or the session has none
-   * (no usable directory, or the slot was taken: not queued, not retried). A later step never supplies it. Called only for an
-   * observation the inbox has admitted, so a discarded step starts nothing and keeps no key.
+   * A session's repository is decided once: its first step's directory is looked up in the background, or the session has none
+   * (no usable directory, or the lookup threw). A busy discovery slot or a cooling-down directory (`discover` returns
+   * `undefined`) decides nothing and is not queued: the session's next step with a directory tries again, until a lookup
+   * starts. A step with no directory ends it for good. Called only for an observation the inbox has admitted, so a discarded
+   * step starts nothing and keeps no key.
    */
   function decideRepository(step: StepStart): void {
     if (repository === undefined || lookups.has(step.sessionId)) return
     let lookup = NO_REPOSITORY
     try {
-      if (step.directory !== undefined) lookup = repository.discover(step.directory) ?? NO_REPOSITORY
+      if (step.directory !== undefined) {
+        const started = repository.discover(step.directory)
+        if (started === undefined) return
+        lookup = started
+      }
     } catch {
       // No answer is no repository.
     }
