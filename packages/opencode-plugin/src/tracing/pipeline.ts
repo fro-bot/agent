@@ -242,7 +242,7 @@ export function createTracePipeline(options: TracePipelineOptions): TracePipelin
     serverUrl: options.serverUrl,
     traceName: options.traceName,
   }
-  /** A session whose first step gave no usable directory, or found the discovery slot taken: no repository, for good. */
+  /** A session whose first step gave no usable directory, or whose discovery threw: no repository, for good. */
   const NO_REPOSITORY: RepositoryLookup = () => undefined
   /** A step's directory and session, taken off the step: the model has no use for a path. */
   interface StepStart {
@@ -260,15 +260,21 @@ export function createTracePipeline(options: TracePipelineOptions): TracePipelin
     }
   }
   /**
-   * A session's first step decides its repository, once: its directory is looked up in the background, or the session has none
-   * (no usable directory, or the slot was taken: not queued, not retried). A later step never supplies it. Called only for an
-   * observation the inbox has admitted, so a discarded step starts nothing and keeps no key.
+   * A session's repository is decided once: its first step's directory is looked up in the background, or the session has none
+   * (no usable directory, or the lookup threw). A busy discovery slot or a cooling-down directory (`discover` returns
+   * `undefined`) decides nothing and is not queued: the session's next step with a directory tries again, until a lookup
+   * starts. A step with no directory ends it for good. Called only for an observation the inbox has admitted, so a discarded
+   * step starts nothing and keeps no key.
    */
   function decideRepository(step: StepStart): void {
     if (repository === undefined || lookups.has(step.sessionId)) return
     let lookup = NO_REPOSITORY
     try {
-      if (step.directory !== undefined) lookup = repository.discover(step.directory) ?? NO_REPOSITORY
+      if (step.directory !== undefined) {
+        const started = repository.discover(step.directory)
+        if (started === undefined) return
+        lookup = started
+      }
     } catch {
       // No answer is no repository.
     }
@@ -279,11 +285,11 @@ export function createTracePipeline(options: TracePipelineOptions): TracePipelin
     }
   }
   /**
-   * Local mode: a root session's Langfuse session id, decided at its first export and fixed for the life of this pipeline (the
-   * OpenCode process), so one session does not split in Langfuse. `owner/repo:<root>` if the slug was known then, else
-   * `undefined` (the bare root id). Not persisted: a session first exported before discovery settled, then resumed in a new
-   * process (or after its entry was evicted), can show as two Langfuse sessions. Bounded like `lookups`; a read refreshes its
-   * entry so an active session is not the one forgotten. Action mode keeps the launcher's id.
+   * Local mode: a root session's Langfuse session id, decided at its first export and stable only while that decision stays
+   * cached in this pipeline (the OpenCode process). `owner/repo:<root>` if the slug was known then, else `undefined` (the bare
+   * root id). Not persisted: a restart or an eviction decides it again, so a resumed session can land under a different id.
+   * Bounded like `lookups`; a read refreshes its entry so an active session is not the one forgotten. Action mode keeps the
+   * launcher's id.
    */
   const localSessionIds = new Map<string, string | undefined>()
   function localSessionId(rootSessionId: string, slug: string | undefined): string | undefined {
