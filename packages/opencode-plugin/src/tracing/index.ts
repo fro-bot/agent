@@ -9,13 +9,13 @@
 
 import type {TracingSettings} from './settings.js'
 
-import {createSpanExporter} from '@fro-bot/runtime/tracing/exporter'
 import {readPackageVersion} from '../package-version.js'
 import {createScrubber, type Scrubber} from './content.js'
 import {createRepositoryDiscovery} from './git-remote.js'
 import {createTracePipeline} from './pipeline.js'
 import {registerObservers, type ObserverHost} from './record-observations.js'
 import {createSnapshotLedger, type PendingLimits} from './snapshot.js'
+import {acquireSpanExporter} from './transport.js'
 
 /**
  * How long cleanup may take, all of it: closing spans, the final batch, the transport.
@@ -107,7 +107,9 @@ export async function startTracing(
     })
   const version = resourceVersion(pluginVersion(options), scrubber)
   const opencodeVersion = resourceVersion(options.opencodeVersion, scrubber)
-  const exporter = createSpanExporter({
+  // A lease on the process's shared exporter for this transport: every activation with the same endpoint, credential and
+  // resource shares one, and `close` below only releases this activation's hold on it.
+  const exporter = await acquireSpanExporter({
     url: settings.endpoint,
     serviceName: PLUGIN_SERVICE_NAME,
     resourceAttributes: {
@@ -125,26 +127,33 @@ export async function startTracing(
   })
   // Snapshots pending export are counted apart from the exporter's queue; the pipeline frees each as its span leaves.
   const ledger = createSnapshotLedger(options.pending)
-  const pipeline = createTracePipeline({
-    sink: exporter,
-    scrubber,
-    ledger,
-    ...(settings.host === 'action'
-      ? {
-          identity: settings.identity,
-          rootSpan: settings.rootSpan,
-          sessionId: settings.sessionId,
-          invocationId: settings.invocationId,
-          serverUrl: settings.serverUrl,
-        }
-      : {
-          // Local mode names its own traces, and labels a root span with the repository of its session's checkout (read from the
-          // checkout, never trusted).
-          traceName: LOCAL_TRACE_NAME,
-          repository: createRepositoryDiscovery(),
-        }),
-    ...(options.now === undefined ? {} : {now: options.now}),
-  })
+  let pipeline: ReturnType<typeof createTracePipeline>
+  try {
+    pipeline = createTracePipeline({
+      sink: exporter,
+      scrubber,
+      ledger,
+      ...(settings.host === 'action'
+        ? {
+            identity: settings.identity,
+            rootSpan: settings.rootSpan,
+            sessionId: settings.sessionId,
+            invocationId: settings.invocationId,
+            serverUrl: settings.serverUrl,
+          }
+        : {
+            // Local mode names its own traces, and labels a root span with the repository of its session's checkout (read from the
+            // checkout, never trusted).
+            traceName: LOCAL_TRACE_NAME,
+            repository: createRepositoryDiscovery(),
+          }),
+      ...(options.now === undefined ? {} : {now: options.now}),
+    })
+  } catch (error) {
+    // The lease is released, so a failed activation never keeps the shared exporter open.
+    await exporter.close(0)
+    throw error
+  }
 
   let stopObserving: () => void
   try {
