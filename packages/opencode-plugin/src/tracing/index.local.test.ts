@@ -33,13 +33,20 @@ const TRACE_NAME = 'langfuse.trace.name'
 const SESSION = 'langfuse.session.id'
 const ENVIRONMENT = 'langfuse.environment'
 
-/** A fake host: records the hooks and replays the events pushed to it. */
-function fakeHost() {
+/** The location a fake host runs in when the turn names none. */
+const DEFAULT_LOCATION = {directory: '/work/repo'}
+
+/**
+ * A fake host: records the hooks and replays the events pushed to it. The server stamps its location on every event of the
+ * sessions it runs, so the fake does too; an event that names a location itself (`null` for an unstamped one) keeps it.
+ */
+function fakeHost(location: {readonly directory: string} = DEFAULT_LOCATION) {
   const hooks = new Map<string, (event: unknown) => void>()
   const queue: unknown[] = []
   let wake: (() => void) | undefined
   let ended = false
   const host: ObserverHost = {
+    location,
     session: {
       hook: async (name, callback) => {
         hooks.set(`session.${name}`, callback)
@@ -73,7 +80,7 @@ function fakeHost() {
     host,
     call: (name: string, payload: unknown) => hooks.get(name)?.(payload),
     emit: (event: unknown) => {
-      queue.push(event)
+      queue.push(typeof event === 'object' && event !== null && !('location' in event) ? {...event, location} : event)
       wake?.()
     },
     end: () => {
@@ -119,7 +126,7 @@ async function playTurn(fake: ReturnType<typeof fakeHost>, turn: Turn): Promise<
       'session.step.started',
       {sessionID: session, assistantMessageID: 'msg_2', agent: 'build', model: {id: 'm', providerID: 'p'}},
       t + 3,
-      turn.ran === undefined ? undefined : {directory: turn.ran},
+      turn.ran === undefined ? null : {directory: turn.ran},
     ),
   )
   // Discovery runs in the background and is never waited for: a real step takes far longer than a read of a checkout.
@@ -175,7 +182,7 @@ const ACTION: OnSettings = {
 async function exportTurn(settings: OnSettings, turn: Turn): Promise<WireSpan[]> {
   const target = await startOtlpSink()
   sinks.push(target)
-  const fake = fakeHost()
+  const fake = fakeHost(turn.ran === undefined ? DEFAULT_LOCATION : {directory: turn.ran})
   const handle = await startTracing(fake.host, {...settings, endpoint: target.url}, {env: {}, log: () => {}})
   await playTurn(fake, turn)
   await new Promise(resolve => setTimeout(resolve, 50))
