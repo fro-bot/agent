@@ -10,7 +10,7 @@
 import type {ErrorInfo, Observation, RequestKind, Usage} from './observation.js'
 import type {SnapshotContext} from './snapshot.js'
 
-import {isAbsolute} from 'node:path'
+import {isAbsolute, normalize, sep} from 'node:path'
 import {snapshotPrompt, snapshotRequest, snapshotSize, snapshotToolArguments, snapshotToolResult} from './snapshot.js'
 
 type Json = Record<string, unknown>
@@ -394,11 +394,65 @@ export function observeEvent(raw: unknown, snapshot: SnapshotContext = {}): Obse
 
 export type SessionHookName = 'prompt' | 'context' | 'compaction' | 'generate' | 'title' | 'retry'
 
+/** A location as the host names it: a canonical directory and the workspace behind it, if any. */
+export interface LocationRef {
+  readonly directory: string
+  readonly workspaceID?: string | null | undefined
+}
+
+/**
+ * The identity of a location, or `undefined` when `location` names none: the normalized directory and the workspace id, both,
+ * so one directory in two workspaces is two locations. Never the repository slug and never the directory alone.
+ */
+export function locationKeyOf(location: unknown): string | undefined {
+  const ref = asRecord(location)
+  const directory = asString(ref?.directory)
+  if (directory === undefined || directory === '') return undefined
+  const workspace = ref?.workspaceID
+  if (workspace !== undefined && workspace !== null && typeof workspace !== 'string') return undefined
+  const normalized = normalize(directory)
+  const trimmed = normalized.length > 1 && normalized.endsWith(sep) ? normalized.slice(0, -1) : normalized
+  return `${trimmed}\0${workspace ?? ''}`
+}
+
+/** The unstamped lifecycle events that decide a departing session: a start (a new execution) or an end (the open one's). */
+const DEPARTING_LIFECYCLE: ReadonlySet<string> = new Set([
+  'session.execution.started',
+  'session.execution.succeeded',
+  'session.execution.failed',
+  'session.execution.interrupted',
+])
+
+/** Whose a bus event is, as far as its own envelope says. */
+export type Ownership = 'own' | 'foreign' | 'unstamped'
+
+/**
+ * Whose a bus event is, from the location the server stamps on its envelope (`location` beside `data`); for
+ * `session.created` it is the creation payload's own `location`, which names the session's home.
+ *
+ * One plugin entry is activated once per location, but the host hands every activation the server-wide event stream (the
+ * plugin context carries no location, so the bus does not filter it), while hooks are registered on the activation's own
+ * location. Without this check every location would export a bus-only twin of every other location's session.
+ *
+ * Measured on 2.4.5 and 2.5.0: the server publishes the execution lifecycle (`session.execution.started`, `.succeeded`,
+ * `.failed`, `.interrupted`) and `session.usage.updated` from its session coordinator, outside any location, so they are
+ * never stamped. They are `unstamped`, not foreign: the caller decides them by the session they name.
+ */
+export function ownershipOf(raw: unknown, ownKey: string | undefined): Ownership {
+  const event = asRecord(raw)
+  if (event === undefined || ownKey === undefined) return 'foreign'
+  const created = event.type === 'session.created' ? locationKeyOf(asRecord(event.data)?.location) : undefined
+  if (created === undefined && (event.location === undefined || event.location === null)) return 'unstamped'
+  return (created ?? locationKeyOf(event.location)) === ownKey ? 'own' : 'foreign'
+}
+
 /**
  * The slice of the plugin context the observers register on. Structural, so a fake host can stand in and the real
  * `Plugin.Context` still fits.
  */
 export interface ObserverHost {
+  /** The location this activation runs in: only its own sessions' bus events are observed. */
+  readonly location: LocationRef
   readonly session: {
     hook: (name: SessionHookName, callback: (event: unknown) => void) => Promise<unknown>
   }
@@ -406,7 +460,7 @@ export interface ObserverHost {
     hook: (name: 'execute.before' | 'execute.after', callback: (event: unknown) => void) => Promise<unknown>
   }
   readonly event: {
-    subscribe: () => AsyncIterable<unknown>
+    subscribe: (options?: {readonly signal?: AbortSignal}) => AsyncIterable<unknown>
   }
 }
 
@@ -421,6 +475,20 @@ export async function registerObservers(
   now: () => number = Date.now,
   snapshot: SnapshotContext = {},
 ): Promise<() => void> {
+  let stopped = false
+  const ownKey = locationKeyOf(host.location)
+  // Sessions of this location: seen on a hook (registered on this location alone) or on an event stamped with it. They
+  // decide the events the server leaves unstamped; an unstamped event of any other session is dropped, never taken as local.
+  // `leaving` is a session that moved away while this recorder may still hold its open trace (see `shouldObserve`).
+  const sessions = new Map<string, 'own' | 'leaving'>()
+  // Sessions with a standalone `generate` request this recorder saw and no completion for yet. `Session.generate` runs outside
+  // the execution coordinator (2.4.5 and 2.5.0 alike), so a move can land while it is in flight, and its only completion
+  // signal is the unstamped `session.usage.updated` that follows it.
+  const generating = new Set<string>()
+  const claim = (payload: unknown): void => {
+    const session = asString(asRecord(payload)?.sessionID)
+    if (session !== undefined && !sessions.has(session)) sessions.set(session, 'own')
+  }
   const deliver = (observation: Observation | undefined): void => {
     if (observation === undefined) return
     try {
@@ -431,7 +499,13 @@ export async function registerObservers(
   }
   const sessionHook = async (name: SessionHookName): Promise<void> => {
     await host.session.hook(name, event => {
+      if (stopped) return
       try {
+        claim(event)
+        if (name === 'generate') {
+          const session = asString(asRecord(event)?.sessionID)
+          if (session !== undefined) generating.add(session)
+        }
         deliver(observeHook(`session.${name}`, event, now(), snapshot))
       } catch {
         // See above.
@@ -441,7 +515,9 @@ export async function registerObservers(
   for (const name of ['prompt', 'context', 'compaction', 'generate', 'title', 'retry'] as const) await sessionHook(name)
   for (const name of ['execute.before', 'execute.after'] as const) {
     await host.tool.hook(name, event => {
+      if (stopped) return
       try {
+        claim(event)
         deliver(observeHook(`tool.${name}`, event, now(), snapshot))
       } catch {
         // See above.
@@ -449,13 +525,56 @@ export async function registerObservers(
     })
   }
 
-  let stopped = false
+  /**
+   * Whether this recorder observes a bus event. A session keeps its id when it moves (`session.moved`, whose payload names
+   * the destination), so ownership follows the move: the destination takes the session, any other recorder lets it go.
+   * The move is read from the payload, never the envelope, which may name the source.
+   *
+   * An active move (the runner moves a session at a step boundary and the same execution carries on at the destination)
+   * leaves the source with an open trace and no further events of its own; the execution's terminal event is unstamped.
+   * So a departing session is kept just until the next lifecycle event: a terminal one is observed, so the open trace
+   * settles, and a start means a new execution that belongs to the destination. Nothing else of it is observed.
+   */
+  const shouldObserve = (event: unknown): boolean => {
+    const envelope = asRecord(event)
+    const type = asString(envelope?.type)
+    const data = asRecord(envelope?.data)
+    const session = asString(data?.sessionID)
+    if (session !== undefined && type === 'session.moved') {
+      if (locationKeyOf(data?.location) === ownKey) sessions.set(session, 'own')
+      else if (sessions.has(session)) sessions.set(session, 'leaving')
+      return false
+    }
+    if (session !== undefined && type === 'session.deleted') {
+      sessions.delete(session)
+      generating.delete(session)
+      return false
+    }
+    const ownership = ownershipOf(event, ownKey)
+    if (ownership === 'own') {
+      claim(data)
+      return true
+    }
+    if (ownership !== 'unstamped' || session === undefined) return false
+    const state = sessions.get(session)
+    if (type === 'session.usage.updated' && generating.delete(session)) return state !== undefined
+    if (state === 'own') return true
+    if (state === 'leaving' && type !== undefined && DEPARTING_LIFECYCLE.has(type)) {
+      sessions.delete(session)
+      generating.delete(session)
+      return type !== 'session.execution.started'
+    }
+    return false
+  }
+  // Stop ends the subscription itself, so a pending `next()` returns at once and the pump never outlives the recorder.
+  const subscription = new AbortController()
   const pump = async (): Promise<void> => {
     try {
-      for await (const event of host.event.subscribe()) {
+      for await (const event of host.event.subscribe({signal: subscription.signal})) {
         if (stopped) break
         try {
-          deliver(observeEvent(event, snapshot))
+          // Foreign events are dropped before they are normalized or snapshotted.
+          if (shouldObserve(event)) deliver(observeEvent(event, snapshot))
         } catch {
           // See above.
         }
@@ -467,5 +586,6 @@ export async function registerObservers(
   pump().catch(() => {})
   return () => {
     stopped = true
+    subscription.abort()
   }
 }

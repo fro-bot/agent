@@ -19,7 +19,7 @@ type ToolInfo = Parameters<ToolEditor['add']>[0]
  * observer hooks and the event stream. Structural, so a fake host can stand in and the real context still fits.
  */
 export interface HostSurface {
-  readonly location: {readonly directory: string}
+  readonly location: {readonly directory: string; readonly workspaceID?: string | undefined}
   /** The host application (`Plugin.Context.app`). Only its version is read, for the trace resource. */
   readonly app?: {readonly version?: string | undefined} | undefined
   readonly session: PluginSessionApi & ObserverHost['session']
@@ -52,6 +52,8 @@ async function startTracing(
     const tracing = await import('./tracing/index.js')
     const handle = await tracing.startTracing(
       {
+        // Every activation is handed the server-wide event stream; the recorder keeps only this location's sessions.
+        location: host.location,
         session: host.session,
         tool: {
           hook: async (name, callback) =>

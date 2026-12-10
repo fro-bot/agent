@@ -12,12 +12,18 @@ import {resolveTracingSettings, TRACING_LAUNCHER_ENV} from './settings.js'
 import {cpuMs, minCpuMs} from './timing.testing.js'
 
 /** A fake host: records every registered hook and exposes a pushable event stream. */
+/** The location the fake host runs in. The server stamps it on every event of the sessions it runs, so the fake does too. */
+const HOST_LOCATION = {directory: '/work/repo'}
+const stamped = (event: unknown): unknown =>
+  typeof event === 'object' && event !== null && !('location' in event) ? {...event, location: HOST_LOCATION} : event
+
 function fakeObserverHost() {
   const hooks = new Map<string, (event: unknown) => void>()
   const queue: unknown[] = []
   let wake: (() => void) | undefined
   let ended = false
   const host: ObserverHost = {
+    location: HOST_LOCATION,
     session: {
       hook: async (name, callback) => {
         hooks.set(`session.${name}`, callback)
@@ -51,7 +57,7 @@ function fakeObserverHost() {
     host,
     hooks,
     emit: (event: unknown) => {
-      queue.push(event)
+      queue.push(stamped(event))
       wake?.()
     },
     end: () => {
@@ -528,7 +534,7 @@ describe('startTracing', () => {
       }
     })
 
-    it('keeps the OpenCode session in a local session', async () => {
+    it('keeps the OpenCode session in a local session when no repository resolves', async () => {
       const {spans} = await exportTurn(LOCAL('http://unused'))
 
       // #then spans arrived (an empty export would pass the loop below), and none has a link

@@ -36,12 +36,17 @@
   },
   "devDependencies": {
     "@fro-bot/runtime": "workspace:*",
-    "@opencode/plugin": "2.4.4",
+    "@opencode/plugin": "2.4.5",
     "effect": "4.1.0"
   },
   "peerDependencies": {
     "@opencode/plugin": "^2.2.0",
     "effect": "^4.0.0"
+  },
+  "peerDependenciesMeta": {
+    "@opencode/plugin": {
+      "optional": true
+    }
   },
   "engines": {
     "node": ">=24"

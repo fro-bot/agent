@@ -65,7 +65,8 @@ export interface RootSpanContext {
 
 /**
  * What ties a turn trace to the Action run that started it. All three come from the launcher, each is optional, and none is
- * derived or altered here: `sessionId` (the Action's `<owner>/<repo>:<logical key>`) is used verbatim.
+ * derived or altered here: `sessionId` (the Action's `<owner>/<repo>:<logical key>`) is used verbatim. Local mode has none of
+ * these: the pipeline derives its own `<owner>/<repo>:<root session>` session id from the checkout's repository, when known.
  */
 export interface ActionRunContext {
   readonly rootSpan?: RootSpanContext | undefined

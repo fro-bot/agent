@@ -78,7 +78,9 @@ function identityAttributes(record: SpanRecord, options: AttributeOptions): Attr
     // not only the root: Langfuse filters and aggregates per observation. The turn model sets `rootSessionId` when a child's
     // dispatch link resolves (a child that finished before its link is replayed with it), and an unlinked session is its own root.
     // An Action run overrides it with the launcher's session id, which the Action computed (`<owner>/<repo>:<logical key>`) so the
-    // run's own trace and every turn trace share one Langfuse session. It is used verbatim: never derived or altered here.
+    // run's own trace and every turn trace share one Langfuse session. It is used verbatim: never derived or altered here. A local
+    // session overrides it the same way, with `<owner>/<repo>:<root session>`, when the pipeline knew the repository at the root
+    // session's first export; otherwise it keeps the bare root id.
     'langfuse.session.id': options.sessionId ?? record.rootSessionId,
   }
   set(attributes, 'gen_ai.agent.name', record.agent)
@@ -413,7 +415,7 @@ function withTraceIdentity(
  * The launcher's session id skips the scrub's name/value rule only, and only when `exportableSessionId` accepts it: the rule
  * would read `tokentoilet:` in `acme/tokentoilet:issue-3` as a credential and redact the id, merging conversations into one
  * Langfuse session. An id outside the grammar, or one a registered literal or another scrub rule matches, is not exported:
- * the span keeps OpenCode's root session, as it does with no launcher id and in a local session. Everything else is scrubbed.
+ * the span keeps OpenCode's root session, as it does with no id (a local session whose repository is unknown). Everything else is scrubbed.
  */
 export function toExportSpan(
   record: SpanRecord,
