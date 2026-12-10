@@ -47,6 +47,7 @@
   "overrides": {
     "brace-expansion": ">=5.0.12",
     "conventional-changelog-writer": ">=9",
+    "cross-spawn": ">=7.1.1 <8.0.0",
     "fast-uri": ">=4.2.3",
     "fast-xml-builder": ">=1.1.7",
     "fast-xml-parser": ">=5.12.0",
