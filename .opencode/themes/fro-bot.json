@@ -19,7 +19,15 @@
     "error": "#F44336",
     "error_light": "#C62828",
     "surface_raised": "#EDD8D8",
-    "border_muted": "#D4B8B8"
+    "border_muted": "#D4B8B8",
+    "diff_added_bg": "#1C282E",
+    "diff_added_bg_light": "#E2EDE2",
+    "diff_added_line_bg": "#233B3A",
+    "diff_added_line_bg_light": "#D1E2D2",
+    "diff_removed_bg": "#320C1B",
+    "diff_removed_bg_light": "#F7E1E1",
+    "diff_removed_line_bg": "#44121E",
+    "diff_removed_line_bg_light": "#F2D0D0"
   },
   "theme": {
     "primary": {
@@ -129,6 +137,98 @@
     "syntaxType": {
       "dark": "magenta",
       "light": "magenta_aaa"
+    },
+    "diffAddedBg": {
+      "dark": "diff_added_bg",
+      "light": "diff_added_bg_light"
+    },
+    "diffAddedLineNumberBg": {
+      "dark": "diff_added_line_bg",
+      "light": "diff_added_line_bg_light"
+    },
+    "diffRemovedBg": {
+      "dark": "diff_removed_bg",
+      "light": "diff_removed_bg_light"
+    },
+    "diffRemovedLineNumberBg": {
+      "dark": "diff_removed_line_bg",
+      "light": "diff_removed_line_bg_light"
+    },
+    "diffContextBg": {
+      "dark": "purple",
+      "light": "cream"
+    },
+    "diffHighlightAdded": {
+      "dark": "success",
+      "light": "success_light"
+    },
+    "diffHighlightRemoved": {
+      "dark": "error",
+      "light": "error_light"
+    },
+    "diffLineNumber": {
+      "dark": "cream",
+      "light": "text_muted_light"
+    },
+    "markdownText": {
+      "dark": "white",
+      "light": "purple"
+    },
+    "markdownLinkText": {
+      "dark": "magenta",
+      "light": "magenta_aaa"
+    },
+    "markdownBlockQuote": {
+      "dark": "cream",
+      "light": "text_muted_light"
+    },
+    "markdownCodeBlock": {
+      "dark": "white",
+      "light": "purple"
+    },
+    "markdownEmph": {
+      "dark": "amber",
+      "light": "amber_large"
+    },
+    "markdownStrong": {
+      "dark": "cyan",
+      "light": "cyan_aaa"
+    },
+    "markdownHorizontalRule": {
+      "dark": "cream",
+      "light": "text_muted_light"
+    },
+    "markdownImage": {
+      "dark": "cyan",
+      "light": "cyan_aaa"
+    },
+    "markdownImageText": {
+      "dark": "magenta",
+      "light": "magenta_aaa"
+    },
+    "markdownListItem": {
+      "dark": "cyan",
+      "light": "cyan_aaa"
+    },
+    "markdownListEnumeration": {
+      "dark": "amber",
+      "light": "amber_large"
+    },
+    "syntaxNumber": {
+      "dark": "amber",
+      "light": "amber_large"
+    },
+    "syntaxOperator": {
+      "dark": "cyan",
+      "light": "cyan_aaa"
+    },
+    "syntaxPunctuation": {
+      "dark": "white",
+      "light": "purple"
+    },
+    "syntaxVariable": {
+      "dark": "white",
+      "light": "purple"
     }
   }
 }

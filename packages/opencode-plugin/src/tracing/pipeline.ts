@@ -76,6 +76,8 @@ export interface TracePipelineOptions extends ActionRunContext {
   /**
    * Local mode: reads the `owner/repo` of a checkout in the background. Started once per session, from its first step's execution
    * directory, and never waited for: the trace's root span carries the repository only if the read had finished by its export.
+   * The same slug prefixes the Langfuse session id (`owner/repo:<root session>`) if it is known when the root session first
+   * exports; that choice is kept for the session's later spans.
    */
   readonly repository?: RepositoryDiscovery | undefined
   /** Frees each snapshot as its span leaves the pipeline. Absent: nothing is counted. */
@@ -240,7 +242,7 @@ export function createTracePipeline(options: TracePipelineOptions): TracePipelin
     serverUrl: options.serverUrl,
     traceName: options.traceName,
   }
-  /** A session whose first step gave no usable directory, or found the discovery slot taken: no repository, for good. */
+  /** A session whose first step gave no usable directory, or whose discovery threw: no repository, for good. */
   const NO_REPOSITORY: RepositoryLookup = () => undefined
   /** A step's directory and session, taken off the step: the model has no use for a path. */
   interface StepStart {
@@ -258,15 +260,21 @@ export function createTracePipeline(options: TracePipelineOptions): TracePipelin
     }
   }
   /**
-   * A session's first step decides its repository, once: its directory is looked up in the background, or the session has none
-   * (no usable directory, or the slot was taken: not queued, not retried). A later step never supplies it. Called only for an
-   * observation the inbox has admitted, so a discarded step starts nothing and keeps no key.
+   * A session's repository is decided once: its first step's directory is looked up in the background, or the session has none
+   * (no usable directory, or the lookup threw). A busy discovery slot or a cooling-down directory (`discover` returns
+   * `undefined`) decides nothing and is not queued: the session's next step with a directory tries again, until a lookup
+   * starts. A step with no directory ends it for good. Called only for an observation the inbox has admitted, so a discarded
+   * step starts nothing and keeps no key.
    */
   function decideRepository(step: StepStart): void {
     if (repository === undefined || lookups.has(step.sessionId)) return
     let lookup = NO_REPOSITORY
     try {
-      if (step.directory !== undefined) lookup = repository.discover(step.directory) ?? NO_REPOSITORY
+      if (step.directory !== undefined) {
+        const started = repository.discover(step.directory)
+        if (started === undefined) return
+        lookup = started
+      }
     } catch {
       // No answer is no repository.
     }
@@ -275,6 +283,29 @@ export function createTracePipeline(options: TracePipelineOptions): TracePipelin
       const oldest = lookups.keys().next()
       if (oldest.done !== true) lookups.delete(oldest.value)
     }
+  }
+  /**
+   * Local mode: a root session's Langfuse session id, decided at its first export and stable only while that decision stays
+   * cached in this pipeline (the OpenCode process). `owner/repo:<root>` if the slug was known then, else `undefined` (the bare
+   * root id). Not persisted: a restart or an eviction decides it again, so a resumed session can land under a different id.
+   * Bounded like `lookups`; a read refreshes its entry so an active session is not the one forgotten. Action mode keeps the
+   * launcher's id.
+   */
+  const localSessionIds = new Map<string, string | undefined>()
+  function localSessionId(rootSessionId: string, slug: string | undefined): string | undefined {
+    if (options.identity !== undefined || options.sessionId !== undefined) return undefined
+    const decided = localSessionIds.has(rootSessionId)
+      ? localSessionIds.get(rootSessionId)
+      : slug === undefined
+        ? undefined
+        : `${slug}:${rootSessionId}`
+    localSessionIds.delete(rootSessionId)
+    localSessionIds.set(rootSessionId, decided)
+    if (localSessionIds.size > MAX_SESSION_LOOKUPS) {
+      const oldest = localSessionIds.keys().next()
+      if (oldest.done !== true) localSessionIds.delete(oldest.value)
+    }
+    return decided
   }
   /** Observations waiting for the model, each with the raw text it holds against `maxInboxChars`. */
   const inbox: {readonly observation: Observation; readonly chars: number}[] = []
@@ -449,10 +480,15 @@ export function createTracePipeline(options: TracePipelineOptions): TracePipelin
     try {
       // From the root session's own first step alone (a child's directory is never the trace's); only a root span uses it.
       const slug = lookups.get(record.rootSessionId)?.()
+      const sessionId = localSessionId(record.rootSessionId, slug)
       options.sink.export(
         toExportSpan(
           record,
-          slug === undefined ? attributeOptions : {...attributeOptions, repository: slug},
+          {
+            ...attributeOptions,
+            ...(slug === undefined ? {} : {repository: slug}),
+            ...(sessionId === undefined ? {} : {sessionId}),
+          },
           options.scrubber,
         ),
       )

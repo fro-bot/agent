@@ -30,15 +30,23 @@ const wireSpans = (body: unknown): WireSpan[] =>
 
 const REPOSITORY = 'langfuse.trace.metadata.repository'
 const TRACE_NAME = 'langfuse.trace.name'
+const SESSION = 'langfuse.session.id'
 const ENVIRONMENT = 'langfuse.environment'
 
-/** A fake host: records the hooks and replays the events pushed to it. */
-function fakeHost() {
+/** The location a fake host runs in when the turn names none. */
+const DEFAULT_LOCATION = {directory: '/work/repo'}
+
+/**
+ * A fake host: records the hooks and replays the events pushed to it. The server stamps its location on every event of the
+ * sessions it runs, so the fake does too; an event that names a location itself (`null` for an unstamped one) keeps it.
+ */
+function fakeHost(location: {readonly directory: string} = DEFAULT_LOCATION) {
   const hooks = new Map<string, (event: unknown) => void>()
   const queue: unknown[] = []
   let wake: (() => void) | undefined
   let ended = false
   const host: ObserverHost = {
+    location,
     session: {
       hook: async (name, callback) => {
         hooks.set(`session.${name}`, callback)
@@ -72,7 +80,7 @@ function fakeHost() {
     host,
     call: (name: string, payload: unknown) => hooks.get(name)?.(payload),
     emit: (event: unknown) => {
-      queue.push(event)
+      queue.push(typeof event === 'object' && event !== null && !('location' in event) ? {...event, location} : event)
       wake?.()
     },
     end: () => {
@@ -118,7 +126,7 @@ async function playTurn(fake: ReturnType<typeof fakeHost>, turn: Turn): Promise<
       'session.step.started',
       {sessionID: session, assistantMessageID: 'msg_2', agent: 'build', model: {id: 'm', providerID: 'p'}},
       t + 3,
-      turn.ran === undefined ? undefined : {directory: turn.ran},
+      turn.ran === undefined ? null : {directory: turn.ran},
     ),
   )
   // Discovery runs in the background and is never waited for: a real step takes far longer than a read of a checkout.
@@ -174,7 +182,7 @@ const ACTION: OnSettings = {
 async function exportTurn(settings: OnSettings, turn: Turn): Promise<WireSpan[]> {
   const target = await startOtlpSink()
   sinks.push(target)
-  const fake = fakeHost()
+  const fake = fakeHost(turn.ran === undefined ? DEFAULT_LOCATION : {directory: turn.ran})
   const handle = await startTracing(fake.host, {...settings, endpoint: target.url}, {env: {}, log: () => {}})
   await playTurn(fake, turn)
   await new Promise(resolve => setTimeout(resolve, 50))
@@ -199,6 +207,32 @@ describe('a local trace', () => {
     expect(roots.map(span => attribute(span, TRACE_NAME))).toEqual(['opencode session'])
     for (const span of rest) expect(attribute(span, REPOSITORY)).toBeUndefined()
     expect(rest.map(span => attribute(span, TRACE_NAME))).toEqual([undefined])
+  })
+
+  it('prefixes the Langfuse session id of every span with the resolved repository, and leaves session.id alone', async () => {
+    // #given a session whose step ran in a checkout whose origin is on github.com
+    const directory = checkout('widget', 'https://github.com/acme/widget.git')
+
+    // #when
+    const spans = await exportTurn(LOCAL, {session: 'ses_root', ran: directory})
+
+    // #then every span carries the one qualified id, and its own session id is the raw one
+    expect(spans.length).toBeGreaterThan(1)
+    for (const span of spans) {
+      expect(attribute(span, SESSION)).toBe('acme/widget:ses_root')
+      expect(attribute(span, 'session.id')).toBe('ses_root')
+    }
+  })
+
+  it('keeps the bare root session id on every span when no repository resolves', async () => {
+    // #given a turn with no location, and one in a checkout with no GitHub origin
+    const noLocation = await exportTurn(LOCAL, {session: 'ses_root'})
+    const noOrigin = await exportTurn(LOCAL, {session: 'ses_root', ran: checkout('plain', undefined)})
+
+    // #then every span carries the bare id
+    expect(noLocation.length).toBeGreaterThan(1)
+    expect(noOrigin.length).toBeGreaterThan(1)
+    for (const span of [...noLocation, ...noOrigin]) expect(attribute(span, SESSION)).toBe('ses_root')
   })
 
   it('sets no repository when the step’s envelope names no location, and never uses another directory', async () => {
