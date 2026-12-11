@@ -983,26 +983,74 @@ describe('CI workflow: Sandbox integration job shape', () => {
     for (const step of toolSteps) expect(step.if).toBe('${' + "{ matrix.suite == 'sandbox' }}")
   })
 
-  it('maps each suite file to exactly one group', () => {
-    // #given the commands each group runs
-    const sandbox = commandsForSuite('sandbox')
-    const plugin = commandsForSuite('plugin')
-    const realBinary = commandsForSuite('real-binary')
+  // Every vitest file a group's steps run, with the index of the step that runs it.
+  const filesByGroup = (suite: string): {file: string; stepIndex: number}[] =>
+    stepsFor(CI_WORKFLOW_PATH, 'sandbox-integration').flatMap((step, stepIndex) =>
+      step.if === undefined || !String(step.if).includes(`matrix.suite == '${suite}'`)
+        ? []
+        : [...String(step.run ?? '').matchAll(/[\w./-]+\.test\.ts/g)].map(match => ({file: match[0], stepIndex})),
+    )
 
-    // #then the sandbox file is only in the sandbox group, and the plugin group builds the plugin first
-    expect(sandbox).toContain('v2-server.sandbox.integration.test.ts')
-    expect(plugin).not.toContain('v2-server.sandbox.integration.test.ts')
-    expect(realBinary).not.toContain('v2-server.sandbox.integration.test.ts')
-    expect(plugin.indexOf('@fro.bot/opencode-plugin build')).toBeGreaterThan(-1)
-    expect(plugin.indexOf('@fro.bot/opencode-plugin build')).toBeLessThan(plugin.indexOf('vitest'))
-    expect(plugin).toContain('packages/opencode-plugin/src/integration.test.ts')
-    expect(plugin).toContain('packages/opencode-plugin/src/tracing/tracing.integration.test.ts')
+  // The recorder writes fixtures only when FRO_BOT_RECORD_FIXTURES is set, so CI leaves it off on purpose.
+  const NOT_RUN_IN_CI = new Set(['packages/opencode-plugin/src/tracing/record-fixtures.integration.test.ts'])
 
-    // #then the real-binary group keeps the permission rules, the system policy and the long-hook timeouts
-    expect(realBinary).toContain('ci-config-v2.tmpdir.integration.test.ts')
-    expect(realBinary).toContain('system-policy.integration.test.ts')
-    expect(realBinary).toContain('--testTimeout=30000 --hookTimeout=60000')
-    expect(realBinary).not.toContain('opencode-plugin')
+  // Every suite file that is gated on the pinned binary or the sandbox switch, found in the repo rather than listed here,
+  // so a new gated file that CI does not run fails this test.
+  const gatedSuiteFiles = (): string[] =>
+    execFileSync(
+      'git',
+      ['ls-files', '--cached', '--others', '--exclude-standard', '-z', '--', '*integration.test.ts', '*e2e.test.ts'],
+      {encoding: 'utf8'},
+    )
+      .split('\0')
+      .filter(file => file !== '' && !NOT_RUN_IN_CI.has(file))
+      .filter(file => /FRO_BOT_OPENCODE_V2_BIN|FRO_BOT_SANDBOX_INTEGRATION/.test(readFileSync(file, 'utf8')))
+      .sort()
+
+  it('runs every gated suite file in exactly one group', () => {
+    // #given the files each group runs and the gated files in the repo
+    const groups = ['sandbox', 'plugin', 'real-binary'].map(suite => filesByGroup(suite).map(entry => entry.file))
+    const all = groups.flat()
+
+    // #then the repo has gated files, none is run twice, and the groups together run exactly that set
+    expect(gatedSuiteFiles().length).toBeGreaterThan(10)
+    expect(new Set(all).size).toBe(all.length)
+    expect([...all].sort()).toEqual(gatedSuiteFiles())
+  })
+
+  it('keeps the sandbox suite alone in its group', () => {
+    // #given the sandbox group's files
+    // #then it runs the sandbox file and nothing else
+    expect(filesByGroup('sandbox').map(entry => entry.file)).toEqual([
+      'src/harness/phases/v2-server.sandbox.integration.test.ts',
+    ])
+  })
+
+  it('runs the Action tracing test after the plugin build, in the group that builds the plugin', () => {
+    // #given the plugin group's steps, and the Action tracing test, which skips unless the plugin bundle exists
+    const steps = stepsFor(CI_WORKFLOW_PATH, 'sandbox-integration')
+    const buildIndex = steps.findIndex(step => String(step.run ?? '').includes('@fro.bot/opencode-plugin build'))
+    const tracing = filesByGroup('plugin').find(
+      entry => entry.file === 'src/harness/phases/tracing.integration.test.ts',
+    )
+
+    // #then the build step belongs to the plugin group and the tracing test runs in a later step of that group
+    expect(String(steps[buildIndex]?.if)).toContain("matrix.suite == 'plugin'")
+    expect(tracing).toBeDefined()
+    expect(tracing?.stepIndex).toBeGreaterThan(buildIndex)
+    expect(filesByGroup('real-binary').map(entry => entry.file)).not.toContain(tracing?.file)
+  })
+
+  it('keeps the long hook timeouts on the groups that ran with them', () => {
+    // #given the real-binary group's commands and the plugin group's Action tracing step
+    const timeouts = '--testTimeout=30000 --hookTimeout=60000'
+    const tracingStep = stepsFor(CI_WORKFLOW_PATH, 'sandbox-integration').find(step =>
+      String(step.run ?? '').includes('src/harness/phases/tracing.integration.test.ts'),
+    )
+
+    // #then both keep them
+    expect(commandsForSuite('real-binary')).toContain(timeouts)
+    expect(String(tracingStep?.run)).toContain(timeouts)
   })
 })
 

@@ -139,7 +139,7 @@ jobs:
     permissions:
       contents: read
     # The read-only view depends on the image's util-linux, sudo and kernel, so both supported hosted images run every
-    # suite. The suites run on separate runners: sandbox about 3 minutes, plugin about 2, real-binary about 3.
+    # suite. The suites run on separate runners: sandbox about 3 minutes, plugin about 3, real-binary about 3.
     strategy:
       fail-fast: false
       matrix:
@@ -198,6 +198,12 @@ jobs:
         run: |
           bun run --filter @fro.bot/opencode-plugin build
           bunx vitest run packages/opencode-plugin/src/integration.test.ts packages/opencode-plugin/src/tracing/tracing.integration.test.ts
+      # The Action's tracing test skips unless the plugin bundle exists, so it runs here, after the build above.
+      - name: Run the Action's tracing real-binary test
+        if: ${{ matrix.suite == 'plugin' && !cancelled() }}
+        env:
+          FRO_BOT_OPENCODE_V2_BIN: ${{ steps.opencode.outputs.binary }}
+        run: bunx vitest run --testTimeout=30000 --hookTimeout=60000 src/harness/phases/tracing.integration.test.ts
       - name: Run the CI permission rules' real-binary test
         if: ${{ matrix.suite == 'real-binary' }}
         env:
@@ -222,7 +228,6 @@ jobs:
             packages/runtime/src/agent/server-v2.integration.test.ts \
             src/harness/phases/execute-v2.integration.test.ts \
             src/harness/phases/key-proxy.integration.test.ts \
-            src/harness/phases/tracing.integration.test.ts \
             src/harness/phases/v2-server.integration.test.ts \
             src/services/setup/ci-config-v2.integration.test.ts
 
