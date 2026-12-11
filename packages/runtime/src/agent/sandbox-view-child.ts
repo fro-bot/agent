@@ -1,11 +1,12 @@
 import type {MountEntry, SandboxViewPolicy, SandboxViewStage, ViewOp} from './sandbox-view.js'
 import {
+  describeViewMounts,
+  findViewFailure,
   parseMountInfo,
   parseSandboxViewPolicy,
   planViewBind,
   planViewSeal,
   validateViewPolicy,
-  verifyView,
 } from './sandbox-view.js'
 
 /**
@@ -50,6 +51,24 @@ export interface SandboxViewChildIo {
 const OP_CHARS = 160
 const DETAIL_CHARS = 240
 
+/** Longest the mount lines of a failed verification may be, in characters: the ones that matter, then the rest. */
+const FAILING_CHARS = 1500
+const MOUNTS_CHARS = 3000
+const TABLE_CHARS = 4000
+
+/** The lines that fit the budget, whole lines only, in order. */
+function boundedLines(lines: readonly string[], max: number): string[] {
+  const kept: string[] = []
+  let used = 0
+  for (const text of lines) {
+    const line = oneLine(text, DETAIL_CHARS)
+    if (used + line.length + 1 > max) break
+    kept.push(line)
+    used += line.length + 1
+  }
+  return kept
+}
+
 /** One printable line of at most `max` characters, keeping the end of the text, where tools put their error. */
 function oneLine(text: string, max: number): string {
   const line = text
@@ -68,6 +87,33 @@ interface BuildFailure {
   readonly stage: SandboxViewStage
   readonly op?: string
   readonly detail?: string
+  /** The view's mounts, for a failed verification. The rest of the table is kept only when it is small. */
+  readonly mounts?: ViewMountLines
+}
+
+interface ViewMountLines {
+  readonly failing: readonly string[]
+  readonly relevant: readonly string[]
+  readonly rest: readonly string[]
+}
+
+/**
+ * The report fields for the mounts. `failing` (the mounts at the path the verdict is about) has its own budget, so the
+ * mount that failed is in the report whatever fills `mounts` and `table`.
+ */
+function mountFields(mounts: ViewMountLines): {
+  readonly failing?: string[]
+  readonly mounts: string[]
+  readonly table?: string[]
+} {
+  const table = boundedLines(mounts.rest, TABLE_CHARS)
+  const failing = boundedLines(mounts.failing, FAILING_CHARS)
+  return {
+    ...(failing.length > 0 ? {failing} : {}),
+    mounts: boundedLines(mounts.relevant, MOUNTS_CHARS),
+    // Whole table or nothing: a cut table reads like a complete one.
+    ...(table.length === mounts.rest.length && table.length > 0 ? {table} : {}),
+  }
 }
 
 function parsePolicyText(text: string | undefined): SandboxViewPolicy | null {
@@ -93,6 +139,7 @@ export async function runSandboxViewChild(io: SandboxViewChildIo): Promise<numbe
       view: 'failed',
       stage: failure.stage,
       ...(failure.op === undefined ? {} : {op: failure.op}),
+      ...(failure.mounts === undefined ? {} : mountFields(failure.mounts)),
       ...(failure.detail === undefined || failure.detail.length === 0
         ? {}
         : {detail: oneLine(failure.detail, DETAIL_CHARS)}),
@@ -177,8 +224,10 @@ export async function runSandboxViewChild(io: SandboxViewChildIo): Promise<numbe
 
     const built = await readTable()
     if (built === null) return {stage: 'verify', detail: 'the mount table could not be read after the build'}
-    const verified = verifyView(policy, built)
-    if (!verified.success) return {stage: 'verify', detail: verified.error}
+    const refused = findViewFailure(policy, built)
+    if (refused !== null) {
+      return {stage: 'verify', detail: refused.message, mounts: describeViewMounts(policy, built, refused.paths)}
+    }
     return null
   }
 

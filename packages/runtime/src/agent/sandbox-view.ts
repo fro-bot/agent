@@ -204,8 +204,9 @@ export function planViewSeal(
 
   const ops: ViewOp[] = []
   const binfmt = `${policy.newRoot}${BINFMT_MISC_PATH}`
-  // The most recent mount first: each lazy detach uncovers the one beneath, and one detach per mount clears the stack.
-  const detached = under.filter(mount => mount.mountPoint === binfmt).toSorted((a, b) => b.id - a.id)
+  // The most recent mount first (the last table line is the topmost): each lazy detach uncovers the one beneath, and one
+  // detach per mount clears the stack.
+  const detached = under.filter(mount => mount.mountPoint === binfmt).toReversed()
   for (const mount of detached) {
     ops.push({kind: 'umount', stage: 'detach', argv: [policy.tools.umount, '-l', mount.mountPoint]})
   }
@@ -252,12 +253,27 @@ function isReadOnly(mount: MountEntry): boolean {
   return mount.options.includes('ro')
 }
 
+/** Why a view was refused, and where: the absolute mount paths the verdict is about, for the failure report. */
+export interface ViewFailure {
+  readonly message: string
+  readonly paths: readonly string[]
+}
+
 /**
- * Checks the table the build left, by mount id. Every mount under the new root must be read-only, except the topmost
- * mount at each declared writable path, and every declared mount must be there with its declared mode. Mounts stacked
- * on one path are each judged: a covered writable mount is still writable.
+ * Checks the table the build left. Every mount under the new root must be read-only, except the topmost mount at each
+ * declared writable path, and every declared mount must be there with its declared mode. Mounts stacked on one path are
+ * each judged: a covered writable mount is still writable. Null for a correct view, else the first failure.
+ *
+ * The topmost mount at a path is the LAST one in table order, never the one with the highest id: the kernel hands out the
+ * lowest free mount id, so a fresh mount can carry a lower id than the mount it covers. The rule rests on the table order
+ * of a stack following the order its mounts were made (a covering mount after the mount it covers), which is how the
+ * kernel lists them but not something `proc_pid_mountinfo(5)` promises: that page documents the parent relationship, not
+ * creation order. So the parent ids are the cross-check, and a table that disagrees is refused: the mount that would be
+ * judged topmost must not be the parent of another mount on the same path, which would mean that one is stacked above it.
+ * If a kernel ever lists a valid stack in another order, this fails closed and blocks the start, and the failure report
+ * carries the mounts of the path (see {@link describeViewMounts}) so the order is visible.
  */
-export function verifyView(policy: SandboxViewPolicy, mounts: readonly MountEntry[]): Result<void, string> {
+export function findViewFailure(policy: SandboxViewPolicy, mounts: readonly MountEntry[]): ViewFailure | null {
   const under = mounts.filter(mount => isWithin(policy.newRoot, mount.mountPoint))
   const relative = (mount: MountEntry): string =>
     mount.mountPoint === policy.newRoot ? '/' : mount.mountPoint.slice(policy.newRoot.length)
@@ -273,22 +289,87 @@ export function verifyView(policy: SandboxViewPolicy, mounts: readonly MountEntr
   }
 
   for (const [key, stacked] of byPath) {
-    const top = stacked.reduce((latest, mount) => (mount.id > latest.id ? mount : latest))
+    const top = stacked.at(-1)
+    if (top === undefined) continue
+    if (stacked.some(mount => mount !== top && mount.parentId === top.id)) {
+      return {
+        message: `the mounts on ${top.mountPoint} are in an order that disagrees with their parents (id ${top.id})`,
+        paths: [top.mountPoint],
+      }
+    }
     for (const mount of stacked) {
       const mayWrite = writable.has(key) && mount === top
       if (mayWrite) {
-        if (isReadOnly(mount))
-          return err(`the declared writable mount ${mount.mountPoint} (id ${mount.id}) is read-only`)
+        if (isReadOnly(mount)) {
+          return {
+            message: `the declared writable mount ${mount.mountPoint} (id ${mount.id}) is read-only`,
+            paths: [mount.mountPoint],
+          }
+        }
         if (temp.has(key) && mount.fsType !== 'tmpfs') {
-          return err(`the private temp mount ${mount.mountPoint} (id ${mount.id}) is not a tmpfs`)
+          return {
+            message: `the private temp mount ${mount.mountPoint} (id ${mount.id}) is not a tmpfs`,
+            paths: [mount.mountPoint],
+          }
         }
       } else if (!isReadOnly(mount)) {
-        return err(`the mount ${mount.mountPoint} (id ${mount.id}) is writable`)
+        return {message: `the mount ${mount.mountPoint} (id ${mount.id}) is writable`, paths: [mount.mountPoint]}
       }
     }
   }
   for (const declared of [...writable, ...readOnly]) {
-    if (!byPath.has(declared)) return err(`the declared mount ${declared} is missing`)
+    if (!byPath.has(declared)) {
+      return {
+        message: `the declared mount ${declared} is missing`,
+        paths: [declared === '/' ? policy.newRoot : `${policy.newRoot}${declared}`],
+      }
+    }
   }
-  return ok(undefined)
+  return null
+}
+
+export function verifyView(policy: SandboxViewPolicy, mounts: readonly MountEntry[]): Result<void, string> {
+  const failure = findViewFailure(policy, mounts)
+  return failure === null ? ok(undefined) : err(failure.message)
+}
+
+/** Longest mount description kept for a failure report. */
+const MOUNT_DESCRIPTION_CHARS = 200
+
+function describeMount(mount: MountEntry): string {
+  const text = `${mount.id}<${mount.parentId} ${mount.mountPoint} ${mount.options.join(',')} ${mount.fsType}`
+  return text.length > MOUNT_DESCRIPTION_CHARS ? `${text.slice(0, MOUNT_DESCRIPTION_CHARS)}...` : text
+}
+
+/**
+ * The view's mounts as short lines (`id<parent path options fstype`, in table order) for a failed verification, in three
+ * groups so a bound can cut the least useful last: the mounts at the failing paths (`failing`: whatever else is in the
+ * table, the mount the verdict is about is here), then the mounts on a declared path or on any path with more than one
+ * mount (`relevant`), then the rest of the view (`rest`). A mount is in one group only. Only mount paths and per-mount
+ * options: nothing a secret could be in.
+ */
+export function describeViewMounts(
+  policy: SandboxViewPolicy,
+  mounts: readonly MountEntry[],
+  failingPaths: readonly string[] = [],
+): {readonly failing: readonly string[]; readonly relevant: readonly string[]; readonly rest: readonly string[]} {
+  const under = mounts.filter(mount => isWithin(policy.newRoot, mount.mountPoint))
+  const declared = new Set<string>([
+    ...SANDBOX_VIEW_TEMP_MOUNTS.map(temp => temp.path),
+    ...policy.writable,
+    ...policy.readOnly,
+  ])
+  const failed = new Set<string>(failingPaths)
+  const counts = new Map<string, number>()
+  for (const mount of under) counts.set(mount.mountPoint, (counts.get(mount.mountPoint) ?? 0) + 1)
+  const matters = (mount: MountEntry): boolean => {
+    const relative = mount.mountPoint === policy.newRoot ? '/' : mount.mountPoint.slice(policy.newRoot.length)
+    return declared.has(relative) || (counts.get(mount.mountPoint) ?? 0) > 1
+  }
+  const others = under.filter(mount => !failed.has(mount.mountPoint))
+  return {
+    failing: under.filter(mount => failed.has(mount.mountPoint)).map(describeMount),
+    relevant: others.filter(matters).map(describeMount),
+    rest: others.filter(mount => !matters(mount)).map(describeMount),
+  }
 }
