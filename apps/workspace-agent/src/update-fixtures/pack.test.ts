@@ -34,7 +34,7 @@ import {
 
 vi.setConfig({testTimeout: REAL_GIT_TEST_TIMEOUT_MS})
 
-/** Minimal, working env for the shell/node script stubs below — real command resolution (`sh`, `node`, `cat`, `sleep`, `yes`, `head`) needs `PATH`; these fixtures are not testing git's own env sealing, so a plain PATH is fine. */
+/** Minimal, working env for the shell/node script stubs below — real command resolution (`sh`, `node`, `cat`, `sleep`, `head`) needs `PATH`; these fixtures are not testing git's own env sealing, so a plain PATH is fine. */
 const SCRIPT_ENV: Record<string, string> = {PATH: process.env.PATH ?? '/usr/bin:/bin'}
 
 let sourceRepo: string
@@ -333,7 +333,10 @@ describe('pack import — runPackStream contract (Unit 3 git-stream.ts, not impl
     // #given a writer that produces far more than the cap, continuously, and a reader that would
     // happily accept all of it
     const writerScript = join(scriptsDir, 'writer-oversized.sh')
-    await writeExecutableScript(writerScript, "yes 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' | head -c 50000000")
+    // `head -c N /dev/zero` rather than `yes | head -c N`: `yes` is resolved from PATH, and a PATH entry can
+    // shadow it (e.g. a guard shim that prints a refusal and emits nothing), which made the writer exit 0 with
+    // zero bytes and the cap never trip. `head` + `/dev/zero` is POSIX and identical on macOS and Linux.
+    await writeExecutableScript(writerScript, 'head -c 50000000 /dev/zero')
     const readerScript = join(scriptsDir, 'reader-sink.sh')
     await writeExecutableScript(readerScript, 'cat > /dev/null')
 
