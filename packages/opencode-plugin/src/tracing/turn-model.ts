@@ -1395,15 +1395,14 @@ export function createTurnModel(options: {
   // observed `execution.ended` for the session, and then the hook record restarts empty. It is set by exactly these triggers:
   //   1. An ambiguous step: it resolves to a hook and an EARLIER hook is still unconsumed. That earlier hook may own the step
   //      (equal-millisecond start, or a clock step-back between its hook and its start). A hook is consumed when a step has
-  //      resolved to it, bound or not (a refused or lost hook's time-only entry too), or when its execution ended before it. Steps of a
+  //      resolved to it, bound or not (a refused or lost hook's time-only entry too); an execution's end does not consume one. Steps of a
   //      session arrive in publish order, so ordinarily every earlier hook has had its step and nothing is ever withheld; a hook
   //      observed AHEAD of earlier step events is not an earlier hook of any step before it. Over-withholding is accepted: an
   //      abandoned request (a hook that never gets a step, as after a recovery) withholds the session at its next step, until the
   //      execution ends. Under-withholding is not.
   //   2. The clock went backwards: a primary hook earlier than the previous one. Old-epoch steps may still be in flight and no
   //      time can be trusted. (A step-back that leaves the later hook later than the previous one is trigger 1's: the step in flight
-  //      finds its own hook still waiting. Residual, undetectable: one across an execution boundary that reads the next execution's
-  //      hook before the previous end event's time and after the previous hook.)
+  //      finds its own hook still waiting; so is one across an execution boundary, since the end event consumes no hook.)
   //   3. A loss without complete evidence: a loss marker that is a broadcast (it names no session: an unattributed drop, or more
   //      sessions than a marker can hold), or whose lost-hook times no longer fit. A marker that names its session and carries the
   //      time of every primary hook it stands for does not withhold: the hook is recorded like a refused one (it holds no request,
@@ -1411,9 +1410,14 @@ export function createTurnModel(options: {
   //      marked uncertain (the loss may have been a request's `step.started` or part of its output, which would show as the whole).
   //   4. A step whose `started` is missing or not a finite number: an event the join cannot place.
   //   5. An execution that starts at or before the previous one's end (by the events' own times; no recording has a gap under
-  //      45 ms): the clock stepped back across the boundary, so the end event settles hooks by a time that no longer orders them.
-  //      (Residual, undetectable: a step-back after the start, and one across a boundary whose session was forgotten at its end,
-  //      which nothing remembers.)
+  //      45 ms): the clock stepped back across the boundary. Redundant with the rule below for a step-back that leaves the next
+  //      execution's hook unsettled, kept as the cheap early signal.
+  //   An execution's end settles no hook: the record is the only memory of a hook whose request was abandoned, and of the next
+  //   execution's first hook when the clock stepped back across the boundary (neither can be told by the end event's time). An
+  //   abandoned hook therefore withholds the step that resolves past it, in this execution or the next, until that execution ends
+  //   (the cost: that execution exports no step data). When the next execution's first hook is seen before this end, its time
+  //   cannot be told from a clock step-back, so the withhold carries into that execution too: one more execution per overtaken
+  //   boundary, and the first boundary that is not overtaken ends it.
   //   Also: the hook record is bounded (`maxHookTimes`); evicting a hook that was never consumed withholds (its step could still
   //   arrive and there would be nothing to compare it with).
   // Not a trigger: a request refused at the span cap. Its hook is recorded with no request, so its step resolves to it and binds
@@ -1533,13 +1537,12 @@ export function createTurnModel(options: {
     // then carries over to the next execution's end, and what is that execution's is left open.
     const carriesOver = node.withheld && node.newestHookAt >= at
     node.withheld = carriesOver
-    // A step is published before its execution's end, so a hook of that execution that still has none never gets it. `at` is the
-    // end event's own server time, taken when it was published; the next execution's hooks come after it. A hook at exactly that
-    // time is left alone: it may be the next execution's. A settled hook never receives a step.
+    // A step is published before its execution's end, so a request of that execution that still has none never gets it: its hook
+    // holds no request any more. The hook stays unsettled, though. The end event's time cannot tell this execution's abandoned
+    // hooks from the next execution's first hook, seen before this event with a clock that stepped back across the boundary, and
+    // settling that one would let its step resolve to the hook after it. So a hook is settled only by a step that resolves to it.
     for (const hook of node.hooks) {
-      if (hook.at >= at) continue
-      hook.consumed = true
-      hook.request = undefined
+      if (hook.at < at) hook.request = undefined
     }
     for (const request of [...node.requests]) {
       if (!request.bindUncertain || request.closed || (carriesOver && request.start >= at)) continue

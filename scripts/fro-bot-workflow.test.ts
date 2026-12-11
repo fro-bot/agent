@@ -40,6 +40,11 @@ interface RoutingScenario {
   readonly issueIsPullRequest: boolean
   // The workflow's `model` input, empty when unset.
   readonly model: string
+  // The `issues` event payload fields the job-level `if` reads.
+  readonly issueAction: string
+  readonly issueAuthor: string
+  readonly issueAssociation: string
+  readonly issueBody: string
 }
 
 interface RoutingResult {
@@ -247,6 +252,28 @@ function evaluateAtom(atom: string, scenario: RoutingScenario): ExpressionValue 
   if (atom === 'github.event.issue.pull_request != null') {
     return scenario.issueIsPullRequest
   }
+  // Job-level `if` atoms. Every scenario is a non-pull-request event, so the PR guard is vacuously true.
+  if (atom === 'github.event.pull_request == null') {
+    return true
+  }
+  if (atom === "!endsWith(github.event.issue.user.login || '', '[bot]')") {
+    return !scenario.issueAuthor.toLowerCase().endsWith('[bot]')
+  }
+  if (atom === "(github.event.issue.user.login || '') != 'fro-bot'") {
+    return !sameText(scenario.issueAuthor, 'fro-bot')
+  }
+  if (
+    atom ===
+    'contains(fromJSON(\'["OWNER", "MEMBER", "COLLABORATOR"]\'), github.event.issue.author_association || \'\')'
+  ) {
+    return ['OWNER', 'MEMBER', 'COLLABORATOR'].includes(scenario.issueAssociation.toUpperCase())
+  }
+  if (atom === "github.event.action == 'opened'") {
+    return sameText(scenario.issueAction, 'opened')
+  }
+  if (atom === "contains(github.event.issue.body || '', '@fro-bot')") {
+    return scenario.issueBody.toLowerCase().includes('@fro-bot')
+  }
   if (atom === '!inputs.model') {
     return scenario.model === ''
   }
@@ -366,6 +393,10 @@ function scenario(overrides: Partial<RoutingScenario>): RoutingScenario {
     workflowRef: DIRECT_WORKFLOW_REF,
     issueIsPullRequest: false,
     model: '',
+    issueAction: 'opened',
+    issueAuthor: 'marcusrbrown',
+    issueAssociation: 'OWNER',
+    issueBody: '',
     ...overrides,
   }
 }
@@ -892,6 +923,134 @@ describe('CI workflow: Test GitHub Action checkout', () => {
 
     // #then it runs the sandbox suite file
     expect(commands).toContain('v2-server.sandbox.integration.test.ts')
+  })
+})
+
+describe('CI workflow: Sandbox integration job shape', () => {
+  const stepsForSuite = (suite: string): Record<string, unknown>[] =>
+    stepsFor(CI_WORKFLOW_PATH, 'sandbox-integration').filter(
+      step => step.if === undefined || String(step.if).includes(`matrix.suite == '${suite}'`),
+    )
+  const commandsForSuite = (suite: string): string =>
+    stepsForSuite(suite)
+      .map(step => String(step.run ?? ''))
+      .join('\n')
+
+  it('does not run on a push to main, which only re-tests the tree the pull request tested', () => {
+    // #given the job's own condition
+    const condition = String(rawJob(CI_WORKFLOW_PATH, 'sandbox-integration').if)
+
+    // #then it gates on the build filter and excludes push, and the job carries no other event exclusion
+    expect(condition).toBe(`\${{ needs.setup.outputs.should-build == 'true' && github.event_name != 'push' }}`)
+  })
+
+  it('runs every suite on both hosted images on separate runners without cancelling its siblings', () => {
+    // #given the job's strategy
+    const strategy = rawJob(CI_WORKFLOW_PATH, 'sandbox-integration').strategy as {
+      readonly 'fail-fast': boolean
+      readonly matrix: {readonly os: readonly string[]; readonly suite: readonly string[]}
+    }
+
+    // #then both images cross every suite group
+    expect(strategy['fail-fast']).toBe(false)
+    expect(strategy.matrix.os).toEqual(['ubuntu-24.04', 'ubuntu-26.04'])
+    expect(strategy.matrix.suite).toEqual(['sandbox', 'plugin', 'real-binary'])
+    expect(rawJob(CI_WORKFLOW_PATH, 'sandbox-integration').name).toBe(
+      'Sandbox integration (${' + '{ matrix.os }}, ${' + '{ matrix.suite }})',
+    )
+  })
+
+  it('verifies the pinned binary in every group before any suite runs', () => {
+    // #given the unconditional steps and the first suite step
+    const steps = stepsFor(CI_WORKFLOW_PATH, 'sandbox-integration')
+    const verifyIndex = steps.findIndex(step => step.id === 'opencode')
+    const firstSuiteIndex = steps.findIndex(step => String(step.run ?? '').includes('vitest'))
+
+    // #then the fetch-and-verify step has no condition, checks sha256 and comes first
+    expect(verifyIndex).toBeGreaterThan(-1)
+    expect(steps[verifyIndex]?.if).toBeUndefined()
+    expect(String(steps[verifyIndex]?.run)).toContain('sha256sum --check --strict')
+    expect(verifyIndex).toBeLessThan(firstSuiteIndex)
+  })
+
+  it('installs uv and pnpm only for the sandbox suite', () => {
+    // #given the tool setup steps
+    const steps = stepsFor(CI_WORKFLOW_PATH, 'sandbox-integration')
+    const toolSteps = steps.filter(step => /^Setup (?:uv|pnpm)$/.test(String(step.name)))
+
+    // #then both exist and run only for the sandbox group
+    expect(toolSteps).toHaveLength(2)
+    for (const step of toolSteps) expect(step.if).toBe('${' + "{ matrix.suite == 'sandbox' }}")
+  })
+
+  // Every vitest file a group's steps run, with the index of the step that runs it.
+  const filesByGroup = (suite: string): {file: string; stepIndex: number}[] =>
+    stepsFor(CI_WORKFLOW_PATH, 'sandbox-integration').flatMap((step, stepIndex) =>
+      step.if === undefined || !String(step.if).includes(`matrix.suite == '${suite}'`)
+        ? []
+        : [...String(step.run ?? '').matchAll(/[\w./-]+\.test\.ts/g)].map(match => ({file: match[0], stepIndex})),
+    )
+
+  // The recorder writes fixtures only when FRO_BOT_RECORD_FIXTURES is set, so CI leaves it off on purpose.
+  const NOT_RUN_IN_CI = new Set(['packages/opencode-plugin/src/tracing/record-fixtures.integration.test.ts'])
+
+  // Every suite file that is gated on the pinned binary or the sandbox switch, found in the repo rather than listed here,
+  // so a new gated file that CI does not run fails this test.
+  const gatedSuiteFiles = (): string[] =>
+    execFileSync(
+      'git',
+      ['ls-files', '--cached', '--others', '--exclude-standard', '-z', '--', '*integration.test.ts', '*e2e.test.ts'],
+      {encoding: 'utf8'},
+    )
+      .split('\0')
+      .filter(file => file !== '' && !NOT_RUN_IN_CI.has(file))
+      .filter(file => /FRO_BOT_OPENCODE_V2_BIN|FRO_BOT_SANDBOX_INTEGRATION/.test(readFileSync(file, 'utf8')))
+      .sort()
+
+  it('runs every gated suite file in exactly one group', () => {
+    // #given the files each group runs and the gated files in the repo
+    const groups = ['sandbox', 'plugin', 'real-binary'].map(suite => filesByGroup(suite).map(entry => entry.file))
+    const all = groups.flat()
+
+    // #then the repo has gated files, none is run twice, and the groups together run exactly that set
+    expect(gatedSuiteFiles().length).toBeGreaterThan(10)
+    expect(new Set(all).size).toBe(all.length)
+    expect([...all].sort()).toEqual(gatedSuiteFiles())
+  })
+
+  it('keeps the sandbox suite alone in its group', () => {
+    // #given the sandbox group's files
+    // #then it runs the sandbox file and nothing else
+    expect(filesByGroup('sandbox').map(entry => entry.file)).toEqual([
+      'src/harness/phases/v2-server.sandbox.integration.test.ts',
+    ])
+  })
+
+  it('runs the Action tracing test after the plugin build, in the group that builds the plugin', () => {
+    // #given the plugin group's steps, and the Action tracing test, which skips unless the plugin bundle exists
+    const steps = stepsFor(CI_WORKFLOW_PATH, 'sandbox-integration')
+    const buildIndex = steps.findIndex(step => String(step.run ?? '').includes('@fro.bot/opencode-plugin build'))
+    const tracing = filesByGroup('plugin').find(
+      entry => entry.file === 'src/harness/phases/tracing.integration.test.ts',
+    )
+
+    // #then the build step belongs to the plugin group and the tracing test runs in a later step of that group
+    expect(String(steps[buildIndex]?.if)).toContain("matrix.suite == 'plugin'")
+    expect(tracing).toBeDefined()
+    expect(tracing?.stepIndex).toBeGreaterThan(buildIndex)
+    expect(filesByGroup('real-binary').map(entry => entry.file)).not.toContain(tracing?.file)
+  })
+
+  it('keeps the long hook timeouts on the groups that ran with them', () => {
+    // #given the real-binary group's commands and the plugin group's Action tracing step
+    const timeouts = '--testTimeout=30000 --hookTimeout=60000'
+    const tracingStep = stepsFor(CI_WORKFLOW_PATH, 'sandbox-integration').find(step =>
+      String(step.run ?? '').includes('src/harness/phases/tracing.integration.test.ts'),
+    )
+
+    // #then both keep them
+    expect(commandsForSuite('real-binary')).toContain(timeouts)
+    expect(String(tracingStep?.run)).toContain(timeouts)
   })
 })
 
@@ -1577,5 +1736,71 @@ describe('fro-bot workflow — action execution budget: boundary execution', () 
     expect(result.exitCode).not.toBe(0)
     expect(result.outputs['timeout-ms']).toBeUndefined()
     expect(result.stderr).toContain('70m')
+  })
+})
+
+// The Action skips an `issues` event whose author is a bot, whose association is not OWNER/MEMBER/COLLABORATOR, or whose
+// edit does not mention the bot (src/features/triggers/skip-conditions-issues.ts). The job-level `if` filters the same events,
+// otherwise a runner starts only to export an empty lifecycle trace. The example leaves the mention check to the Action,
+// because a downstream install may use a PAT with another login.
+describe.each([
+  ['fro-bot workflow', WORKFLOW_PATH],
+  ['example workflow', EXAMPLE_WORKFLOW_PATH],
+])('%s — issues job gate', (_name, path) => {
+  function jobRuns(overrides: Partial<RoutingScenario>): boolean {
+    const condition = rawJob(path, 'fro-bot').if
+    if (typeof condition !== 'string') throw new TypeError(`${path} fro-bot job if must be a string`)
+    return isTruthy(evaluateExpression(condition.trim(), scenario({eventName: 'issues', ...overrides})))
+  }
+
+  it('runs for an issue opened by an OWNER', () => {
+    // #given an opened issue from an OWNER, #then the job runs
+    expect(jobRuns({issueAction: 'opened', issueAssociation: 'OWNER'})).toBe(true)
+  })
+
+  it.each(['NONE', 'CONTRIBUTOR'])('skips an issue opened by a %s', association => {
+    // #given an opened issue from an unauthorized association, #then the job is skipped
+    expect(jobRuns({issueAction: 'opened', issueAssociation: association})).toBe(false)
+  })
+
+  it('runs for an edit by an OWNER that mentions @fro-bot in the body', () => {
+    // #given an edited issue body with the bot handle, #then the job runs
+    expect(jobRuns({issueAction: 'edited', issueAssociation: 'OWNER', issueBody: 'hey @fro-bot please look'})).toBe(
+      true,
+    )
+  })
+
+  it('skips a bot author', () => {
+    expect(jobRuns({issueAuthor: 'renovate[bot]', issueAssociation: 'OWNER'})).toBe(false)
+  })
+
+  it('skips an issue authored by fro-bot', () => {
+    expect(jobRuns({issueAuthor: 'fro-bot', issueAssociation: 'OWNER'})).toBe(false)
+  })
+})
+
+function issuesJobRuns(path: string, overrides: Partial<RoutingScenario>): boolean {
+  const condition = rawJob(path, 'fro-bot').if
+  if (typeof condition !== 'string') throw new TypeError(`${path} fro-bot job if must be a string`)
+  return isTruthy(evaluateExpression(condition.trim(), scenario({eventName: 'issues', ...overrides})))
+}
+
+describe('issues job gate: mention prefilter', () => {
+  it('fro-bot workflow skips an edit by an OWNER with no mention', () => {
+    // #given an edited issue body without the bot handle, #then this repository's workflow skips it
+    expect(
+      issuesJobRuns(WORKFLOW_PATH, {issueAction: 'edited', issueAssociation: 'OWNER', issueBody: 'fixed a typo'}),
+    ).toBe(false)
+  })
+
+  it('example workflow lets an authorized edit mentioning another bot login reach the Action', () => {
+    // #given a downstream PAT login other than fro-bot, #then the example leaves the mention check to the Action
+    expect(
+      issuesJobRuns(EXAMPLE_WORKFLOW_PATH, {
+        issueAction: 'edited',
+        issueAssociation: 'OWNER',
+        issueBody: 'hey @triage-helper please look',
+      }),
+    ).toBe(true)
   })
 })

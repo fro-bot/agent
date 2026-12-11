@@ -132,33 +132,38 @@ jobs:
         run: bun run test:scripts
 
   sandbox-integration:
-    if: ${{ needs.setup.outputs.should-build == 'true' }}
-    name: Sandbox integration (${{ matrix.os }})
+    # Pull requests, merge queue and manual runs only: a push to main re-tests the tree the PR already tested.
+    if: ${{ needs.setup.outputs.should-build == 'true' && github.event_name != 'push' }}
+    name: Sandbox integration (${{ matrix.os }}, ${{ matrix.suite }})
     needs: [setup]
     permissions:
       contents: read
-    # The read-only view depends on the image's util-linux, sudo and kernel, so both supported hosted images run the suite.
+    # The read-only view depends on the image's util-linux, sudo and kernel, so both supported hosted images run every
+    # suite. The suites run on separate runners: sandbox about 3 minutes, plugin about 3, real-binary about 3.
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04, ubuntu-26.04]
+        suite: [sandbox, plugin, real-binary]
     runs-on: ${{ matrix.os }}
-    # The remaining real-binary suites add about 7 to 9 minutes to a job that took 8 to 11.
-    timeout-minutes: 30
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Setup Node.js and Bun
         uses: ./.github/actions/setup
-      # A second tool-cache toolchain on PATH, so the suite can check that the agent's PATH mirrors the runner's.
+      # Only the sandbox suite needs these: it checks that the agent's PATH mirrors the runner's (uv from the tool cache)
+      # and that the isolated agent can run both Bun and pnpm.
       - name: Setup uv
+        if: ${{ matrix.suite == 'sandbox' }}
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: false
-      # pnpm under the runner home (~/setup-pnpm), next to the Bun the setup action installs (~/.bun): the suite checks that
-      # the isolated agent can run both. The version is explicit because package.json names Bun as the package manager.
+      # pnpm under the runner home (~/setup-pnpm), next to the Bun the setup action installs (~/.bun). The version is
+      # explicit because package.json names Bun as the package manager.
       - name: Setup pnpm
+        if: ${{ matrix.suite == 'sandbox' }}
         uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           version: 10
@@ -177,6 +182,7 @@ jobs:
           sudo install -m 0755 -D "${RUNNER_TEMP}/oc-extract/opencode" /opt/fro-bot-sandbox-it/opencode
           echo "binary=/opt/fro-bot-sandbox-it/opencode" >> "${GITHUB_OUTPUT}"
       - name: Run the sandbox suite
+        if: ${{ matrix.suite == 'sandbox' }}
         env:
           FRO_BOT_SANDBOX_INTEGRATION: '1'
           FRO_BOT_OPENCODE_V2_BIN: ${{ steps.opencode.outputs.binary }}
@@ -186,19 +192,25 @@ jobs:
       # The plugin's real-binary suites load the built bundle into the pinned binary this job has already verified. The
       # fixture recorder in the same package stays off (it needs FRO_BOT_RECORD_FIXTURES), so only these two files run.
       - name: Run the OpenCode plugin's real-binary tests
-        if: ${{ !cancelled() }}
+        if: ${{ matrix.suite == 'plugin' }}
         env:
           FRO_BOT_OPENCODE_V2_BIN: ${{ steps.opencode.outputs.binary }}
         run: |
           bun run --filter @fro.bot/opencode-plugin build
           bunx vitest run packages/opencode-plugin/src/integration.test.ts packages/opencode-plugin/src/tracing/tracing.integration.test.ts
+      # The Action's tracing test skips unless the plugin bundle exists, so it runs here, after the build above.
+      - name: Run the Action's tracing real-binary test
+        if: ${{ matrix.suite == 'plugin' && !cancelled() }}
+        env:
+          FRO_BOT_OPENCODE_V2_BIN: ${{ steps.opencode.outputs.binary }}
+        run: bunx vitest run --testTimeout=30000 --hookTimeout=60000 src/harness/phases/tracing.integration.test.ts
       - name: Run the CI permission rules' real-binary test
-        if: ${{ !cancelled() }}
+        if: ${{ matrix.suite == 'real-binary' }}
         env:
           FRO_BOT_OPENCODE_V2_BIN: ${{ steps.opencode.outputs.binary }}
         run: bunx vitest run src/services/setup/ci-config-v2.tmpdir.integration.test.ts
       - name: Run the system policy's real-binary test
-        if: ${{ !cancelled() }}
+        if: ${{ matrix.suite == 'real-binary' && !cancelled() }}
         env:
           FRO_BOT_OPENCODE_V2_BIN: ${{ steps.opencode.outputs.binary }}
         run: bunx vitest run src/features/agent/system-policy.integration.test.ts
@@ -206,7 +218,7 @@ jobs:
       # variable, so these skip there. The 30 s test timeout and 60 s hook timeout cover eight files running side by side on
       # a hosted runner, where tearing down real servers can exceed vitest's default 10 s hook timeout.
       - name: Run the remaining real-binary suites
-        if: ${{ !cancelled() }}
+        if: ${{ matrix.suite == 'real-binary' && !cancelled() }}
         env:
           FRO_BOT_OPENCODE_V2_BIN: ${{ steps.opencode.outputs.binary }}
         run: |
@@ -216,7 +228,6 @@ jobs:
             packages/runtime/src/agent/server-v2.integration.test.ts \
             src/harness/phases/execute-v2.integration.test.ts \
             src/harness/phases/key-proxy.integration.test.ts \
-            src/harness/phases/tracing.integration.test.ts \
             src/harness/phases/v2-server.integration.test.ts \
             src/services/setup/ci-config-v2.integration.test.ts
 

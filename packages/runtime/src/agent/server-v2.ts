@@ -18,7 +18,14 @@ import {err, ok} from '../shared/types.js'
 import {createOpencodeCliShim, OPENCODE_CLI_SHIM_FILE, prependPathDirectory, probeOpencodeCliShim} from './cli-shim.js'
 import {filterAgentEnv} from './filter-env.js'
 import {buildSetprivDropArgs} from './sandbox-identity.js'
-import {GATE_ERR_FILE, GATE_GO_FILE, GATE_NS_FILE, rootChainReport, rootChainTail} from './sandbox-namespace.js'
+import {
+  GATE_ERR_FILE,
+  GATE_GO_FILE,
+  GATE_NS_FILE,
+  rootChainMounts,
+  rootChainReport,
+  rootChainTail,
+} from './sandbox-namespace.js'
 import {
   buildTracingLauncherValue,
   type OpenCodeV2TracingDecision,
@@ -618,7 +625,8 @@ export function buildSandboxViewChain(view: OpenCodeV2SandboxView, command: read
 
 /**
  * What the root steps of a view launch wrote to stderr, as one message fragment: the failed stage (read from the whole file,
- * so a long report cannot lose it to the cut) and the bounded tail. Empty without a view or without output.
+ * so a long report cannot lose it to the cut), the bounded tail and, after a failed verification, the bounded mount
+ * lines the report carries. Empty without a view or without output.
  */
 export function rootChainFailure(view: OpenCodeV2SandboxView | undefined): string {
   if (view === undefined) return ''
@@ -627,7 +635,8 @@ export function rootChainFailure(view: OpenCodeV2SandboxView | undefined): strin
     const tail = rootChainTail(text)
     const {stage} = rootChainReport(text)
     if (tail === '' && stage === null) return ''
-    return `${stage === null ? '' : `the view could not be built (stage ${stage}); `}${tail}`
+    const mounts = rootChainMounts(text)
+    return `${stage === null ? '' : `the view could not be built (stage ${stage}); `}${tail}${mounts === '' ? '' : ` [${mounts}]`}`
   } catch {
     return ''
   }
