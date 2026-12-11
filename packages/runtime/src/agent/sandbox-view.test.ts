@@ -493,6 +493,23 @@ describe('verifyView', () => {
     expect(!result.success && result.error).toContain(`${ROOT}/dev/shm`)
   })
 
+  it('rejects a read-only mount on top of a writable tmpfs when the read-only mount has the lower id', () => {
+    // #given the read-only mount listed last, covering the tmpfs, with an id lower than the tmpfs beneath it
+    const table = sealedTable().filter(item => item.id !== 104 && item.id !== 120)
+    table.push(
+      {id: 120, parentId: 103, mountPoint: `${ROOT}/dev/shm`, options: ['rw', 'nosuid'], fsType: 'tmpfs'},
+      {id: 50, parentId: 120, mountPoint: `${ROOT}/dev/shm`, options: ['ro'], fsType: 'tmpfs'},
+    )
+
+    // #when verified
+    const result = verifyView(policy(), table)
+
+    // #then the path resolves to a read-only mount, so the writable tmpfs is covered and unusable: refused, whatever the
+    // ids say (the covered writable mount is the one named)
+    expect(result.success).toBe(false)
+    expect(!result.success && result.error).toContain(`${ROOT}/dev/shm (id 120) is writable`)
+  })
+
   it('rejects a table whose order disagrees with the parent ids', () => {
     // #given the read-only copy listed last although the tmpfs names it as its parent
     const swapped = sealedTable().filter(item => item.id !== 104 && item.id !== 120)
