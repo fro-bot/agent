@@ -1,7 +1,6 @@
 # ATTACHMENTS MODULE
 
-**RFC:** RFC-014 File Attachment Processing
-**Status:** Completed
+**RFC:** RFC-014 File Attachment Processing **Status:** Completed
 
 ## OVERVIEW
 
@@ -19,13 +18,13 @@ Comment body → parseAttachmentUrls() → downloadAttachments() → validateAtt
 
 ## WHERE TO LOOK
 
-| Component      | File            | Responsibility                                      |
-| -------------- | --------------- | --------------------------------------------------- |
-| **Downloader** | `downloader.ts` | Secure download with redirect validation (185 L)    |
-| **Parser**     | `parser.ts`     | Extract attachment URLs from markdown/HTML (112 L)  |
-| **Validator**  | `validator.ts`  | MIME type and size limit enforcement (114 L)        |
-| **Injector**   | `injector.ts`   | Build SDK `FilePartInput[]` from attachments (81 L) |
-| **Types**      | `types.ts`      | Type definitions, limits (92 L)                     |
+| Component      | File            | Responsibility                                     |
+| -------------- | --------------- | -------------------------------------------------- |
+| **Downloader** | `downloader.ts` | Secure download with redirect validation (185 L)   |
+| **Parser**     | `parser.ts`     | Extract attachment URLs from markdown/HTML (112 L) |
+| **Validator**  | `validator.ts`  | MIME type and size limit enforcement (114 L)       |
+| **Injector**   | `injector.ts`   | Build `FilePartInput[]` from attachments (81 L)    |
+| **Types**      | `types.ts`      | Type definitions, limits (92 L)                    |
 
 ## KEY EXPORTS
 

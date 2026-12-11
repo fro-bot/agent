@@ -35,8 +35,7 @@ import {
 /**
  * Spawn, authenticate to, gate and shut down a stock OpenCode V2 server (`serve --stdio`).
  *
- * A sibling of `bootstrapOpenCodeServer` in `server.ts`, which stays untouched for V1. Raw HTTP with a few
- * minimal response parsers: only the endpoints this lifecycle needs, no SDK dependency.
+ * Raw HTTP with a few minimal response parsers: only the endpoints this lifecycle needs, no SDK dependency.
  *
  * Facts this module is built on, all measured against v2.2.0 (probe results P1, P10, P11, P13, P15):
  * - `--stdio` exits when stdin closes, and exits after about 150 ms if stdin is `ignore`, so stdin is a held pipe.
