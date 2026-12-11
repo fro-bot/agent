@@ -510,6 +510,53 @@ describe('verifyView', () => {
     expect(!result.success && result.error).toContain(`${ROOT}/dev/shm (id 120) is writable`)
   })
 
+  it('rejects a writable top mount over a declared read-only path, whatever the ids', () => {
+    // #given a declared read-only input with a read-only mount (id 125) and a writable mount (id 50) listed after it
+    // (the topmost, with the lower id)
+    const table = sealedTable()
+    table.push({
+      id: 50,
+      parentId: 125,
+      mountPoint: `${ROOT}/home/runner/work/_temp/attachments`,
+      options: ['rw'],
+      fsType: 'ext4',
+    })
+
+    // #when verified
+    const result = verifyView(policy(), table)
+
+    // #then it is refused: a path that is not a declared writable root allows no writable mount at all, topmost or covered
+    expect(result.success).toBe(false)
+    expect(!result.success && result.error).toContain('/_temp/attachments (id 50) is writable')
+  })
+
+  it('rejects a covered writable mount under a declared read-only path too', () => {
+    // #given the writable mount listed first (covered, higher id) and a read-only mount on top (lower id)
+    const table = sealedTable().filter(item => item.id !== 125)
+    table.push(
+      {
+        id: 130,
+        parentId: 103,
+        mountPoint: `${ROOT}/home/runner/work/_temp/attachments`,
+        options: ['rw'],
+        fsType: 'ext4',
+      },
+      {
+        id: 50,
+        parentId: 130,
+        mountPoint: `${ROOT}/home/runner/work/_temp/attachments`,
+        options: ['ro'],
+        fsType: 'ext4',
+      },
+    )
+
+    // #when verified
+    const result = verifyView(policy(), table)
+
+    // #then the covered writable mount is refused as well: every mount on the path is judged
+    expect(!result.success && result.error).toContain('/_temp/attachments (id 130) is writable')
+  })
+
   it('rejects a table whose order disagrees with the parent ids', () => {
     // #given the read-only copy listed last although the tmpfs names it as its parent
     const swapped = sealedTable().filter(item => item.id !== 104 && item.id !== 120)
