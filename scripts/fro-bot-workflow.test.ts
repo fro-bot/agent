@@ -926,6 +926,86 @@ describe('CI workflow: Test GitHub Action checkout', () => {
   })
 })
 
+describe('CI workflow: Sandbox integration job shape', () => {
+  const stepsForSuite = (suite: string): Record<string, unknown>[] =>
+    stepsFor(CI_WORKFLOW_PATH, 'sandbox-integration').filter(
+      step => step.if === undefined || String(step.if).includes(`matrix.suite == '${suite}'`),
+    )
+  const commandsForSuite = (suite: string): string =>
+    stepsForSuite(suite)
+      .map(step => String(step.run ?? ''))
+      .join('\n')
+
+  it('does not run on a push to main, which only re-tests the tree the pull request tested', () => {
+    // #given the job's own condition
+    const condition = String(rawJob(CI_WORKFLOW_PATH, 'sandbox-integration').if)
+
+    // #then it gates on the build filter and excludes push, and the job carries no other event exclusion
+    expect(condition).toBe(`\${{ needs.setup.outputs.should-build == 'true' && github.event_name != 'push' }}`)
+  })
+
+  it('runs every suite on both hosted images on separate runners without cancelling its siblings', () => {
+    // #given the job's strategy
+    const strategy = rawJob(CI_WORKFLOW_PATH, 'sandbox-integration').strategy as {
+      readonly 'fail-fast': boolean
+      readonly matrix: {readonly os: readonly string[]; readonly suite: readonly string[]}
+    }
+
+    // #then both images cross every suite group
+    expect(strategy['fail-fast']).toBe(false)
+    expect(strategy.matrix.os).toEqual(['ubuntu-24.04', 'ubuntu-26.04'])
+    expect(strategy.matrix.suite).toEqual(['sandbox', 'plugin', 'real-binary'])
+    expect(rawJob(CI_WORKFLOW_PATH, 'sandbox-integration').name).toBe(
+      'Sandbox integration (${' + '{ matrix.os }}, ${' + '{ matrix.suite }})',
+    )
+  })
+
+  it('verifies the pinned binary in every group before any suite runs', () => {
+    // #given the unconditional steps and the first suite step
+    const steps = stepsFor(CI_WORKFLOW_PATH, 'sandbox-integration')
+    const verifyIndex = steps.findIndex(step => step.id === 'opencode')
+    const firstSuiteIndex = steps.findIndex(step => String(step.run ?? '').includes('vitest'))
+
+    // #then the fetch-and-verify step has no condition, checks sha256 and comes first
+    expect(verifyIndex).toBeGreaterThan(-1)
+    expect(steps[verifyIndex]?.if).toBeUndefined()
+    expect(String(steps[verifyIndex]?.run)).toContain('sha256sum --check --strict')
+    expect(verifyIndex).toBeLessThan(firstSuiteIndex)
+  })
+
+  it('installs uv and pnpm only for the sandbox suite', () => {
+    // #given the tool setup steps
+    const steps = stepsFor(CI_WORKFLOW_PATH, 'sandbox-integration')
+    const toolSteps = steps.filter(step => /^Setup (?:uv|pnpm)$/.test(String(step.name)))
+
+    // #then both exist and run only for the sandbox group
+    expect(toolSteps).toHaveLength(2)
+    for (const step of toolSteps) expect(step.if).toBe('${' + "{ matrix.suite == 'sandbox' }}")
+  })
+
+  it('maps each suite file to exactly one group', () => {
+    // #given the commands each group runs
+    const sandbox = commandsForSuite('sandbox')
+    const plugin = commandsForSuite('plugin')
+    const realBinary = commandsForSuite('real-binary')
+
+    // #then the sandbox file is only in the sandbox group, and the plugin group builds the plugin first
+    expect(sandbox).toContain('v2-server.sandbox.integration.test.ts')
+    expect(plugin).not.toContain('v2-server.sandbox.integration.test.ts')
+    expect(realBinary).not.toContain('v2-server.sandbox.integration.test.ts')
+    expect(plugin.indexOf('@fro.bot/opencode-plugin build')).toBeGreaterThan(-1)
+    expect(plugin.indexOf('@fro.bot/opencode-plugin build')).toBeLessThan(plugin.indexOf('vitest'))
+    expect(plugin).toContain('packages/opencode-plugin/src/integration.test.ts')
+    expect(plugin).toContain('packages/opencode-plugin/src/tracing/tracing.integration.test.ts')
+
+    // #then the real-binary group keeps the permission rules, the system policy and the long-hook timeouts
+    expect(realBinary).toContain('ci-config-v2.tmpdir.integration.test.ts')
+    expect(realBinary).toContain('system-policy.integration.test.ts')
+    expect(realBinary).toContain('--testTimeout=30000 --hookTimeout=60000')
+    expect(realBinary).not.toContain('opencode-plugin')
+  })
+})
+
 // The daily maintenance run publishes one report issue per UTC day. These tests pin the marker-based
 // lookup, same-day idempotency, previous-report closure, the one-time #252 migration, and the exact
 // issue-write scope so the run cannot drift back to a rolling issue or widen its mutations.
