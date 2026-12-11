@@ -1472,6 +1472,55 @@ describe('a lost primary hook merged with an unattributed drop (the review’s c
     expect(chats(spans).length).toBeGreaterThan(0)
   })
 
+  it('does not hide a clock step-back between two dropped hooks of one session (#2300 case 2)', async () => {
+    // #given a full inbox that drops two primary hooks of one session, at 300 and then 200 (the clock went back), into one marker
+    const {sink, spans} = collectingSink()
+    const pipeline = createTracePipeline({sink, scrubber, limits: {maxInbox: 1}})
+    pipeline.observe({kind: 'execution.started', at: 1, sessionId: session})
+    pipeline.observe(primary(300))
+    pipeline.observe(primary(200))
+    expect(pipeline.stats().observationsDropped).toBe(2)
+    await flush()
+
+    // #when a later hook at 305 is admitted and the first dropped request's delayed step, started at 310, arrives
+    for (const observation of [
+      primary(305),
+      {
+        kind: 'step.started',
+        at: 311,
+        started: 310,
+        sessionId: session,
+        messageId: 'lost',
+        agent: 'build',
+        model: 'm',
+        provider: 'p',
+      },
+      {kind: 'output', at: 312, sessionId: session, messageId: 'lost', part: 'text', text: 'DROPPED REQUESTS TEXT'},
+      {
+        kind: 'step.ended',
+        at: 313,
+        sessionId: session,
+        messageId: 'lost',
+        finish: 'stop',
+        rawFinish: 'stop',
+        usage: USAGE,
+        cost: 0,
+      },
+      {kind: 'execution.ended', at: 314, sessionId: session, outcome: 'succeeded'},
+    ] as Observation[]) {
+      pipeline.observe(observation)
+      await settle()
+    }
+    await flush()
+    pipeline.stop()
+
+    // #then the text is on no span, and the admitted request says its step could not be told
+    expect(JSON.stringify(spans)).not.toContain('DROPPED REQUESTS TEXT')
+    expect(
+      chats(spans).some(span => String(span.attributes['fro_bot.span.gaps']).includes('step-binding-uncertain')),
+    ).toBe(true)
+  })
+
   it('keeps each session’s lost-hook time when markers for different sessions merge', async () => {
     // #given a full inbox that drops a primary hook of session q (at 212) and an event of session r, which merge into one marker
     const {sink, spans} = collectingSink()
