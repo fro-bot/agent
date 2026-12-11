@@ -3,6 +3,7 @@ import {describe, expect, it} from 'vitest'
 import {
   decodeMountPath,
   describeViewMounts,
+  findViewFailure,
   parseMountInfo,
   parseSandboxViewPolicy,
   planViewBind,
@@ -436,6 +437,42 @@ describe('describeViewMounts', () => {
     // #and a mount that is neither declared nor stacked is in the rest, and the host's own mounts are left out
     expect(described.rest).toContain(`101<1 ${ROOT}/proc ro proc`)
     expect([...described.relevant, ...described.rest].some(text => text.includes(' / rw'))).toBe(false)
+  })
+
+  it('puts the mounts at the failing paths in their own group, apart from the other two', () => {
+    // #given a failing undeclared path that stands alone, and a declared path
+    const table = [...sealedTable(), entry(140, `${ROOT}/srv`, 'rw')]
+
+    // #when described with that path as the failing one
+    const described = describeViewMounts(policy(), table, [`${ROOT}/srv`])
+
+    // #then it is only in the failing group
+    expect(described.failing).toEqual([`140<1 ${ROOT}/srv rw ext4`])
+    expect([...described.relevant, ...described.rest].some(text => text.includes(`${ROOT}/srv `))).toBe(false)
+    // #and without a failing path it is in the rest
+    expect(describeViewMounts(policy(), table).rest).toContain(`140<1 ${ROOT}/srv rw ext4`)
+  })
+})
+
+describe('findViewFailure', () => {
+  it('names the mount path the refusal is about', () => {
+    // #given a writable /dev and a missing checkout
+    const writableDev = sealedTable().map(item =>
+      item.mountPoint === `${ROOT}/dev` ? {...item, options: ['rw']} : item,
+    )
+    const missing = sealedTable().filter(item => item.id !== 123)
+
+    // #when checked
+    // #then the failure carries the absolute path, for a mount and for a missing declared mount
+    expect(findViewFailure(policy(), writableDev)?.paths).toEqual([`${ROOT}/dev`])
+    expect(findViewFailure(policy(), missing)?.paths).toEqual([`${ROOT}/home/runner/work/repo/repo`])
+  })
+
+  it('is null for a correct view', () => {
+    // #given a correct build
+    // #when checked
+    // #then there is no failure
+    expect(findViewFailure(policy(), sealedTable())).toBeNull()
   })
 })
 

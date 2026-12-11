@@ -67,6 +67,19 @@ describe('rootChainMounts', () => {
     expect(mounts).toBe('mounts: 50<104 /r/dev/shm rw tmpfs | table: 101<1 /r/proc ro proc')
   })
 
+  it('puts the failing mounts first, so the cut at the end never takes them', () => {
+    // #given a report whose other mounts fill far more than the bound
+    const other = Array.from({length: 400}, (_, index) => `${index}<1 /r/path/${index} ro ext4`)
+    const text = `${JSON.stringify({view: 'failed', stage: 'verify', failing: ['9<1 /r/srv/alone rw ext4'], mounts: other})}\n`
+
+    // #when read
+    const mounts = rootChainMounts(text)
+
+    // #then the failing mount leads the fragment and the fragment is bounded
+    expect(mounts.startsWith('failing: 9<1 /r/srv/alone rw ext4 | mounts: ')).toBe(true)
+    expect(mounts.length).toBeLessThanOrEqual(ROOT_CHAIN_MOUNTS_CHARS + 3)
+  })
+
   it('is empty without a report, without mount lines or for text that is not a report', () => {
     // #given reports with no mount lines, and junk
     // #when read

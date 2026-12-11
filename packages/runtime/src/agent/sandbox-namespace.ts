@@ -57,8 +57,8 @@ export function rootChainReport(text: string | null): {readonly stage: string | 
 export const ROOT_CHAIN_MOUNTS_CHARS = 3500
 
 /**
- * The mount lines the builder's failure report carries after a failed verification (`mounts`, then the rest of the table
- * when it was small), as one printable fragment of at most {@link ROOT_CHAIN_MOUNTS_CHARS} characters. The tail is cut
+ * The mount lines the builder's failure report carries after a failed verification (`failing`, the mounts at the path that
+ * failed, then `mounts`, then the rest of the table when it was small), as one printable fragment of at most {@link ROOT_CHAIN_MOUNTS_CHARS} characters. The tail is cut
  * from the end of the file and cannot show them. Empty when the last failure report has none.
  */
 export function rootChainMounts(text: string | null): string {
@@ -68,14 +68,21 @@ export function rootChainMounts(text: string | null): string {
     const line = lines[index]?.trim() ?? ''
     if (!line.startsWith('{')) continue
     try {
-      const parsed = JSON.parse(line) as {view?: unknown; mounts?: unknown; table?: unknown}
+      const parsed = JSON.parse(line) as {view?: unknown; failing?: unknown; mounts?: unknown; table?: unknown}
       if (parsed.view !== 'failed') continue
       const strings = (value: unknown): string[] =>
         Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string') : []
-      const mounts = strings(parsed.mounts)
-      if (mounts.length === 0) return ''
-      const table = strings(parsed.table)
-      const joined = `mounts: ${mounts.join('; ')}${table.length === 0 ? '' : ` | table: ${table.join('; ')}`}`
+      const groups = [
+        ['failing', strings(parsed.failing)],
+        ['mounts', strings(parsed.mounts)],
+        ['table', strings(parsed.table)],
+      ] as const
+      // The mounts of the failing path come first, so the cut at the end never takes them.
+      if (groups[0][1].length === 0 && groups[1][1].length === 0) return ''
+      const joined = groups
+        .filter(([, items]) => items.length > 0)
+        .map(([name, items]) => `${name}: ${items.join('; ')}`)
+        .join(' | ')
       const printable = joined
         .replaceAll(/[^\x20-\x7E]+/g, ' ')
         .replaceAll(/ {2,}/g, ' ')

@@ -1,7 +1,11 @@
 import type {SandboxViewChildIo} from './sandbox-view-child.js'
 import type {MountEntry, SandboxViewPolicy} from './sandbox-view.js'
+import {mkdtempSync, rmSync, writeFileSync} from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
 import {describe, expect, it} from 'vitest'
 import {runSandboxViewChild, SANDBOX_VIEW_EXIT_FAILED, SANDBOX_VIEW_EXIT_INVALID_POLICY} from './sandbox-view-child.js'
+import {rootChainFailure} from './server-v2.js'
 
 const ROOT = '/run/view/root'
 
@@ -130,6 +134,21 @@ function createModel(options: ModelOptions = {}): Model {
     },
   }
   return {io, ran, written, made, table: () => mounts}
+}
+
+/** Many read-only mounts that stack on one path each (so they are "relevant") and many that stand alone. */
+function crowdedHost(): MountEntry[] {
+  const crowd: MountEntry[] = []
+  for (let index = 0; index < 120; index++) {
+    const mountPoint = `/srv/crowd/stacked-mount-number-${index}`
+    crowd.push(
+      {id: 1000 + index * 2, parentId: 1, mountPoint, options: ['ro'], fsType: 'ext4'},
+      {id: 1001 + index * 2, parentId: 1000 + index * 2, mountPoint, options: ['ro'], fsType: 'ext4'},
+    )
+    crowd.push({id: 3000 + index, parentId: 1, mountPoint: `${mountPoint}-lone`, options: ['ro'], fsType: 'ext4'})
+  }
+  const alone = {id: 8, parentId: 1, mountPoint: '/srv/zz-alone', options: ['rw'], fsType: 'ext4'}
+  return [...hostTable(), ...crowd, alone]
 }
 
 describe('runSandboxViewChild', () => {
@@ -293,20 +312,78 @@ describe('runSandboxViewChild', () => {
     expect(String(line.detail).length).toBeGreaterThan(0)
   })
 
-  it('carries the mounts of the failing paths when verification fails', async () => {
-    // #given a remount that silently does nothing
+  it('carries the mounts of the failing path when verification fails', async () => {
+    // #given a remount of /dev that silently does nothing, so /dev stays writable
     const model = createModel({ignoreRemountOf: `${ROOT}/dev`})
 
     // #when the builder runs
     await runSandboxViewChild(model.io)
 
-    // #then the line is still one line and names the mounts on the declared and stacked paths, with ids and options
+    // #then the line is still one line, the failing /dev mount is in it, with its id, parent and options, and /dev/shm
+    // (which did not fail) is not among the failing mounts
     const line = reported(model)
     expect(line.stage).toBe('verify')
+    expect(String(line.detail)).toContain(`${ROOT}/dev (id`)
+    const failing = line.failing as string[]
+    expect(failing).toHaveLength(1)
+    expect(failing[0]).toMatch(new RegExp(String.raw`^\d+<\d+ ${ROOT}/dev rw devtmpfs$`))
     const mounts = line.mounts as string[]
     expect(mounts.some(text => text.includes(`${ROOT}/dev/shm`) && text.includes('tmpfs'))).toBe(true)
     expect(mounts.every(text => /^\d+<\d+ \//.test(text))).toBe(true)
-    expect(JSON.stringify(line).length).toBeLessThan(8000)
+    expect(JSON.stringify(line).length).toBeLessThan(10_000)
+  })
+
+  it('keeps the failing mount when it is undeclared, alone on its path and the table is small', async () => {
+    // #given an undeclared writable mount that stays writable
+    const alone = {id: 8, parentId: 1, mountPoint: '/srv/alone', options: ['rw'], fsType: 'ext4'}
+    const model = createModel({hostMounts: [...hostTable(), alone], ignoreRemountOf: `${ROOT}/srv/alone`})
+
+    // #when the builder runs
+    await runSandboxViewChild(model.io)
+
+    // #then it is in the failing mounts, and the whole (small) table follows
+    const line = reported(model)
+    expect(line.failing).toEqual([expect.stringMatching(new RegExp(String.raw`^\d+<\d+ ${ROOT}/srv/alone rw ext4$`))])
+    expect(line.table).toBeDefined()
+  })
+
+  describe('over the budget', () => {
+    it('keeps the failing mount in the report when the other mounts fill both budgets', async () => {
+      // #given the failing undeclared mount comes last, after more mounts than either budget holds
+      const model = createModel({hostMounts: crowdedHost(), ignoreRemountOf: `${ROOT}/srv/zz-alone`})
+
+      // #when the builder runs
+      await runSandboxViewChild(model.io)
+
+      // #then the report is bounded, the table was dropped whole, and the failing mount is in it
+      const line = reported(model)
+      expect(line.stage).toBe('verify')
+      expect(line.failing).toEqual([expect.stringContaining(`${ROOT}/srv/zz-alone rw ext4`)])
+      expect(line).not.toHaveProperty('table')
+      expect(JSON.stringify(line).length).toBeLessThan(10_000)
+      expect((line.mounts as string[]).join(';')).not.toContain('zz-alone')
+    })
+
+    it('keeps the failing mount in the startup message fragment too', async () => {
+      // #given the same failure, written to the gate's error file as the root steps write it
+      const model = createModel({hostMounts: crowdedHost(), ignoreRemountOf: `${ROOT}/srv/zz-alone`})
+      await runSandboxViewChild(model.io)
+      const dir = mkdtempSync(path.join(os.tmpdir(), 'view-gate-'))
+      try {
+        writeFileSync(path.join(dir, 'err'), model.written.join(''))
+
+        // #when the startup message fragment is built
+        const fragment = rootChainFailure({gate: {dir}} as Parameters<typeof rootChainFailure>[0])
+
+        // #then it names the stage and carries the failing mount, within a bounded length
+        expect(fragment).toContain('stage verify')
+        expect(fragment).toContain(`failing: `)
+        expect(fragment).toContain(`${ROOT}/srv/zz-alone rw ext4`)
+        expect(fragment.length).toBeLessThan(4500)
+      } finally {
+        rmSync(dir, {recursive: true, force: true})
+      }
+    })
   })
 
   it('leaves the mounts out of the line for a failure that is not a verification', async () => {
