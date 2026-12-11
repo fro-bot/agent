@@ -1,5 +1,11 @@
 import {describe, expect, it} from 'vitest'
-import {ROOT_CHAIN_TAIL_CHARS, rootChainReport, rootChainTail} from './sandbox-namespace.js'
+import {
+  ROOT_CHAIN_MOUNTS_CHARS,
+  ROOT_CHAIN_TAIL_CHARS,
+  rootChainMounts,
+  rootChainReport,
+  rootChainTail,
+} from './sandbox-namespace.js'
 
 /** A builder report as long as the builder lets one be: a 160-character operation and a 240-character detail. */
 function longReport(stage: string): string {
@@ -40,5 +46,43 @@ describe('rootChainReport', () => {
     // #given text that is not a usable report
     // #then there is no stage
     expect(rootChainReport(text)).toEqual({stage: null})
+  })
+})
+
+describe('rootChainMounts', () => {
+  it('reads the mount lines of the last failure report as one printable fragment', () => {
+    // #given a failure report with mount lines, after an unrelated line
+    const report = JSON.stringify({
+      view: 'failed',
+      stage: 'verify',
+      mounts: ['50<104 /r/dev/shm rw tmpfs'],
+      table: ['101<1 /r/proc ro proc'],
+      detail: 'x',
+    })
+
+    // #when read
+    const mounts = rootChainMounts(`noise\n${report}\n`)
+
+    // #then both lists are in the fragment
+    expect(mounts).toBe('mounts: 50<104 /r/dev/shm rw tmpfs | table: 101<1 /r/proc ro proc')
+  })
+
+  it('is empty without a report, without mount lines or for text that is not a report', () => {
+    // #given reports with no mount lines, and junk
+    // #when read
+    // #then nothing is returned
+    expect(rootChainMounts(null)).toBe('')
+    expect(rootChainMounts('{"view":"failed","stage":"seal"}\n')).toBe('')
+    expect(rootChainMounts('{not json\n')).toBe('')
+  })
+
+  it('is bounded', () => {
+    // #given a report with far too many mount lines
+    const mounts = Array.from({length: 2000}, (_, index) => `${index}<1 /r/path/${index} ro ext4`)
+    const text = `${JSON.stringify({view: 'failed', stage: 'verify', mounts})}\n`
+
+    // #when read
+    // #then the fragment is cut to the bound
+    expect(rootChainMounts(text).length).toBeLessThanOrEqual(ROOT_CHAIN_MOUNTS_CHARS + 3)
   })
 })

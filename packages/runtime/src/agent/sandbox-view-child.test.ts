@@ -68,7 +68,7 @@ function createModel(options: ModelOptions = {}): Model {
   const made: string[] = []
 
   const topAt = (mountPoint: string): MountEntry | undefined =>
-    mounts.filter(mount => mount.mountPoint === mountPoint).toSorted((a, b) => b.id - a.id)[0]
+    mounts.findLast(mount => mount.mountPoint === mountPoint)
   const replace = (target: MountEntry, next: MountEntry): void => {
     mounts = mounts.map(mount => (mount === target ? next : mount))
   }
@@ -291,6 +291,33 @@ describe('runSandboxViewChild', () => {
     const line = reported(model)
     expect(line.stage).toBe('verify')
     expect(String(line.detail).length).toBeGreaterThan(0)
+  })
+
+  it('carries the mounts of the failing paths when verification fails', async () => {
+    // #given a remount that silently does nothing
+    const model = createModel({ignoreRemountOf: `${ROOT}/dev`})
+
+    // #when the builder runs
+    await runSandboxViewChild(model.io)
+
+    // #then the line is still one line and names the mounts on the declared and stacked paths, with ids and options
+    const line = reported(model)
+    expect(line.stage).toBe('verify')
+    const mounts = line.mounts as string[]
+    expect(mounts.some(text => text.includes(`${ROOT}/dev/shm`) && text.includes('tmpfs'))).toBe(true)
+    expect(mounts.every(text => /^\d+<\d+ \//.test(text))).toBe(true)
+    expect(JSON.stringify(line).length).toBeLessThan(8000)
+  })
+
+  it('leaves the mounts out of the line for a failure that is not a verification', async () => {
+    // #given a failing tool
+    const model = createModel({failOn: argv => argv.includes('tmpfs')})
+
+    // #when the builder runs
+    await runSandboxViewChild(model.io)
+
+    // #then there is no mount field
+    expect(reported(model)).not.toHaveProperty('mounts')
   })
 
   it('says a tool timed out', async () => {

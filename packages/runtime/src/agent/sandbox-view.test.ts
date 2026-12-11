@@ -2,6 +2,7 @@ import type {MountEntry, SandboxViewPolicy} from './sandbox-view.js'
 import {describe, expect, it} from 'vitest'
 import {
   decodeMountPath,
+  describeViewMounts,
   parseMountInfo,
   parseSandboxViewPolicy,
   planViewBind,
@@ -374,7 +375,7 @@ describe('planViewSeal', () => {
     // #when planned
     const plan = planViewSeal(policy(), table)
 
-    // #then the path is remounted once, and the verification (by mount id) decides about the covered one
+    // #then the path is remounted once, and the verification (by table order) decides about the covered one
     expect(plan.success).toBe(true)
     if (!plan.success) return
     expect(plan.data.filter(op => op.kind === 'mount' && op.argv.at(-1) === `${ROOT}/srv`)).toHaveLength(1)
@@ -420,6 +421,24 @@ function sealedTable(): MountEntry[] {
   ]
 }
 
+describe('describeViewMounts', () => {
+  it('lists the mounts on declared and stacked paths first and the rest after, in table order', () => {
+    // #given a correct build
+    const described = describeViewMounts(policy(), sealedTable())
+
+    // #when described
+    // #then the two /dev/shm mounts are first, with their ids, parents, options and types
+    expect(described.relevant).toContain(`104<1 ${ROOT}/dev/shm ro tmpfs`)
+    expect(described.relevant).toContain(`120<1 ${ROOT}/dev/shm rw,nosuid tmpfs`)
+    expect(described.relevant.indexOf(`104<1 ${ROOT}/dev/shm ro tmpfs`)).toBeLessThan(
+      described.relevant.indexOf(`120<1 ${ROOT}/dev/shm rw,nosuid tmpfs`),
+    )
+    // #and a mount that is neither declared nor stacked is in the rest, and the host's own mounts are left out
+    expect(described.rest).toContain(`101<1 ${ROOT}/proc ro proc`)
+    expect([...described.relevant, ...described.rest].some(text => text.includes(' / rw'))).toBe(false)
+  })
+})
+
 describe('verifyView', () => {
   it('accepts a table where only the writable roots and temp mounts are writable', () => {
     // #given a correct build
@@ -439,7 +458,7 @@ describe('verifyView', () => {
     expect(!result.success && result.error).toContain(`${ROOT}/dev`)
   })
 
-  it('rejects the covered mount of a stack when it is writable, by mount id', () => {
+  it('rejects the covered mount of a stack when it is writable, by table order', () => {
     // #given two mounts on one path, the bottom one writable
     const table = [...sealedTable(), entry(130, `${ROOT}/srv`, 'rw'), entry(131, `${ROOT}/srv`, 'ro')]
 
@@ -448,6 +467,45 @@ describe('verifyView', () => {
 
     // #then the writable one is found even though the path resolves to the read-only one
     expect(!result.success && result.error).toContain('130')
+  })
+
+  it('accepts a writable tmpfs stacked over a read-only copy when the tmpfs has the lower mount id', () => {
+    // #given the kernel reused a low id (a binfmt_misc detach freed it) for the fresh /dev/shm tmpfs, which sits after the copy
+    const table = sealedTable().map(item => (item.id === 120 ? {...item, id: 50, parentId: 104} : item))
+
+    // #when verified
+    // #then the tmpfs is the topmost mount, whatever its id: the view is correct
+    expect(verifyView(policy(), table).success).toBe(true)
+  })
+
+  it('rejects a read-only mount that is really on top of a writable tmpfs, whatever the ids', () => {
+    // #given the read-only copy listed after the tmpfs, with the higher id and the tmpfs as its parent
+    const table = sealedTable().filter(item => item.id !== 104 && item.id !== 120)
+    table.push(
+      {id: 50, parentId: 103, mountPoint: `${ROOT}/dev/shm`, options: ['rw', 'nosuid'], fsType: 'tmpfs'},
+      {id: 104, parentId: 50, mountPoint: `${ROOT}/dev/shm`, options: ['ro'], fsType: 'tmpfs'},
+    )
+
+    // #when verified
+    const result = verifyView(policy(), table)
+
+    // #then the declared writable path is read-only: refused
+    expect(!result.success && result.error).toContain(`${ROOT}/dev/shm`)
+  })
+
+  it('rejects a table whose order disagrees with the parent ids', () => {
+    // #given the read-only copy listed last although the tmpfs names it as its parent
+    const swapped = sealedTable().filter(item => item.id !== 104 && item.id !== 120)
+    swapped.push(
+      {id: 50, parentId: 104, mountPoint: `${ROOT}/dev/shm`, options: ['rw', 'nosuid'], fsType: 'tmpfs'},
+      {id: 104, parentId: 103, mountPoint: `${ROOT}/dev/shm`, options: ['ro'], fsType: 'tmpfs'},
+    )
+
+    // #when verified
+    const result = verifyView(policy(), swapped)
+
+    // #then the table is refused rather than guessed at
+    expect(!result.success && result.error).toContain('disagrees with their parents')
   })
 
   it('rejects a writable mount covered by a declared temp mount', () => {

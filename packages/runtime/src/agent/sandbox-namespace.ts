@@ -53,6 +53,43 @@ export function rootChainReport(text: string | null): {readonly stage: string | 
   return {stage: null}
 }
 
+/** Longest the mount lines of a failed view check may be in a message. */
+export const ROOT_CHAIN_MOUNTS_CHARS = 3500
+
+/**
+ * The mount lines the builder's failure report carries after a failed verification (`mounts`, then the rest of the table
+ * when it was small), as one printable fragment of at most {@link ROOT_CHAIN_MOUNTS_CHARS} characters. The tail is cut
+ * from the end of the file and cannot show them. Empty when the last failure report has none.
+ */
+export function rootChainMounts(text: string | null): string {
+  if (text === null) return ''
+  const lines = text.split('\n')
+  for (let index = lines.length - 1; index >= 0; index--) {
+    const line = lines[index]?.trim() ?? ''
+    if (!line.startsWith('{')) continue
+    try {
+      const parsed = JSON.parse(line) as {view?: unknown; mounts?: unknown; table?: unknown}
+      if (parsed.view !== 'failed') continue
+      const strings = (value: unknown): string[] =>
+        Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string') : []
+      const mounts = strings(parsed.mounts)
+      if (mounts.length === 0) return ''
+      const table = strings(parsed.table)
+      const joined = `mounts: ${mounts.join('; ')}${table.length === 0 ? '' : ` | table: ${table.join('; ')}`}`
+      const printable = joined
+        .replaceAll(/[^\x20-\x7E]+/g, ' ')
+        .replaceAll(/ {2,}/g, ' ')
+        .trim()
+      return printable.length > ROOT_CHAIN_MOUNTS_CHARS
+        ? `${printable.slice(0, ROOT_CHAIN_MOUNTS_CHARS)}...`
+        : printable
+    } catch {
+      // Not a report.
+    }
+  }
+  return ''
+}
+
 /**
  * The last {@link ROOT_CHAIN_TAIL_CHARS} characters of the root steps' stderr as one printable line. The file holds only
  * what root steps before the uid drop wrote (the gate's fixed lines, the builder's one failure line and the stderr of

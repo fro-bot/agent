@@ -204,8 +204,9 @@ export function planViewSeal(
 
   const ops: ViewOp[] = []
   const binfmt = `${policy.newRoot}${BINFMT_MISC_PATH}`
-  // The most recent mount first: each lazy detach uncovers the one beneath, and one detach per mount clears the stack.
-  const detached = under.filter(mount => mount.mountPoint === binfmt).toSorted((a, b) => b.id - a.id)
+  // The most recent mount first (the last table line is the topmost): each lazy detach uncovers the one beneath, and one
+  // detach per mount clears the stack.
+  const detached = under.filter(mount => mount.mountPoint === binfmt).toReversed()
   for (const mount of detached) {
     ops.push({kind: 'umount', stage: 'detach', argv: [policy.tools.umount, '-l', mount.mountPoint]})
   }
@@ -253,9 +254,15 @@ function isReadOnly(mount: MountEntry): boolean {
 }
 
 /**
- * Checks the table the build left, by mount id. Every mount under the new root must be read-only, except the topmost
- * mount at each declared writable path, and every declared mount must be there with its declared mode. Mounts stacked
- * on one path are each judged: a covered writable mount is still writable.
+ * Checks the table the build left. Every mount under the new root must be read-only, except the topmost mount at each
+ * declared writable path, and every declared mount must be there with its declared mode. Mounts stacked on one path are
+ * each judged: a covered writable mount is still writable.
+ *
+ * The topmost mount at a path is the LAST one in table order, never the one with the highest id: the kernel hands out the
+ * lowest free mount id, so a fresh mount can carry a lower id than the mount it covers. Table order (mountinfo's line
+ * order) follows the order the mounts were made, so a covering mount comes after the mount it covers. The parent ids are
+ * the cross-check, and a table that disagrees is refused: the mount that would be judged topmost must not be the parent
+ * of another mount on the same path, which would mean that one is stacked above it.
  */
 export function verifyView(policy: SandboxViewPolicy, mounts: readonly MountEntry[]): Result<void, string> {
   const under = mounts.filter(mount => isWithin(policy.newRoot, mount.mountPoint))
@@ -273,7 +280,11 @@ export function verifyView(policy: SandboxViewPolicy, mounts: readonly MountEntr
   }
 
   for (const [key, stacked] of byPath) {
-    const top = stacked.reduce((latest, mount) => (mount.id > latest.id ? mount : latest))
+    const top = stacked.at(-1)
+    if (top === undefined) continue
+    if (stacked.some(mount => mount !== top && mount.parentId === top.id)) {
+      return err(`the mounts on ${top.mountPoint} are in an order that disagrees with their parents (id ${top.id})`)
+    }
     for (const mount of stacked) {
       const mayWrite = writable.has(key) && mount === top
       if (mayWrite) {
@@ -291,4 +302,39 @@ export function verifyView(policy: SandboxViewPolicy, mounts: readonly MountEntr
     if (!byPath.has(declared)) return err(`the declared mount ${declared} is missing`)
   }
   return ok(undefined)
+}
+
+/** Longest mount description kept for a failure report. */
+const MOUNT_DESCRIPTION_CHARS = 200
+
+function describeMount(mount: MountEntry): string {
+  const text = `${mount.id}<${mount.parentId} ${mount.mountPoint} ${mount.options.join(',')} ${mount.fsType}`
+  return text.length > MOUNT_DESCRIPTION_CHARS ? `${text.slice(0, MOUNT_DESCRIPTION_CHARS)}...` : text
+}
+
+/**
+ * The view's mounts as short lines (`id<parent path options fstype`, in table order) for a failed verification: the ones
+ * that matter first (the mounts on a declared path or on any path with more than one mount), the rest of the table
+ * after. Only mount paths and per-mount options: nothing a secret could be in.
+ */
+export function describeViewMounts(
+  policy: SandboxViewPolicy,
+  mounts: readonly MountEntry[],
+): {readonly relevant: readonly string[]; readonly rest: readonly string[]} {
+  const under = mounts.filter(mount => isWithin(policy.newRoot, mount.mountPoint))
+  const declared = new Set<string>([
+    ...SANDBOX_VIEW_TEMP_MOUNTS.map(temp => temp.path),
+    ...policy.writable,
+    ...policy.readOnly,
+  ])
+  const counts = new Map<string, number>()
+  for (const mount of under) counts.set(mount.mountPoint, (counts.get(mount.mountPoint) ?? 0) + 1)
+  const matters = (mount: MountEntry): boolean => {
+    const relative = mount.mountPoint === policy.newRoot ? '/' : mount.mountPoint.slice(policy.newRoot.length)
+    return declared.has(relative) || (counts.get(mount.mountPoint) ?? 0) > 1
+  }
+  return {
+    relevant: under.filter(matters).map(describeMount),
+    rest: under.filter(mount => !matters(mount)).map(describeMount),
+  }
 }
