@@ -26,7 +26,7 @@
 # any download or package install. An unset or empty OPENCODE_VERSION means the version in the pin file. The pin file is
 # bind-mounted from the build context for the check, so it does not land in any image layer; the resolved version does,
 # as /usr/local/share/fro-bot/opencode-version, and the later stages and the entrypoint read it from there.
-FROM node:24.23.0-alpine3.24@sha256:da569d43a16b0fb87cfd57abdbf55e8bf7175a19683ebca4328bbddb68061a4c AS version-gate
+FROM node:24.24.0-alpine3.24@sha256:0a86784c21bbebb1d901d01fcfb06659da580c0d7e81a712d93e4fa2fb3a89f0 AS version-gate
 
 ARG OPENCODE_VERSION
 
@@ -238,7 +238,7 @@ FROM version-gate AS runtime
 WORKDIR /app
 
 # Pinned tool versions (track the runtime constants noted in the header).
-ARG SYSTEMATIC_VERSION=3.41.1
+ARG SYSTEMATIC_VERSION=3.41.2
 
 # System packages come from the base image's Alpine 3.24 branch and are not
 # pinned: the branch index drops older versions, so exact pins would break the
@@ -352,7 +352,7 @@ RUN set -euo pipefail \
 # Systematic installs at SYSTEMATIC_VERSION (declared above), and the versions must equal DEFAULT_SYSTEMATIC_VERSION
 # and FRO_BOT_PLUGIN_VERSION in packages/runtime/src/shared/constants.ts; deploy/scripts/workspace-v2-image.test.mjs
 # keeps them in step, and the plugin gate refuses a server whose plugins differ from what the workspace expects.
-ARG FRO_BOT_PLUGIN_VERSION=0.3.14
+ARG FRO_BOT_PLUGIN_VERSION=0.3.17
 COPY deploy/scripts/install-opencode-v2-plugins.sh /usr/local/lib/workspace-scripts/install-opencode-v2-plugins.sh
 RUN sh /usr/local/lib/workspace-scripts/install-opencode-v2-plugins.sh \
       "@fro.bot/systematic@${SYSTEMATIC_VERSION}" \
