@@ -2,6 +2,8 @@ import type {SpanExporter, SpanExporterOptions} from '@fro-bot/runtime/tracing/e
 
 import {afterEach, describe, expect, it, vi} from 'vitest'
 
+import {startOtlpSink, type OtlpSink} from '../../../runtime/src/tracing/otlp-sink.testing.js'
+import {scrubbedBrand} from './content.js'
 import {acquireSpanExporter} from './transport.js'
 
 type Span = Parameters<SpanExporter['export']>[0]
@@ -55,7 +57,7 @@ describe('acquireSpanExporter', () => {
     const [first, second] = await Promise.all([acquireSpanExporter(key, create), acquireSpanExporter(key, create)])
     first.export(span)
     second.export(span)
-    await first.close(100)
+    expect(await first.close(100)).toMatchObject({final: false})
 
     // #then one exporter served both, and it stayed open for the second
     expect(made).toHaveLength(1)
@@ -65,7 +67,7 @@ describe('acquireSpanExporter', () => {
     expect(made[0]?.exported).toHaveLength(3)
 
     // #and the last release closes it, once, with that release's bound
-    await second.close(250)
+    expect(await second.close(250)).toMatchObject({final: true})
     expect(made[0]?.close).toHaveBeenCalledTimes(1)
     expect(made[0]?.close).toHaveBeenCalledWith(250)
   })
@@ -234,5 +236,71 @@ describe('acquireSpanExporter', () => {
     await second.close(100)
     await second.close(100)
     expect(fake.close).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('acquireSpanExporter with the real exporter and a loopback collector', () => {
+  const sinks: OtlpSink[] = []
+  afterEach(async () => {
+    await Promise.all(sinks.splice(0).map(async sink => sink.stop()))
+  })
+
+  let counter = 0
+  /** A span the way `scrubSpan` makes one: the brand is the runtime module's own, forged here as its tests do. */
+  const span = (): Span => {
+    counter += 1
+    return {
+      [scrubbedBrand]: true,
+      traceId: 'a'.repeat(32),
+      spanId: counter.toString(16).padStart(16, '0'),
+      parentSpanId: undefined,
+      name: 'execute_tool read',
+      kind: 'internal',
+      startMs: 1_700_000_000_000,
+      endMs: 1_700_000_000_250,
+      attributes: {},
+      status: {code: 'unset'},
+      events: [],
+    }
+  }
+
+  it('does not hand a replacement the exporter whose circuit opened, though the old lease is still held', async () => {
+    // #given a collector that refuses at first, and an exporter that gives up after one failed batch
+    let status = 400
+    const sink = await startOtlpSink({respond: () => ({status})})
+    sinks.push(sink)
+    const onStopped = vi.fn()
+    const transport: SpanExporterOptions = {
+      url: sink.url,
+      serviceName: 'test',
+      headers: {},
+      reportCounts: false,
+      limits: {batchIntervalMs: 15, requestTimeoutMs: 2_500, maxConsecutiveFailures: 1},
+      onStopped,
+    }
+    const original = await acquireSpanExporter(transport)
+    original.export(span())
+    await vi.waitFor(() => {
+      expect(onStopped).toHaveBeenCalledTimes(1)
+    })
+
+    // #when the collector recovers and a replacement acquires while the original lease is still held
+    status = 200
+    const replacement = await acquireSpanExporter(transport)
+    replacement.export(span())
+
+    // #then the replacement delivers: it got a fresh exporter, not the one that drops everything
+    await vi.waitFor(() => {
+      expect(sink.accepted()).toHaveLength(1)
+    })
+
+    // #and releasing the original closes the dead exporter only, never the replacement
+    await original.close(1_000)
+    replacement.export(span())
+    await vi.waitFor(() => {
+      expect(sink.accepted()).toHaveLength(2)
+    })
+    expect(await replacement.close(1_000)).toMatchObject({final: true, exported: 2})
+    expect(onStopped).toHaveBeenCalledTimes(1)
   })
 })

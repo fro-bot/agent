@@ -29,6 +29,14 @@ interface Entry {
   closing: Promise<void> | undefined
 }
 
+/** What a lease's `close` resolves with: the exporter's counts, and whether this release closed it (the last one) or not. */
+export type LeaseCounts = SpanCounts & {readonly final: boolean}
+
+/** An activation's view of the shared exporter. */
+export interface SpanLease extends SpanExporter {
+  readonly close: (boundMs: number) => Promise<LeaseCounts>
+}
+
 type Registry = Map<string, Entry>
 
 function registry(): Registry {
@@ -67,11 +75,15 @@ function transportKey(options: SpanExporterOptions): string {
  * Leases the exporter for `options`, creating it if no live one is compatible. The returned exporter is this activation's
  * view: `close` releases the lease (once; a second call returns the first result) and only the last release closes the
  * shared exporter. Rejects if creating it fails; the failure is not remembered, so the next acquire tries again.
+ *
+ * An exporter whose circuit has opened (it signals `onStopped`) drops every new span for good, so its entry is retired at
+ * that moment: no later acquire joins it and the next one creates a fresh exporter. The leases already on it stay valid, and
+ * the last of them still closes it.
  */
 export async function acquireSpanExporter(
   options: SpanExporterOptions,
   create: (options: SpanExporterOptions) => SpanExporter | Promise<SpanExporter> = createSpanExporter,
-): Promise<SpanExporter> {
+): Promise<SpanLease> {
   const id = transportKey(options)
   const entries = registry()
 
@@ -82,8 +94,19 @@ export async function acquireSpanExporter(
     entry = entries.get(id)
   }
   if (entry === undefined) {
-    const exporter = Promise.resolve().then(async () => create(options))
+    // Set below, before any trip can happen: the exporter signals `onStopped` only from a failed batch, long after this block.
+    let own: Entry | undefined
+    const exporter = Promise.resolve().then(async () =>
+      create({
+        ...options,
+        onStopped: () => {
+          if (own !== undefined && entries.get(id) === own) entries.delete(id)
+          options.onStopped?.()
+        },
+      }),
+    )
     const created: Entry = {exporter, refs: 0, closing: undefined}
+    own = created
     entries.set(id, created)
     // Registered before any caller awaits `exporter`, so the failed generation is gone by the time a caller sees the error.
     exporter.catch(() => {
@@ -96,7 +119,7 @@ export async function acquireSpanExporter(
   const leased = entry
   const shared = await leased.exporter
 
-  let released: Promise<SpanCounts> | undefined
+  let released: Promise<LeaseCounts> | undefined
   return {
     export: span => {
       if (released === undefined) shared.export(span)
@@ -118,12 +141,12 @@ async function release(
   entry: Entry,
   exporter: SpanExporter,
   boundMs: number,
-): Promise<SpanCounts> {
+): Promise<LeaseCounts> {
   entry.refs -= 1
-  if (entry.refs > 0) return exporter.counts()
+  if (entry.refs > 0) return {...exporter.counts(), final: false}
   const closed = (async () => {
     try {
-      return await exporter.close(boundMs)
+      return {...(await exporter.close(boundMs)), final: true}
     } finally {
       if (entries.get(id) === entry) entries.delete(id)
     }

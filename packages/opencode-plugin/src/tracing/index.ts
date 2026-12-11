@@ -7,6 +7,7 @@
  * path: handlers only append observations.
  */
 
+import type {SpanCounts} from '@fro-bot/runtime/tracing/exporter'
 import type {TracingSettings} from './settings.js'
 
 import {readPackageVersion} from '../package-version.js'
@@ -183,9 +184,13 @@ export async function startTracing(
         } catch {
           // Counted below as whatever the exporter holds.
         }
-        let counts = exporter.counts()
+        let counts: SpanCounts = exporter.counts()
+        // Only the last activation to stop closes the shared exporter; an earlier one reports what it holds at that moment.
+        let final = true
         try {
-          counts = await exporter.close(Math.max(0, CLEANUP_BOUND_MS - (Date.now() - started)))
+          const closed = await exporter.close(Math.max(0, CLEANUP_BOUND_MS - (Date.now() - started)))
+          counts = closed
+          final = closed.final
         } catch {
           // The line below reports what is known.
         }
@@ -194,7 +199,9 @@ export async function startTracing(
         // Normally absent: a number here means a known literal got past the matchers and the safety net withheld the value.
         const withheld = scrubber.survivalCount?.() ?? 0
         const survived = withheld > 0 ? `, ${withheld} values withheld (literal survived)` : ''
-        log(`tracing stopped, exported ${counts.exported} spans, dropped ${counts.dropped}${lost}${survived}`)
+        log(
+          `tracing stopped, exported ${counts.exported} spans, dropped ${counts.dropped}${lost}${survived}${final ? '' : ' (shared transport, snapshot)'}`,
+        )
       })()
       await stopping
     },

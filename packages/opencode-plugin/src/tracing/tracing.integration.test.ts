@@ -1010,6 +1010,8 @@ describe.skipIf(!runnable)('tracing in a real opencode V2', () => {
             .filter(text => text.includes('tracing stopped, exported'))
           expect(stopLines).toHaveLength(2)
           for (const line of stopLines) expect(line).toContain(`exported ${spans.length} spans, dropped 0`)
+          // #and the one that did not close the exporter says its count is a snapshot of the shared total
+          expect(stopLines.filter(line => line.includes('(shared transport, snapshot)'))).toHaveLength(1)
         },
       )
     }, 120_000)
