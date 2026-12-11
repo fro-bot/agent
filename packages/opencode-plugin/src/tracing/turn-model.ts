@@ -468,13 +468,6 @@ interface SessionNode {
    * exactly as long as the record does.
    */
   withheld: boolean
-  /**
-   * The times of the primary hooks seen while the session was withheld, in arrival order (content-free, at most `maxHookTimes`).
-   * The execution's end gives back those at or after its time to the hook record: they are the next execution's, observed first.
-   */
-  heldHooks: number[]
-  /** `heldHooks` overflowed: the next execution's hooks can no longer be told from this one's, and the withhold carries over. */
-  heldHooksFull: boolean
   /** The newest primary hook time this session was told of, recorded or not: what an execution's end is compared with. */
   newestHookAt: number
   /** When the session's latest execution ended, by the end event's own time. */
@@ -659,8 +652,6 @@ export function createTurnModel(options: {
       stepOwner: new Map(),
       hooks: [],
       withheld: false,
-      heldHooks: [],
-      heldHooksFull: false,
       newestHookAt: Number.NEGATIVE_INFINITY,
       lastEndedAt: Number.NEGATIVE_INFINITY,
       nextAttempt: 1,
@@ -1401,8 +1392,7 @@ export function createTurnModel(options: {
   // ONE WITHHOLD STATE. A session that is withheld binds nothing until its execution ends. Every primary request of it that has
   // not finished (waiting or bound) and every later one exports no step data: only the hook's own agent, model, provider and
   // request, an incomplete outcome and the gap `step-binding-uncertain`, with no synthesized finish reason. It clears only on an
-  // observed `execution.ended` for the session, and then the hook record restarts with only the hooks seen during the withhold at or
-  // after that end time (the next execution's, seen first; their requests stay uncertain). It is set by exactly these triggers:
+  // observed `execution.ended` for the session, and then the hook record restarts empty. It is set by exactly these triggers:
   //   1. An ambiguous step: it resolves to a hook and an EARLIER hook is still unconsumed. That earlier hook may own the step
   //      (equal-millisecond start, or a clock step-back between its hook and its start). A hook is consumed when a step has
   //      resolved to it, bound or not (a refused or lost hook's time-only entry too); an execution's end does not consume one. Steps of a
@@ -1425,7 +1415,9 @@ export function createTurnModel(options: {
   //   An execution's end settles no hook: the record is the only memory of a hook whose request was abandoned, and of the next
   //   execution's first hook when the clock stepped back across the boundary (neither can be told by the end event's time). An
   //   abandoned hook therefore withholds the step that resolves past it, in this execution or the next, until that execution ends
-  //   (the cost: that execution exports no step data; the one after it is clean, in whatever order its first hook and this end arrive).
+  //   (the cost: that execution exports no step data). When the next execution's first hook is seen before this end, its time
+  //   cannot be told from a clock step-back, so the withhold carries into that execution too: one more execution per overtaken
+  //   boundary, and the first boundary that is not overtaken ends it.
   //   Also: the hook record is bounded (`maxHookTimes`); evicting a hook that was never consumed withholds (its step could still
   //   arrive and there would be nothing to compare it with).
   // Not a trigger: a request refused at the span cap. Its hook is recorded with no request, so its step resolves to it and binds
@@ -1434,32 +1426,20 @@ export function createTurnModel(options: {
   function recordHook(node: SessionNode, at: number, request: RequestState | undefined, lost = false): void {
     // A lost hook is told by an event, in event order: its time says nothing about the clock, only that the hook happened.
     node.newestHookAt = lost ? Math.max(node.newestHookAt, at) : at
-    if (node.withheld) {
-      holdHookTime(node, at)
-      return
-    }
+    if (node.withheld) return
     const newest = node.hooks.at(-1)
     if (newest !== undefined && at < newest.at) {
       withhold(node)
-      holdHookTime(node, at)
       return
     }
     node.hooks.push({at, request, consumed: false})
     while (node.hooks.length > limits.maxHookTimes) {
       const gone = node.hooks.shift()
       if (gone !== undefined && !gone.consumed) {
-        // The evicted hook's time is gone: the next execution's hooks can no longer be told from this one's.
-        node.heldHooksFull = true
         withhold(node)
         return
       }
     }
-  }
-
-  /** A hook the session binds nothing for: its time is kept, for the execution's end to hand back the next execution's hooks. */
-  function holdHookTime(node: SessionNode, at: number): void {
-    if (node.heldHooks.length < limits.maxHookTimes) node.heldHooks.push(at)
-    else node.heldHooksFull = true
   }
 
   /** The session binds nothing until its execution ends: everything unfinished is uncertain, and so is everything that follows. */
@@ -1467,8 +1447,6 @@ export function createTurnModel(options: {
     if (!node.withheld) withholds += 1
     node.withheld = true
     if (node.active !== undefined) clearInvokeOutput(invokeOf(node, node.active.trace))
-    // The hooks seen so far may include the next execution's, observed before this one's end: their times are kept.
-    for (const hook of node.hooks) holdHookTime(node, hook.at)
     node.hooks.length = 0
     markUnfinished(node)
   }
@@ -1557,26 +1535,8 @@ export function createTurnModel(options: {
     // A hook at or after the end time is the next execution's, observed before this event (hooks are direct calls, events a pull
     // loop). While the session was withheld such hooks were not recorded, and their steps would find a clean record: the withhold
     // then carries over to the next execution's end, and what is that execution's is left open.
-    //
-    // The withhold ends here unless the hooks seen during it can no longer be told apart: they overflowed (`heldHooksFull`) or the
-    // next execution's own times step back. Those at or after the end time were seen before this event and are the next
-    // execution's: they go back into the record, unsettled, with their requests still uncertain. So its first request carries no
-    // step data when its step may be another's, the requests after it bind again, and a step that resolves past one of them still
-    // finds it waiting. The rest are this execution's: its steps are all published, so they are dropped. Hooks are direct calls,
-    // so they arrive in the order they happened and the next execution's are a run at the end of what was seen: the run of hooks
-    // at or after the end time that closes the list. (Residual, undetectable: a next-execution hook whose time stepped back
-    // before the end time is not in that run.)
-    const wasWithheld = node.withheld
-    let firstNext = node.heldHooks.length
-    while (firstNext > 0 && (node.heldHooks[firstNext - 1] ?? Number.NEGATIVE_INFINITY) >= at) firstNext -= 1
-    const heldHooks = wasWithheld ? node.heldHooks.slice(firstNext) : []
-    const ordered = heldHooks.every((held, index) => index === 0 || held >= (heldHooks[index - 1] ?? held))
-    const carriesOver = wasWithheld && ((node.heldHooksFull && node.newestHookAt >= at) || !ordered)
-    node.heldHooks = []
-    node.heldHooksFull = false
+    const carriesOver = node.withheld && node.newestHookAt >= at
     node.withheld = carriesOver
-    if (wasWithheld && !carriesOver)
-      for (const held of heldHooks) node.hooks.push({at: held, request: undefined, consumed: false})
     // A step is published before its execution's end, so a request of that execution that still has none never gets it: its hook
     // holds no request any more. The hook stays unsettled, though. The end event's time cannot tell this execution's abandoned
     // hooks from the next execution's first hook, seen before this event with a clock that stepped back across the boundary, and
@@ -1585,8 +1545,7 @@ export function createTurnModel(options: {
       if (hook.at < at) hook.request = undefined
     }
     for (const request of [...node.requests]) {
-      // The next execution's requests, hooked while the session was withheld, stay open to its own end.
-      if (!request.bindUncertain || request.closed || (wasWithheld && request.start >= at)) continue
+      if (!request.bindUncertain || request.closed || (carriesOver && request.start >= at)) continue
       request.gaps.add('output')
       emitRequest(request, at, 'interrupted', undefined, ['incomplete'])
       removeRequest(node, request)
