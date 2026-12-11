@@ -40,6 +40,11 @@ interface RoutingScenario {
   readonly issueIsPullRequest: boolean
   // The workflow's `model` input, empty when unset.
   readonly model: string
+  // The `issues` event payload fields the job-level `if` reads.
+  readonly issueAction: string
+  readonly issueAuthor: string
+  readonly issueAssociation: string
+  readonly issueBody: string
 }
 
 interface RoutingResult {
@@ -247,6 +252,28 @@ function evaluateAtom(atom: string, scenario: RoutingScenario): ExpressionValue 
   if (atom === 'github.event.issue.pull_request != null') {
     return scenario.issueIsPullRequest
   }
+  // Job-level `if` atoms. Every scenario is a non-pull-request event, so the PR guard is vacuously true.
+  if (atom === 'github.event.pull_request == null') {
+    return true
+  }
+  if (atom === "!endsWith(github.event.issue.user.login || '', '[bot]')") {
+    return !scenario.issueAuthor.toLowerCase().endsWith('[bot]')
+  }
+  if (atom === "(github.event.issue.user.login || '') != 'fro-bot'") {
+    return !sameText(scenario.issueAuthor, 'fro-bot')
+  }
+  if (
+    atom ===
+    'contains(fromJSON(\'["OWNER", "MEMBER", "COLLABORATOR"]\'), github.event.issue.author_association || \'\')'
+  ) {
+    return ['OWNER', 'MEMBER', 'COLLABORATOR'].includes(scenario.issueAssociation.toUpperCase())
+  }
+  if (atom === "github.event.action == 'opened'") {
+    return sameText(scenario.issueAction, 'opened')
+  }
+  if (atom === "contains(github.event.issue.body || '', '@fro-bot')") {
+    return scenario.issueBody.toLowerCase().includes('@fro-bot')
+  }
   if (atom === '!inputs.model') {
     return scenario.model === ''
   }
@@ -366,6 +393,10 @@ function scenario(overrides: Partial<RoutingScenario>): RoutingScenario {
     workflowRef: DIRECT_WORKFLOW_REF,
     issueIsPullRequest: false,
     model: '',
+    issueAction: 'opened',
+    issueAuthor: 'marcusrbrown',
+    issueAssociation: 'OWNER',
+    issueBody: '',
     ...overrides,
   }
 }
@@ -1577,5 +1608,71 @@ describe('fro-bot workflow — action execution budget: boundary execution', () 
     expect(result.exitCode).not.toBe(0)
     expect(result.outputs['timeout-ms']).toBeUndefined()
     expect(result.stderr).toContain('70m')
+  })
+})
+
+// The Action skips an `issues` event whose author is a bot, whose association is not OWNER/MEMBER/COLLABORATOR, or whose
+// edit does not mention the bot (src/features/triggers/skip-conditions-issues.ts). The job-level `if` filters the same events,
+// otherwise a runner starts only to export an empty lifecycle trace. The example leaves the mention check to the Action,
+// because a downstream install may use a PAT with another login.
+describe.each([
+  ['fro-bot workflow', WORKFLOW_PATH],
+  ['example workflow', EXAMPLE_WORKFLOW_PATH],
+])('%s — issues job gate', (_name, path) => {
+  function jobRuns(overrides: Partial<RoutingScenario>): boolean {
+    const condition = rawJob(path, 'fro-bot').if
+    if (typeof condition !== 'string') throw new TypeError(`${path} fro-bot job if must be a string`)
+    return isTruthy(evaluateExpression(condition.trim(), scenario({eventName: 'issues', ...overrides})))
+  }
+
+  it('runs for an issue opened by an OWNER', () => {
+    // #given an opened issue from an OWNER, #then the job runs
+    expect(jobRuns({issueAction: 'opened', issueAssociation: 'OWNER'})).toBe(true)
+  })
+
+  it.each(['NONE', 'CONTRIBUTOR'])('skips an issue opened by a %s', association => {
+    // #given an opened issue from an unauthorized association, #then the job is skipped
+    expect(jobRuns({issueAction: 'opened', issueAssociation: association})).toBe(false)
+  })
+
+  it('runs for an edit by an OWNER that mentions @fro-bot in the body', () => {
+    // #given an edited issue body with the bot handle, #then the job runs
+    expect(jobRuns({issueAction: 'edited', issueAssociation: 'OWNER', issueBody: 'hey @fro-bot please look'})).toBe(
+      true,
+    )
+  })
+
+  it('skips a bot author', () => {
+    expect(jobRuns({issueAuthor: 'renovate[bot]', issueAssociation: 'OWNER'})).toBe(false)
+  })
+
+  it('skips an issue authored by fro-bot', () => {
+    expect(jobRuns({issueAuthor: 'fro-bot', issueAssociation: 'OWNER'})).toBe(false)
+  })
+})
+
+function issuesJobRuns(path: string, overrides: Partial<RoutingScenario>): boolean {
+  const condition = rawJob(path, 'fro-bot').if
+  if (typeof condition !== 'string') throw new TypeError(`${path} fro-bot job if must be a string`)
+  return isTruthy(evaluateExpression(condition.trim(), scenario({eventName: 'issues', ...overrides})))
+}
+
+describe('issues job gate: mention prefilter', () => {
+  it('fro-bot workflow skips an edit by an OWNER with no mention', () => {
+    // #given an edited issue body without the bot handle, #then this repository's workflow skips it
+    expect(
+      issuesJobRuns(WORKFLOW_PATH, {issueAction: 'edited', issueAssociation: 'OWNER', issueBody: 'fixed a typo'}),
+    ).toBe(false)
+  })
+
+  it('example workflow lets an authorized edit mentioning another bot login reach the Action', () => {
+    // #given a downstream PAT login other than fro-bot, #then the example leaves the mention check to the Action
+    expect(
+      issuesJobRuns(EXAMPLE_WORKFLOW_PATH, {
+        issueAction: 'edited',
+        issueAssociation: 'OWNER',
+        issueBody: 'hey @triage-helper please look',
+      }),
+    ).toBe(true)
   })
 })
