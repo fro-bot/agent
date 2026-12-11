@@ -4,10 +4,14 @@ import type {Observation} from './observation.js'
 import type {SpanSink} from './pipeline.js'
 import type {ActionIdentity} from './settings.js'
 
-import {describe, expect, it, vi} from 'vitest'
+import {mkdirSync, mkdtempSync, rmSync, writeFileSync} from 'node:fs'
+import {tmpdir} from 'node:os'
+import {join} from 'node:path'
+
+import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest'
 
 import {createScrubber} from './content.js'
-import {createDiscoveryState, createRepositoryDiscovery} from './git-remote.js'
+import {createRepositoryDiscovery} from './git-remote.js'
 import {createTracePipeline, randomIds} from './pipeline.js'
 import {
   createSnapshotLedger,
@@ -1750,10 +1754,10 @@ describe('the repository of a trace', () => {
   }
   const labelled = (spans: readonly ScrubbedSpan[]): ScrubbedSpan[] =>
     spans.filter(span => span.attributes[REPOSITORY] !== undefined)
-  const discovering = (answer: (directory: string) => (() => string | undefined) | undefined): RepositoryDiscovery => ({
+  const discovering = (answer: (directory: string) => string | undefined): RepositoryDiscovery => ({
     discover: answer,
   })
-  const resolved = discovering(directory => () => REPOSITORIES[directory])
+  const resolved = discovering(directory => REPOSITORIES[directory])
 
   it('labels the root span with the repository of the root session’s first step, and no other span', () => {
     // #given a trace whose root and children ran in different checkouts
@@ -1766,12 +1770,12 @@ describe('the repository of a trace', () => {
     ])
   })
 
-  it('starts one lookup per session, from its first step', () => {
+  it('reads once per session, from its first step', () => {
     const asked: string[] = []
     exportNested(
       discovering(directory => {
         asked.push(directory)
-        return () => undefined
+        return undefined
       }),
     )
 
@@ -1795,27 +1799,23 @@ describe('the repository of a trace', () => {
     expect(asked).not.toContain('/work/widget')
   })
 
-  it('tries again at the root’s next step when the discovery slot was busy at its first, and stops once a lookup started', () => {
-    // #given a discovery that has no slot for the root's first step and starts a lookup for its second
+  it('decides at the root’s first step and never asks again, whatever the answer was', () => {
+    // #given a discovery that has no repository for the root's first step and would have one for its second
     const asked: string[] = []
-    let calls = 0
+    const answers: (string | undefined)[] = [undefined, 'acme/widget']
     const discovery = discovering(directory => {
       asked.push(directory)
-      if (directory !== '/work/widget') return resolved.discover(directory)
-      calls += 1
-      return calls === 1 ? undefined : () => REPOSITORIES[directory]
+      return directory === '/work/widget' ? answers.shift() : resolved.discover(directory)
     })
 
     // #when the root's two steps, both with a directory, come before its span exports
     const spans = exportNested(discovery, {rootSteps: ['/work/widget', '/work/widget']})
 
-    // #then the root span names the repository, every span carries the qualified session id, and the retry stopped at the first answer
-    expect(labelled(spans).map(span => [span.parentSpanId, span.attributes[REPOSITORY]])).toEqual([
-      [undefined, 'acme/widget'],
-    ])
+    // #then the first answer stands: the root is unlabelled, its id bare, and the directory was read once
     expect(spans.length).toBeGreaterThan(2)
-    for (const span of spans) expect(span.attributes['langfuse.session.id']).toMatch(/^acme\/widget:ses_/)
-    expect(asked.filter(directory => directory === '/work/widget')).toHaveLength(2)
+    expect(labelled(spans)).toEqual([])
+    for (const span of spans) expect(span.attributes['langfuse.session.id']).toBe('ses_1')
+    expect(asked.filter(directory => directory === '/work/widget')).toHaveLength(1)
   })
 
   it('does not start discovery for a step the inbox refused, or whose session id is too long', () => {
@@ -1828,7 +1828,7 @@ describe('the repository of a trace', () => {
       repository: {
         discover: directory => {
           asked.push(directory)
-          return () => 'acme/widget'
+          return 'acme/widget'
         },
       },
       limits: {maxInbox: 1},
@@ -1851,11 +1851,20 @@ describe('the repository of a trace', () => {
     expect(asked).toEqual([])
   })
 
-  it.each([
-    ['not resolved (pending, failed or timed out)', discovering(() => () => undefined)],
-    ['never started (the slot stayed taken)', discovering(() => undefined)],
-  ])('leaves the root unlabelled when the lookup is %s', (_name, discovery) => {
-    expect(labelled(exportNested(discovery))).toEqual([])
+  it('leaves the root unlabelled when the checkout has no repository', () => {
+    expect(labelled(exportNested(discovering(() => undefined)))).toEqual([])
+  })
+
+  it('leaves the root unlabelled, and exports everything, when the discovery throws', () => {
+    // #given a discovery that throws for every directory
+    const discovery = discovering(() => {
+      throw new Error('boom')
+    })
+
+    // #then the whole turn is still exported, bare and unlabelled
+    const spans = exportNested(discovery)
+    expect(spans.length).toBeGreaterThan(2)
+    expect(labelled(spans)).toEqual([])
   })
 
   it('leaves the root unlabelled when its steps carry no location, whatever its children say, and never uses the host’s', () => {
@@ -1864,7 +1873,7 @@ describe('the repository of a trace', () => {
     const spans = exportNested(
       discovering(directory => {
         asked.push(directory)
-        return () => REPOSITORIES[directory]
+        return REPOSITORIES[directory]
       }),
       {directories: {ses_2: '/work/other', ses_3: '/work/other'}},
     )
@@ -1886,21 +1895,6 @@ describe('the repository of a trace', () => {
     expect(labelled(plain)).toEqual([])
   })
 
-  it('exports at once, unlabelled, when the read never settles, and starts no second read while it holds the slot', async () => {
-    // #given a reader that never answers, and the discovery's own slot
-    const read = vi.fn(async () => new Promise<never>(() => {}))
-    const discovery = createRepositoryDiscovery({read, state: createDiscoveryState()})
-
-    // #when the whole turn is observed and the pipeline stopped without waiting
-    const spans = exportNested(discovery)
-
-    // #then every span is out without a label, and only one read ever ran
-    expect(spans.length).toBeGreaterThan(2)
-    expect(labelled(spans)).toEqual([])
-    await flush()
-    expect(read).toHaveBeenCalledTimes(1)
-  })
-
   describe('the Langfuse session id of a local session', () => {
     const SESSION = 'langfuse.session.id'
     const sessionIds = (spans: readonly ScrubbedSpan[]): unknown[] => [
@@ -1920,10 +1914,9 @@ describe('the repository of a trace', () => {
 
     it.each([
       ['no discovery is supplied', undefined],
-      ['the lookup is not resolved', discovering(() => () => undefined)],
-      ['the slot stayed taken', discovering(() => undefined)],
+      ['the checkout has no repository', discovering(() => undefined)],
     ])('is the bare root session when %s', (_name, discovery) => {
-      // #given a trace whose root repository never resolves
+      // #given a trace with no root repository
       const spans = exportNested(discovery)
 
       // #then every span carries the bare root id
@@ -1931,42 +1924,28 @@ describe('the repository of a trace', () => {
       expect(sessionIds(spans)).toEqual(['ses_1'])
     })
 
-    it('is the bare root session when a read never settles', async () => {
-      const discovery = createRepositoryDiscovery({
-        read: vi.fn(async () => new Promise<never>(() => {})),
-        state: createDiscoveryState(),
-      })
+    it('keeps the id it was given at the root’s first export, even when the checkout changes later in the trace', () => {
+      // #given a discovery whose answer changes once the first span is out
+      let answer: string | undefined = 'acme/widget'
+      const discovery = discovering(() => answer)
 
-      const spans = exportNested(discovery)
-
-      expect(spans.length).toBeGreaterThan(2)
-      expect(sessionIds(spans)).toEqual(['ses_1'])
-      await flush()
-    })
-
-    it('stays bare for the rest of a root session when the slug resolves after its first span exported', () => {
-      // #given a lookup that answers only once the first span is out
-      let answer: string | undefined
-      const discovery = discovering(() => () => answer)
-
-      // #when the first span exports bare and the repository resolves right after
+      // #when the repository is read at the first step and the checkout then changes
       const spans = exportNested(discovery, {
-        directories: DIRECTORIES,
         onExport: () => {
-          answer = 'acme/widget'
+          answer = 'acme/other'
         },
       })
 
-      // #then the root session never changes its id: no span is qualified, so the session never shows twice
+      // #then every span keeps the first answer: the session never shows under two ids
       expect(spans.length).toBeGreaterThan(2)
-      expect(sessionIds(spans)).toEqual(['ses_1'])
+      expect(sessionIds(spans)).toEqual(['acme/widget:ses_1'])
     })
 
     it('is decided again by a fresh pipeline, which is the per-process scope of the guarantee', () => {
-      // #given a root session exported bare, because discovery had not settled in the first process
-      const first = exportNested(discovering(() => () => undefined))
+      // #given a root session exported bare, because its checkout had no repository in the first process
+      const first = exportNested(discovering(() => undefined))
 
-      // #when it is resumed in a new pipeline whose discovery resolves before its export
+      // #when it is resumed in a new pipeline whose discovery resolves
       const second = exportNested(resolved)
 
       // #then the new process qualifies it: not a bug, the choice is not persisted
@@ -1977,7 +1956,7 @@ describe('the repository of a trace', () => {
     it('is the bare root session, and withholds the repository, when the slug holds a registered secret', () => {
       // #given a grammar-valid slug that contains a registered literal
       const known = createScrubber({extraSecrets: ['payments-repo']})
-      const leaky = discovering(() => () => 'acme/payments-repo')
+      const leaky = discovering(() => 'acme/payments-repo')
 
       // #when the trace is exported
       const spans = exportNested(leaky, {scrubber: known})
@@ -2004,5 +1983,110 @@ describe('the repository of a trace', () => {
       expect(spans.length).toBeGreaterThan(2)
       expect(sessionIds(spans)).toEqual(['fro-bot/agent:pr-1'])
     })
+  })
+})
+
+describe('sessions that start together in a new directory', () => {
+  let root: string
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), 'pipeline-concurrent-'))
+    mkdirSync(join(root, '.git'))
+    writeFileSync(join(root, '.git', 'config'), '[remote "origin"]\n\turl = https://github.com/acme/widget.git\n')
+  })
+  afterEach(() => {
+    rmSync(root, {recursive: true, force: true})
+  })
+
+  /** One small turn of a root session: a request, one step in `directory`, one answer. */
+  const turn = (sessionId: string, directory: string): Record<'begin' | 'run' | 'end', Observation[]> => ({
+    begin: [
+      {kind: 'execution.started', at: 1, sessionId},
+      {
+        kind: 'request',
+        at: 2,
+        sessionId,
+        requestKind: 'primary',
+        agent: 'build',
+        model: 'm',
+        provider: 'p',
+        content: {},
+      },
+    ],
+    run: [
+      {
+        kind: 'step.started',
+        at: 3,
+        started: 1,
+        sessionId,
+        messageId: `msg_${sessionId}`,
+        agent: 'build',
+        model: 'm',
+        provider: 'p',
+        directory,
+      },
+      {kind: 'output', at: 4, sessionId, messageId: `msg_${sessionId}`, part: 'text', text: 'answer'},
+    ],
+    end: [
+      {
+        kind: 'step.ended',
+        at: 5,
+        sessionId,
+        messageId: `msg_${sessionId}`,
+        finish: 'stop',
+        rawFinish: 'stop',
+        usage: {input: 1, output: 1, reasoning: 0, cacheRead: 0, cacheWrite: 0},
+        cost: 0,
+      },
+      {kind: 'execution.ended', at: 6, sessionId, outcome: 'succeeded'},
+    ],
+  })
+
+  it('qualifies every root’s session id from its first export, however many start at once', () => {
+    // #given several root sessions that all start in the same new directory before any of them has exported a span
+    const roots = ['ses_a', 'ses_b', 'ses_c', 'ses_d', 'ses_e', 'ses_f']
+    const turns = roots.map(id => turn(id, root))
+    const {sink, spans} = collectingSink()
+    const pipeline = createTracePipeline({sink, scrubber, repository: createRepositoryDiscovery()})
+
+    // #when their steps interleave, with nothing exported in between, and the trace then ends
+    for (const part of ['begin', 'run', 'end'] as const) {
+      for (const each of turns) for (const observation of each[part]) pipeline.observe(observation)
+    }
+    pipeline.stop()
+
+    // #then every root's spans carry `owner/repo:ses_…` and name the repository, on the first export and after
+    expect(spans.length).toBeGreaterThanOrEqual(roots.length)
+    for (const id of roots) {
+      const own = spans.filter(span => span.attributes['session.id'] === id)
+      expect(own.length).toBeGreaterThan(0)
+      for (const span of own) expect(span.attributes['langfuse.session.id']).toBe(`acme/widget:${id}`)
+    }
+    const labelledRoots = spans.filter(span => span.attributes['langfuse.trace.metadata.repository'] !== undefined)
+    expect(labelledRoots).toHaveLength(roots.length)
+    for (const span of labelledRoots) expect(span.attributes['langfuse.trace.metadata.repository']).toBe('acme/widget')
+  })
+
+  it('qualifies the first span that ever exports, not only the later ones', () => {
+    // #given a sink that records the session id of the very first span out
+    const first: unknown[] = []
+    const {sink: collecting} = collectingSink()
+    const sink: SpanSink = {
+      ...collecting,
+      export: span => {
+        first.push(span.attributes['langfuse.session.id'])
+        collecting.export(span)
+      },
+    }
+    const pipeline = createTracePipeline({sink, scrubber, repository: createRepositoryDiscovery()})
+    const each = turn('ses_a', root)
+
+    // #when
+    for (const part of ['begin', 'run', 'end'] as const)
+      for (const observation of each[part]) pipeline.observe(observation)
+    pipeline.stop()
+
+    // #then
+    expect(first.length).toBeGreaterThan(0)
+    expect(first[0]).toBe('acme/widget:ses_a')
   })
 })

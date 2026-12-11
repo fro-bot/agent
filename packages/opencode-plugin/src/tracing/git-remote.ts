@@ -2,17 +2,14 @@
  * The repository a local session works in, as the `owner/repo` of its checkout's `origin` remote on github.com.
  *
  * A DECLARED label, never an input to anything: a checkout can point `origin` anywhere, so only a validated slug is ever
- * returned, and the export scrubs it once more before it is attached. It is the `origin` url the checkout's own git files
- * DECLARE (read with `node:fs/promises` alone: no `git` process, no network, no resolving of includes or url rewrites), so it
- * is not a verified identity and not Git's effective url. Reading is asynchronous, under one monotonic deadline, and nothing
- * ever waits for it: every failure, and an answer that is not ready, leave the label unset.
+ * DECLARE (read with `node:fs` alone: no `git` process, no network, no resolving of includes or url rewrites), so it
+ * is not a verified identity and not Git's effective url. Reading is synchronous, so the answer is final the first time it is
+ * asked: a session knows its repository before its first span can export. Every failure leaves the label unset.
  */
 
 import {Buffer} from 'node:buffer'
-import {constants} from 'node:fs'
-import {open, realpath, type FileHandle} from 'node:fs/promises'
+import {closeSync, constants, fstatSync, openSync, readSync, realpathSync} from 'node:fs'
 import {dirname, isAbsolute, join, resolve} from 'node:path'
-import {performance} from 'node:perf_hooks'
 
 /** A remote longer than this is not a remote anyone typed. */
 const MAX_REMOTE_CHARS = 512
@@ -53,14 +50,8 @@ const MAX_CONFIG_BYTES = 64 * 1024
 const MAX_POINTER_BYTES = 4 * 1024
 /** How many parent directories are tried for a `.git`. A session may start in a subdirectory of its checkout. */
 const MAX_PARENTS = 32
-/** The one budget discovery has for a directory, all of it. Past it the answer is "none". */
-export const DISCOVERY_BUDGET_MS = 250
-/** How long a directory whose read ran out of time is left alone, from the moment that read settled. */
-export const TIMEOUT_COOLDOWN_MS = 30_000
-/** How many directories the cooldown remembers. A server sees a handful of projects; this only bounds a pathological run. */
-export const MAX_COOLDOWN_DIRECTORIES = 256
 
-// `O_NONBLOCK` and `O_NOFOLLOW` do not exist on every platform. Without both, a named pipe could hold a file thread for as long
+// `O_NONBLOCK` and `O_NOFOLLOW` do not exist on every platform. Without both, a named pipe could hold the process for as long
 // as it lives and a symlink could be followed, so discovery is off there rather than done with weaker flags.
 /** The flags of the one open discovery makes, or `undefined` where they are not all available. Read at each use, not once. */
 function safeOpenFlags(): number | undefined {
@@ -75,69 +66,61 @@ interface Bounded {
   readonly truncated: boolean
 }
 
-/** What a path turned out to be, decided on ONE open handle: there is no check of the path by name before the open. */
+/** What a path turned out to be, decided on ONE open descriptor: there is no check of the path by name before the open. */
 type Probe =
   | {readonly kind: 'missing'}
   | {readonly kind: 'unreadable'}
   | {readonly kind: 'directory'}
-  | {readonly kind: 'timeout'}
   | {readonly kind: 'file'; readonly content: Bounded}
 
-/** How a read ended. `timeout` is not a failure to find: the deadline passed, so nothing it held can be used. */
-export type ReadResult =
-  {readonly kind: 'found'; readonly url: string} | {readonly kind: 'absent'} | {readonly kind: 'timeout'}
-
-const NEVER_EXPIRES = (): boolean => false
+/** The first `limit` bytes of the open file behind `descriptor`, and whether it had more. Asks for at most `limit + 1` bytes in all. */
+function readBounded(descriptor: number, limit: number): Bounded {
+  // One byte more than the bound says whether there was more.
+  const buffer = Buffer.alloc(limit + 1)
+  let total = 0
+  while (total <= limit) {
+    const count = readSync(descriptor, buffer, total, limit + 1 - total, total)
+    if (count === 0) break
+    total += count
+  }
+  return {text: buffer.toString('utf8', 0, Math.min(total, limit)), truncated: total > limit}
+}
 
 /**
  * Opens `path` once and says what it is, reading it only if it is a regular file (the first `limit` bytes).
  *
  * The open is `O_RDONLY | O_NONBLOCK | O_NOFOLLOW`: a named pipe opens at once instead of waiting for a writer (a wait would hold
- * one of the few threads the runtime does file work on, for as long as the pipe lives), and a symlink is refused, so nothing but the
- * path's own file is ever read. The kind comes from `fstat` of the handle, never from a look at the path before the open, so
+ * the whole process, since this is synchronous, for as long as the pipe lives), and a symlink is refused, so nothing but the
+ * path's own file is ever read. The kind comes from `fstat` of the descriptor, never from a look at the path before the open, so
  * there is no gap for the path to change in: a pipe, a directory or any other kind of file is closed unread. A missing path is
- * `missing`; every other failure is `unreadable`.
- *
- * `expired` is asked after every await, before the result is classified, as a success or as a failure: an answer that came in
- * after the deadline is a `timeout`, never a file and never an absence. The handle is always closed, and the close is awaited, so
- * the caller's work has settled only when the descriptor is gone. Never throws.
+ * `missing`; every other failure is `unreadable`. The descriptor is always closed. Never throws.
  */
-async function probe(path: string, limit: number, expired: () => boolean): Promise<Probe> {
-  let handle: FileHandle | undefined
+function probe(path: string, limit: number): Probe {
+  let descriptor: number | undefined
   try {
     const flags = safeOpenFlags()
     if (flags === undefined) return {kind: 'unreadable'}
-    // A slow close of the previous probe's handle can end past the deadline: then no new open is started.
-    if (expired()) return {kind: 'timeout'}
-    handle = await open(path, flags)
-    if (expired()) return {kind: 'timeout'}
-    const stats = await handle.stat()
-    if (expired()) return {kind: 'timeout'}
+    descriptor = openSync(path, flags)
+    const stats = fstatSync(descriptor)
     if (stats.isDirectory()) return {kind: 'directory'}
     if (!stats.isFile()) return {kind: 'unreadable'}
-    // One byte more than the bound says whether there was more.
-    const buffer = Buffer.alloc(limit + 1)
-    const {bytesRead} = await handle.read(buffer, 0, limit + 1, 0)
-    if (expired()) return {kind: 'timeout'}
-    return {
-      kind: 'file',
-      content: {text: buffer.toString('utf8', 0, Math.min(bytesRead, limit)), truncated: bytesRead > limit},
-    }
+    return {kind: 'file', content: readBounded(descriptor, limit)}
   } catch (error) {
-    if (expired()) return {kind: 'timeout'}
     return {kind: (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'missing' : 'unreadable'}
   } finally {
-    try {
-      await handle?.close()
-    } catch {
-      // Nothing more can be done with a descriptor that will not close.
+    if (descriptor !== undefined) {
+      try {
+        closeSync(descriptor)
+      } catch {
+        // Nothing more can be done with a descriptor that will not close.
+      }
     }
   }
 }
 
-/** The first `limit` bytes of a REGULAR file as text, or `undefined` for anything else or any failure. Never throws, never waits. */
-export async function readRegularFile(path: string, limit: number): Promise<Bounded | undefined> {
-  const found = await probe(path, limit, NEVER_EXPIRES)
+/** The first `limit` bytes of a REGULAR file as text, or `undefined` for anything else or any failure. Never throws, never waits on a pipe. */
+export function readRegularFile(path: string, limit: number): Bounded | undefined {
+  const found = probe(path, limit)
   return found.kind === 'file' ? found.content : undefined
 }
 
@@ -167,9 +150,8 @@ function gitdirPointer(checkout: string, content: Bounded): string | undefined {
  * that exists but is not a plain, whole, single-line file (a named pipe, a link, a directory, a cut or doubled file) leaves the
  * config's place unknown, and the answer is `undefined`: the git directory's own `config` is not the one git would use.
  */
-async function configPathOf(gitDirectory: string, expired: () => boolean): Promise<string | 'timeout' | undefined> {
-  const found = await probe(join(gitDirectory, 'commondir'), MAX_POINTER_BYTES, expired)
-  if (found.kind === 'timeout') return 'timeout'
+function configPathOf(gitDirectory: string): string | undefined {
+  const found = probe(join(gitDirectory, 'commondir'), MAX_POINTER_BYTES)
   if (found.kind === 'missing') return join(gitDirectory, 'config')
   if (found.kind !== 'file') return undefined
   const common = singleLine(found.content)
@@ -312,164 +294,65 @@ function originUrlOf(config: Bounded): string | undefined {
  * What the `origin` of the checkout that holds `directory` declares: `.git` as a directory, or as a file naming a `gitdir` (a
  * linked worktree's `commondir` is followed for the config), found in `directory`'s physical path or one of its parents.
  *
- * `deadline` is a `performance.now()` time. It is checked after every await, before a result is classified, and once more before
- * the answer is returned: past it the result is `timeout` and nothing found is used. Any other failure is `absent`. Every path is
- * opened once and read through that handle only if it is a regular file (see `probe`); a `.git` that is a symlink is not
- * followed, and the starting directory is resolved to its physical path first, so `..` and links in it cannot lead somewhere else.
- * Never throws.
+ * Synchronous, and so final: the answer is the answer the first time it is asked. Every path is opened once and read through that
+ * handle only if it is a regular file (see `probe`); a `.git` that is a symlink is not followed, and the starting directory is
+ * resolved to its physical path first, so `..` and links in it cannot lead somewhere else. Any failure is `undefined`. Never throws.
  */
-export async function readOriginRemote(
-  directory: string,
-  deadline: number = Number.POSITIVE_INFINITY,
-): Promise<ReadResult> {
-  const expired = (): boolean => performance.now() > deadline
-  const ended = (result: ReadResult): ReadResult => (expired() ? {kind: 'timeout'} : result)
-  const ABSENT: ReadResult = {kind: 'absent'}
-  if (safeOpenFlags() === undefined) return ABSENT
+export function readOriginRemote(directory: string): string | undefined {
+  if (safeOpenFlags() === undefined) return undefined
   try {
-    if (expired()) return {kind: 'timeout'}
     let current: string
     try {
-      current = await realpath(resolve(directory))
+      current = realpathSync.native(resolve(directory))
     } catch {
-      return ended(ABSENT)
+      return undefined
     }
     for (let depth = 0; depth <= MAX_PARENTS; depth += 1) {
-      if (expired()) return {kind: 'timeout'}
-      const dotGit = await probe(join(current, '.git'), MAX_POINTER_BYTES, expired)
-      if (dotGit.kind === 'timeout') return {kind: 'timeout'}
-      if (dotGit.kind === 'unreadable') return ended(ABSENT)
+      const dotGit = probe(join(current, '.git'), MAX_POINTER_BYTES)
+      if (dotGit.kind === 'unreadable') return undefined
       if (dotGit.kind !== 'missing') {
         const gitDirectory =
           dotGit.kind === 'directory' ? join(current, '.git') : gitdirPointer(current, dotGit.content)
-        if (gitDirectory === undefined) return ended(ABSENT)
-        const configPath = await configPathOf(gitDirectory, expired)
-        if (configPath === 'timeout') return {kind: 'timeout'}
-        if (configPath === undefined) return ended(ABSENT)
-        const config = await probe(configPath, MAX_CONFIG_BYTES, expired)
-        if (config.kind === 'timeout') return {kind: 'timeout'}
-        if (config.kind !== 'file') return ended(ABSENT)
-        const url = originUrlOf(config.content)
-        return ended(url === undefined ? ABSENT : {kind: 'found', url})
+        if (gitDirectory === undefined) return undefined
+        const configPath = configPathOf(gitDirectory)
+        if (configPath === undefined) return undefined
+        const config = probe(configPath, MAX_CONFIG_BYTES)
+        return config.kind === 'file' ? originUrlOf(config.content) : undefined
       }
       const parent = dirname(current)
-      if (parent === current) return ended(ABSENT)
+      if (parent === current) return undefined
       current = parent
     }
-    return ended(ABSENT)
+    return undefined
   } catch {
-    return ended(ABSENT)
+    return undefined
   }
 }
 
-/** The slug of a directory's checkout once the read has finished with one, `undefined` until then and for good if it never does. */
-export type RepositoryLookup = () => string | undefined
-
 export interface RepositoryDiscovery {
   /**
-   * Starts discovery for `directory` and returns at once with a lookup of its answer, or `undefined` when no read was started:
-   * the process's one slot is taken, or the directory timed out lately. Nothing is queued and nothing is cached: every call that
-   * gets the slot reads the checkout again, so an origin that changed is seen by the next trace.
+   * The `owner/repo` of the github.com `origin` the checkout holding `directory` declares, read now, or `undefined` for no
+   * repository (no checkout, no github.com origin, or any read error). Never throws. Nothing is cached here: every call reads the
+   * checkout again.
    */
-  readonly discover: (directory: string) => RepositoryLookup | undefined
-}
-
-/** What every discovery in the process shares: the one read in flight, and the directories that timed out lately. */
-export interface SharedState {
-  busy: boolean
-  /** Directory to the time (`performance.now()`) its cooldown ends. Oldest first. */
-  readonly cooldown: Map<string, number>
-}
-
-/**
- * One slot for the whole process, across every location and every reload of the plugin (a reload evaluates this module again,
- * so the state hangs off the global object): file work runs on the runtime's shared threads (four by default, shared with
- * everything else OpenCode does), and a read on a stalled mount holds one for as long as the mount stalls, so there is one read
- * in flight at a time, held until it has really settled and its handle is closed.
- */
-const SHARED_KEY = Symbol.for('fro-bot.opencode-plugin.repository-discovery')
-
-const isSharedState = (value: unknown): value is SharedState =>
-  typeof value === 'object' && value !== null && typeof Reflect.get(value, 'busy') === 'boolean'
-
-/** A state of its own: a test's slot and cooldown, apart from the process's. */
-export const createDiscoveryState = (): SharedState => ({busy: false, cooldown: new Map()})
-
-function sharedState(): SharedState {
-  const existing: unknown = Reflect.get(globalThis, SHARED_KEY)
-  if (isSharedState(existing)) return existing
-  const created = createDiscoveryState()
-  Reflect.set(globalThis, SHARED_KEY, created)
-  return created
+  readonly discover: (directory: string) => string | undefined
 }
 
 export function createRepositoryDiscovery(
   options: {
     /** How a directory is read. Tests replace it; production reads the checkout's git files. */
-    readonly read?: (directory: string, deadline: number) => Promise<ReadResult>
-    readonly budgetMs?: number
-    readonly cooldownMs?: number
-    readonly now?: () => number
-    /** Replaces the process-wide state, so a test has its own slot. */
-    readonly state?: SharedState
+    readonly read?: (directory: string) => string | undefined
   } = {},
 ): RepositoryDiscovery {
-  const budgetMs = options.budgetMs ?? DISCOVERY_BUDGET_MS
-  const cooldownMs = options.cooldownMs ?? TIMEOUT_COOLDOWN_MS
-  const now = options.now ?? (() => performance.now())
   const read = options.read ?? readOriginRemote
-  const state = options.state ?? sharedState()
-
-  const coolDown = (directory: string): void => {
-    state.cooldown.delete(directory)
-    state.cooldown.set(directory, now() + cooldownMs)
-    while (state.cooldown.size > MAX_COOLDOWN_DIRECTORIES) {
-      const oldest = state.cooldown.keys().next()
-      if (oldest.done === true) break
-      state.cooldown.delete(oldest.value)
-    }
-  }
-
-  const coolingDown = (directory: string): boolean => {
-    const until = state.cooldown.get(directory)
-    if (until === undefined) return false
-    if (now() < until) return true
-    state.cooldown.delete(directory)
-    return false
-  }
-
   return {
     discover: directory => {
-      if (safeOpenFlags() === undefined || state.busy || coolingDown(directory)) return undefined
-      state.busy = true
-      // The result cell holds the answer and nothing else: not the trace, not the pipeline.
-      const cell: {slug: string | undefined} = {slug: undefined}
-      const deadline = now() + budgetMs
-      const settle = (result: ReadResult | undefined): void => {
-        // Checked again here, before anything is published: a result that arrives late is discarded whatever it says, and the
-        // directory is left alone for a while. A read that failed outright (`undefined`) inside its budget is retried by the next trace.
-        if (result?.kind === 'timeout' || now() > deadline) {
-          coolDown(directory)
-          return
-        }
-        if (result?.kind === 'found') cell.slug = slugFromRemote(result.url)
+      try {
+        const url = read(directory)
+        return url === undefined ? undefined : slugFromRemote(url)
+      } catch {
+        return undefined
       }
-      // The slot opens only after the read has settled, however long that takes: a read past its deadline is still on a thread.
-      Promise.resolve()
-        .then(async () => read(directory, deadline))
-        .then(
-          result => {
-            settle(result)
-          },
-          () => {
-            settle(undefined)
-          },
-        )
-        .finally(() => {
-          state.busy = false
-        })
-        .catch(() => {})
-      return () => cell.slug
     },
   }
 }
