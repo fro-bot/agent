@@ -2214,4 +2214,38 @@ describe('sessions that start together in a new directory', () => {
     expect(asked).toEqual([root])
     expect(JSON.stringify(spans)).not.toContain(root)
   })
+
+  it('keeps a bare root bare, with no repository, when 1,024 other sessions fill the cache before its first located step', async () => {
+    // #given a root whose retry exported bare, because no directory had reached it
+    const {sink, spans} = collectingSink()
+    const pipeline = createTracePipeline({sink, scrubber, repository: createRepositoryDiscovery()})
+    const turn = retryTurn(undefined)
+    for (const observation of turn.before) pipeline.observe(observation)
+    await flush()
+    expect(spans.length).toBeGreaterThan(0)
+
+    // #when 1,024 other sessions start steps in a checkout (each decides its repository), a batch at a time so none is dropped
+    for (let batch = 0; batch < 8; batch += 1) {
+      for (let index = 0; index < 128; index += 1) {
+        pipeline.observe({
+          kind: 'step.started',
+          at: 10,
+          sessionId: `ses_other_${batch * 128 + index}`,
+          messageId: 'msg_other',
+          directory: root,
+        })
+      }
+      await flush()
+    }
+    // #and only then does the root's first located step arrive
+    for (const observation of turn.after) pipeline.observe(observation)
+    pipeline.stop()
+
+    // #then the root and every one of its spans stay bare and carry no repository: one decision, locked at the first export
+    const own = spans.filter(span => span.attributes['session.id'] === 'ses_probe')
+    expect(own.length).toBeGreaterThan(1)
+    for (const span of own) expect(span.attributes['langfuse.session.id']).toBe('ses_probe')
+    expect(own.filter(span => span.attributes['langfuse.trace.metadata.repository'] !== undefined)).toEqual([])
+    expect(own.some(span => span.parentSpanId === undefined)).toBe(true)
+  })
 })

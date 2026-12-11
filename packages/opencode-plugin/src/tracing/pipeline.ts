@@ -233,8 +233,21 @@ export function createTracePipeline(options: TracePipelineOptions): TracePipelin
     ids: options.ids ?? randomIds(),
     ...(options.modelLimits === undefined ? {} : {limits: options.modelLimits}),
   })
-  /** Each session's repository slug (or `undefined`: none), read at its first step. Bounded: the oldest is forgotten first. */
+  /**
+   * Each session's repository slug (or `undefined`: none), read at the first observation that carried a directory, and kept only
+   * until its root's first export locks it (see `locks`). Bounded: the oldest is forgotten first. A decision lost here before the
+   * lock is a decision of none, which is a complete one: nothing exported depends on this map once a root is locked.
+   */
   const repositories = new Map<string, string | undefined>()
+  /**
+   * A local root's one locked decision, made at its first export and covering BOTH exported fields: the repository metadata is
+   * its slug and the Langfuse session id is derived from it (`owner/repo:<root>`, or the bare root id for none). One entry, one
+   * eviction: the two can never disagree, whatever else is evicted from `repositories`. It holds as long as the entry stays
+   * cached in this pipeline (the OpenCode process; up to 1,024 roots). Not persisted: a restart, or the eviction of this entry
+   * itself, decides again, so a resumed session can land under a different id (with the repository that matches it). A read
+   * refreshes the entry so an active session is not the one forgotten.
+   */
+  const locks = new Map<string, {readonly slug: string | undefined}>()
   const {repository} = options
   const attributeOptions: AttributeOptions = {
     identity: options.identity,
@@ -264,14 +277,14 @@ export function createTracePipeline(options: TracePipelineOptions): TracePipelin
     }
   }
   /**
-   * A session's repository is decided once, and for good, no later than its root's first export, and always on the spot
-   * (discovery is synchronous): at the first observation that carries a directory (a hook's, or a step's), or as none when
-   * nothing has by then (see `exportRecord`). A step with no directory also ends it as none, though a hook's missing one does
+   * A session's repository is decided once, on the spot (discovery is synchronous), at the first observation that carries a
+   * directory (a hook's, or a step's), and in any case no later than its root's first export, which locks it (see `lockRoot`: a
+   * root with nothing decided by then is locked as none, and a later directory changes nothing). A step with no directory also ends it as none, though a hook's missing one does
    * not. `undefined` is an answer, not a retry: no usable directory, no github.com origin, or a read that failed or threw. Called
    * only for an observation the inbox has admitted, so a discarded one reads nothing and keeps no key.
    */
   function decideRepository(located: Located): void {
-    if (repository === undefined || repositories.has(located.sessionId)) return
+    if (repository === undefined || repositories.has(located.sessionId) || locks.has(located.sessionId)) return
     if (located.directory === undefined && !located.step) return
     settleRepository(located.sessionId, located.directory)
   }
@@ -288,28 +301,22 @@ export function createTracePipeline(options: TracePipelineOptions): TracePipelin
       if (oldest.done !== true) repositories.delete(oldest.value)
     }
   }
-  /**
-   * Local mode: a root session's Langfuse session id, decided at its first export and stable only while that decision stays
-   * cached in this pipeline (the OpenCode process). `owner/repo:<root>` if the slug was known then, else `undefined` (the bare
-   * root id). Not persisted: a restart or an eviction decides it again, so a resumed session can land under a different id.
-   * Bounded like `repositories`; a read refreshes its entry so an active session is not the one forgotten. Action mode keeps the
-   * launcher's id.
-   */
-  const localSessionIds = new Map<string, string | undefined>()
+  /** Local mode: the Langfuse session id a locked slug gives a root: `owner/repo:<root>`, or `undefined` (the bare root id). Action mode keeps the launcher's id. */
   function localSessionId(rootSessionId: string, slug: string | undefined): string | undefined {
     if (options.identity !== undefined || options.sessionId !== undefined) return undefined
-    const decided = localSessionIds.has(rootSessionId)
-      ? localSessionIds.get(rootSessionId)
-      : slug === undefined
-        ? undefined
-        : `${slug}:${rootSessionId}`
-    localSessionIds.delete(rootSessionId)
-    localSessionIds.set(rootSessionId, decided)
-    if (localSessionIds.size > MAX_SESSION_LOOKUPS) {
-      const oldest = localSessionIds.keys().next()
-      if (oldest.done !== true) localSessionIds.delete(oldest.value)
+    return slug === undefined ? undefined : `${slug}:${rootSessionId}`
+  }
+  /** The root's locked decision, made now from what has been decided so far if this is its first export (nothing decided is none). */
+  function lockRoot(rootSessionId: string): {readonly slug: string | undefined} {
+    const locked = locks.get(rootSessionId) ?? {slug: repositories.get(rootSessionId)}
+    repositories.delete(rootSessionId)
+    locks.delete(rootSessionId)
+    locks.set(rootSessionId, locked)
+    if (locks.size > MAX_SESSION_LOOKUPS) {
+      const oldest = locks.keys().next()
+      if (oldest.done !== true) locks.delete(oldest.value)
     }
-    return decided
+    return locked
   }
   /** Observations waiting for the model, each with the raw text it holds against `maxInboxChars`. */
   const inbox: {readonly observation: Observation; readonly chars: number}[] = []
@@ -482,12 +489,10 @@ export function createTracePipeline(options: TracePipelineOptions): TracePipelin
 
   function exportRecord(record: SpanRecord): void {
     try {
-      // The repository is decided here at the latest, from nothing if no directory has been seen (a decision that is none for
-      // good): a root's first export is when its Langfuse session id locks, and the repository must not be learned after it.
-      if (repository !== undefined && !repositories.has(record.rootSessionId))
-        settleRepository(record.rootSessionId, undefined)
-      // From the root session's own directory alone (a child's directory is never the trace's); only a root span uses it.
-      const slug = repositories.get(record.rootSessionId)
+      // A root's first export locks its decision, from nothing if no directory has been seen (none, for good): the repository
+      // metadata and the session id both come from that lock, never from what is decided later. From the root session's own
+      // directory alone (a child's directory is never the trace's); only a root span uses it.
+      const {slug} = lockRoot(record.rootSessionId)
       const sessionId = localSessionId(record.rootSessionId, slug)
       options.sink.export(
         toExportSpan(
