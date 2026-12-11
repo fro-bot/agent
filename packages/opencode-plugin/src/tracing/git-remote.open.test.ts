@@ -1,146 +1,118 @@
-/** How discovery touches a path: one non-blocking, non-following open, a stat of that handle, and no read of anything but a plain file. */
-
-import type {FileHandle} from 'node:fs/promises'
+/** How discovery touches a path: one non-blocking, non-following open, an fstat of that descriptor, and no read of anything but a plain file. */
 
 import {execFileSync} from 'node:child_process'
+import * as fs from 'node:fs'
 import {constants, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync} from 'node:fs'
-import * as fsPromises from 'node:fs/promises'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import process from 'node:process'
 
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest'
 
-import {createDiscoveryState, createRepositoryDiscovery, readOriginRemote, readRegularFile} from './git-remote.js'
+import {createRepositoryDiscovery, readOriginRemote, readRegularFile} from './git-remote.js'
 
-/** Every handle the code under test opened, with its `read` watched. */
-const handles: FileHandle[] = []
-
-/** Where a test makes a filesystem call slow: the time each stage takes before or after the real call, and the flags the host lacks. */
-interface Lag {
-  after: Record<string, number>
+/** What a test changes about the host: the `O_NOFOLLOW` flag it reports (a host without one reads it as undefined or 0). */
+interface Host {
   noFollow: number | undefined
 }
-const lag = vi.hoisted((): Lag => ({after: {}, noFollow: undefined}))
-const pause = async (stage: string): Promise<void> => {
-  const ms = lag.after[stage]
-  if (ms !== undefined) await new Promise<void>(resolve => setTimeout(resolve, ms))
-}
+const host = vi.hoisted((): Host => ({noFollow: undefined}))
 
 vi.mock('node:fs', async importOriginal => {
   const actual = await importOriginal<typeof import('node:fs')>()
   return {
     ...actual,
-    // A host without `O_NOFOLLOW` reads it as undefined (or 0).
     constants: new Proxy(
       {...actual.constants},
       {
         get: (target, key, receiver): unknown =>
-          key === 'O_NOFOLLOW' && lag.noFollow !== undefined ? lag.noFollow : Reflect.get(target, key, receiver),
+          key === 'O_NOFOLLOW' && host.noFollow !== undefined ? host.noFollow : Reflect.get(target, key, receiver),
       },
     ),
+    // Pass-through spies: the real call runs, and the test sees how it was made.
+    openSync: vi.fn(actual.openSync),
+    fstatSync: vi.fn(actual.fstatSync),
+    readSync: vi.fn(actual.readSync),
+    closeSync: vi.fn(actual.closeSync),
+    // Checking a path and then opening it is a race: nothing may stat a path by name.
+    lstatSync: vi.fn(actual.lstatSync),
+    statSync: vi.fn(actual.statSync),
+    existsSync: vi.fn(actual.existsSync),
+    accessSync: vi.fn(actual.accessSync),
   }
 })
 
-vi.mock('node:fs/promises', async importOriginal => {
-  const actual = await importOriginal<typeof import('node:fs/promises')>()
-  return {
-    ...actual,
-    // Checking a path and then opening it is a race: nothing may stat a path by name any more.
-    lstat: vi.fn(actual.lstat),
-    stat: vi.fn(actual.stat),
-    realpath: vi.fn(async (...args: Parameters<typeof actual.realpath>) => {
-      try {
-        return await actual.realpath(...args)
-      } finally {
-        await pause('realpath')
-      }
-    }),
-    open: vi.fn(async (...args: Parameters<typeof actual.open>) => {
-      try {
-        const handle = await actual.open(...args)
-        const stat = handle.stat.bind(handle)
-        const read = handle.read.bind(handle) as (...readArgs: unknown[]) => Promise<unknown>
-        vi.spyOn(handle, 'stat').mockImplementation(async (...statArgs: Parameters<typeof stat>) => {
-          try {
-            return await stat(...statArgs)
-          } finally {
-            await pause('stat')
-          }
-        })
-        vi.spyOn(handle, 'read').mockImplementation((async (...readArgs: unknown[]) => {
-          try {
-            return await read(...readArgs)
-          } finally {
-            await pause('read')
-          }
-        }) as typeof handle.read)
-        vi.spyOn(handle, 'close')
-        handles.push(handle)
-        return handle
-      } finally {
-        await pause('open')
-      }
-    }),
-  }
-})
+const GIT_CONFIG = '[remote "origin"]\n\turl = https://github.com/acme/widget.git\n'
 
 describe('how discovery touches a path', () => {
   let root: string
 
   beforeEach(() => {
     root = mkdtempSync(join(tmpdir(), 'git-remote-open-'))
-    handles.length = 0
-    lag.after = {}
-    lag.noFollow = undefined
-    vi.mocked(fsPromises.open).mockClear()
-    vi.mocked(fsPromises.lstat).mockClear()
-    vi.mocked(fsPromises.stat).mockClear()
+    host.noFollow = undefined
+    vi.mocked(fs.openSync).mockClear()
+    vi.mocked(fs.fstatSync).mockClear()
+    vi.mocked(fs.readSync).mockClear()
+    vi.mocked(fs.closeSync).mockClear()
+    vi.mocked(fs.lstatSync).mockClear()
+    vi.mocked(fs.statSync).mockClear()
+    vi.mocked(fs.existsSync).mockClear()
+    vi.mocked(fs.accessSync).mockClear()
   })
   afterEach(() => {
     rmSync(root, {recursive: true, force: true})
   })
 
-  it('opens a regular file once, without blocking or following a link, and reads it through that handle', async () => {
+  /** The descriptors the code under test opened, in order. */
+  const opened = (): number[] =>
+    vi
+      .mocked(fs.openSync)
+      .mock.results.filter(result => result.type === 'return')
+      .map(result => result.value)
+
+  it('opens a regular file once, without blocking or following a link, and reads it through that descriptor', () => {
     // #given
     const path = join(root, 'file')
     writeFileSync(path, 'hello')
 
     // #then
-    await expect(readRegularFile(path, 1_024)).resolves.toEqual({text: 'hello', truncated: false})
-    expect(fsPromises.open).toHaveBeenCalledTimes(1)
-    const flags = vi.mocked(fsPromises.open).mock.calls[0]?.[1] as number
+    expect(readRegularFile(path, 1_024)).toEqual({text: 'hello', truncated: false})
+    expect(fs.openSync).toHaveBeenCalledTimes(1)
+    const flags = vi.mocked(fs.openSync).mock.calls[0]?.[1] as number
     expect(flags & constants.O_NONBLOCK).toBe(constants.O_NONBLOCK)
     expect(flags & constants.O_NOFOLLOW).toBe(constants.O_NOFOLLOW)
     expect(flags & (constants.O_WRONLY | constants.O_RDWR)).toBe(0)
-    expect(handles[0]?.read).toHaveBeenCalledTimes(1)
+    const [descriptor] = opened()
+    expect(fs.fstatSync).toHaveBeenCalledWith(descriptor)
+    expect(vi.mocked(fs.readSync).mock.calls.every(call => call[0] === descriptor)).toBe(true)
   })
 
-  it('never looks at a path by name: no lstat, no stat', async () => {
+  it('never looks at a path by name: no lstat, no stat, no exists, no access', () => {
     // #given a checkout, read end to end
     mkdirSync(join(root, '.git'))
-    writeFileSync(join(root, '.git', 'config'), '[remote "origin"]\n\turl = https://github.com/acme/widget.git\n')
+    writeFileSync(join(root, '.git', 'config'), GIT_CONFIG)
 
     // #then
-    await expect(readOriginRemote(root)).resolves.toEqual({kind: 'found', url: 'https://github.com/acme/widget.git'})
-    expect(fsPromises.lstat).not.toHaveBeenCalled()
-    expect(fsPromises.stat).not.toHaveBeenCalled()
+    expect(readOriginRemote(root)).toBe('https://github.com/acme/widget.git')
+    expect(fs.lstatSync).not.toHaveBeenCalled()
+    expect(fs.statSync).not.toHaveBeenCalled()
+    expect(fs.existsSync).not.toHaveBeenCalled()
+    expect(fs.accessSync).not.toHaveBeenCalled()
   })
 
-  it.skipIf(process.platform === 'win32')('opens a named pipe without waiting and never reads it', async () => {
+  it.skipIf(process.platform === 'win32')('opens a named pipe without waiting and never reads it', () => {
     // #given a named pipe
     const path = join(root, 'pipe')
     execFileSync('mkfifo', [path])
 
-    // #when
-    await expect(readRegularFile(path, 1_024)).resolves.toBeUndefined()
+    // #when (a blocking open would hang here: this returning is the proof it was opened non-blocking)
+    expect(readRegularFile(path, 1_024)).toBeUndefined()
 
-    // #then it was opened (non-blocking, so at once) and turned away on its handle's stat, unread
-    expect(fsPromises.open).toHaveBeenCalledTimes(1)
-    expect(handles[0]?.read).not.toHaveBeenCalled()
+    // #then it was opened once and turned away on its descriptor's fstat, unread
+    expect(fs.openSync).toHaveBeenCalledTimes(1)
+    expect(fs.readSync).not.toHaveBeenCalled()
   })
 
-  it('never reads a directory, and does not follow a symlink', async () => {
+  it('never reads a directory, and does not follow a symlink', () => {
     // #given a directory and a link to a real file
     const directory = join(root, 'dir')
     mkdirSync(directory)
@@ -148,128 +120,131 @@ describe('how discovery touches a path', () => {
     symlinkSync(join(root, 'real'), join(root, 'link'))
 
     // #then
-    await expect(readRegularFile(directory, 1_024)).resolves.toBeUndefined()
-    await expect(readRegularFile(join(root, 'link'), 1_024)).resolves.toBeUndefined()
-    await expect(readRegularFile(join(root, 'missing'), 1_024)).resolves.toBeUndefined()
-    for (const handle of handles) expect(handle.read).not.toHaveBeenCalled()
+    expect(readRegularFile(directory, 1_024)).toBeUndefined()
+    expect(readRegularFile(join(root, 'link'), 1_024)).toBeUndefined()
+    expect(readRegularFile(join(root, 'missing'), 1_024)).toBeUndefined()
+    expect(fs.readSync).not.toHaveBeenCalled()
   })
 
-  it('opens nothing once the budget is spent', async () => {
-    // #given a readable checkout and a deadline already behind us
-    mkdirSync(join(root, '.git'))
-    writeFileSync(join(root, '.git', 'config'), '[remote "origin"]\n\turl = https://github.com/acme/widget.git\n')
+  it('never asks for more than the bound and one byte, however large the file is', () => {
+    // #given a file of 10 KiB and a bound of 1 KiB
+    const path = join(root, 'big')
+    writeFileSync(path, 'x'.repeat(10 * 1_024))
 
-    // #then
-    await expect(readOriginRemote(root, performance.now() - 1)).resolves.toEqual({kind: 'timeout'})
-    expect(fsPromises.open).not.toHaveBeenCalled()
+    // #when
+    const content = readRegularFile(path, 1_024)
+
+    // #then it says it was cut, and the reads together asked for at most bound + 1 bytes
+    expect(content).toEqual({text: 'x'.repeat(1_024), truncated: true})
+    const asked = vi.mocked(fs.readSync).mock.calls.reduce((sum, call) => sum + Number((call as unknown[])[3]), 0)
+    expect(asked).toBeLessThanOrEqual(1_024 + 1)
   })
-  describe('one deadline, checked after every await and before anything is classified', () => {
-    const REMOTE = 'https://github.com/acme/widget.git'
-    const checkout = (): void => {
-      mkdirSync(join(root, '.git'))
-      writeFileSync(join(root, '.git', 'config'), `[remote "origin"]\n\turl = ${REMOTE}\n`)
+
+  it('reads a file that is exactly the bound whole, not cut', () => {
+    const path = join(root, 'exact')
+    writeFileSync(path, 'x'.repeat(1_024))
+
+    expect(readRegularFile(path, 1_024)).toEqual({text: 'x'.repeat(1_024), truncated: false})
+  })
+
+  it('keeps reading when a read returns less than was asked, up to the bound', async () => {
+    // #given a read that hands back three bytes at a time
+    const path = join(root, 'slow')
+    writeFileSync(path, 'abcdefghij')
+    const actual = await vi.importActual<typeof import('node:fs')>('node:fs')
+    vi.mocked(fs.readSync).mockImplementation(((
+      descriptor: number,
+      buffer: Uint8Array,
+      offset: number,
+      length: number,
+      position: number,
+    ) => actual.readSync(descriptor, buffer, offset, Math.min(length, 3), position)) as typeof fs.readSync)
+
+    try {
+      // #then the whole file is still read, and one past the bound is still seen
+      expect(readRegularFile(path, 1_024)).toEqual({text: 'abcdefghij', truncated: false})
+      expect(readRegularFile(path, 4)).toEqual({text: 'abcd', truncated: true})
+    } finally {
+      vi.mocked(fs.readSync).mockImplementation(actual.readSync)
     }
-    const withBudget = (ms: number): number => performance.now() + ms
+  })
 
-    it('finds the origin when every stage is slow but the deadline holds', async () => {
-      checkout()
-      lag.after = {realpath: 5, open: 5, stat: 5, read: 5}
+  describe('every descriptor is closed, once, whatever happened to it', () => {
+    it('after a read', () => {
+      writeFileSync(join(root, 'file'), 'hello')
+      readRegularFile(join(root, 'file'), 1_024)
 
-      await expect(readOriginRemote(root, withBudget(2_000))).resolves.toEqual({kind: 'found', url: REMOTE})
+      expect(vi.mocked(fs.closeSync).mock.calls.map(call => call[0])).toEqual(opened())
     })
 
-    it.each(['realpath', 'open', 'stat', 'read'])(
-      'is a timeout, not a find, when the %s call returns after the deadline',
-      async stage => {
-        // #given a readable checkout and one stage that takes longer than the budget
-        checkout()
-        lag.after = {[stage]: 80}
-
-        // #then what it read is not used
-        await expect(readOriginRemote(root, withBudget(40))).resolves.toEqual({kind: 'timeout'})
-      },
-    )
-
-    it('is a timeout, not an absence, when a failure arrives after the deadline', async () => {
-      // #given a directory with no checkout, whose open of `.git` fails with ENOENT late
-      lag.after = {open: 80}
-
-      // #then the late failure is not classified as "there is no checkout here"
-      await expect(readOriginRemote(root, withBudget(40))).resolves.toEqual({kind: 'timeout'})
-    })
-
-    it('is a timeout, not an absence, when the start directory fails to resolve after the deadline', async () => {
-      lag.after = {realpath: 80}
-
-      await expect(readOriginRemote(join(root, 'missing'), withBudget(40))).resolves.toEqual({kind: 'timeout'})
-    })
-
-    it('starts no further call on a handle once one has come back after the deadline', async () => {
-      // #given a late open: the handle exists, and nothing may be asked of it
-      checkout()
-      lag.after = {open: 80}
-      await expect(readOriginRemote(root, withBudget(40))).resolves.toEqual({kind: 'timeout'})
-      expect(handles.length).toBeGreaterThan(0)
-      for (const handle of handles) {
-        expect(handle.stat).not.toHaveBeenCalled()
-        expect(handle.read).not.toHaveBeenCalled()
+    it('after a directory, a link or a pipe was turned away', () => {
+      mkdirSync(join(root, 'dir'))
+      writeFileSync(join(root, 'real'), 'x')
+      symlinkSync(join(root, 'real'), join(root, 'link'))
+      readRegularFile(join(root, 'dir'), 1_024)
+      readRegularFile(join(root, 'link'), 1_024)
+      if (process.platform !== 'win32') {
+        execFileSync('mkfifo', [join(root, 'pipe')])
+        readRegularFile(join(root, 'pipe'), 1_024)
       }
 
-      // #and a late stat leaves the read unmade (the `.git` here is a pointer file, so its stat is followed by a read)
-      const other = join(root, 'other')
-      mkdirSync(other)
-      writeFileSync(join(other, '.git'), `gitdir: ${join(root, '.git')}\n`)
-      handles.length = 0
-      lag.after = {stat: 80}
-      await expect(readOriginRemote(other, withBudget(40))).resolves.toEqual({kind: 'timeout'})
-      expect(handles).toHaveLength(1)
-      for (const handle of handles) {
-        expect(handle.stat).toHaveBeenCalledTimes(1)
-        expect(handle.read).not.toHaveBeenCalled()
-      }
+      // #then each open that gave a descriptor was closed (the refused link gave none)
+      expect(vi.mocked(fs.closeSync).mock.calls.map(call => call[0])).toEqual(opened())
+      expect(opened().length).toBeGreaterThan(0)
     })
 
-    it.each(['stat', 'read'])('closes the handle, once, even when %s ran past the deadline', async stage => {
-      checkout()
-      lag.after = {[stage]: 80}
-      await readOriginRemote(root, withBudget(40))
+    it('when the fstat throws', () => {
+      writeFileSync(join(root, 'file'), 'hello')
+      vi.mocked(fs.fstatSync).mockImplementationOnce(() => {
+        throw new Error('fstat')
+      })
 
-      // #then the read has not settled before every descriptor it opened was closed
-      expect(handles.length).toBeGreaterThan(0)
-      for (const handle of handles) expect(handle.close).toHaveBeenCalledTimes(1)
+      expect(readRegularFile(join(root, 'file'), 1_024)).toBeUndefined()
+      expect(vi.mocked(fs.closeSync).mock.calls.map(call => call[0])).toEqual(opened())
     })
 
-    it('holds the discovery slot until a stalled read has closed its handle', async () => {
-      checkout()
-      lag.after = {read: 120}
-      const state = createDiscoveryState()
-      const discovery = createRepositoryDiscovery({state, budgetMs: 40})
-      const lookup = discovery.discover(root)
+    it('when the read throws', () => {
+      writeFileSync(join(root, 'file'), 'hello')
+      vi.mocked(fs.readSync).mockImplementationOnce(() => {
+        throw new Error('read')
+      })
 
-      // #when the budget has run out and the read is still in flight
-      await new Promise<void>(resolve => setTimeout(resolve, 70))
-      expect(state.busy).toBe(true)
-      expect(discovery.discover(join(root, 'other'))).toBeUndefined()
-
-      // #then the slot opens once it has really settled, with the result discarded
-      for (let waited = 0; state.busy && waited < 3_000; waited += 10)
-        await new Promise<void>(resolve => setTimeout(resolve, 10))
-      expect(state.busy).toBe(false)
-      expect(lookup?.()).toBeUndefined()
-      expect(handles.length).toBeGreaterThan(0)
+      expect(readRegularFile(join(root, 'file'), 1_024)).toBeUndefined()
+      expect(vi.mocked(fs.closeSync).mock.calls.map(call => call[0])).toEqual(opened())
     })
+
+    it('and a close that throws is not an error', () => {
+      writeFileSync(join(root, 'file'), 'hello')
+      vi.mocked(fs.closeSync).mockImplementationOnce(() => {
+        throw new Error('close')
+      })
+
+      expect(readRegularFile(join(root, 'file'), 1_024)).toEqual({text: 'hello', truncated: false})
+    })
+
+    it('across a whole checkout read, every descriptor opened is closed', () => {
+      mkdirSync(join(root, '.git'))
+      writeFileSync(join(root, '.git', 'config'), GIT_CONFIG)
+
+      expect(readOriginRemote(join(root))).toBe('https://github.com/acme/widget.git')
+      expect(vi.mocked(fs.closeSync).mock.calls.map(call => call[0])).toEqual(opened())
+    })
+  })
+
+  it('is no repository, not an error, when the starting directory cannot be resolved', () => {
+    expect(readOriginRemote(join(root, 'missing', 'deeper'))).toBeUndefined()
+    expect(fs.openSync).not.toHaveBeenCalled()
   })
 
   describe('a host without the safe open flags', () => {
-    it.each([0, undefined])('does no discovery at all when O_NOFOLLOW reads as %s', async value => {
+    it.each([0, undefined])('does no discovery at all when O_NOFOLLOW reads as %s', value => {
       mkdirSync(join(root, '.git'))
-      writeFileSync(join(root, '.git', 'config'), '[remote "origin"]\n\turl = https://github.com/acme/widget.git\n')
-      lag.noFollow = value ?? 0
-      const discovery = createRepositoryDiscovery({state: createDiscoveryState()})
+      writeFileSync(join(root, '.git', 'config'), GIT_CONFIG)
+      host.noFollow = value ?? 0
 
-      await expect(readOriginRemote(root)).resolves.toEqual({kind: 'absent'})
-      expect(discovery.discover(root)).toBeUndefined()
-      expect(fsPromises.open).not.toHaveBeenCalled()
+      expect(readOriginRemote(root)).toBeUndefined()
+      expect(createRepositoryDiscovery().discover(root)).toBeUndefined()
+      expect(fs.openSync).not.toHaveBeenCalled()
     })
   })
 })

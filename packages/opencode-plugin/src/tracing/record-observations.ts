@@ -217,7 +217,8 @@ const MAX_DIRECTORY_CHARS = 512
  * The directory a step ran in, from the `location` the server stamps on the event's envelope (the instance the session's turn
  * executes in; `bus.ts` `makePayload`, stamped by the fiber that publishes the event). Only a bounded, absolute path with no
  * NUL, and no workspace behind it: a workspace-backed location may name a path on another machine, so it names no local checkout.
- * Anything else is no directory. Never inferred from the event's routing, the host's own directory or `session.created`.
+ * Anything else is no directory. Never inferred from the event's routing, the process's own directory or `session.created`. The
+ * same check bounds the location a hook's directory is taken from (see `registerObservers`).
  */
 export function executionDirectoryOf(location: unknown): string | undefined {
   const ref = asRecord(location)
@@ -489,6 +490,14 @@ export async function registerObservers(
     const session = asString(asRecord(payload)?.sessionID)
     if (session !== undefined && !sessions.has(session)) sessions.set(session, 'own')
   }
+  // The directory of the location this activation serves. Hooks are registered on that location alone, so a hook that fires ran
+  // there: the directory a session's request, prompt and retry observations carry, before its first step names its own.
+  const hookDirectory = executionDirectoryOf(host.location)
+  const located = (observation: Observation | undefined): Observation | undefined =>
+    hookDirectory !== undefined &&
+    (observation?.kind === 'prompt' || observation?.kind === 'request' || observation?.kind === 'retry')
+      ? {...observation, directory: hookDirectory}
+      : observation
   const deliver = (observation: Observation | undefined): void => {
     if (observation === undefined) return
     try {
@@ -506,7 +515,7 @@ export async function registerObservers(
           const session = asString(asRecord(event)?.sessionID)
           if (session !== undefined) generating.add(session)
         }
-        deliver(observeHook(`session.${name}`, event, now(), snapshot))
+        deliver(located(observeHook(`session.${name}`, event, now(), snapshot)))
       } catch {
         // See above.
       }
