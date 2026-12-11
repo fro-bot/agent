@@ -401,8 +401,6 @@ export type {
   SubagentNoticeSettlement,
   SubagentNoticeState,
 } from './subagent-notice.js'
-export {parseSyntheticNoticePart, parseTaskNotice} from './task-notice.js'
-export type {TaskNotice} from './task-notice.js'
 export {
   encodeTraceRelayConfig,
   formatTraceRelayCountsHeader,

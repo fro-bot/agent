@@ -12,8 +12,6 @@ import {getObjectProperty, getStringProperty} from './payload-accessors.js'
  * `{source: "subagent", childID, agent, state}` (`packages/core/src/session/subagent-completion.ts:37-44`; captured
  * in probe P2). The model-visible text embeds child output, so it can be forged by any content a child produced.
  * This reader therefore NEVER parses text: only the `metadata` object settles anything.
- *
- * This is the V2 sibling of `task-notice.ts`. The V1 reader stays in place until the V1 code is deleted.
  */
 
 /** `Job.status` minus `running`, which is never delivered as a notice (`packages/core/src/job.ts:27`). */
