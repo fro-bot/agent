@@ -4304,6 +4304,64 @@ describe('a step belongs to the latest primary hook at or before its own start t
       s.out.push({kind: 'execution.ended', sessionId: 'p', outcome: 'succeeded', at})
     }
 
+    it('recovers after one execution when the third execution’s first hook is observed before the second one’s end (#2300)', () => {
+      // #given an abandoned hook, a second execution that withholds, its end arriving AFTER the third execution's first hook (500),
+      // then the third execution's second request and both of its steps
+      const s = script()
+      s.started('p')
+      hook(s, 'p', 100)
+      s.request('p', 'title', {at: 101})
+      s.ended('p')
+      s.started('p')
+      hook(s, 'p', 300)
+      step(s, 'p', 'm1', 350, 'SECOND EXECUTION')
+      hook(s, 'p', 500)
+      endedAt(s, 400)
+      s.started('p')
+      hook(s, 'p', 520)
+      step(s, 'p', 'm2', 500, 'C FIRST')
+      step(s, 'p', 'm3', 520, 'C SECOND')
+      s.ended('p')
+
+      // #when
+      const {records, model} = replay(s.out, {flush: false})
+
+      // #then the second execution's step is on no span, the third's first request (hooked during the withhold) carries no step data,
+      // and its second request binds with output and usage
+      expect(JSON.stringify(records)).not.toMatch(/SECOND EXECUTION|C FIRST/)
+      expectNoStepData(primaries(records).find(chat => chat.start === 500) as ChatRecord)
+      const second = chatWith(records, 'C SECOND')
+      expect(second).toMatchObject({start: 520, messageId: 'm3', usage: USAGE})
+      expect(second?.gaps).not.toContain('step-binding-uncertain')
+      expect(model.stats().withholds).toBe(1)
+    })
+
+    it('does not give the third execution’s first step to its second request when both hooks overtake the second one’s end (#2300)', () => {
+      // #given both of the third execution's hooks observed before the second one's end, the first step starting in the second's millisecond
+      const s = script()
+      s.started('p')
+      hook(s, 'p', 100)
+      s.request('p', 'title', {at: 101})
+      s.ended('p')
+      s.started('p')
+      hook(s, 'p', 300)
+      step(s, 'p', 'm1', 350, 'SECOND EXECUTION')
+      hook(s, 'p', 500)
+      hook(s, 'p', 520)
+      endedAt(s, 400)
+      s.started('p')
+      step(s, 'p', 'm2', 520, 'C FIRST')
+      step(s, 'p', 'm3', 530, 'C SECOND')
+      s.ended('p')
+
+      // #when
+      const {records} = replay(s.out, {flush: false})
+
+      // #then nothing of the third execution binds: its first step may be either request's
+      expect(JSON.stringify(records)).not.toMatch(/C FIRST|C SECOND/)
+      for (const chat of primaries(records).filter(candidate => candidate.start >= 500)) expectNoStepData(chat)
+    })
+
     /** A first execution with a step and a title that keeps its trace, then the next execution's first hook overtaking the end. */
     const overtaken = (secondHook: number, firstStart: number) => {
       const s = script()
@@ -4404,7 +4462,8 @@ describe('a step belongs to the latest primary hook at or before its own start t
       // #then the second execution carries no step data, and the response is on no span
       expect(JSON.stringify(records)).not.toContain('B2 RESPONSE')
       for (const chat of primaries(records).filter(candidate => candidate.start >= 210)) expectNoStepData(chat)
-      expect(model.stats().withholds).toBe(1)
+      // (twice: the withhold ends at 200, and the step of hook 300 then has the unsettled 210 and 220 before it)
+      expect(model.stats().withholds).toBe(2)
 
       // #and its spans are not emitted when the previous execution ends (200): both come out at their own execution's end, the last
       const lastEnd = s.out.at(-1)
@@ -4472,7 +4531,7 @@ describe('a step belongs to the latest primary hook at or before its own start t
       // #then
       expect(JSON.stringify(records)).not.toContain('B2 RESPONSE')
       for (const chat of primaries(records).filter(candidate => candidate.start >= 300)) expectNoStepData(chat)
-      expect(model.stats().withholds).toBe(1)
+      expect(model.stats().withholds).toBe(2)
     })
 
     it('forgets a session at the close of its trace when every hook is settled and it is not withheld', () => {
@@ -4620,12 +4679,12 @@ describe('a step belongs to the latest primary hook at or before its own start t
       // #when
       const {records} = replay(s.out, {flush: false})
 
-      // #then B1's response is on no span, and B2 does not carry it: B2's span has no step data
+      // #then B1's response is on no span, and B2 was exported with the uncertainty gap and no step data
       expect(chatWith(records, 'A TEXT')?.messageId).toBe('mA')
       expect(JSON.stringify(records)).not.toMatch(/B1 RESPONSE|B2 RESPONSE/)
       const b2 = primaries(records).find(candidate => candidate.start === 205)
-      expect(b2?.messageId).not.toBe('mB1')
-      expect(b2?.usage).toBeUndefined()
+      expect(b2).toBeDefined()
+      expectNoStepData(b2 as ChatRecord)
     })
 
     it('does the same when no title keeps the session past the previous end (#2300 case 4)', () => {
@@ -4645,12 +4704,12 @@ describe('a step belongs to the latest primary hook at or before its own start t
       // #when
       const {records} = replay(s.out, {flush: false})
 
-      // #then the second request does not take B1's response, message id or usage
+      // #then the second request was exported with the uncertainty gap and none of B1's response, message id or usage
       expect(chatWith(records, 'A TEXT')?.messageId).toBe('mA')
+      expect(JSON.stringify(records)).not.toMatch(/B1 RESPONSE|B2 RESPONSE/)
       const second = primaries(records).find(candidate => candidate.start === 205)
-      expect(second?.messageId).not.toBe('mB1')
-      expect(second?.texts).not.toContain('B1 RESPONSE')
-      expect(second?.usage).toBeUndefined()
+      expect(second).toBeDefined()
+      expectNoStepData(second as ChatRecord)
     })
 
     it('does not withhold an execution that starts after the previous one ended', () => {
