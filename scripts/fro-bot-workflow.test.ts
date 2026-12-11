@@ -1612,8 +1612,9 @@ describe('fro-bot workflow — action execution budget: boundary execution', () 
 })
 
 // The Action skips an `issues` event whose author is a bot, whose association is not OWNER/MEMBER/COLLABORATOR, or whose
-// edit does not mention the bot (src/features/triggers/skip-conditions-issues.ts). The job-level `if` must filter the same
-// events, otherwise a runner starts only to export an empty lifecycle trace.
+// edit does not mention the bot (src/features/triggers/skip-conditions-issues.ts). The job-level `if` filters the same events,
+// otherwise a runner starts only to export an empty lifecycle trace. The example leaves the mention check to the Action,
+// because a downstream install may use a PAT with another login.
 describe.each([
   ['fro-bot workflow', WORKFLOW_PATH],
   ['example workflow', EXAMPLE_WORKFLOW_PATH],
@@ -1634,11 +1635,6 @@ describe.each([
     expect(jobRuns({issueAction: 'opened', issueAssociation: association})).toBe(false)
   })
 
-  it('skips an edit by an OWNER with no mention', () => {
-    // #given an edited issue body without the bot handle, #then the job is skipped
-    expect(jobRuns({issueAction: 'edited', issueAssociation: 'OWNER', issueBody: 'fixed a typo'})).toBe(false)
-  })
-
   it('runs for an edit by an OWNER that mentions @fro-bot in the body', () => {
     // #given an edited issue body with the bot handle, #then the job runs
     expect(jobRuns({issueAction: 'edited', issueAssociation: 'OWNER', issueBody: 'hey @fro-bot please look'})).toBe(
@@ -1652,5 +1648,31 @@ describe.each([
 
   it('skips an issue authored by fro-bot', () => {
     expect(jobRuns({issueAuthor: 'fro-bot', issueAssociation: 'OWNER'})).toBe(false)
+  })
+})
+
+function issuesJobRuns(path: string, overrides: Partial<RoutingScenario>): boolean {
+  const condition = rawJob(path, 'fro-bot').if
+  if (typeof condition !== 'string') throw new TypeError(`${path} fro-bot job if must be a string`)
+  return isTruthy(evaluateExpression(condition.trim(), scenario({eventName: 'issues', ...overrides})))
+}
+
+describe('issues job gate: mention prefilter', () => {
+  it('fro-bot workflow skips an edit by an OWNER with no mention', () => {
+    // #given an edited issue body without the bot handle, #then this repository's workflow skips it
+    expect(
+      issuesJobRuns(WORKFLOW_PATH, {issueAction: 'edited', issueAssociation: 'OWNER', issueBody: 'fixed a typo'}),
+    ).toBe(false)
+  })
+
+  it('example workflow lets an authorized edit mentioning another bot login reach the Action', () => {
+    // #given a downstream PAT login other than fro-bot, #then the example leaves the mention check to the Action
+    expect(
+      issuesJobRuns(EXAMPLE_WORKFLOW_PATH, {
+        issueAction: 'edited',
+        issueAssociation: 'OWNER',
+        issueBody: 'hey @triage-helper please look',
+      }),
+    ).toBe(true)
   })
 })
