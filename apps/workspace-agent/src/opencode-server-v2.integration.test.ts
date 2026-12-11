@@ -377,17 +377,29 @@ async function startWorkspace(options: StartWorkspaceOptions = {}): Promise<Runn
   await proxy.listen(0, '127.0.0.1')
   const proxyUrl = `http://127.0.0.1:${(proxy.server.address() as AddressInfo).port}`
 
+  const stop = async (): Promise<void> => {
+    controller.abort()
+    await run
+    proxy.server.closeAllConnections()
+    await proxy.close()
+  }
+
+  // `vi.waitFor` retries every thrown error until its timeout, so a callback that throws on `degraded` reports a server
+  // that died within seconds only after the full timeout. `degraded` is terminal (the supervisor gave up): end the wait
+  // on it by returning, and raise the failure after the wait.
   await vi.waitFor(
     () => {
-      if (outcome === 'refused') {
-        expect(statusRef.status).toBe('degraded')
-        return
-      }
-      if (statusRef.status === 'degraded') throw new Error(`supervisor degraded: ${JSON.stringify(startErrors)}`)
-      expect(statusRef.status).toBe('ready')
+      if (statusRef.status === 'degraded') return
+      expect(statusRef.status).toBe(outcome === 'refused' ? 'degraded' : 'ready')
     },
     {timeout: 120_000, interval: 250},
   )
+
+  if (outcome === 'ready' && statusRef.status !== 'ready') {
+    // The caller never gets a handle to stop the supervisor and the proxy, so stop them here.
+    await stop()
+    throw new Error(`supervisor degraded before it was ready: ${JSON.stringify(startErrors)}`)
+  }
 
   return {
     statusRef,
@@ -397,12 +409,7 @@ async function startWorkspace(options: StartWorkspaceOptions = {}): Promise<Runn
     upstreamUrl: `http://127.0.0.1:${port}`,
     databasePaths,
     startErrors,
-    stop: async () => {
-      controller.abort()
-      await run
-      proxy.server.closeAllConnections()
-      await proxy.close()
-    },
+    stop,
   }
 }
 
