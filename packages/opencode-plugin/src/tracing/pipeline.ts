@@ -74,10 +74,12 @@ export interface TracePipelineOptions extends ActionRunContext {
   /** What a trace's root span is named in Langfuse. Absent: the Action's name. */
   readonly traceName?: string | undefined
   /**
-   * Local mode: reads the `owner/repo` of a checkout, synchronously. Read once per session, from its first step's execution
-   * directory, so the answer is final before any span of the session exports: the trace's root span carries the repository if
-   * the checkout declares one. The same slug prefixes the Langfuse session id (`owner/repo:<root session>`) at the root
-   * session's first export; that choice is kept for the session's later spans.
+   * Local mode: reads the `owner/repo` of a checkout, synchronously. Read once per session, at the first observation that
+   * carries a directory (a hook's, from the location it runs in, or a step's, from its envelope), and in any case no later than
+   * the root's first export: a root that exports before it has seen any directory has no repository, for good. So the answer is
+   * final before the session's Langfuse id locks: the trace's root span carries the repository if the checkout declares one, and
+   * the same slug prefixes the id (`owner/repo:<root session>`) at the root's first export; that choice is kept for the
+   * session's later spans.
    */
   readonly repository?: RepositoryDiscovery | undefined
   /** Frees each snapshot as its span leaves the pipeline. Absent: nothing is counted. */
@@ -242,36 +244,45 @@ export function createTracePipeline(options: TracePipelineOptions): TracePipelin
     serverUrl: options.serverUrl,
     traceName: options.traceName,
   }
-  /** A step's directory and session, taken off the step: the model has no use for a path. */
-  interface StepStart {
+  /** A session's directory, taken off the observation that carried it: the model has no use for a path. */
+  interface Located {
     readonly sessionId: string
     readonly directory: string | undefined
+    /** A step's own directory is final: a first step with none ends the decision (a later one is never used). */
+    readonly step: boolean
   }
-  function takeDirectory(observation: Observation): {readonly observation: Observation; readonly step?: StepStart} {
+  function takeDirectory(observation: Observation): {readonly observation: Observation; readonly located?: Located} {
     try {
-      if (!isPlainRecord(observation) || observation.kind !== 'step.started') return {observation}
-      const {directory, sessionId} = observation
-      const step = typeof sessionId === 'string' ? {sessionId, directory} : undefined
-      return {observation: directory === undefined ? observation : {...observation, directory: undefined}, step}
+      if (!isPlainRecord(observation)) return {observation}
+      const {kind, directory, sessionId} = observation
+      // Only these carry a directory: a step (from its envelope) and the hooks (from the location they run in).
+      if (kind !== 'step.started' && kind !== 'request' && kind !== 'retry' && kind !== 'prompt') return {observation}
+      const located = typeof sessionId === 'string' ? {sessionId, directory, step: kind === 'step.started'} : undefined
+      return {observation: directory === undefined ? observation : {...observation, directory: undefined}, located}
     } catch {
       return {observation}
     }
   }
   /**
-   * A session's repository is decided once, and for good, at its first step: the step's directory is read on the spot (discovery
-   * is synchronous), so the answer is known before any span of the session can export. `undefined` is an answer, not a retry:
-   * no usable directory (a step with none ends it), no github.com origin, or a read that failed or threw. Called only for an
-   * observation the inbox has admitted, so a discarded step reads nothing and keeps no key.
+   * A session's repository is decided once, and for good, no later than its root's first export, and always on the spot
+   * (discovery is synchronous): at the first observation that carries a directory (a hook's, or a step's), or as none when
+   * nothing has by then (see `exportRecord`). A step with no directory also ends it as none, though a hook's missing one does
+   * not. `undefined` is an answer, not a retry: no usable directory, no github.com origin, or a read that failed or threw. Called
+   * only for an observation the inbox has admitted, so a discarded one reads nothing and keeps no key.
    */
-  function decideRepository(step: StepStart): void {
-    if (repository === undefined || repositories.has(step.sessionId)) return
+  function decideRepository(located: Located): void {
+    if (repository === undefined || repositories.has(located.sessionId)) return
+    if (located.directory === undefined && !located.step) return
+    settleRepository(located.sessionId, located.directory)
+  }
+  function settleRepository(sessionId: string, directory: string | undefined): void {
     let slug: string | undefined
     try {
-      if (step.directory !== undefined) slug = repository.discover(step.directory)
+      if (directory !== undefined) slug = repository?.discover(directory)
     } catch {
       // No answer is no repository.
     }
-    repositories.set(step.sessionId, slug)
+    repositories.set(sessionId, slug)
     if (repositories.size > MAX_SESSION_LOOKUPS) {
       const oldest = repositories.keys().next()
       if (oldest.done !== true) repositories.delete(oldest.value)
@@ -471,7 +482,11 @@ export function createTracePipeline(options: TracePipelineOptions): TracePipelin
 
   function exportRecord(record: SpanRecord): void {
     try {
-      // From the root session's own first step alone (a child's directory is never the trace's); only a root span uses it.
+      // The repository is decided here at the latest, from nothing if no directory has been seen (a decision that is none for
+      // good): a root's first export is when its Langfuse session id locks, and the repository must not be learned after it.
+      if (repository !== undefined && !repositories.has(record.rootSessionId))
+        settleRepository(record.rootSessionId, undefined)
+      // From the root session's own directory alone (a child's directory is never the trace's); only a root span uses it.
       const slug = repositories.get(record.rootSessionId)
       const sessionId = localSessionId(record.rootSessionId, slug)
       options.sink.export(
@@ -550,7 +565,7 @@ export function createTracePipeline(options: TracePipelineOptions): TracePipelin
   return {
     observe: arrived => {
       if (stopped) return
-      const {observation, step} = takeDirectory(arrived)
+      const {observation, located} = takeDirectory(arrived)
       if (inbox.length - markers >= limits.maxInbox) {
         observationsDropped += 1
         releaseObservation(observation)
@@ -574,7 +589,7 @@ export function createTracePipeline(options: TracePipelineOptions): TracePipelin
         heldChars = measured.identifiers
         observationsOmitted += 1
       }
-      if (step !== undefined) decideRepository(step)
+      if (located !== undefined) decideRepository(located)
       inboxChars += heldChars
       inbox.push({observation: held, chars: heldChars})
       schedule()

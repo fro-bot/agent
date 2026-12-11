@@ -2089,4 +2089,129 @@ describe('sessions that start together in a new directory', () => {
     expect(first.length).toBeGreaterThan(0)
     expect(first[0]).toBe('acme/widget:ses_a')
   })
+
+  /** The turn the reviewer's probe drove: a request, a retry, a second request, then the root's first step. */
+  const retryTurn = (directory: string | undefined) => {
+    const hook = directory === undefined ? {} : {directory}
+    const request = (at: number): Observation => ({
+      kind: 'request',
+      at,
+      sessionId: 'ses_probe',
+      requestKind: 'primary',
+      agent: 'build',
+      model: 'm',
+      provider: 'p',
+      content: {},
+      ...hook,
+    })
+    return {
+      before: [
+        {kind: 'execution.started', at: 1, sessionId: 'ses_probe'},
+        request(2),
+        {
+          kind: 'retry',
+          at: 3,
+          sessionId: 'ses_probe',
+          attempt: 2,
+          willRetry: true,
+          error: {type: 'rate_limit', message: 'slow down'},
+          ...hook,
+        },
+      ] satisfies Observation[],
+      after: [
+        request(4),
+        {
+          kind: 'step.started',
+          at: 5,
+          started: 4,
+          sessionId: 'ses_probe',
+          messageId: 'msg_probe',
+          agent: 'build',
+          model: 'm',
+          provider: 'p',
+          directory: root,
+        },
+        {kind: 'output', at: 6, sessionId: 'ses_probe', messageId: 'msg_probe', part: 'text', text: 'answer'},
+        {
+          kind: 'step.ended',
+          at: 7,
+          sessionId: 'ses_probe',
+          messageId: 'msg_probe',
+          finish: 'stop',
+          rawFinish: 'stop',
+          usage: {input: 1, output: 1, reasoning: 0, cacheRead: 0, cacheWrite: 0},
+          cost: 0,
+        },
+        {kind: 'execution.ended', at: 8, sessionId: 'ses_probe', outcome: 'succeeded'},
+      ] satisfies Observation[],
+    }
+  }
+
+  it('qualifies a retry span that exports before the root’s first step, and the whole trace after it', async () => {
+    // #given a root whose hooks ran in a checkout, and a pipeline that exports on the next event-loop turn
+    const {sink, spans} = collectingSink()
+    const pipeline = createTracePipeline({sink, scrubber, repository: createRepositoryDiscovery()})
+    const turn = retryTurn(root)
+
+    // #when the retry span becomes ready and exports, and only then does the root's first step arrive
+    for (const observation of turn.before) pipeline.observe(observation)
+    await flush()
+    const beforeStep = [...spans]
+    for (const observation of turn.after) pipeline.observe(observation)
+    pipeline.stop()
+
+    // #then something really exported first, under the qualified id, and so did every span after it
+    expect(beforeStep.length).toBeGreaterThan(0)
+    expect(spans.length).toBeGreaterThan(beforeStep.length)
+    expect(beforeStep[0]?.attributes['langfuse.session.id']).toBe('acme/widget:ses_probe')
+    for (const span of spans) expect(span.attributes['langfuse.session.id']).toBe('acme/widget:ses_probe')
+    // #and the root carries the repository on the same id
+    const rootSpan = spans.find(span => span.parentSpanId === undefined)
+    expect(rootSpan?.attributes['langfuse.trace.metadata.repository']).toBe('acme/widget')
+  })
+
+  it('is bare, with no repository, when the first export comes before any directory is known, even if a later step has one', async () => {
+    // #given a root whose hooks carried no directory, exported before its first step
+    const {sink, spans} = collectingSink()
+    const pipeline = createTracePipeline({sink, scrubber, repository: createRepositoryDiscovery()})
+    const turn = retryTurn(undefined)
+
+    // #when
+    for (const observation of turn.before) pipeline.observe(observation)
+    await flush()
+    const beforeStep = spans.length
+    for (const observation of turn.after) pipeline.observe(observation)
+    pipeline.stop()
+
+    // #then the id locked bare and the repository was settled with it: the root never shows a repository on a bare id
+    expect(beforeStep).toBeGreaterThan(0)
+    expect(spans.length).toBeGreaterThan(beforeStep)
+    for (const span of spans) expect(span.attributes['langfuse.session.id']).toBe('ses_probe')
+    expect(spans.filter(span => span.attributes['langfuse.trace.metadata.repository'] !== undefined)).toEqual([])
+  })
+
+  it('reads the directory from the first observation that carries one, once, and takes it off the model', () => {
+    // #given a discovery that records what it is asked
+    const asked: string[] = []
+    const {sink, spans} = collectingSink()
+    const pipeline = createTracePipeline({
+      sink,
+      scrubber,
+      repository: {
+        discover: directory => {
+          asked.push(directory)
+          return 'acme/widget'
+        },
+      },
+    })
+    const turn = retryTurn(root)
+
+    // #when the whole turn is observed
+    for (const observation of [...turn.before, ...turn.after]) pipeline.observe(observation)
+    pipeline.stop()
+
+    // #then it was asked once, and no span holds the path
+    expect(asked).toEqual([root])
+    expect(JSON.stringify(spans)).not.toContain(root)
+  })
 })
