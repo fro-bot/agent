@@ -26,7 +26,7 @@
 # any download or package install. An unset or empty OPENCODE_VERSION means the version in the pin file. The pin file is
 # bind-mounted from the build context for the check, so it does not land in any image layer; the resolved version does,
 # as /usr/local/share/fro-bot/opencode-version, and the later stages and the entrypoint read it from there.
-FROM node:24.23.0-alpine3.24@sha256:da569d43a16b0fb87cfd57abdbf55e8bf7175a19683ebca4328bbddb68061a4c AS version-gate
+FROM node:24.24.0-alpine3.24@sha256:0a86784c21bbebb1d901d01fcfb06659da580c0d7e81a712d93e4fa2fb3a89f0 AS version-gate
 
 ARG OPENCODE_VERSION
 
