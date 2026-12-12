@@ -18,14 +18,13 @@ Comment body → parseAttachmentUrls() → downloadAttachments() → validateAtt
 
 ## WHERE TO LOOK
 
-| Component       | File             | Responsibility                                                                |
-| --------------- | ---------------- | ----------------------------------------------------------------------------- |
-| **Downloader**  | `downloader.ts`  | Secure download with redirect validation (185 L)                              |
-| **Parser**      | `parser.ts`      | Extract attachment URLs from markdown/HTML (112 L)                            |
-| **Validator**   | `validator.ts`   | MIME type and size limit enforcement (114 L)                                  |
-| **Injector**    | `injector.ts`    | Rewrite the body and build `FilePartInput[]` for `AttachmentResult` (81 L)    |
-| **Injector V2** | `injector-v2.ts` | `toFileAttachmentsV2`: map attachments to the V2 prompt's `{uri, name}` files |
-| **Types**       | `types.ts`       | Type definitions, limits (92 L)                                               |
+| Component      | File            | Responsibility                                                             |
+| -------------- | --------------- | -------------------------------------------------------------------------- |
+| **Downloader** | `downloader.ts` | Secure download with redirect validation (185 L)                           |
+| **Parser**     | `parser.ts`     | Extract attachment URLs from markdown/HTML (112 L)                         |
+| **Validator**  | `validator.ts`  | MIME type and size limit enforcement (114 L)                               |
+| **Injector**   | `injector.ts`   | Rewrite the body and build `FilePartInput[]` for `AttachmentResult` (81 L) |
+| **Types**      | `types.ts`      | Type definitions, limits (92 L)                                            |
 
 ## KEY EXPORTS
 
