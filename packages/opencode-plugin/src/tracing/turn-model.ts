@@ -902,8 +902,8 @@ export function createTurnModel(options: {
   /**
    * Closes a trace: its descendants first, then its root. `incomplete` marks every span that was still open, and they end
    * `interrupted`. `unknownBecause` ends them `unknown` instead, and adds a mark naming the cause: `shutdown` (a flush: a restart
-   * is not an abort) or `inactive` (the inactivity sweep found an execution that never ended). A span that already carries a
-   * verdict other than `ok` keeps it.
+   * is not an abort, so every span) or `inactive` (the inactivity sweep: only what belongs to a session whose own execution never
+   * ended, and the root when `status` says so). A span that already carries a verdict other than `ok` keeps it.
    */
   function closeTrace(
     trace: TraceState,
@@ -919,11 +919,13 @@ export function createTurnModel(options: {
     if (trace.closed) return
     trace.closed = true
     const cause = close.unknownBecause
-    const unknown = cause !== undefined
-    const openStatus: 'interrupted' | 'unknown' = unknown ? 'unknown' : 'interrupted'
-    const causeMarks = unknown ? [cause] : []
-    const marks = close.incomplete === true ? ['incomplete', ...causeMarks] : []
+    const causeOf = (unknown: boolean): string[] => (unknown && cause !== undefined ? [cause] : [])
+    const marksFor = (unknown: boolean): string[] =>
+      close.incomplete === true ? ['incomplete', ...causeOf(unknown)] : []
     for (const node of trace.nodes.values()) {
+      const unknown = cause === 'shutdown' || (cause === 'inactive' && node.active?.trace === trace)
+      const openStatus: 'interrupted' | 'unknown' = unknown ? 'unknown' : 'interrupted'
+      const marks = marksFor(unknown)
       // A root session's node is shared by every trace of its turns: close only what belongs to this trace.
       for (const request of node.requests.filter(candidate => candidate.trace === trace)) {
         if (request.closed) continue
@@ -941,7 +943,7 @@ export function createTurnModel(options: {
       for (const tool of [...node.tools.values()].filter(candidate => candidate.trace === trace)) {
         node.tools.delete(tool.callId)
         tool.gaps.add('outcome')
-        emitTool(tool, at, openStatus, {marks: ['incomplete', ...causeMarks]})
+        emitTool(tool, at, openStatus, {marks: ['incomplete', ...causeOf(unknown)]})
         unresolved.delete(`${tool.sessionId}/${tool.callId}`)
       }
       if (node.childOf?.trace === trace) {
@@ -956,7 +958,7 @@ export function createTurnModel(options: {
     trace.root.status = status
     trace.root.error = close.error
     if (close.deliveredIn !== undefined) trace.root.reportDeliveredInTrace = close.deliveredIn
-    emitInvoke(trace, trace.root, at, marks)
+    emitInvoke(trace, trace.root, at, marksFor(cause === 'shutdown' || status === 'unknown'))
     for (const node of trace.nodes.values()) {
       node.active = node.active?.trace === trace ? undefined : node.active
       if (node.traces.size === 0 && node.childOf?.trace === trace) sessions.delete(node.id)
@@ -2027,13 +2029,13 @@ export function createTurnModel(options: {
       const standalone = trace.root.standalone === 'generate'
       const limit = standalone ? limits.standaloneRequestTimeoutMs : limits.rootInactivityMs
       if (now - trace.lastActivity > limit) {
-        // An execution that never ended is not a success nobody saw: it is unknown. A trace whose execution did end (it waits only
-        // on children or a report) keeps its outcome.
-        if (trace.activeExecutions > 0 && trace.root.status === 'ok') {
-          closeTrace(trace, now, 'unknown', {incomplete: true, unknownBecause: 'inactive'})
-        } else {
-          closeTrace(trace, now, 'ok', {incomplete: true})
-        }
+        // An execution that never ended is not a success nobody saw: its session's spans are unknown. The root decides by its own
+        // session alone: one whose execution ended keeps its outcome, even while a child still runs.
+        const rootActive = sessions.get(trace.rootSessionId)?.active?.trace === trace
+        closeTrace(trace, now, rootActive && trace.root.status === 'ok' ? 'unknown' : 'ok', {
+          incomplete: true,
+          unknownBecause: 'inactive',
+        })
       } else if (
         trace.activeExecutions === 0 &&
         trace.outstanding.size === 0 &&

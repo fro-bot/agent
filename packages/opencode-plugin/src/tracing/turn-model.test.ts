@@ -1435,11 +1435,66 @@ describe('turn model on constructed orderings', () => {
     })
   })
 
+  /** A parent that dispatched `kid` and ended ok, with the child's request still open: the trace waits on the child. */
+  const runningChild = () => {
+    const s = script()
+    s.prompt('p', 'mp')
+    s.enqueued('p', 'mp', 'user')
+    s.started('p')
+    s.delivered('p', 'mp')
+    s.request('p')
+    s.stepStarted('p', 'sp')
+    s.toolBefore('p', 'c1', 'subagent')
+    s.toolAfter('p', 'c1', 'subagent', 'kid')
+    s.toolEnded('p', 'c1', {childSessionId: 'kid'})
+    s.stepEnded('p', 'sp')
+    s.ended('p')
+    s.created('kid', 'p')
+    s.prompt('kid', 'mk')
+    s.enqueued('kid', 'mk', 'user')
+    s.started('kid')
+    s.delivered('kid', 'mk')
+    s.request('kid')
+    return s
+  }
+
   describe('a root closed by the inactivity sweep', () => {
     const past = (s: ReturnType<typeof script>) => [
       ...s.out,
       {kind: 'tick' as const, at: lastAt(s.out) + DEFAULT_LIMITS.rootInactivityMs + 1},
     ]
+
+    it('keeps the parent ok when its execution ended and only a child is still running, and ends the child unknown', () => {
+      // #given a parent whose execution succeeded, and a child whose execution never ended, with a request and a tool open
+      const s = runningChild()
+      s.toolBefore('kid', 'c9', 'read')
+
+      // #when the inactivity bound passes
+      const {records} = replay(past(s), {flush: false})
+
+      // #then the root keeps its outcome, incomplete only
+      const [root] = roots(records)
+      expect(root).toMatchObject({status: 'ok'})
+      expect(root?.marks).toContain('incomplete')
+      expect(root?.marks).not.toContain('inactive')
+
+      // #and the child invoke and its open spans end unknown, incomplete and inactive
+      const child = invokes(records).find(record => record.role === 'child')
+      const open = [
+        child,
+        ...chats(records).filter(chat => chat.sessionId === 'kid'),
+        ...tools(records).filter(tool => tool.callId === 'c9'),
+      ]
+      expect(open).toHaveLength(3)
+      for (const span of open) {
+        expect(span?.status).toBe('unknown')
+        expect(span?.error).toBeUndefined()
+        expect(span?.marks).toEqual(expect.arrayContaining(['incomplete', 'inactive']))
+      }
+
+      // #and nothing is interrupted
+      expect(records.some(record => record.status === 'interrupted')).toBe(false)
+    })
 
     it('ends unknown, incomplete and inactive when its execution never ended, with its open spans unknown too', () => {
       // #given a turn that went quiet mid-execution: a tool call (a pending question) and a request still open, no execution.ended
@@ -1502,28 +1557,6 @@ describe('turn model on constructed orderings', () => {
   })
 
   describe('spans still open at flush', () => {
-    /** A parent that dispatched `kid` and ended, with the child's request still open: the trace waits on the child. */
-    const runningChild = () => {
-      const s = script()
-      s.prompt('p', 'mp')
-      s.enqueued('p', 'mp', 'user')
-      s.started('p')
-      s.delivered('p', 'mp')
-      s.request('p')
-      s.stepStarted('p', 'sp')
-      s.toolBefore('p', 'c1', 'subagent')
-      s.toolAfter('p', 'c1', 'subagent', 'kid')
-      s.stepEnded('p', 'sp')
-      s.ended('p')
-      s.created('kid', 'p')
-      s.prompt('kid', 'mk')
-      s.enqueued('kid', 'mk', 'user')
-      s.started('kid')
-      s.delivered('kid', 'mk')
-      s.request('kid')
-      return s
-    }
-
     it('ends an open root and its open children unknown, incomplete and shutdown, with no error', () => {
       // #given a root waiting on a running child, a child request still open, and a tool call still running in the child
       const s = runningChild()
