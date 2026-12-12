@@ -25,10 +25,11 @@ import {offeredToolNames} from './tool-definitions.js'
 
 export type {ErrorInfo, ExecutionOutcome, InboxItemKind, Observation, RequestKind, Usage} from './observation.js'
 
-export type ToolOutcome = 'success' | 'error' | 'rejected' | 'interrupted'
+export type ToolOutcome = 'success' | 'error' | 'rejected' | 'interrupted' | 'unknown'
 
 export type SpanKind = 'invoke_agent' | 'chat' | 'execute_tool'
-export type SpanStatus = 'ok' | 'error' | 'interrupted'
+/** `unknown`: the span was still open when the recorder shut down, and nothing says how it would have ended. */
+export type SpanStatus = 'ok' | 'error' | 'interrupted' | 'unknown'
 
 export interface PromptRecord {
   readonly messageId: string
@@ -54,7 +55,7 @@ interface RecordBase {
   readonly agent: string | undefined
   /** Fields that were not captured, by name. Absent means not captured, never empty. */
   readonly gaps: readonly string[]
-  /** `incomplete`, `unattributed`, `continuation`. */
+  /** `incomplete`, `shutdown`, `inactive`, `unattributed`, `continuation`. */
   readonly marks: readonly string[]
 }
 
@@ -141,7 +142,7 @@ export interface TurnModelLimits {
   readonly maxBufferedSessions: number
   /** How long an unknown session may wait for its dispatch link before it gets its own trace. */
   readonly bufferWindowMs: number
-  /** A trace with no observation for this long closes, marked incomplete. */
+  /** A trace with no observation for this long closes, marked incomplete; `unknown` and `inactive` when an execution never ended. */
   readonly rootInactivityMs: number
   /** Open traces at once. The least recently active closes, marked incomplete. */
   readonly maxOpenTraces: number
@@ -260,7 +261,7 @@ export interface TurnModelStats {
 export interface TurnModel {
   /** Feeds one observation. Returns the spans that finished because of it. */
   readonly observe: (observation: Observation) => SpanRecord[]
-  /** Closes everything still open as interrupted and incomplete, and releases all state. */
+  /** Closes everything still open as unknown, incomplete and shutdown, and releases all state. */
   readonly flush: (at: number) => SpanRecord[]
   readonly stats: () => TurnModelStats
   /**
@@ -792,7 +793,8 @@ export function createTurnModel(options: {
       name: `chat ${model ?? request.requestKind}`,
       start: request.start,
       end: Math.max(at, request.start),
-      status: unbound ? 'interrupted' : status,
+      // A flush closes an uncertain request as unknown; the model never saw it aborted either.
+      status: unbound && status !== 'unknown' ? 'interrupted' : status,
       error: unbound ? undefined : error,
       sessionId: request.sessionId,
       rootSessionId: request.trace.rootSessionId,
@@ -831,7 +833,7 @@ export function createTurnModel(options: {
     },
   ): void {
     tool.trace.openSpans = Math.max(0, tool.trace.openSpans - 1)
-    const failed = outcome !== 'success'
+    const failed = outcome !== 'success' && outcome !== 'unknown'
     const record: ToolRecord = {
       kind: 'execute_tool',
       spanId: tool.spanId,
@@ -840,7 +842,7 @@ export function createTurnModel(options: {
       name: `execute_tool ${tool.tool}`,
       start: tool.start,
       end: Math.max(at, tool.start),
-      status: outcome === 'interrupted' ? 'interrupted' : failed ? 'error' : 'ok',
+      status: outcome === 'interrupted' || outcome === 'unknown' ? outcome : failed ? 'error' : 'ok',
       error: failed ? {type: extra.errorType ?? 'tool.execution', message: extra.message} : undefined,
       sessionId: tool.sessionId,
       rootSessionId: tool.trace.rootSessionId,
@@ -897,16 +899,30 @@ export function createTurnModel(options: {
 
   // ------------------------------------------------------------------ closing
 
-  /** Closes a trace: its descendants first, then its root. `incomplete` marks every span that was still open. */
+  /**
+   * Closes a trace: its descendants first, then its root. `incomplete` marks every span that was still open, and they end
+   * `interrupted`. `unknownBecause` ends them `unknown` instead, and adds a mark naming the cause: `shutdown` (a flush: a restart
+   * is not an abort) or `inactive` (the inactivity sweep found an execution that never ended). A span that already carries a
+   * verdict other than `ok` keeps it.
+   */
   function closeTrace(
     trace: TraceState,
     at: number,
     status: SpanStatus,
-    close: {incomplete?: boolean; error?: ErrorInfo; deliveredIn?: string} = {},
+    close: {
+      incomplete?: boolean
+      unknownBecause?: 'shutdown' | 'inactive'
+      error?: ErrorInfo
+      deliveredIn?: string
+    } = {},
   ): void {
     if (trace.closed) return
     trace.closed = true
-    const marks = close.incomplete === true ? ['incomplete'] : []
+    const cause = close.unknownBecause
+    const unknown = cause !== undefined
+    const openStatus: 'interrupted' | 'unknown' = unknown ? 'unknown' : 'interrupted'
+    const causeMarks = unknown ? [cause] : []
+    const marks = close.incomplete === true ? ['incomplete', ...causeMarks] : []
     for (const node of trace.nodes.values()) {
       // A root session's node is shared by every trace of its turns: close only what belongs to this trace.
       for (const request of node.requests.filter(candidate => candidate.trace === trace)) {
@@ -916,7 +932,7 @@ export function createTurnModel(options: {
         emitRequest(
           request,
           at,
-          close.incomplete === true || request.messageId !== undefined ? 'interrupted' : 'ok',
+          close.incomplete === true || request.messageId !== undefined ? openStatus : 'ok',
           undefined,
           marks,
         )
@@ -925,11 +941,12 @@ export function createTurnModel(options: {
       for (const tool of [...node.tools.values()].filter(candidate => candidate.trace === trace)) {
         node.tools.delete(tool.callId)
         tool.gaps.add('outcome')
-        emitTool(tool, at, 'interrupted', {marks: ['incomplete']})
+        emitTool(tool, at, openStatus, {marks: ['incomplete', ...causeMarks]})
         unresolved.delete(`${tool.sessionId}/${tool.callId}`)
       }
       if (node.childOf?.trace === trace) {
-        node.childOf.invoke.status = close.incomplete === true ? 'interrupted' : node.childOf.invoke.status
+        const child = node.childOf.invoke
+        if (close.incomplete === true && (!unknown || child.status === 'ok')) child.status = openStatus
         emitInvoke(trace, node.childOf.invoke, at, marks)
         linked.delete(node.id)
       }
@@ -2010,7 +2027,13 @@ export function createTurnModel(options: {
       const standalone = trace.root.standalone === 'generate'
       const limit = standalone ? limits.standaloneRequestTimeoutMs : limits.rootInactivityMs
       if (now - trace.lastActivity > limit) {
-        closeTrace(trace, now, 'ok', {incomplete: true})
+        // An execution that never ended is not a success nobody saw: it is unknown. A trace whose execution did end (it waits only
+        // on children or a report) keeps its outcome.
+        if (trace.activeExecutions > 0 && trace.root.status === 'ok') {
+          closeTrace(trace, now, 'unknown', {incomplete: true, unknownBecause: 'inactive'})
+        } else {
+          closeTrace(trace, now, 'ok', {incomplete: true})
+        }
       } else if (
         trace.activeExecutions === 0 &&
         trace.outstanding.size === 0 &&
@@ -2134,7 +2157,13 @@ export function createTurnModel(options: {
         bufferedBytes -= entry.bytes
         releaseBuffer(sessionId, entry.items, 'unattributed')
       }
-      for (const trace of [...traces]) closeTrace(trace, clock, 'interrupted', {incomplete: true})
+      for (const trace of [...traces]) {
+        closeTrace(trace, clock, trace.root.status === 'ok' ? 'unknown' : trace.root.status, {
+          incomplete: true,
+          unknownBecause: 'shutdown',
+          error: trace.root.error,
+        })
+      }
       for (const node of sessions.values()) forgetSession(node)
       sessions.clear()
       tombstones.clear()
