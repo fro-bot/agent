@@ -233,8 +233,6 @@ The Action couldn't prove the answer either way. The usual causes:
 
 ## Model Resolution Failures
 
-SDK failures now retain readable envelope details in diagnostics rather than collapsing to `[object Object]`. The shared `formatSdkError` helper prefers the nested SDK message and bounds the result to 500 characters; an unreadable or unserializable value becomes `[unprintable error]`. These strings are diagnostic descriptions, while retry and terminal-failure decisions retain their structured evidence (`packages/runtime/src/shared/errors.ts`).
-
 `model_not_found` means OpenCode could not resolve the configured provider/model identifier, not that a network request to the model timed out. The Action stops immediately and reports structured diagnostics through `src/features/agent/execution-v2.ts` and the shared formatter in `packages/runtime/src/agent/error-format/format.ts`. The two usual causes are an incorrect identifier and a model catalog that did not load; the latter can occur when the job cannot reach `models.opencode.ai` and the model is not defined explicitly in OpenCode config. Repeating the same turn or increasing its timeout does not repair either configuration problem.
 
 ## Timeout Errors
