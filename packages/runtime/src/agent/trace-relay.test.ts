@@ -67,7 +67,7 @@ async function upstreamAnswering(status: number, body = '') {
 }
 
 /** A fake forward proxy, stopped with the test. See `startFakeProxy`. */
-async function fakeProxy(options: {tunnelTo?: number} = {}) {
+async function fakeProxy(options: {tunnelTo?: number; stall?: boolean} = {}) {
   const proxy = await startFakeProxy(options)
   cleanups.push(proxy.stop)
   return proxy
@@ -166,6 +166,44 @@ describe('startTraceRelay: the proxy environment', () => {
       expect(Buffer.from(collector.requests[0]?.text ?? '', 'utf8').length).toBeGreaterThan(0)
     },
   )
+
+  it('closes the pending tunnel on its side when the connect deadline fires, for every batch, not only the relay’s 503', async () => {
+    // #given a proxy that accepts the CONNECT and never answers it, and a relay that allows one forward at a time with a short
+    // connect deadline
+    const proxy = await fakeProxy({stall: true})
+    proxyEnvironment(proxy.url)
+    const relay = await relayFor('https://collector.example.test/v1/traces', {
+      limits: {maxConcurrentForwards: 1, connectTimeoutMs: 300},
+    })
+
+    // #when two batches are posted one after the other
+    const first = await postBatch(relay.port, {body: BATCH})
+    const second = await postBatch(relay.port, {body: BATCH})
+
+    // #then each was answered with the retry status, each reached the proxy, and no tunnel is left open on the proxy's side
+    expect([first.status, second.status]).toEqual([503, 503])
+    expect(proxy.seen).toEqual(['CONNECT collector.example.test:443', 'CONNECT collector.example.test:443'])
+    await vi.waitFor(() => expect(proxy.openTunnels()).toBe(0), {timeout: 2_000, interval: 20})
+  })
+
+  it('closes the pending tunnel on its side when the sender goes away', async () => {
+    // #given a stalled proxy and a batch whose sender disconnects while the tunnel is pending
+    const proxy = await fakeProxy({stall: true})
+    proxyEnvironment(proxy.url)
+    const relay = await relayFor('https://collector.example.test/v1/traces')
+    const sender = net.connect(relay.port, '127.0.0.1')
+    sender.write(
+      `POST /v1/traces HTTP/1.1\r\nhost: 127.0.0.1\r\ncontent-type: application/x-protobuf\r\ncontent-length: ${BATCH.length}\r\n\r\n`,
+    )
+    sender.write(BATCH)
+    await vi.waitFor(() => expect(proxy.openTunnels()).toBe(1), {timeout: 2_000, interval: 20})
+
+    // #when the sender goes away
+    sender.destroy()
+
+    // #then the pending tunnel is closed, not left open until the connect deadline
+    await vi.waitFor(() => expect(proxy.openTunnels()).toBe(0), {timeout: 1_000, interval: 20})
+  })
 })
 
 describe('startTraceRelay: forwarding', () => {

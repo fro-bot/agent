@@ -277,17 +277,22 @@ export interface FakeProxy {
   readonly url: string
   /** Every request the proxy received: `METHOD target` for a plain one, `CONNECT host:port` for a tunnel, in order. */
   readonly seen: string[]
+  /** Tunnel sockets the proxy has accepted that are still open on its side (a `stall` proxy's, which it never answers). */
+  readonly openTunnels: () => number
   readonly stop: () => Promise<void>
 }
 
 /**
  * A loopback forward proxy that records what it is asked for. A plain request is answered 200 `{}`. A `CONNECT` is refused with
- * 502, or, with `tunnelTo`, really tunnelled to that loopback port whatever the host asked for (the name is only reachable
+ * 502, or, with `stall`, accepted and never answered, or, with `tunnelTo`, really tunnelled to that loopback port whatever the host asked for (the name is only reachable
  * through the proxy), so a TLS collector behind it can be reached end to end.
  */
-export async function startFakeProxy(options: {readonly tunnelTo?: number} = {}): Promise<FakeProxy> {
+export async function startFakeProxy(
+  options: {readonly tunnelTo?: number; readonly stall?: boolean} = {},
+): Promise<FakeProxy> {
   const seen: string[] = []
   const sockets = new Set<Duplex>()
+  const open = new Set<Duplex>()
   const server = createServer((req, res) => {
     seen.push(`${req.method} ${req.url}`)
     res.writeHead(200, {'content-type': 'application/json'})
@@ -295,6 +300,20 @@ export async function startFakeProxy(options: {readonly tunnelTo?: number} = {})
   })
   server.on('connect', (req, client) => {
     seen.push(`CONNECT ${req.url}`)
+    if (options.stall === true) {
+      // Accepts the CONNECT and never answers: the client's tunnel stays pending until the client closes it.
+      open.add(client)
+      sockets.add(client)
+      client.on('close', () => {
+        open.delete(client)
+        sockets.delete(client)
+      })
+      client.on('error', () => client.destroy())
+      // Read, and ended when the client ends: a proxy socket is half-open and unread until then, so it never reports a close.
+      client.resume()
+      client.on('end', () => client.end())
+      return
+    }
     if (options.tunnelTo === undefined) {
       client.end('HTTP/1.1 502 Bad Gateway\r\ncontent-length: 0\r\n\r\n')
       return
@@ -316,6 +335,7 @@ export async function startFakeProxy(options: {readonly tunnelTo?: number} = {})
   return {
     url: `http://127.0.0.1:${address.port}`,
     seen,
+    openTunnels: () => open.size,
     stop: async () =>
       new Promise<void>(resolve => {
         for (const socket of sockets) socket.destroy()

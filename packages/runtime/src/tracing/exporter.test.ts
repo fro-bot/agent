@@ -701,6 +701,44 @@ describe('the proxy environment', () => {
     },
     20_000,
   )
+
+  it.each([
+    ['the exporter is closed', true],
+    ['the watchdog gives up on the batch', false],
+  ])(
+    'closes the pending tunnel on its side when %s, not only the exporter’s own count',
+    async (_when, close) => {
+      // #given a proxy that accepts the CONNECT and never answers it, and an exporter with a short request timeout
+      const proxy = await startFakeProxy({stall: true})
+      proxyEnvironment(proxy.url)
+      try {
+        const exporter = exporterFor({
+          url: 'https://collector.example.test:4318/v1/traces',
+          limits: {batchIntervalMs: 10, requestTimeoutMs: 300},
+        })
+        exporter.export(span())
+        await vi.waitFor(() => expect(proxy.openTunnels()).toBe(1), {timeout: 3_000, interval: 20})
+
+        // #when the exporter is closed, or the batch is left to the watchdog (the request timeout plus two seconds)
+        const closeIt = async (): Promise<unknown> => exporter.close(100)
+        const awaitWatchdog = async (): Promise<unknown> =>
+          vi.waitFor(
+            () => {
+              expect(exporter.counts().dropped).toBe(1)
+            },
+            {timeout: 6_000, interval: 50},
+          )
+        await (close ? closeIt : awaitWatchdog)()
+
+        // #then the batch is counted dropped, and the pending tunnel is closed on the proxy's side
+        expect(exporter.counts()).toEqual({exported: 0, dropped: 1})
+        await vi.waitFor(() => expect(proxy.openTunnels()).toBe(0), {timeout: 2_000, interval: 20})
+      } finally {
+        await proxy.stop()
+      }
+    },
+    15_000,
+  )
 })
 
 describe('failure, overflow and shutdown', () => {

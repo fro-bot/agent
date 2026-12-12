@@ -33,6 +33,7 @@ import {JsonTraceSerializer, TraceExporterMetricsHelper} from '@opentelemetry/ot
 import {resourceFromAttributes} from '@opentelemetry/resources'
 import {AlwaysOnSampler, TracerProvider} from '@opentelemetry/sdk-trace'
 
+import {trackConnections} from '../net/connection-tracker.js'
 import {isLoopbackEndpoint} from '../net/proxy-env.js'
 import {CONTENT_ATTRIBUTE_NAMES, MARKER, validSpanLinks} from './scrub.js'
 
@@ -262,7 +263,18 @@ export function createSpanExporter(options: SpanExporterOptions): SpanExporter {
         // turn it off: the credential in a local-mode header goes only to a destination whose certificate verified.
         agentFactory: async protocol => {
           const made = await makeAgent(protocol)
-          agent = options.testing?.ignoreAgentDestroy === true ? undefined : made
+          if (options.testing?.ignoreAgentDestroy === true) {
+            agent = undefined
+          } else {
+            // Through a proxy the socket to it is in no pool until the tunnel is up, so `destroy` alone leaves a pending one open.
+            const connections = trackConnections(made)
+            agent = {
+              destroy: () => {
+                made.destroy()
+                connections.destroyAll()
+              },
+            }
+          }
           return made
         },
       },
