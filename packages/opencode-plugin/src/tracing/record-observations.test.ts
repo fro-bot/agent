@@ -564,6 +564,44 @@ describe('registerObservers', () => {
     ])
   })
 
+  it('stamps the directory of the location it serves on the prompt, request and retry hooks, and on no other observation', async () => {
+    // #given an activation of a location with a directory
+    const {host, sessionHooks, toolHooks, release} = fakeHost({directory: '/work/widget'})
+    const seen: Record<string, unknown>[] = []
+    await registerObservers(host, observation => seen.push(observation as unknown as Record<string, unknown>))
+
+    // #when a prompt, a request, a retry, a title and a tool hook run
+    sessionHooks.get('prompt')?.({sessionID: SES, messageID: 'm', prompt: {text: 'x'}})
+    sessionHooks.get('context')?.({sessionID: SES, system: [], messages: [], tools: {}})
+    sessionHooks.get('retry')?.({sessionID: SES, decision: {attempt: 1, willRetry: true, error: {type: 'x'}}})
+    sessionHooks.get('title')?.({sessionID: SES, title: 't'})
+    toolHooks.get('execute.before')?.({sessionID: SES, id: 'c', tool: 'read', input: {}})
+    release()
+
+    // #then the first three carry the directory, which the pipeline takes off, and the others none
+    const byKind = Object.fromEntries(seen.map(item => [item.kind as string, item.directory]))
+    expect(byKind.prompt).toBe('/work/widget')
+    expect(byKind.request).toBe('/work/widget')
+    expect(byKind.retry).toBe('/work/widget')
+    expect(byKind.title).toBeUndefined()
+    expect(byKind['tool.before']).toBeUndefined()
+  })
+
+  it.each([
+    ['a workspace-backed location', {directory: '/work/widget', workspaceID: 'wrk_1'}],
+    ['a relative one', {directory: 'work/widget'}],
+  ])('stamps no directory for %s', async (_name, location) => {
+    const {host, sessionHooks, release} = fakeHost(location)
+    const seen: Record<string, unknown>[] = []
+    await registerObservers(host, observation => seen.push(observation as unknown as Record<string, unknown>))
+
+    sessionHooks.get('prompt')?.({sessionID: SES, messageID: 'm', prompt: {text: 'x'}})
+    release()
+
+    expect(seen).toHaveLength(1)
+    expect(seen[0]?.directory).toBeUndefined()
+  })
+
   it('never changes a hook payload and never lets a failing consumer reach the host', async () => {
     // #given a consumer that throws, and a payload
     const {host, sessionHooks, release} = fakeHost()

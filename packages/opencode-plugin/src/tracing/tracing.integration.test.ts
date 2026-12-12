@@ -1001,6 +1001,17 @@ describe.skipIf(!runnable)('tracing in a real opencode V2', () => {
             expect(generations).toHaveLength(2)
             for (const generation of generations) expect(generation.attrs['fro_bot.content.view']).toBe('hook-time')
           }
+
+          // #and both activations exported through ONE shared exporter: each activation's stop line reports the exporter's running
+          // total, which is every span of both locations. Two exporters would each report only their own location's spans.
+          const stopLines = h.server
+            .stderr()
+            .split('\n')
+            .filter(text => text.includes('tracing stopped, exported'))
+          expect(stopLines).toHaveLength(2)
+          for (const line of stopLines) expect(line).toContain(`exported ${spans.length} spans, dropped 0`)
+          // #and the one that did not close the exporter says its count is a snapshot of the shared total
+          expect(stopLines.filter(line => line.includes('(shared transport, snapshot)'))).toHaveLength(1)
         },
       )
     }, 120_000)

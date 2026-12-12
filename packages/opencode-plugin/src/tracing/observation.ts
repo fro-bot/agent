@@ -43,6 +43,12 @@ export type Observation = ObservationBase &
         readonly messageId: string
         readonly delivery?: string | undefined
         readonly content?: unknown
+        /**
+         * Where the session's hooks run: the directory of the location this plugin activation serves (hooks are registered on that
+         * location alone), stamped by the observer. Present only for a bounded, absolute path with no workspace behind it (see
+         * `executionDirectoryOf`). Like a step's, it is only an input to the local repository label: the pipeline takes it off.
+         */
+        readonly directory?: string | undefined
       }
     | {
         readonly kind: 'inbox.enqueued'
@@ -76,6 +82,12 @@ export type Observation = ObservationBase &
         readonly model?: string | undefined
         readonly provider?: string | undefined
         readonly content?: unknown
+        /**
+         * Where the session's hooks run: the directory of the location this plugin activation serves (hooks are registered on that
+         * location alone), stamped by the observer. Present only for a bounded, absolute path with no workspace behind it (see
+         * `executionDirectoryOf`). Like a step's, it is only an input to the local repository label: the pipeline takes it off.
+         */
+        readonly directory?: string | undefined
       }
     | {
         readonly kind: 'retry'
@@ -84,6 +96,12 @@ export type Observation = ObservationBase &
         readonly attempt: number
         readonly willRetry: boolean
         readonly error: ErrorInfo
+        /**
+         * Where the session's hooks run: the directory of the location this plugin activation serves (hooks are registered on that
+         * location alone), stamped by the observer. Present only for a bounded, absolute path with no workspace behind it (see
+         * `executionDirectoryOf`). Like a step's, it is only an input to the local repository label: the pipeline takes it off.
+         */
+        readonly directory?: string | undefined
       }
     | {
         readonly kind: 'step.started'

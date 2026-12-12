@@ -1067,7 +1067,8 @@ describe.skipIf(!hasBinary)('runExecute on OpenCode V2 against the real stock bi
         expect(transcript(turn.provider)).toContain('"echo:one"')
 
         // #and the upstream saw the whole flow, and every request carried the credential
-        expect(fake.state.initializes).toBe(1)
+        // 2.5.x pools remote servers by default: a shared handshake first, then a private reconnect for an older protocol.
+        expect(fake.state.initializes).toBeGreaterThanOrEqual(1)
         expect(fake.state.toolLists).toBeGreaterThanOrEqual(1)
         expect(fake.state.executed).toBe(1)
         expect(fake.state.unauthorized).toBe(0)
