@@ -228,7 +228,7 @@ The invariant system policy (`buildSystemPolicy`, `packages/runtime/src/agent/sy
 
 ### Two-Layer Session Management
 
-Session persistence spans two layers that are easy to conflate. The **agent-side** layer is a set of always-on native OpenCode file tools that let the model query prior sessions during execution. The **action-side** layer is a set of runtime utilities that summarize, prune and write session state around it. Both share the same SDK-backed session store; neither calls the other directly.
+Session persistence spans two layers that are easy to conflate. The **agent-side** layer is the Fro Bot plugin's native session tools, which let the model query prior sessions during execution. The **action-side** layer is the Action's V2 session reads (prior-work search, logical-key resolution) and pruning around the run; it writes no run summary. Both read the same V2 session store through the server's HTTP routes; neither calls the other directly.
 
 > See also: [Session Persistence](docs/wiki/Session%20Persistence.md) — canonical reference for the native tool inventory, config-dir registration, fallback behavior, and detailed session lifecycle.
 
