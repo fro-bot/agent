@@ -196,7 +196,7 @@ Tracing is independent of the run result. No `Trace relay started` line can mean
 
 A `failed` span on the lifecycle trace means its work failed. A `cache save` span reading `succeeded` with reason `store-only` is a rejected Actions cache write whose object-store copy landed. An `isolation take-back` phase reading `skipped` with reason `never-started` belongs to a run that stopped before the sandbox existed, such as a dedup skip, and does not count toward `failed_phases`. Neither is a fault. Earlier builds marked both as failed. [[Setup and Configuration#Tracing a run]] lists the phases.
 
-A cancelled isolated run can still show its interrupted turn: the Action gives a tracing-enabled server up to three seconds to exit through stdin before killing the namespace. A missing turn after cancellation can still reflect a flush that did not finish or reach the collector in time.
+A cancelled isolated run can still show its turn, with outcome `unknown` and the `incomplete` and `shutdown` marks (the plugin cannot tell a cancel from a restart): the Action gives a tracing-enabled server up to three seconds to exit through stdin before killing the namespace. A missing turn after cancellation can still reflect a flush that did not finish or reach the collector in time.
 
 ### `github-auth-unavailable`
 
