@@ -10,6 +10,8 @@ import type {
 import {Buffer} from 'node:buffer'
 import http from 'node:http'
 import https from 'node:https'
+import process from 'node:process'
+import {isLoopbackEndpoint, proxyEnvFor} from '../net/proxy-env.js'
 import {err, ok} from '../shared/types.js'
 import {isForwardableTarget} from './forwardable-target.js'
 import {
@@ -140,13 +142,17 @@ export async function startTraceRelay(options: StartTraceRelayOptions): Promise<
   const credentialHeaders: http.OutgoingHttpHeaders = {}
   for (const header of options.headers) credentialHeaders[header.name] = header.value
 
+  // The collector is reached through HTTP(S)_PROXY, honouring NO_PROXY, as the exporter's own transport does, except a loopback
+  // collector, which never uses a proxy. The child's environment holds only the proxy settings (see `trace-relay-process.ts`).
+  const proxyEnv = isLoopbackEndpoint(upstreamUrl.href) ? undefined : proxyEnvFor(process.env)
   const agent = useTls
     ? new https.Agent({
         keepAlive: false,
         rejectUnauthorized: true,
         ...(options.ca === undefined ? {} : {ca: options.ca}),
+        ...(proxyEnv === undefined ? {} : {proxyEnv}),
       })
-    : new http.Agent({keepAlive: false})
+    : new http.Agent({keepAlive: false, ...(proxyEnv === undefined ? {} : {proxyEnv})})
   const inflight = new Set<ClientRequest>()
   const counts = {delivered: 0, retry: 0, dropped: 0}
   let totalBytes = 0
