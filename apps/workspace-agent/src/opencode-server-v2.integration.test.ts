@@ -324,6 +324,9 @@ async function startWorkspace(options: StartWorkspaceOptions = {}): Promise<Runn
   const controller = new AbortController()
   const databasePaths: string[] = []
   const startErrors: OpenCodeV2StartError[] = []
+  // The last 4 KiB of the newest server's stderr. Unscrubbed on purpose: this test's credentials are fake. Production passes no
+  // `onStderr` and discards stderr.
+  let stderrTail = ''
   const port = await freePort()
 
   const run = runSupervisedOpencodeV2({
@@ -358,7 +361,14 @@ async function startWorkspace(options: StartWorkspaceOptions = {}): Promise<Runn
       // not root and the real home is not ours to touch.
       startServer: async (options: StartOpenCodeV2ServerOptions, log) => {
         // Drop the agent identity (not ours to take), keep everything else.
-        const sandboxed: StartOpenCodeV2ServerOptions = {...options, env: sandboxEnv(options.env ?? {})}
+        stderrTail = ''
+        const sandboxed: StartOpenCodeV2ServerOptions = {
+          ...options,
+          env: sandboxEnv(options.env ?? {}),
+          onStderr: chunk => {
+            stderrTail = (stderrTail + chunk).slice(-4096)
+          },
+        }
         delete (sandboxed as {uid?: number}).uid
         delete (sandboxed as {gid?: number}).gid
         const started = await startOpenCodeV2Server(sandboxed, log)
@@ -398,7 +408,8 @@ async function startWorkspace(options: StartWorkspaceOptions = {}): Promise<Runn
   if (outcome === 'ready' && statusRef.status !== 'ready') {
     // The caller never gets a handle to stop the supervisor and the proxy, so stop them here.
     await stop()
-    throw new Error(`supervisor degraded before it was ready: ${JSON.stringify(startErrors)}`)
+    const stderr = stderrTail === '' ? '' : `\nserver stderr (last 4 KiB): ${stderrTail}`
+    throw new Error(`supervisor degraded before it was ready: ${JSON.stringify(startErrors)}${stderr}`)
   }
 
   return {
