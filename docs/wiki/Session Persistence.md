@@ -220,7 +220,7 @@ Without pruning, the storage directory would grow unboundedly. The pruning modul
 A session is kept if **either**:
 
 - Its age is below the maximum age cutoff (default: 30 days), **or**
-- Its index is within the maximum session count (default: 50, configurable via the `session-retention` input).
+- It is among the newest `session-retention` root sessions (default: 50).
 
 The count is a floor, not a cap: the newest 50 survive even once they age out, and every session inside the age window survives however many there are. `session-retention` therefore cannot bound storage during a burst of runs. `DELETE /api/session/:id` removes a session together with its child sessions, so one call per root avoids orphans.
 
