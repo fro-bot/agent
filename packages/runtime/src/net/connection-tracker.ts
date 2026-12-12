@@ -17,6 +17,18 @@ export interface ConnectionTracker {
   readonly destroyAll: () => void
 }
 
+/**
+ * Closes a tracked socket so the request waiting on it ends, with an error. A silent `destroy()` is not enough: while the proxy has
+ * not answered the `CONNECT`, Node completes the pending request only from the socket's `error` (`onProxyError` in
+ * `establishTunnel` and `onError` in `createConnection`, both in `lib/https.js`, which call the agent's `oncreate` callback and
+ * so `req.onSocket(undefined, err)` in `lib/_http_agent.js`); a plain `close` reaches neither, and the request is never settled.
+ * The listener keeps the error from being thrown when nothing else is listening any more.
+ */
+export function abandonSocket(socket: Duplex): void {
+  socket.once('error', () => undefined)
+  socket.destroy(new Error('connection abandoned'))
+}
+
 export function trackConnections(agent: Agent): ConnectionTracker {
   const open = new Set<Duplex>()
   let capturing: Duplex[] | undefined
@@ -41,7 +53,7 @@ export function trackConnections(agent: Agent): ConnectionTracker {
       }
     },
     destroyAll: () => {
-      for (const socket of open) socket.destroy()
+      for (const socket of open) abandonSocket(socket)
     },
   }
 }

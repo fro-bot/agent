@@ -739,6 +739,49 @@ describe('the proxy environment', () => {
     },
     15_000,
   )
+
+  // Skipped, by name, only when `openssl` is not installed.
+  it.skipIf(!opensslAvailable())(
+    'delivers a later batch once the proxy recovers from one stalled CONNECT, without a new exporter and with the circuit closed',
+    async () => {
+      // #given a TLS collector behind a proxy that never answers its first CONNECT and tunnels every later one
+      const collector = await startTlsSink({dnsNames: ['collector.example.test']})
+      const {port} = new URL(collector.url)
+      const proxy = await startFakeProxy({stall: 1, tunnelTo: Number(port)})
+      proxyEnvironment(proxy.url)
+      const untrust = trustCertificate(collector.certFile)
+      const onStopped = vi.fn()
+      try {
+        const exporter = exporterFor({
+          url: `https://collector.example.test:${port}/v1/traces`,
+          limits: {batchIntervalMs: 10, requestTimeoutMs: 300},
+          onStopped,
+        })
+
+        // #when the first batch stalls until the watchdog cancels it, and a second batch follows
+        exporter.export(span())
+        await vi.waitFor(() => expect(exporter.counts()).toEqual({exported: 0, dropped: 1}), {
+          timeout: 6_000,
+          interval: 50,
+        })
+        exporter.export(span())
+        await vi.waitFor(() => expect(exporter.counts()).toEqual({exported: 1, dropped: 1}), {
+          timeout: 6_000,
+          interval: 50,
+        })
+
+        // #then the second batch reached the collector over a fresh tunnel and the circuit never opened
+        expect(collector.requests).toHaveLength(1)
+        expect(proxy.seen).toEqual([`CONNECT collector.example.test:${port}`, `CONNECT collector.example.test:${port}`])
+        expect(onStopped).not.toHaveBeenCalled()
+      } finally {
+        untrust()
+        await proxy.stop()
+        await collector.stop()
+      }
+    },
+    30_000,
+  )
 })
 
 describe('failure, overflow and shutdown', () => {

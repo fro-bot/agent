@@ -284,15 +284,16 @@ export interface FakeProxy {
 
 /**
  * A loopback forward proxy that records what it is asked for. A plain request is answered 200 `{}`. A `CONNECT` is refused with
- * 502, or, with `stall`, accepted and never answered, or, with `tunnelTo`, really tunnelled to that loopback port whatever the host asked for (the name is only reachable
+ * 502, or, with `stall`, accepted and never answered (all of them, or the first n when it is a number), or, with `tunnelTo`, really tunnelled to that loopback port whatever the host asked for (the name is only reachable
  * through the proxy), so a TLS collector behind it can be reached end to end.
  */
 export async function startFakeProxy(
-  options: {readonly tunnelTo?: number; readonly stall?: boolean} = {},
+  options: {readonly tunnelTo?: number; readonly stall?: boolean | number} = {},
 ): Promise<FakeProxy> {
   const seen: string[] = []
   const sockets = new Set<Duplex>()
   const open = new Set<Duplex>()
+  let stalled = 0
   const server = createServer((req, res) => {
     seen.push(`${req.method} ${req.url}`)
     res.writeHead(200, {'content-type': 'application/json'})
@@ -300,7 +301,8 @@ export async function startFakeProxy(
   })
   server.on('connect', (req, client) => {
     seen.push(`CONNECT ${req.url}`)
-    if (options.stall === true) {
+    stalled += 1
+    if (options.stall === true || (typeof options.stall === 'number' && stalled <= options.stall)) {
       // Accepts the CONNECT and never answers: the client's tunnel stays pending until the client closes it.
       open.add(client)
       sockets.add(client)

@@ -11,7 +11,7 @@ import {Buffer} from 'node:buffer'
 import http from 'node:http'
 import https from 'node:https'
 import process from 'node:process'
-import {trackConnections} from '../net/connection-tracker.js'
+import {abandonSocket, trackConnections} from '../net/connection-tracker.js'
 import {isLoopbackEndpoint, proxyEnvFor} from '../net/proxy-env.js'
 import {err, ok} from '../shared/types.js'
 import {isForwardableTarget} from './forwardable-target.js'
@@ -214,7 +214,7 @@ export async function startTraceRelay(options: StartTraceRelayOptions): Promise<
         settle(outcome)
         request?.destroy()
         // A tunnel still being set up is not the request's socket yet: close it here, or a stalled proxy keeps it open.
-        for (const socket of sockets) socket.destroy()
+        for (const socket of sockets) abandonSocket(socket)
       }
 
       // The configured credential goes first and carries only names the config parser allowed; the relay's own framing

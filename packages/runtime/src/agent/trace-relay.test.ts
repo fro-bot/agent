@@ -1,8 +1,9 @@
-import type {ServerResponse} from 'node:http'
+import type {ClientRequest, ServerResponse} from 'node:http'
 import type {TraceRelayLimits} from './trace-relay-wire.js'
 import type {TraceRelayServer} from './trace-relay.js'
 import {Buffer} from 'node:buffer'
 import {readFileSync} from 'node:fs'
+import https from 'node:https'
 import net from 'node:net'
 import os from 'node:os'
 import {gzipSync} from 'node:zlib'
@@ -184,6 +185,32 @@ describe('startTraceRelay: the proxy environment', () => {
     expect([first.status, second.status]).toEqual([503, 503])
     expect(proxy.seen).toEqual(['CONNECT collector.example.test:443', 'CONNECT collector.example.test:443'])
     await vi.waitFor(() => expect(proxy.openTunnels()).toBe(0), {timeout: 2_000, interval: 20})
+  })
+
+  it('lets go of the upstream request when it abandons a forward stuck in the tunnel, so the batch is not kept until shutdown', async () => {
+    // #given a stalled proxy, and a record of every upstream request the relay makes and when each one closes
+    const proxy = await fakeProxy({stall: true})
+    proxyEnvironment(proxy.url)
+    const made: ClientRequest[] = []
+    const closed = new Set<ClientRequest>()
+    const request = https.request.bind(https)
+    vi.spyOn(https, 'request').mockImplementation((...args: Parameters<typeof https.request>) => {
+      const upstream = request(...args)
+      made.push(upstream)
+      upstream.once('close', () => closed.add(upstream))
+      return upstream
+    })
+    const relay = await relayFor('https://collector.example.test/v1/traces', {
+      limits: {maxConcurrentForwards: 1, connectTimeoutMs: 300},
+    })
+
+    // #when two batches are abandoned at the connect deadline
+    await postBatch(relay.port, {body: BATCH})
+    await postBatch(relay.port, {body: BATCH})
+
+    // #then each upstream request completed, with its 'close', and no pending request is left holding a batch
+    expect(made).toHaveLength(2)
+    await vi.waitFor(() => expect(closed.size).toBe(2), {timeout: 2_000, interval: 20})
   })
 
   it('closes the pending tunnel on its side when the sender goes away', async () => {
