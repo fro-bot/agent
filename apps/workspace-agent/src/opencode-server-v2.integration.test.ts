@@ -834,30 +834,49 @@ describe.skipIf(!hasBinary)('the workspace V2 servers against the real stock bin
     'reports a server that was killed mid-run, and serves a new run for the same repository',
     {timeout: RUNNER_TIMEOUT_MS},
     async () => {
-      // #given a ready server
-      provider?.setHold(false)
+      // #given a turn held at the provider
+      provider?.setHold(true)
+      const authorizedBefore = provider?.authorizedRequests() ?? 0
       const workspace = await startWorkspace()
       try {
         const [first] = workspace.servers as [Server]
+        const own = {runId: workspace.runId, directory: box.repo}
+        const session = await createSession(workspace, own)
+        const prompt = await viaProxy(workspace, `/api/session/${session}/prompt`, {
+          method: 'POST',
+          body: JSON.stringify({text: 'mid-turn-marker'}),
+        })
+        expect(prompt.status).toBeLessThan(300)
+        await vi.waitFor(() => expect(provider?.authorizedRequests()).toBeGreaterThan(authorizedBefore), {
+          timeout: 30_000,
+          interval: 100,
+        })
 
         // #when it dies
         process.kill(first.pid, 'SIGKILL')
         await vi.waitFor(() => expect(workspace.runs.target(workspace.runId).kind).toBe('exited'), {timeout: 10_000})
 
-        // #then the caller can tell it from an unreachable workspace, and its files are gone
+        // #then the caller can tell it from an unreachable workspace, and its keys are gone at once
         const reply = await viaProxy(workspace, '/api/session/active')
         expect(reply.status).toBe(502)
         expect(reply.headers.get('x-fro-bot-proxy-error')).toBe('server-exited')
-        await vi.waitFor(() => expect(readdirSync(box.dbBase).filter(name => name.startsWith('run-'))).toEqual([]))
         await vi.waitFor(() => expect(readdirSync(box.keyBase)).toEqual([]))
 
-        // #and a new run works, while the earlier run id is refused
-        const next = {runId: `${workspace.runId}-next`, directory: box.repo}
-        expect(await workspace.runs.start({owner: 'acme', repo: 'widget', runId: next.runId})).toEqual({ok: true})
+        // #and the stop offers the session it died with
+        provider?.setHold(false)
+        const bytes = await stopKeeping(workspace, workspace.runId)
+        expect(readdirSync(box.dbBase).filter(name => name.startsWith('run-'))).toEqual([])
+
+        // #and a new run started on it has that session and its messages, while the earlier run id is refused
+        const next = await startOn(workspace, bytes)
+        const messages = await viaProxy(workspace, `/api/session/${session}/context`, {}, next)
+        expect(messages.status).toBe(200)
+        expect(await messages.text()).toContain('mid-turn-marker')
         await runTurn(workspace, next)
         expect((await viaProxy(workspace, '/api/session/active')).status).toBe(410)
       } finally {
         await workspace.stop()
+        provider?.setHold(false)
       }
     },
   )

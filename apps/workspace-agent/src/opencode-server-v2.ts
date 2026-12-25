@@ -290,6 +290,8 @@ interface RunningServer {
   readonly databasePath: string
   /** Removes the run's files. Call only once the process is gone. */
   readonly release: () => Promise<void>
+  /** Removes only its key files, for a server that died: a stop may still ask to keep its database. */
+  readonly releaseKeys: () => Promise<void>
 }
 
 /** One registered run. Its mutable fields are the lifecycle; only this module writes them. */
@@ -577,8 +579,13 @@ export function createOpencodeRunsV2(options: OpencodeRunsV2Options): OpencodeRu
     // Once, however many callers: the exit handler and a stop can both ask. Runs after the server's exit, so a database
     // that has to outlive the run is read before this.
     let released: Promise<void> | undefined
+    let keysReleased: Promise<void> | undefined
+    const releaseKeys = async (): Promise<void> => {
+      keysReleased ??= removeKeys()
+      return keysReleased
+    }
     const removeFiles = async (): Promise<void> => {
-      await removeKeys()
+      await releaseKeys()
       if (databasePath !== undefined) await removeRunDirectory(databasePath, logger)
     }
     const release = async (): Promise<void> => {
@@ -733,7 +740,7 @@ export function createOpencodeRunsV2(options: OpencodeRunsV2Options): OpencodeRu
       }
       if (died) return await abandon({ok: false, error: 'server-exited'})
       logger.info('opencode-server-v2: ready', {...context, pid: serving.pid})
-      return {server: {handle: serving, release, databasePath}}
+      return {server: {handle: serving, release, releaseKeys, databasePath}}
     } catch (error) {
       logger.error('opencode-server-v2: start threw', {
         ...context,
@@ -763,7 +770,7 @@ export function createOpencodeRunsV2(options: OpencodeRunsV2Options): OpencodeRu
           repository: run.repository,
         })
         run.phase = 'exited'
-        await server.release()
+        await server.releaseKeys()
       },
       () => undefined,
     )
@@ -790,8 +797,8 @@ export function createOpencodeRunsV2(options: OpencodeRunsV2Options): OpencodeRu
       run.phase = 'unconfirmed'
       return {ok: false, error: 'exit-unconfirmed'}
     }
-    // A server this stop found dead still has its files, so its database is kept like any other.
-    if (run.keep && !hadExited && !closed) {
+    // A server that died, before this stop or as it arrived, still has its database, so it is kept like any other.
+    if (run.keep && !closed) {
       // Not awaited: the process is gone, which is all that a stop without `keepDatabase` waits for.
       // eslint-disable-next-line no-void
       void databases.keep({
@@ -845,8 +852,10 @@ export function createOpencodeRunsV2(options: OpencodeRunsV2Options): OpencodeRu
     for (const other of runs.values()) {
       if (other.repository !== repository) continue
       if (other.phase !== 'exited') return {ok: false, error: 'repository-busy', runId: other.runId}
-      // Its server is gone, so the new run replaces it.
+      // Its server is gone, so the new run replaces it, and the database nobody asked for goes.
       runs.delete(other.runId)
+      // eslint-disable-next-line no-void
+      void other.server?.release()
     }
     // Registered before the first await, so a second start for this run or repository finds it.
     const run: Run = {

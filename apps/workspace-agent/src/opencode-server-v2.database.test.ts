@@ -57,6 +57,7 @@ async function harness(
     readonly pruneTimeoutMs?: number
     /** What a shutdown reports; anything but 0 is a server that had died when the stop reached it. */
     readonly exitCode?: number
+    readonly onKeysRemoved?: () => void
   } = {},
 ): Promise<Harness> {
   const root = mkdtempSync(path.join(os.tmpdir(), 'ws-rundb-'))
@@ -136,6 +137,10 @@ async function harness(
       clearLeftovers: async () => undefined,
       readAuthBlob: () => null,
       readSpawnConfig: () => ({authenticatedProviders: []}),
+      prepareKeyFiles: async () => ({
+        success: true,
+        data: {keyFiles: {}, remove: async () => options.onKeysRemoved?.()},
+      }),
       resolveBundledSkillsDirs: async () => [],
       databases: options.databases?.(store) ?? store,
     },
@@ -147,6 +152,13 @@ async function harness(
 
 const widget = (runId: string) => ({owner: 'acme', repo: 'widget', runId})
 const keepDatabase = {keepDatabase: true}
+
+/** A run whose server has died and been noticed. */
+async function died(h: Harness): Promise<void> {
+  await h.runs.start(widget('run-1'))
+  h.exit()
+  await vi.waitFor(() => expect(h.runs.target('run-1').kind).toBe('exited'))
+}
 
 async function upload(h: Harness, runId: string, bytes: Buffer): Promise<void> {
   const body = (async function* () {
@@ -269,29 +281,49 @@ describe('stopping a run and keeping its database', {timeout: SPAWN_TIMEOUT_MS},
     expect(result).toEqual({ok: true, server: 'exited', database: {available: true, size: bytes?.length}})
   })
 
-  it('has nothing to offer for a server that died on its own', async () => {
+  it('offers the database of a server that died on its own, without pruning', async () => {
     const h = await harness()
-    await h.runs.start(widget('run-1'))
-    h.exit()
-    await new Promise(resolve => setImmediate(resolve))
+    await died(h)
 
-    expect(await h.runs.stop('run-1', keepDatabase)).toEqual({
-      ok: true,
-      server: 'exited',
-      database: {available: false, reason: 'missing'},
-    })
+    const result = await h.runs.stop('run-1', keepDatabase)
+
+    const bytes = await downloaded(h, 'run-1')
+    expect(result).toEqual({ok: true, server: 'exited', database: {available: true, size: bytes?.length}})
+    // There is no server to ask: nothing is listed, deleted or shut down.
+    expect(h.events).toEqual([])
+    expect(readdirSync(h.dbBase)).toEqual([])
   })
 
-  it('removes a database nobody downloaded at the next start for its repository only', async () => {
-    const h = await harness()
-    await h.runs.start(widget('run-1'))
+  it('removes the key files as soon as a server dies, and leaves the database', async () => {
+    let removed = 0
+    const h = await harness({onKeysRemoved: () => (removed += 1)})
+
+    await died(h)
+
+    await vi.waitFor(() => expect(removed).toBe(1))
+    expect(readdirSync(h.dbBase)).toHaveLength(1)
     await h.runs.stop('run-1', keepDatabase)
+    expect(removed).toBe(1)
+  })
 
-    await h.runs.start({owner: 'acme', repo: 'gadget', runId: 'run-g'})
-    expect(await downloaded(h, 'run-1')).toBeDefined()
-    await h.runs.start(widget('run-2'))
+  it('removes a dead server’s database at a stop that does not ask for it', async () => {
+    const h = await harness()
+    await died(h)
 
+    expect(await h.runs.stop('run-1')).toEqual({ok: true, server: 'exited'})
+
+    expect(readdirSync(h.dbBase)).toEqual([])
     expect(await downloaded(h, 'run-1')).toBeUndefined()
+  })
+
+  it('removes a dead server’s database when the next run takes the repository', async () => {
+    const h = await harness()
+    await died(h)
+    const [dead] = readdirSync(h.dbBase)
+
+    expect(await h.runs.start(widget('run-2'))).toEqual({ok: true})
+
+    await vi.waitFor(() => expect(readdirSync(h.dbBase)).not.toContain(dead))
   })
 
   it('shuts down without waiting for a database being prepared', async () => {
