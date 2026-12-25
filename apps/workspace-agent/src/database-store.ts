@@ -3,13 +3,14 @@
  * stopped run's checked database waiting to be downloaded. A database is only ever streamed, never held in memory.
  *
  * SQLite runs as the agent uid, never in this process, and files the agent could have shaped are opened without
- * following links. A kept database is moved under a root-owned directory. A process that already holds it open can
- * still write to it, which gains nothing: the agent can write anything to its own database.
+ * following links. A kept database is moved under a root-owned directory and checked there, read-only, so what is
+ * offered is what was checked. A process that already holds it open can still write to it, which gains nothing: the
+ * agent can write anything to its own database.
  */
 
 import type {Readable} from 'node:stream'
 import type {DatabaseOffer, DatabaseUnavailableReason, Logger} from './types.js'
-import {chown, lstat, mkdir, mkdtemp, open, readdir, rename, rmdir, unlink} from 'node:fs/promises'
+import {chmod, chown, lstat, mkdir, mkdtemp, open, readdir, rename, rmdir, unlink} from 'node:fs/promises'
 import path from 'node:path'
 import process from 'node:process'
 import {addAbortSignal} from 'node:stream'
@@ -30,23 +31,30 @@ const SQLITE_TIMEOUT_MS = 60_000
 const DATABASE_FILE = 'opencode.db'
 
 /**
- * Runs the statements whose table and column exist, then `quick_check`. Closing the only connection checkpoints the
- * log. 11 and 26 are SQLite's "corrupt" and "not a database".
+ * With statements: run those whose table and column exist. Closing the only connection checkpoints the log.
+ * Without: `quick_check`, reading the one file and writing nothing. 11 and 26 are SQLite's "corrupt" and "not a
+ * database".
  */
 const SQLITE_SCRIPT = `
 const {DatabaseSync} = require('node:sqlite')
-const [file, statements = '[]'] = process.argv.slice(1)
+const {pathToFileURL} = require('node:url')
+const [file, statements] = process.argv.slice(1)
 let status = 'ok'
 try {
-  const db = new DatabaseSync(file)
-  db.exec('PRAGMA busy_timeout = 5000')
-  db.exec('BEGIN IMMEDIATE')
-  const has = db.prepare('SELECT 1 FROM pragma_table_info(?) WHERE ? IS NULL OR name = ?')
-  for (const {table, column = null, sql} of JSON.parse(statements)) if (has.get(table, column, column)) db.exec(sql)
-  db.exec('COMMIT')
-  const rows = db.prepare('PRAGMA quick_check').all()
-  if (rows.length !== 1 || rows[0].quick_check !== 'ok') status = 'damaged'
-  db.close()
+  if (statements === undefined) {
+    const url = pathToFileURL(file)
+    url.searchParams.set('immutable', '1')
+    const rows = new DatabaseSync(url, {readOnly: true}).prepare('PRAGMA quick_check').all()
+    if (rows.length !== 1 || rows[0].quick_check !== 'ok') status = 'damaged'
+  } else {
+    const db = new DatabaseSync(file)
+    db.exec('PRAGMA busy_timeout = 5000')
+    db.exec('BEGIN IMMEDIATE')
+    const has = db.prepare('SELECT 1 FROM pragma_table_info(?) WHERE ? IS NULL OR name = ?')
+    for (const {table, column = null, sql} of JSON.parse(statements)) if (has.get(table, column, column)) db.exec(sql)
+    db.exec('COMMIT')
+    db.close()
+  }
 } catch (error) {
   if (![11, 26].includes(error.errcode & 0xff)) throw error
   status = 'damaged'
@@ -140,9 +148,11 @@ export function createDatabaseStore(options: DatabaseStoreOptions): DatabaseStor
   const uploads = new Map<string, string>()
   const kept = new Map<string, Kept>()
 
-  /** A new directory only the service can enter. */
+  /** A new directory only the service can enter, under a base the agent can pass through but not list. */
   const newDirectory = async (): Promise<string> => {
-    await mkdir(baseDir, {recursive: true, mode: 0o700})
+    await mkdir(baseDir, {recursive: true, mode: 0o711})
+    // `mkdir` applies the umask; the mode the check needs is exact.
+    await chmod(baseDir, 0o711)
     return mkdtemp(path.join(baseDir, 'db-'))
   }
 
@@ -174,7 +184,7 @@ export function createDatabaseStore(options: DatabaseStoreOptions): DatabaseStor
     return outcome.stdout === 'ok' || outcome.stdout === 'damaged' ? outcome.stdout : 'failed'
   }
 
-  /** A stopped database, cleaned, checked and moved out of the agent's reach, or why there is none. */
+  /** A stopped database, cleaned, moved out of the agent's reach and checked there, or why there is none. */
   const prepare = async (
     databasePath: string,
   ): Promise<{readonly directory: string; readonly size: number} | DatabaseUnavailableReason> => {
@@ -197,15 +207,23 @@ export function createDatabaseStore(options: DatabaseStoreOptions): DatabaseStor
       const moved = path.join(directory, DATABASE_FILE)
       await rename(databasePath, moved)
       const handle = await openRegularFileNoFollow(moved, {maxBytes})
+      let size: number
       try {
-        const {nlink, size} = await handle.stat()
-        if (nlink !== 1) return 'damaged'
+        const stats = await handle.stat()
+        if (stats.nlink !== 1 || stats.size === 0) return 'damaged'
+        size = stats.size
         await handle.chown(process.getuid?.() ?? 0, process.getgid?.() ?? 0)
-        usable = true
-        return {directory, size}
+        await handle.chmod(0o444)
       } finally {
         await handle.close()
       }
+      // The check runs as the agent uid: it can reach this file and read it, and nothing else, until the check ends.
+      await chmod(directory, 0o711)
+      const checked = await runSqlite([moved])
+      if (checked !== 'ok') return checked === 'damaged' ? 'damaged' : 'not-clean'
+      await chmod(directory, 0o700)
+      usable = true
+      return {directory, size}
     } finally {
       if (!usable) await discard(directory)
     }

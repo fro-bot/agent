@@ -5,7 +5,17 @@
 
 import type {Logger} from './types.js'
 
-import {existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync} from 'node:fs'
+import {
+  existsSync,
+  linkSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import process from 'node:process'
@@ -18,12 +28,23 @@ import {createDatabaseStore} from './database-store.js'
 const hooks = vi.hoisted(() => ({
   afterCleaning: undefined as (() => void) | undefined,
   identities: [] as (readonly [number | undefined, number | undefined])[],
+  /** The permissions of each file SQLite was given, as it was given it. */
+  seen: [] as {file: number; directory: number; base: number}[],
 }))
 
 vi.mock('./agent-walk.js', async importOriginal => {
   const actual = await importOriginal<typeof import('./agent-walk.js')>()
+  const fs = await import('node:fs')
+  const paths = await import('node:path')
+  const mode = (target: string): number => fs.statSync(target).mode & 0o777
   const spawnAgentScript: typeof actual.spawnAgentScript = async (script, args, options) => {
     hooks.identities.push([options.uid, options.gid])
+    const [file = ''] = args
+    hooks.seen.push({
+      file: mode(file),
+      directory: mode(paths.dirname(file)),
+      base: mode(paths.dirname(paths.dirname(file))),
+    })
     // The requested identity is recorded; this process can only spawn as itself.
     const own = {...options, uid: process.getuid?.(), gid: process.getgid?.()}
     const outcome = await actual.spawnAgentScript(script, args, own)
@@ -39,6 +60,7 @@ const roots: string[] = []
 afterEach(() => {
   hooks.afterCleaning = undefined
   hooks.identities.length = 0
+  hooks.seen.length = 0
   for (const root of roots.splice(0)) rmSync(root, {recursive: true, force: true})
 })
 
@@ -90,12 +112,36 @@ describe('keeping a database the agent changes while it is prepared', {timeout: 
     expect(existsSync(path.join(root, 'transfer', moved as string, 'opencode.db', 'inside'))).toBe(true)
   })
 
-  it('runs SQLite once, as the identity it was given, never in the service', async () => {
+  it('checks the file that is offered: a damaged one put in its place after cleaning is refused', async () => {
+    const {databasePath, keep} = setup()
+    hooks.afterCleaning = () => {
+      rmSync(databasePath)
+      writeFileSync(databasePath, 'not a database at all, only text. '.repeat(40))
+    }
+
+    expect(await keep()).toEqual({available: false, reason: 'damaged'})
+  })
+
+  it('checks a read-only file the agent can reach but not list, replace or write', async () => {
+    const {root, keep} = setup()
+
+    expect(await keep()).toMatchObject({available: true})
+
+    // The second step is the check. These modes are what let another uid open the file and do nothing else to it.
+    const [, checked] = hooks.seen
+    expect(checked).toEqual({file: 0o444, directory: 0o711, base: 0o711})
+    const [kept] = readdirSync(path.join(root, 'transfer'))
+    expect(statSync(path.join(root, 'transfer', kept as string)).mode & 0o777).toBe(0o700)
+  })
+
+  it('runs both SQLite steps as the identity it was given, never in the service', async () => {
     const {keep} = setup()
 
     expect(await keep()).toMatchObject({available: true})
 
-    // Cleaning and checking are one step.
-    expect(hooks.identities).toEqual([[4242, 4343]])
+    expect(hooks.identities).toEqual([
+      [4242, 4343],
+      [4242, 4343],
+    ])
   })
 })
