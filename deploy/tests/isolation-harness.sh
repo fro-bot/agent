@@ -196,8 +196,9 @@ resolve_svc_pid() {
 }
 
 # No OpenCode server exists until a run starts one. start_run <run-id> [database] makes the same calls as the workspace
-# smoke steps in ci.yaml (with `database`, the server starts on the database uploaded for the run): wait for /readyz (a start can be accepted), create an agent-owned checkout under a root-owned owner
-# directory, POST /opencode/start and require {"ok":true}.
+# smoke steps in ci.yaml: wait for /readyz (a start can be accepted), create an agent-owned checkout under a root-owned
+# owner directory, POST /opencode/start and require {"ok":true}. With `database`, the server starts on the database
+# uploaded for the run.
 start_run() {
   local run_id="$1" ready=false started checkout="/workspace/repos/${RUN_CHECKOUT_OWNER}/${RUN_CHECKOUT_REPO}"
   local database_field=""
