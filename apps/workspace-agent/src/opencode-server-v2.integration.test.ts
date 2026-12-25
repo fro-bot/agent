@@ -869,9 +869,10 @@ describe.skipIf(!hasBinary)('the workspace V2 servers against the real stock bin
 
         // #and a new run started on it has that session and its messages, while the earlier run id is refused
         const next = await startOn(workspace, bytes)
-        const messages = await viaProxy(workspace, `/api/session/${session}/context`, {}, next)
-        expect(messages.status).toBe(200)
-        expect(await messages.text()).toContain('mid-turn-marker')
+        expect((await viaProxy(workspace, `/api/session/${session}`, {}, next)).status).toBe(200)
+        provider?.callTool('session_read', {session_id: session, include_transcript: true})
+        const read = await promptAndSettle(workspace, next, await createSession(workspace, next), 'read it')
+        expect(read.join('\n')).toContain('mid-turn-marker')
         await runTurn(workspace, next)
         expect((await viaProxy(workspace, '/api/session/active')).status).toBe(410)
       } finally {
