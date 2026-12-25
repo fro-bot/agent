@@ -28,6 +28,8 @@ import {AGENT_GID, AGENT_UID} from './identity.js'
 export const WORKSPACE_DATABASE_TRANSFER_DIR = '/var/lib/workspace-agent/opencode-v2-transfer'
 
 const SQLITE_TIMEOUT_MS = 60_000
+/** A run's start claims its upload right after it arrives, so one still here after this long never will be. */
+const UPLOAD_MAX_AGE_MS = 5 * 60_000
 const DATABASE_FILE = 'opencode.db'
 
 /**
@@ -144,8 +146,8 @@ export function createDatabaseStore(options: DatabaseStoreOptions): DatabaseStor
     maxBytes = MAX_SESSION_DATABASE_BYTES,
   } = options
   const closed = new AbortController()
-  /** Run id to the directory holding its upload. */
-  const uploads = new Map<string, string>()
+  /** Uploads no start has claimed yet, by run id. */
+  const uploads = new Map<string, {readonly directory: string; readonly arrivedAt: number}>()
   const kept = new Map<string, Kept>()
 
   /** A new directory only the service can enter, under a base the agent can pass through but not list. */
@@ -167,7 +169,7 @@ export function createDatabaseStore(options: DatabaseStoreOptions): DatabaseStor
   }
 
   const removeUpload = async (runId: string): Promise<void> => {
-    const directory = uploads.get(runId)
+    const directory = uploads.get(runId)?.directory
     uploads.delete(runId)
     if (directory !== undefined) await discard(directory)
   }
@@ -231,6 +233,8 @@ export function createDatabaseStore(options: DatabaseStoreOptions): DatabaseStor
 
   return {
     async receive(runId, body, length) {
+      const stale = [...uploads].filter(([, upload]) => Date.now() - upload.arrivedAt > UPLOAD_MAX_AGE_MS)
+      await Promise.all(stale.map(async ([id]) => removeUpload(id)))
       if (length > maxBytes) return {ok: false, error: 'too-large'}
       let directory: string | undefined
       try {
@@ -254,7 +258,7 @@ export function createDatabaseStore(options: DatabaseStoreOptions): DatabaseStor
         if (size !== length) throw new Error('the body is shorter than declared')
         await rename(part, path.join(directory, DATABASE_FILE))
         await removeUpload(runId)
-        uploads.set(runId, directory)
+        uploads.set(runId, {directory, arrivedAt: Date.now()})
         return {ok: true, size}
       } catch (error) {
         if (directory !== undefined) await discard(directory)
@@ -266,7 +270,7 @@ export function createDatabaseStore(options: DatabaseStoreOptions): DatabaseStor
     },
 
     async restore(runId, databasePath) {
-      const directory = uploads.get(runId)
+      const directory = uploads.get(runId)?.directory
       if (directory === undefined) return 'none'
       uploads.delete(runId)
       try {

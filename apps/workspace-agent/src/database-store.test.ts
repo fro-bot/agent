@@ -30,6 +30,7 @@ const roots: string[] = []
 const stores: DatabaseStore[] = []
 
 afterEach(() => {
+  vi.useRealTimers()
   for (const store of stores.splice(0)) store.close()
   for (const root of roots.splice(0)) rmSync(root, {recursive: true, force: true})
 })
@@ -183,6 +184,24 @@ describe('an uploaded database', {timeout: SPAWN_TIMEOUT_MS}, () => {
     await upload(store, 'run-1', bytes)
 
     expect(await store.restore('run-1', path.join(root, 'opencode.db'))).toBe('damaged')
+  })
+
+  it('is removed by a later upload once no start has claimed it in time, and a fresh one stays', async () => {
+    // #given two uploads nothing has claimed, one of them six minutes old when a third arrives
+    vi.useFakeTimers({toFake: ['Date']})
+    const {root, store} = setup()
+    await upload(store, 'run-old', Buffer.from('old'))
+    vi.setSystemTime(Date.now() + 4 * 60_000)
+    await upload(store, 'run-fresh', Buffer.from('fresh'))
+    vi.setSystemTime(Date.now() + 2 * 60_000)
+
+    // #when
+    await upload(store, 'run-new', Buffer.from('new'))
+
+    // #then
+    expect(await store.restore('run-old', path.join(root, 'old.db'))).toBe('none')
+    expect(await store.restore('run-fresh', path.join(root, 'fresh.db'))).not.toBe('none')
+    expect(await store.restore('run-new', path.join(root, 'new.db'))).not.toBe('none')
   })
 
   it('is removed when its run is removed', async () => {
