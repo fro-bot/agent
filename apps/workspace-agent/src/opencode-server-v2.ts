@@ -797,6 +797,8 @@ export function createOpencodeRunsV2(options: OpencodeRunsV2Options): OpencodeRu
       run.phase = 'unconfirmed'
       return {ok: false, error: 'exit-unconfirmed'}
     }
+    // The process is gone, so its keys go now: preparing a database can take a while.
+    await server.releaseKeys()
     // A server that died, before this stop or as it arrived, still has its database, so it is kept like any other.
     if (run.keep && !closed) {
       // Not awaited: the process is gone, which is all that a stop without `keepDatabase` waits for.

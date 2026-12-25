@@ -316,6 +316,36 @@ describe('stopping a run and keeping its database', {timeout: SPAWN_TIMEOUT_MS},
     expect(await downloaded(h, 'run-1')).toBeUndefined()
   })
 
+  it('removes a database nobody downloaded at the next start for its repository only', async () => {
+    const h = await harness()
+    await h.runs.start(widget('run-1'))
+    await h.runs.stop('run-1', keepDatabase)
+
+    await h.runs.start({owner: 'acme', repo: 'gadget', runId: 'run-g'})
+    expect(await downloaded(h, 'run-1')).toBeDefined()
+    await h.runs.start(widget('run-2'))
+
+    expect(await downloaded(h, 'run-1')).toBeUndefined()
+  })
+
+  it('removes the key files before the database is prepared, not after', async () => {
+    // #given a database another connection has locked, so that preparing it waits
+    let removed = 0
+    const h = await harness({onKeysRemoved: () => (removed += 1)})
+    await h.runs.start(widget('run-1'))
+    const [directory] = readdirSync(h.dbBase)
+    const holder = new DatabaseSync(path.join(h.dbBase, directory as string, 'opencode.db'))
+    holder.exec('BEGIN EXCLUSIVE')
+    let answered = false
+    const keeping = h.runs.stop('run-1', keepDatabase).then(() => (answered = true))
+
+    // #then they are gone while the stop still waits for the database
+    await vi.waitFor(() => expect(removed).toBe(1))
+    expect(answered).toBe(false)
+    holder.close()
+    await keeping
+  })
+
   it('removes a dead server’s database when the next run takes the repository', async () => {
     const h = await harness()
     await died(h)
