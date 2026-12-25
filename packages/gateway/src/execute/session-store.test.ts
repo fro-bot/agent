@@ -98,12 +98,14 @@ function makeSessionStore(overrides: Partial<SessionStoreOptions> = {}) {
     await writeFile(file, 'after-the-turn')
     return ok(Buffer.byteLength('after-the-turn'))
   })
+  const stop = vi.fn<SessionStoreOptions['stop']>(async () => ok('none'))
   const logger: GatewayLogger = {debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn()}
   const sessions = createSessionStore({
     coordinationConfig: store.config,
     identity: 'discord-gateway',
     upload,
     download,
+    stop,
     logger,
     ...overrides,
   })
@@ -112,7 +114,7 @@ function makeSessionStore(overrides: Partial<SessionStoreOptions> = {}) {
       () => true,
       () => false,
     )
-  return {...store, sessions, upload, download, uploaded, directories, logger, exists}
+  return {...store, sessions, upload, download, stop, uploaded, directories, logger, exists}
 }
 
 const signal = (): AbortSignal => new AbortController().signal
@@ -174,6 +176,47 @@ describe('restoring a channel’s database', () => {
     await expect(restoring).resolves.toEqual(err('cancelled'))
     answer.resolve(undefined)
     await vi.waitFor(async () => expect(await h.exists(path.dirname(file))).toBe(false))
+  })
+
+  it('leaves no copy in the workspace when cancelled mid-upload: the upload ends, then the run is stopped', async () => {
+    // #given a workspace upload that does not answer yet
+    const answer = Promise.withResolvers<undefined>()
+    const upload = vi.fn<SessionStoreOptions['upload']>(async () => {
+      await answer.promise
+      return ok(undefined)
+    })
+    const h = makeSessionStore({upload})
+    h.write(KEY, 'stored')
+    const cancel = new AbortController()
+    const restoring = h.sessions.restore(RUN, cancel.signal)
+    await vi.waitFor(() => expect(upload).toHaveBeenCalled())
+
+    // #when
+    cancel.abort()
+    await expect(restoring).resolves.toEqual(err('cancelled'))
+
+    // #then a stop that overtook the upload could miss the file, so none is sent yet
+    expect(h.stop).not.toHaveBeenCalled()
+    answer.resolve(undefined)
+    await vi.waitFor(() => expect(h.stop).toHaveBeenCalledExactlyOnceWith(RUN.runId))
+  })
+
+  it.each(['timeout', 'network-error'])('stops the run when the upload fails with no answer (%s)', async reason => {
+    const h = makeSessionStore()
+    h.write(KEY, 'stored')
+    h.upload.mockResolvedValue(err({kind: 'transfer-failed', reason}))
+
+    await expect(h.sessions.restore(RUN, signal())).resolves.toEqual(err('unreadable'))
+    expect(h.stop).toHaveBeenCalledExactlyOnceWith(RUN.runId)
+  })
+
+  it('does not stop a run whose upload arrived', async () => {
+    const h = makeSessionStore()
+    h.write(KEY, 'stored')
+
+    await h.sessions.restore(RUN, signal())
+
+    expect(h.stop).not.toHaveBeenCalled()
   })
 
   it('does not upload once the run is already cancelled', async () => {

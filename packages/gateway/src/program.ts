@@ -864,6 +864,7 @@ export function makeGatewayProgram(deps: GatewayProgramDeps, config: GatewayConf
         identity: config.identity,
         upload: workspaceClient.uploadOpencodeDatabase,
         download: workspaceClient.downloadOpencodeDatabase,
+        stop: workspaceClient.stopOpencode,
         logger,
       }),
       shutdownSignal: runShutdown.signal,

@@ -62,6 +62,7 @@ export interface SessionStoreOptions {
   readonly identity: string
   readonly upload: WorkspaceClient['uploadOpencodeDatabase']
   readonly download: WorkspaceClient['downloadOpencodeDatabase']
+  readonly stop: WorkspaceClient['stopOpencode']
   readonly logger: GatewayLogger
 }
 
@@ -94,7 +95,7 @@ export async function unlessAborted<T>(work: Promise<T>, signal: AbortSignal | u
 }
 
 export function createSessionStore(options: SessionStoreOptions): SessionStore {
-  const {coordinationConfig, identity, upload, download, logger} = options
+  const {coordinationConfig, identity, upload, download, stop, logger} = options
   const {storeAdapter, storeConfig} = coordinationConfig
   const storeLogger = toRuntimeLogger(logger)
 
@@ -124,6 +125,9 @@ export function createSessionStore(options: SessionStoreOptions): SessionStore {
         if (signal.aborted) return err('cancelled')
         const {size} = await stat(files.database)
         const sent = await upload(runId, files.database)
+        // No server will start on what may have arrived, and only a stop removes it. Sent once the upload has ended: a
+        // stop that overtook it could arrive before the workspace has the file. So a cancel never aborts the upload.
+        if (sent.success === false || signal.aborted) await stop(runId)
         if (sent.success === false) {
           logger.warn({repo, runId, size, cause: sent.error.kind}, 'session-store: upload to the workspace failed')
           return err('unreadable')

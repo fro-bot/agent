@@ -433,6 +433,7 @@ function makeGateway(service: Service) {
       identity: 'discord-gateway',
       upload: service.client.uploadOpencodeDatabase,
       download: service.client.downloadOpencodeDatabase,
+      stop: service.client.stopOpencode,
       logger: silentLogger,
     }),
   }
