@@ -1,10 +1,14 @@
-import type {SessionClientV2} from '@fro-bot/runtime/session-v2'
+import type {Logger} from '../shared/logger.js'
+import type {SessionClientV2} from './backend-v2.js'
 import {describe, expect, it, vi} from 'vitest'
-import {createMockLogger} from '../../shared/test-helpers.js'
 import {pruneSessionsV2} from './prune-v2.js'
 
 const NOW = Date.UTC(2026, 9, 31)
 const DAY = 24 * 60 * 60 * 1000
+
+function createMockLogger(): Logger {
+  return {debug: vi.fn(), info: vi.fn(), warning: vi.fn(), error: vi.fn()}
+}
 
 function session(id: string, daysOld: number) {
   return {
