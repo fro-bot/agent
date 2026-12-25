@@ -47,6 +47,8 @@ Exposes `POST /clone` (clones a GitHub repo into `/workspace/repos/{owner}/{repo
 | DELETE | /backups/:owner/:repo/:id | bearer | Delete one quarantine generation |
 | POST | /opencode/start | bearer | Start the OpenCode server of one run on one repository; answers when it is ready |
 | POST | /opencode/stop | bearer | Stop a run's server; answers once its process has exited |
+| PUT | /opencode/database/:runId | bearer | Upload the session database the run's start will use |
+| GET | /opencode/database/:runId | bearer | Download the database a stop kept |
 
 Every route except `/healthz` and `/readyz` requires `Authorization: Bearer <WORKSPACE_OPENCODE_TOKEN>` — see security invariant 14 above. A missing, wrong-scheme, or wrong token returns `401 {"ok": false, "error": "unauthorized"}` before the route's own validation runs.
 
@@ -55,9 +57,20 @@ Every route except `/healthz` and `/readyz` requires `Authorization: Bearer <WOR
 No OpenCode process exists until a start, and none is left after its stop. `main.ts` starts nothing at boot.
 
 - **Start** takes `{owner, repo, runId}` (`runId` matches `^[\w-]{1,128}$`). `{"ok": true}` (200) means the server passed the plugin, permission and credential gates and the proxy forwards the run. Failures are `{"ok": false, "error": …}`: `repository-busy` (409, with the holding `runId`), `run-mismatch` (409, the run id names another repository), `stopped` (409, a stop arrived, before this start or during it), `no-checkout` (404), `server-exited` (502), `not-ready` / `shutting-down` (503), and 500 for `server-start-failed` (with `reason`, the start error kind), `prepare-failed`, `permission-gate`, `credential-missing`, `model-config-invalid` and `exit-unconfirmed`. A caller that gives up does not cancel the start: it sends a stop. A stop is final for its run id, known or not: the service remembers the last 1,000 stopped ids (in memory) and answers a later start for one with `stopped`, so a delayed or repeated start never makes a server nobody owns. An `exit-unconfirmed` run still answers with that. While the service is closing, every stop answer carries `shuttingDown: true`, and a start it refuses or cuts short answers `shutting-down`: the container is ending, and the gateway treats that as no server left.
-- **Stop** takes `{runId}`. It interrupts the active sessions, closes the server and answers only after the process has exited: `{"ok": true, "server": "stopped" | "exited" | "none"}`. `exit-unconfirmed` (500) means the process may still be alive and the repository stays held: until that process exits for a server that had started, until the container restarts for one that failed its start.
+- **Stop** takes `{runId, keepDatabase?}`. It interrupts the active sessions, closes the server and answers only after the process has exited: `{"ok": true, "server": "stopped" | "exited" | "none"}`. `exit-unconfirmed` (500) means the process may still be alive and the repository stays held: until that process exits for a server that had started, until the container restarts for one that failed its start.
 - Both are safe to repeat: a second start of the same run joins the first, and stopping an unknown run succeeds.
 - A repository has one server at a time. A server that dies is not restarted: the proxy answers `server-exited` for its run, a repeated start of that run answers the same, and a start for a new run replaces it.
+
+### The session database (`database-store.ts`)
+
+A run starts empty unless a database was uploaded for its run id, and its database is deleted with its server unless the stop asks to keep it.
+
+- **PUT** streams the body to disk. It needs a `Content-Length` of at most 512 MiB (`MAX_SESSION_DATABASE_BYTES`); the 4 KiB JSON limit does not apply. `{"ok": true, "size"}`, or `body` `error`: `too-large` (413), `length-mismatch` (400: no length, or not exactly that many bytes), `write-failed` (500), `not-ready` (503). A partly received file is never used. The start for the run moves it into the run directory and runs `quick_check` on it: a file that fails is refused `database-damaged` (500) before any server. A start consumes the upload, also one that then fails.
+- **Start with `database: true`** says an upload was made. Without one (never sent, already consumed, lost to a restart) it is refused `database-missing` (409) before any server.
+- **Stop with `keepDatabase: true`** prunes through the live server (`DEFAULT_PRUNING_CONFIG`, 10s bound, fail-soft), stops it, then in one SQLite process cleans the database (`STORED_DATABASE_STATEMENTS`: claims, `job.background/` rows, `session_inbox`, `session_v2.doorbell`, `job`) and runs `quick_check`, and moves it away. It answers with `database`: `{"available": true, "size"}` or `{"available": false, "reason": "missing" | "damaged" | "not-clean" | "too-large"}`. A repeat answers the same. A server the stop itself finds dead still offers its database if it passes; one whose exit was noticed earlier has none. A stop that lands while the service is closing keeps nothing.
+- **GET** streams the kept database with its `Content-Length` and keeps it, so a cut-off download can be repeated. `404 not-found` when there is none.
+- **Removal:** a stop without `keepDatabase` removes everything left of the run, uploaded or kept; the gateway sends one after a complete download, and recovery sends one for every unfinished run. It waits for pruning already under way, never for a database. Kept databases also go at the repository's next start, and everything at service start.
+- **Files** live under the root-owned `/var/lib/workspace-agent/opencode-v2-transfer`. SQLite runs as the agent uid in a child process, never in the service. The service refuses a symlink, hard link, directory or FIFO in place of the database. A kept database is moved into a `0700` root directory, opened there without following links and given to root; a process still holding it open can write to it, as it could before.
 
 ### POST /clone
 
@@ -148,6 +161,7 @@ src/
 ├── backups.ts          /backups list/delete; the quarantine-generation metadata schema (including the optional run id)
 ├── opencode-generation.ts  Reads WORKSPACE_IMAGE_OPENCODE_VERSION (exported by the entrypoint); unset, V1 or malformed is fatal
 ├── opencode-server-v2.ts   V2 servers, one per run: start/stop, allowlisted env, per-run database directory, plugin + permission + credential gates
+├── database-store.ts       Session databases in transit: uploads, kept copies, cleaning and checking as the agent uid
 ├── opencode-credentials-v2.ts  V2 provider key files (one per provider per start, referenced as {file:}) and the credential-missing gate
 ├── opencode-proxy-v2.ts    V2 proxy: gateway bearer and run id in, that run's server and Basic credential out, repository directory only
 ├── checkout-profile.ts Config inventory, layout, and temp-index cleanliness admission checks shared by update/recover

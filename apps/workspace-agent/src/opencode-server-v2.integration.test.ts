@@ -22,6 +22,8 @@
  * config overlay carrying a `baseURL` and no key. A fresh database never imports `auth.json`, so without that file the
  * fake Anthropic-compatible provider sees no `x-api-key`, and with no credential at all the start is refused.
  * The key never enters the database, and the files are gone once the server is.
+ *
+ * And the database a stop hands back: clean, pruned, without the key, and one the next run's server starts on.
  */
 
 import type {AddressInfo} from 'node:net'
@@ -50,6 +52,7 @@ import os from 'node:os'
 import path from 'node:path'
 import process from 'node:process'
 import {DatabaseSync} from 'node:sqlite'
+import {buffer} from 'node:stream/consumers'
 import {fileURLToPath} from 'node:url'
 
 import {createRemoteOpenCodeV2Client} from '@fro-bot/runtime'
@@ -62,6 +65,7 @@ import {
 } from '@fro-bot/runtime/workspace-v2'
 import {afterAll, beforeAll, describe, expect, it, vi} from 'vitest'
 
+import {createDatabaseStore} from './database-store.js'
 import {prepareKeyFiles} from './opencode-credentials-v2.js'
 import {createOpencodeProxyV2, RUN_ID_HEADER} from './opencode-proxy-v2.js'
 import {
@@ -129,6 +133,8 @@ interface FakeProvider {
   readonly authorizedRequests: () => number
   /** The next authorized request that offers the tool `name` is answered with one call of it. */
   readonly callTool: (name: string, input: unknown) => void
+  /** The messages of every model request, serialized. */
+  readonly requests: () => readonly string[]
   /** The `tool_result` blocks of the model requests, serialized. */
   readonly toolResults: () => readonly string[]
   /** When true, an authorized request gets its first frame and is then held open (a turn in flight). */
@@ -145,6 +151,7 @@ async function startFakeProvider(expectedKey: string): Promise<FakeProvider> {
   let hold = false
   let pendingCall: {readonly name: string; readonly input: unknown} | undefined
   const toolResults: string[] = []
+  const requests: string[] = []
   const server = http.createServer((req, res) => {
     const chunks: Buffer[] = []
     req.on('data', chunk => chunks.push(chunk as Buffer))
@@ -175,6 +182,7 @@ async function startFakeProvider(expectedKey: string): Promise<FakeProvider> {
         usage: {input_tokens: 1, output_tokens: 1},
       },
     })
+    req.on('end', () => requests.push(Buffer.concat(chunks).toString('utf8')))
     if (hold) return
     const finish = (stopReason: 'end_turn' | 'tool_use'): void => {
       frame('content_block_stop', {type: 'content_block_stop', index: 0})
@@ -220,6 +228,7 @@ async function startFakeProvider(expectedKey: string): Promise<FakeProvider> {
     callTool: (name, input) => {
       pendingCall = {name, input}
     },
+    requests: () => requests,
     toolResults: () => toolResults,
     setHold: next => {
       hold = next
@@ -427,6 +436,7 @@ async function startWorkspace(options: {readonly withCredential?: boolean} = {})
       // The model comes from the merged config the sandbox wrote (installPlugins), as in production.
       readSpawnConfig: () => readSpawnConfigFromFile(path.join(box.home, '.config', 'opencode', 'opencode.json')),
       clearLeftovers: async () => clearRunLeftovers([box.dbBase, box.keyBase], logger),
+      databases: createDatabaseStore({logger, baseDir: path.join(box.root, 'transfer'), uid, gid}),
       prepareDatabase: async () => {
         const dbPath = await prepareRunDatabase({baseDir: box.dbBase, uid, gid})
         databasePaths.push(dbPath)
@@ -617,6 +627,85 @@ function readClaim(dbPath: string, id: string): number | null | undefined {
   } finally {
     db.close()
   }
+}
+
+/** Stops the run keeping its database, and downloads it. */
+async function stopKeeping(workspace: RunningWorkspace, runId: string): Promise<Buffer> {
+  const stopped = await workspace.runs.stop(runId, {keepDatabase: true})
+  expect(stopped).toMatchObject({ok: true, database: {available: true}})
+  const opened = await workspace.runs.databases.open(runId)
+  if (opened === undefined) throw new Error('there is no database to download')
+  const bytes = await buffer(opened.stream)
+  await workspace.runs.stop(runId)
+  return bytes
+}
+
+/** Uploads a database and starts the next run of `acme/widget` on it. */
+async function startOn(workspace: RunningWorkspace, bytes: Buffer): Promise<{runId: string; directory: string}> {
+  const run = {runId: `${workspace.runId}-restored-${(runCounter += 1)}`, directory: box.repo}
+  const body = (async function* () {
+    yield bytes
+  })()
+  expect(await workspace.runs.databases.receive(run.runId, body, bytes.length)).toMatchObject({ok: true})
+  const start = {owner: 'acme', repo: 'widget', runId: run.runId, database: true} as const
+  expect(await workspace.runs.start(start)).toEqual({ok: true})
+  return run
+}
+
+/** Runs `use` on a scratch copy of a database. */
+function withDatabase<T>(bytes: Buffer, use: (db: DatabaseSync) => T): {readonly result: T; readonly bytes: Buffer} {
+  const file = path.join(mkdtempSync(path.join(box.root, 'scratch-')), 'opencode.db')
+  writeFileSync(file, bytes)
+  const db = new DatabaseSync(file)
+  let result: T
+  try {
+    result = use(db)
+  } finally {
+    db.close()
+  }
+  return {result, bytes: readFileSync(file)}
+}
+
+async function createSession(
+  workspace: RunningWorkspace,
+  run: {readonly runId: string; readonly directory: string},
+): Promise<string> {
+  const created = (await (
+    await viaProxy(
+      workspace,
+      '/api/session',
+      {method: 'POST', body: JSON.stringify({location: {directory: run.directory}})},
+      run,
+    )
+  ).json()) as {data: {id: string}}
+  return created.data.id
+}
+
+/** Sends `text` to a session and waits until nothing is active. Returns the tool results the model was given. */
+async function promptAndSettle(
+  workspace: RunningWorkspace,
+  run: {readonly runId: string; readonly directory: string},
+  sessionId: string,
+  text: string,
+): Promise<readonly string[]> {
+  const before = provider?.hits().length ?? 0
+  const resultsBefore = provider?.toolResults().length ?? 0
+  const prompt = await viaProxy(
+    workspace,
+    `/api/session/${sessionId}/prompt`,
+    {method: 'POST', body: JSON.stringify({text})},
+    run,
+  )
+  expect(prompt.status).toBeLessThan(300)
+  await vi.waitFor(() => expect(provider?.hits().length).toBeGreaterThan(before), {timeout: 30_000, interval: 100})
+  await vi.waitFor(
+    async () => {
+      const response = await viaProxy(workspace, '/api/session/active', {}, run)
+      expect(Object.keys(((await response.json()) as {data: object}).data)).toEqual([])
+    },
+    {timeout: 30_000, interval: 100},
+  )
+  return provider?.toolResults().slice(resultsBefore) ?? []
 }
 
 describe.skipIf(!hasBinary)('the workspace V2 servers against the real stock binary', () => {
@@ -1170,6 +1259,153 @@ describe.skipIf(!hasBinary)('the workspace V2 servers against the real stock bin
       } finally {
         await workspace.stop()
         writeMergedConfig(box)
+      }
+    },
+  )
+
+  it(
+    'hands back a database on which two sessions with tool calls continue and read each other, without the key',
+    {timeout: RUNNER_TIMEOUT_MS},
+    async () => {
+      // #given two sessions that each ran a tool
+      provider?.setHold(false)
+      const workspace = await startWorkspace()
+      try {
+        const first = {runId: workspace.runId, directory: box.repo}
+        const alpha = await createSession(workspace, first)
+        provider?.callTool('shell', {command: 'echo alpha-tool-output'})
+        await promptAndSettle(workspace, first, alpha, 'alpha-prompt-marker')
+        const beta = await createSession(workspace, first)
+        provider?.callTool('shell', {command: 'echo beta-tool-output'})
+        await promptAndSettle(workspace, first, beta, 'beta-prompt-marker')
+
+        // #when the run is stopped keeping its database, and the next run starts on it
+        const bytes = await stopKeeping(workspace, first.runId)
+        const next = await startOn(workspace, bytes)
+
+        // #then the provider key is nowhere in the file, and both sessions are there
+        expect(bytes.includes(PROVIDER_KEY)).toBe(false)
+        expect(bytes.includes('alpha-tool-output')).toBe(true)
+        expect([...(await listSessionIds(workspace, next))].sort()).toEqual([alpha, beta].sort())
+
+        // #and each session reads the other through the installed session tools
+        for (const [reader, other, marker] of [
+          [alpha, beta, 'beta-prompt-marker'],
+          [beta, alpha, 'alpha-prompt-marker'],
+        ] as const) {
+          provider?.callTool('session_read', {session_id: other, include_transcript: true})
+          const results = await promptAndSettle(workspace, next, reader, 'read the other')
+          expect(results.join('\n')).toContain(marker)
+        }
+        expect((await stopKeeping(workspace, next.runId)).includes(PROVIDER_KEY)).toBe(false)
+      } finally {
+        await workspace.stop()
+      }
+    },
+  )
+
+  it('does not deliver an unread message after cleaning', {timeout: RUNNER_TIMEOUT_MS}, async () => {
+    // #given a turn held at the provider and a second message waiting behind it
+    provider?.setHold(true)
+    const authorizedBefore = provider?.authorizedRequests() ?? 0
+    const workspace = await startWorkspace()
+    try {
+      const first = {runId: workspace.runId, directory: box.repo}
+      const session = await createSession(workspace, first)
+      const send = async (text: string, delivery?: 'queue'): Promise<void> => {
+        const response = await viaProxy(workspace, `/api/session/${session}/prompt`, {
+          method: 'POST',
+          body: JSON.stringify({text, ...(delivery === undefined ? {} : {delivery})}),
+        })
+        expect(response.status).toBeLessThan(300)
+      }
+      await send('delivered')
+      await vi.waitFor(() => expect(provider?.authorizedRequests()).toBeGreaterThan(authorizedBefore), {
+        timeout: 30_000,
+        interval: 100,
+      })
+      await send('unread-message-marker', 'queue')
+
+      // #when the run is stopped keeping its database
+      const bytes = await stopKeeping(workspace, first.runId)
+
+      // #then the database the server left still held the message, and the one handed back holds nothing to resume
+      const waiting = (db: DatabaseSync): unknown =>
+        db
+          .prepare(
+            `SELECT (SELECT count(*) FROM session_inbox) AS inbox, (SELECT count(*) FROM job) AS job,
+               (SELECT count(*) FROM session_v2 WHERE time_suspended IS NOT NULL OR doorbell = 1) AS owed`,
+          )
+          .get()
+      const left = readFileSync(workspace.savedDatabases[0] as string)
+      expect(withDatabase(left, waiting).result).toMatchObject({inbox: 1})
+      expect(withDatabase(bytes, waiting).result).toMatchObject({inbox: 0, job: 0, owed: 0})
+
+      // #and the next prompt on it does not deliver the message
+      provider?.setHold(false)
+      const next = await startOn(workspace, bytes)
+      const created = provider?.requests().length ?? 0
+      await promptAndSettle(workspace, next, session, 'after')
+      const sent = provider?.requests().slice(created).join('\n') ?? ''
+      expect(sent).toContain('after')
+      expect(sent).not.toContain('unread-message-marker')
+    } finally {
+      await workspace.stop()
+      provider?.setHold(false)
+    }
+  })
+
+  it(
+    'prunes through the live server before it keeps the database: an old session past the newest 50 and its child',
+    {timeout: RUNNER_TIMEOUT_MS},
+    async () => {
+      // #given a database with one session and its child from 40 days ago, and 50 recent ones
+      provider?.setHold(false)
+      const workspace = await startWorkspace()
+      try {
+        const first = {runId: workspace.runId, directory: box.repo}
+        const seed = await createSession(workspace, first)
+        const grown = withDatabase(await stopKeeping(workspace, first.runId), db => {
+          const columns = db
+            .prepare("SELECT name FROM pragma_table_info('session_v2')")
+            .all()
+            .map(row => String(row.name))
+          const copy = db.prepare(
+            `INSERT INTO session_v2 (${columns.join(', ')}) SELECT ${columns
+              .map(column => (['id', 'parent_id', 'time_created', 'time_updated'].includes(column) ? '?' : column))
+              .join(', ')} FROM session_v2 WHERE id = ?`,
+          )
+          const insert = (id: string, parent: string | null, time: number): void => {
+            const values: Record<string, string | number | null> = {
+              id,
+              parent_id: parent,
+              time_created: time,
+              time_updated: time,
+            }
+            copy.run(...columns.filter(column => column in values).map(column => values[column] as string), seed)
+          }
+          const old = Date.now() - 40 * 86_400_000
+          insert('ses_old', null, old)
+          insert('ses_old_child', 'ses_old', old)
+          for (let index = 0; index < 49; index++) insert(`ses_recent_${index}`, null, Date.now())
+        })
+        const next = await startOn(workspace, grown.bytes)
+
+        // #when it is stopped keeping its database
+        const kept = await stopKeeping(workspace, next.runId)
+
+        // #then only the old one and its child are gone
+        const ids = withDatabase(kept, db =>
+          db
+            .prepare('SELECT id FROM session_v2')
+            .all()
+            .map(row => String(row.id)),
+        ).result
+        expect(ids).toHaveLength(50)
+        expect(ids).toContain(seed)
+        expect(ids.filter(id => id.startsWith('ses_old'))).toEqual([])
+      } finally {
+        await workspace.stop()
       }
     },
   )

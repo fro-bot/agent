@@ -153,7 +153,7 @@ Three servers used about 1.25 GB together. Started at the same moment, each took
 - **One server per turn, per repository.** The workspace starts OpenCode after the gateway holds the repository lock, on that repository's restored database, and stops it when the turn ends. OpenCode supports one database per process, so this is what keeps channels apart. It also gives every save a stopped database, as in the Action.
 - **Requests are routed by run id.** The gateway sends it with every request, and the proxy uses it to pick the server. A request from an earlier run never reaches a newer server.
 - **S3 is the only lasting copy.** Each turn starts from S3, and the working copy is deleted afterwards. A crash loses that turn from the conversation and nothing older. This needs no rules for deciding whether a local copy is newer.
-- **The database travels with the start and stop calls.** The gateway streams it to the workspace when it starts a server and receives it back when it stops one. The gateway keeps the S3 credentials, and production needs no new volume. If the stop response is lost, that turn is not saved, and the thread is told.
+- **The database travels in its own calls.** The gateway uploads it before a start, asks the stop to keep it, and downloads it afterwards. Start and stop keep their contract, so a lost or cut-short transfer never looks like an unconfirmed stop, and recovery, the sweep and `force-release-lock` call the same stop. The gateway keeps the S3 credentials, and production needs no new volume. If the database is not downloaded, that turn is not saved, and the thread is told.
 - **Clean once, before saving.** Unread messages, claims and background jobs are removed from the stopped database before upload. Restored copies are therefore always clean.
 - **Provider keys come from files.** They never enter the database, so nothing has to be removed from it.
 - **A thread and its session share an identity.** The session's id is `ses_discord_<thread id>`. Finding it is one request, no record links the two, and one thread cannot get a second session.
@@ -189,12 +189,15 @@ sequenceDiagram
   D->>G: mention in a channel or thread
   G->>G: wait in the repository's line, take the lock
   G->>S: download opencode.db and its ETag
-  G->>W: start(repository, run) with the database
+  G->>W: upload the database for the run
+  G->>W: start(repository, run)
   G->>W: open the thread's session or create it, then prompt
   W-->>G: events
   G-->>D: reply in the thread
-  G->>W: wait until quiet, prune, stop
-  W-->>G: cleaned and checked opencode.db
+  G->>W: wait until quiet, stop and keep the database
+  W->>W: prune, stop, clean and check
+  W-->>G: stopped, and whether there is a database
+  G->>W: download the database
   G->>S: upload if the ETag is unchanged
   G->>G: release the lock
 ```
@@ -260,7 +263,7 @@ sequenceDiagram
 
 **Approach:**
 
-- Add authenticated start and stop operations that take the repository and run id. Start runs the existing checks. Stop confirms that the process has exited. U4 adds the database to both.
+- Add authenticated start and stop operations that take the repository and run id. Start runs the existing checks. Stop confirms that the process has exited. U4 adds the database calls around them.
 - Replace the start-at-boot supervisor. A crashed server fails its run and is not restarted.
 - Each run has its own database directory. Starting one run never touches another's.
 - Readiness means that the workspace can accept a start.
@@ -307,7 +310,7 @@ sequenceDiagram
 
 - [ ] **U4. Prepare a stopped database for saving**
 
-**Goal:** The workspace returns a clean, checked `opencode.db` when it stops a server, and starts a server on one it is given.
+**Goal:** The workspace starts a server on an `opencode.db` it is given, and hands back a clean, checked one after that server has stopped.
 
 **Requirements:** R9, R11, R13
 
@@ -316,15 +319,17 @@ sequenceDiagram
 **Files:**
 
 - Move to `packages/runtime/src/session/`: `src/harness/phases/prune-v2.ts`
+- Create: `apps/workspace-agent/src/database-store.ts`
 - Modify: `packages/runtime/src/agent/held-claims-v2.ts`, `apps/workspace-agent/src/opencode-server-v2.ts`, `apps/workspace-agent/src/server.ts`, `packages/gateway/src/workspace-api/client.ts`
 - Test: the moved test, `held-claims-v2.test.ts`, `server.test.ts`, `opencode-server-v2.integration.test.ts`
 
 **Approach:**
 
-- Prune with the Action's defaults while the server is still up. Then stop it and extend `clearHeldClaims` to also remove unread messages, wake flags and job rows. Closing that connection checkpoints the database; fail the save if a non-empty write-ahead log remains.
-- Stream the file in the start request and the stop response, to and from disk, with a size limit and a length check.
-- Run SQLite as the agent's user, and open files on its side without following links, using `packages/runtime/src/shared/safe-read.ts`.
-- A missing or empty database is fine for a new channel, but not for one that was restored.
+- Two calls around start and stop. `PUT /opencode/database/:runId` uploads the database, and the start then says `database: true`; it is refused if the upload is gone. `POST /opencode/stop` with `keepDatabase: true` answers with whether there is a database, and its size, or why not. `GET /opencode/database/:runId` downloads it. A stop without `keepDatabase` removes everything left of the run, and the gateway sends one once a download is complete. A kept database nobody downloads is also removed at the next start for the repository and at service start.
+- Prune with the Action's defaults while the server is still up, within 10 seconds. Then stop it and, in one SQLite process, remove the claims and job records `clearHeldClaims` removes plus unread messages, wake flags and job rows, and run `quick_check`. Closing that connection checkpoints the database; offer nothing if a non-empty write-ahead log remains.
+- Stream the file to and from disk, with a size limit (512 MiB) and a length check on both sides.
+- Run SQLite as the agent's user, and open files on its side without following links, using `packages/runtime/src/shared/safe-read.ts`. Move a kept database into a root-owned directory, so the agent cannot replace it before the download.
+- A start without `database: true` and without an upload begins empty.
 
 **Test scenarios:**
 

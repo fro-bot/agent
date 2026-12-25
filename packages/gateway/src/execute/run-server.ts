@@ -135,6 +135,7 @@ export function needsOperator(failure: StartOpencodeError): boolean {
     failure.kind === 'start-refused' &&
     (failure.code === 'credential-missing' ||
       failure.code === 'model-config-invalid' ||
+      failure.code === 'database-damaged' ||
       failure.code === 'exit-unconfirmed')
   )
 }
@@ -161,6 +162,8 @@ export function formatStartFailureReply(failure: StartOpencodeError): string {
       break
   }
   switch (failure.code) {
+    case 'database-damaged':
+      return 'This channel’s conversations are damaged. The operator has to repair them.'
     case 'credential-missing':
       return 'OpenCode has no credentials for its model. The operator needs to fix the workspace configuration.'
     case 'model-config-invalid':
@@ -176,6 +179,7 @@ export function formatStartFailureReply(failure: StartOpencodeError): string {
       return NOT_READY
     case 'no-checkout':
       return 'The workspace lost this repository’s checkout before OpenCode could start. Please try again.'
+    case 'database-missing':
     case 'prepare-failed':
     case 'permission-gate':
     case 'run-mismatch':

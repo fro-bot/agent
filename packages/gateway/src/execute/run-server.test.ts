@@ -5,7 +5,7 @@ import type {StartOpencodeError, StopOpencodeError, StoppedServer} from '../work
 import {err, ok} from '@fro-bot/runtime'
 import {describe, expect, it, vi} from 'vitest'
 
-import {createRunServer} from './run-server.js'
+import {createRunServer, formatStartFailureReply, needsOperator} from './run-server.js'
 
 type StartAnswer = Result<void, StartOpencodeError>
 type StopAnswer = Result<StoppedServer, StopOpencodeError>
@@ -340,5 +340,14 @@ describe('createRunServer', () => {
       // #then
       await expect(pending.server.stop()).resolves.toMatchObject({confirmed: true})
     })
+  })
+})
+
+describe('a damaged database at start', () => {
+  it('is reported as damaged conversations the operator has to repair', () => {
+    const failure = {kind: 'start-refused', code: 'database-damaged'} as const
+
+    expect(needsOperator(failure)).toBe(true)
+    expect(formatStartFailureReply(failure)).toContain('conversations are damaged')
   })
 })

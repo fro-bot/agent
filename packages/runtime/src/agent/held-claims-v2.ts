@@ -35,6 +35,27 @@ const CLEAR_CLAIMS_SQL =
 const CLEAR_BACKGROUND_JOBS_SQL = "DELETE FROM kv WHERE key LIKE 'job.background/%'"
 const BUSY_TIMEOUT_MS = 5000
 
+export interface DatabaseStatement {
+  readonly table: string
+  /** Set when the statement needs a column that an older schema lacks. */
+  readonly column?: string
+  readonly sql: string
+}
+
+/**
+ * Everything a later server would resume or deliver, for a stopped database about to be stored: the claims and job rows
+ * above, unread messages (`session_inbox`), the wake flag (`session_v2.doorbell`) and the `job` table. A statement
+ * whose table or column is absent is skipped. Names from v2.6.7: `core/src/session/sql.ts:79,138`,
+ * `core/src/job/sql.ts:7`. The Action does not ask for these: its next run resumes nothing it did not before.
+ */
+export const STORED_DATABASE_STATEMENTS: readonly DatabaseStatement[] = [
+  {table: 'session_v2', column: 'time_suspended', sql: CLEAR_CLAIMS_SQL},
+  {table: 'kv', sql: CLEAR_BACKGROUND_JOBS_SQL},
+  {table: 'session_inbox', sql: 'DELETE FROM session_inbox'},
+  {table: 'session_v2', column: 'doorbell', sql: 'UPDATE session_v2 SET doorbell = 0 WHERE doorbell = 1'},
+  {table: 'job', sql: 'DELETE FROM job'},
+]
+
 function tableExists(db: DatabaseSync, name: string): boolean {
   return db.prepare("SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = ?").get(name) !== undefined
 }

@@ -151,7 +151,7 @@ type SpawnScriptOutcome =
  * between a confirmed exit and `termination-unconfirmed` -- never `failed` -- since a leaked
  * process may still be running.
  */
-async function spawnWalkProcess(
+export async function spawnAgentScript(
   script: string,
   scriptArgs: readonly string[],
   options: {readonly uid: number | undefined; readonly gid: number | undefined; readonly timeoutMs: number},
@@ -263,10 +263,10 @@ async function spawnWalkProcess(
   })
 }
 
-/** Runs the bounded walk as `options.uid`/`options.gid` — see `spawnWalkProcess`'s doc comment for the spawn/termination contract. */
+/** Runs the bounded walk as `options.uid`/`options.gid` — see `spawnAgentScript`'s doc comment for the spawn/termination contract. */
 export const runAgentWalk: AgentWalkRunner = async options => {
   const scriptArgs = [options.rootPath, String(options.maxEntries), String(options.deadlineMs)]
-  const outcome = await spawnWalkProcess(WALK_SCRIPT, scriptArgs, options)
+  const outcome = await spawnAgentScript(WALK_SCRIPT, scriptArgs, options)
   if (outcome.kind !== 'ok') return outcome
   return parseWalkOutput(outcome.stdout)
 }
@@ -286,7 +286,7 @@ export async function runWalkScriptForTesting(
   /** (Review round H, H5) Optional fake-spawn injection, for deterministically testing spawn-failure and error-after-spawn outcomes without a real subprocess. */
   spawnFn?: WalkSpawnFn,
 ): Promise<SpawnScriptOutcome> {
-  return spawnWalkProcess(script, [], options, extraFd, spawnFn)
+  return spawnAgentScript(script, [], options, extraFd, spawnFn)
 }
 
 /**
@@ -387,7 +387,7 @@ export async function measureSealedTreeFromFd(
 ): Promise<SealedWalkOutcome> {
   if (process.platform !== 'linux') return {kind: 'unavailable'}
   const scriptArgs = [String(options.maxEntries), String(options.deadlineMs)]
-  const outcome = await spawnWalkProcess(WALK_SCRIPT_FD, scriptArgs, options, fd)
+  const outcome = await spawnAgentScript(WALK_SCRIPT_FD, scriptArgs, options, fd)
   if (outcome.kind !== 'ok') return outcome
   return parseWalkOutput(outcome.stdout)
 }
