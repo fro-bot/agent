@@ -691,7 +691,6 @@ describe('the channel’s session', () => {
           throw new RunCoreError('timeout', 'aborted')
         }),
     ],
-    ['had its server die', () => mockRunOpenCodeCoreV2.mockRejectedValue(new RunCoreError('stream-ended', 'lost'))],
   ])('is saved after a turn that %s', async (_label, arrange) => {
     arrange()
     const sessionStore = makeSessionStoreFake()
@@ -699,6 +698,33 @@ describe('the channel’s session', () => {
     await launch({sessionStore})
 
     expect(sessionStore.save).toHaveBeenCalledOnce()
+    expect(lockReleases()).toBe(1)
+  })
+
+  it('is saved after a turn whose server died', async () => {
+    mockRunOpenCodeCoreV2.mockRejectedValue(new RunCoreError('stream-ended', 'lost'))
+    const sessionStore = makeSessionStoreFake()
+
+    const {request} = await launch({sessionStore, stopOpencode: makeStopOpencodeFn('exited')})
+
+    expect(sessionStore.save).toHaveBeenCalledOnce()
+    expect(replies(request)).toMatch(/OpenCode stopped unexpectedly/)
+    expect(replies(request)).not.toMatch(NOT_SAVED)
+    expect(lockReleases()).toBe(1)
+  })
+
+  it('says it was not saved when the server died and left no database', async () => {
+    mockRunOpenCodeCoreV2.mockRejectedValue(new RunCoreError('stream-ended', 'lost'))
+    const sessionStore = makeSessionStoreFake()
+    const stopOpencodeKeepingDatabase = vi.fn<RunMentionDeps['stopOpencodeKeepingDatabase']>(async () =>
+      ok({server: 'exited', database: {available: false, reason: 'damaged'}}),
+    )
+
+    const {request} = await launch({sessionStore, stopOpencodeKeepingDatabase})
+
+    expect(sessionStore.save).not.toHaveBeenCalled()
+    expect(replies(request)).toMatch(/OpenCode stopped unexpectedly/)
+    expect(replies(request)).toMatch(NOT_SAVED)
     expect(lockReleases()).toBe(1)
   })
 
