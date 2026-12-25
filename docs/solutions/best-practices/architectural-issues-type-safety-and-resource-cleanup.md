@@ -142,7 +142,7 @@ The `mapSdkToolState()` function already returns `ToolState`, which is exactly w
 
 ### Fix #1: Accept the Session Client as a Parameter
 
-**Retention takes its session access as injected parameters** (`pruneSessionsV2` in `src/harness/phases/prune-v2.ts`):
+**Retention takes its session access as injected parameters** (`pruneSessionsV2` in `packages/runtime/src/session/prune-v2.ts`):
 
 ```typescript
 export async function pruneSessionsV2(options: PruneSessionsV2Options): Promise<PruneSessionsV2Result>
@@ -370,6 +370,6 @@ All fixes verified with:
 ## See Also
 
 - `packages/runtime/src/session/backend-v2.ts`: the `SessionClientV2` interface that `pruneSessionsV2` and the session storage helpers take
-- `src/harness/phases/prune-v2.ts`: session retention and cleanup logic (`pruneSessionsV2`)
+- `packages/runtime/src/session/prune-v2.ts`: session retention and cleanup logic (`pruneSessionsV2`)
 - `packages/runtime/src/session/storage-v2.ts`: OpenCode storage access utilities
 - `src/harness/phases/cleanup.ts`: cleanup phase, covering server shutdown, cache save and lock release

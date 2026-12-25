@@ -565,7 +565,7 @@ An explicit value is only a check. The gate refuses a build whose `OPENCODE_VERS
 - **The stored copy is damaged:** no turn runs until an operator repairs or removes it.
 - **A turn is not saved** after a stop that could not be confirmed, during a restart, or when the save fails or the stored copy has changed. The stored copy stays as it was, and except during a restart or an unconfirmed stop the thread is told that the turn's session wasn't saved.
 
-A server that dies is not restarted; its run fails and the next run starts a new one. The shell commands OpenCode manages, background ones included, end with the server. A command that detached itself, for example with `setsid` or `nohup`, may keep running and write to the checkout after the repo lock is released.
+A server that dies is not restarted; its run fails and the next run starts a new one. The turn it died in is still saved, if the database it left passes the checks. The shell commands OpenCode manages, background ones included, end with the server. A command that detached itself, for example with `setsid` or `nohup`, may keep running and write to the checkout after the repo lock is released.
 
 **Paired deploy.** Deploy the gateway and the workspace from the same ref. A gateway refuses a workspace that does not report a V2 version, and a workspace image that does not carry one does not start.
 
