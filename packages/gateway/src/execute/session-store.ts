@@ -102,7 +102,15 @@ export function createSessionStore(options: SessionStoreOptions): SessionStore {
     restore: async ({repo, runId}, signal) => {
       const started = Date.now()
       const work = withTempFiles<Result<RestoredSession, 'unreadable' | 'cancelled'>>(async files => {
-        const found = await syncSessionsFromStore(storeAdapter, storeConfig, identity, repo, files.storage, storeLogger)
+        const found = await syncSessionsFromStore(
+          storeAdapter,
+          storeConfig,
+          identity,
+          repo,
+          files.storage,
+          storeLogger,
+          signal,
+        )
         const base = toSessionStoreBase({
           objectStoreRead: found.mainDbRestored ? 'restored' : found.mainDbFailed ? 'failed' : 'empty',
           objectStoreEtag: found.mainDbEtag,
@@ -159,6 +167,7 @@ export function createSessionStore(options: SessionStoreOptions): SessionStore {
           files.storage,
           storeLogger,
           base,
+          signal,
         )
         const saveMs = Date.now() - started - downloadMs
         logger.info(

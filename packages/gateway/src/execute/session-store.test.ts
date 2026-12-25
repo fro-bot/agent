@@ -34,14 +34,17 @@ function makeStore() {
   }
   const conditions: unknown[] = []
   const adapter = {
-    list: vi.fn(async (prefix: string) => ok([...objects.keys()].filter(key => key.startsWith(prefix)))),
-    download: vi.fn(async (key: string, localPath: string) => {
+    list: vi.fn(async (prefix: string, _options?: {signal?: AbortSignal}) =>
+      ok([...objects.keys()].filter(key => key.startsWith(prefix))),
+    ),
+    download: vi.fn(async (key: string, localPath: string, _options?: {signal?: AbortSignal}) => {
       const found = objects.get(key)
       if (found === undefined) return err(new Error('NoSuchKey'))
       await writeFile(localPath, found.data)
       return ok<{etag?: string}>({etag: found.etag})
     }),
-    upload: vi.fn(async (key: string, localPath: string, condition?: {ifMatch?: string; ifNoneMatch?: string}) => {
+    upload: vi.fn(async (...args: Parameters<CoordinationConfig['storeAdapter']['upload']>) => {
+      const [key, localPath, condition] = args
       conditions.push(condition)
       const found = objects.get(key)
       if (condition?.ifNoneMatch === '*' && found !== undefined) return err(precondition())
@@ -266,5 +269,60 @@ describe('saving a channel’s database', () => {
     expect(logged).toContain('saveMs')
     expect(logged).toContain('downloadMs')
     expect(logged).not.toContain('opencode.db')
+  })
+})
+
+/** A transfer that ends only when it is aborted, as the adapter's do with a signal. */
+async function untilSignalled(signal: AbortSignal | undefined) {
+  return new Promise<ReturnType<typeof err<Error>>>(resolve => {
+    signal?.addEventListener('abort', () => resolve(err(new Error('aborted'))), {once: true})
+  })
+}
+
+describe('giving up on a transfer', () => {
+  it.each(['the save limit', 'a shutdown'])('aborts a hung upload at %s', async which => {
+    // #given an upload that ends only when aborted
+    const h = makeSessionStore()
+    const limit = new AbortController()
+    const shutdown = new AbortController()
+    let signalled: AbortSignal | undefined
+    h.adapter.upload.mockImplementation(async (_key, _path, _condition, options) => {
+      signalled = options?.signal
+      return untilSignalled(signalled)
+    })
+    const timeout = vi.spyOn(AbortSignal, 'timeout').mockReturnValueOnce(limit.signal)
+    const saving = h.sessions.save(LOCKED_RUN, {kind: 'empty'}, shutdown.signal)
+    await vi.waitFor(() => expect(signalled).toBeDefined())
+
+    // #when
+    if (which === 'a shutdown') shutdown.abort()
+    else limit.abort()
+
+    // #then
+    await expect(saving).resolves.toBe(false)
+    expect(signalled?.aborted).toBe(true)
+    await vi.waitFor(async () => expect(await h.exists(h.directories[0] as string)).toBe(false))
+    timeout.mockRestore()
+  })
+
+  it('aborts a hung download when the run is cancelled, and removes its files', async () => {
+    // #given
+    const h = makeSessionStore()
+    h.write(KEY, 'stored')
+    let file = ''
+    h.adapter.download.mockImplementation(async (_key, localPath, options) => {
+      file = localPath
+      return untilSignalled(options?.signal)
+    })
+    const cancel = new AbortController()
+    const restoring = h.sessions.restore(RUN, cancel.signal)
+    await vi.waitFor(() => expect(file).not.toBe(''))
+
+    // #when
+    cancel.abort()
+
+    // #then
+    await expect(restoring).resolves.toEqual(err('cancelled'))
+    await vi.waitFor(async () => expect(await h.exists(path.dirname(file))).toBe(false))
   })
 })
