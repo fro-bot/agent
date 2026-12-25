@@ -7,13 +7,16 @@
 import type {Result} from '@fro-bot/runtime'
 import type {GatewayLogger} from '../discord/client.js'
 import type {WorkspaceClient} from '../workspace-api/client.js'
-import type {StartOpencodeError, StopOpencodeError} from '../workspace-api/types.js'
+import type {StartOpencodeError, StopOpencodeError, StoppedServer} from '../workspace-api/types.js'
 
 import {err} from '@fro-bot/runtime'
+
+import {SESSIONS_UNREADABLE_REPLY, unlessAborted} from './session-store.js'
 
 export interface RunServerCalls {
   readonly start: WorkspaceClient['startOpencode']
   readonly stop: WorkspaceClient['stopOpencode']
+  readonly stopKeeping: WorkspaceClient['stopOpencodeKeepingDatabase']
 }
 
 /** `cancelled`: the run's signal aborted (operator cancel or deadline) before the server was ready. */
@@ -26,12 +29,17 @@ export interface RunServerStop {
   readonly exited: boolean
   /** The workspace said it is shutting down: the service is restarting. */
   readonly restarting: boolean
+  /** The stopped server's database is waiting to be downloaded. A plain stop would delete it. */
+  readonly database?: true
 }
 
 export interface RunServer {
   readonly start: (signal: AbortSignal) => Promise<Result<void, RunServerStartFailure>>
-  /** Stop whatever may still run. Safe to repeat; needs no call when nothing was started. */
-  readonly stop: () => Promise<RunServerStop>
+  /**
+   * Stop whatever may still run. Safe to repeat; needs no call when nothing was started. With `keep`, a server that
+   * started is asked for its database, until `keep.signal` aborts.
+   */
+  readonly stop: (keep?: {readonly signal?: AbortSignal}) => Promise<RunServerStop>
 }
 
 export interface RunServerOptions {
@@ -39,6 +47,8 @@ export interface RunServerOptions {
   readonly owner: string
   readonly repo: string
   readonly runId: string
+  /** A database was uploaded for this run: the server must start on it. */
+  readonly database?: boolean
   /** Whether this process is still running that run. Such a run's server is never stopped here. */
   readonly isRunOwned: (runId: string) => boolean
   readonly logger: GatewayLogger
@@ -52,23 +62,46 @@ export function createRunServer(options: RunServerOptions): RunServer {
   const unconfirmed = new Set<string>()
   let exited = false
   let restarting = false
+  let started = false
 
   /** `undefined` when the stop is confirmed. */
   async function stopServer(id: string): Promise<StopOpencodeError['kind'] | 'threw' | undefined> {
     const result = await calls.stop(id).catch(() => undefined)
-    if (result?.success === true && result.data === 'shutting-down') restarting = true
-    if (result?.success === false && result.error.kind === 'exit-unconfirmed' && result.error.shuttingDown === true) {
-      restarting = true
-    }
     if (result === undefined || result.success === false) {
+      if (result?.error.kind === 'exit-unconfirmed' && result.error.shuttingDown === true) restarting = true
       const failure = result === undefined ? 'threw' : result.error.kind
       logger.warn({runId, stoppedRunId: id, err: failure}, 'run-server: stop not confirmed')
       return failure
     }
-    unconfirmed.delete(id)
-    if (id === runId && result.data === 'exited') exited = true
-    logger.info({runId, stoppedRunId: id, server: result.data}, 'run-server: server stopped')
+    stopConfirmed(id, result.data)
     return undefined
+  }
+
+  function stopConfirmed(id: string, server: StoppedServer): void {
+    unconfirmed.delete(id)
+    if (server === 'shutting-down') restarting = true
+    if (id === runId && server === 'exited') exited = true
+    logger.info({runId, stoppedRunId: id, server}, 'run-server: server stopped')
+  }
+
+  /**
+   * Stop this run's server and ask for its database: whether there is one to download. Anything but a confirmed stop
+   * leaves the run to the plain stop, and its database is lost.
+   */
+  async function stopKeeping(signal: AbortSignal | undefined): Promise<boolean> {
+    const result = await unlessAborted(
+      calls.stopKeeping(runId).catch(() => undefined),
+      signal,
+    )
+    if (result === undefined || result.success === false) {
+      logger.warn({runId, err: result?.error.kind}, 'run-server: no database from the stop')
+      return false
+    }
+    stopConfirmed(runId, result.data.server)
+    const {database, server} = result.data
+    if (!database.available) logger.warn({runId, reason: database.reason}, 'run-server: the database was not kept')
+    // A workspace that is shutting down may not serve the download, and its copy is not to be trusted.
+    return database.available && server !== 'shutting-down'
   }
 
   async function sendStart(signal: AbortSignal): Promise<Result<void, RunServerStartFailure>> {
@@ -87,7 +120,8 @@ export function createRunServer(options: RunServerOptions): RunServer {
     })
     signal.addEventListener('abort', cancel, {once: true})
     // The race also handles a rejection of the start it leaves behind.
-    const result = await Promise.race([calls.start({owner, repo, runId}), stoppedByAbort])
+    const request = {owner, repo, runId, ...(options.database === true ? {database: true as const} : {})}
+    const result = await Promise.race([calls.start(request), stoppedByAbort])
     signal.removeEventListener('abort', cancel)
     // The workspace is ending every process in its container: there is no server to stop, and no one to ask.
     if (result.success === false && result.error.kind === 'start-refused' && result.error.code === 'shutting-down') {
@@ -99,6 +133,7 @@ export function createRunServer(options: RunServerOptions): RunServer {
     if (result.success === false && result.error.kind === 'http-error' && NOT_PROCESSED.has(result.error.status)) {
       unconfirmed.delete(runId)
     }
+    started = result.success
     return result
   }
 
@@ -121,9 +156,12 @@ export function createRunServer(options: RunServerOptions): RunServer {
       return stopFailure === 'exit-unconfirmed' ? err({kind: 'start-refused', code: 'exit-unconfirmed'}) : second
     },
 
-    stop: async () => {
+    stop: async keep => {
+      const database = keep !== undefined && started && (await stopKeeping(keep.signal))
+      // Once: a later stop must not ask a second time, nor count on a database it has not seen.
+      started = false
       await Promise.all([...unconfirmed].map(stopServer))
-      return {confirmed: unconfirmed.size === 0, exited, restarting}
+      return {confirmed: unconfirmed.size === 0, exited, restarting, ...(database ? {database} : {})}
     },
   }
 }
@@ -180,6 +218,7 @@ export function formatStartFailureReply(failure: StartOpencodeError): string {
     case 'no-checkout':
       return 'The workspace lost this repository’s checkout before OpenCode could start. Please try again.'
     case 'database-missing':
+      return SESSIONS_UNREADABLE_REPLY
     case 'prepare-failed':
     case 'permission-gate':
     case 'run-mismatch':

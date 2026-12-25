@@ -140,8 +140,8 @@ describe('quarantine after an unconfirmed server stop', () => {
     // #when
     await runMention(message, makeBinding(), deps)
 
-    // #then
-    expect(stopFn).toHaveBeenCalledOnce()
+    // #then — the run's lease, then the one that renews across the session save
+    expect(stopFn).toHaveBeenCalledTimes(2)
     expect(mockRuntime.releaseLock).toHaveBeenCalledOnce()
     const releaseFn = deps.concurrency.release as ReturnType<typeof vi.fn>
     expect(releaseFn).toHaveBeenCalledWith(CHANNEL_ID)

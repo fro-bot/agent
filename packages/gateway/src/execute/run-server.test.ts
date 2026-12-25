@@ -1,6 +1,6 @@
 import type {Result} from '@fro-bot/runtime'
 import type {GatewayLogger} from '../discord/client.js'
-import type {StartOpencodeError, StopOpencodeError, StoppedServer} from '../workspace-api/types.js'
+import type {StartOpencodeError, StopOpencodeError, StoppedServer, StoppedWithDatabase} from '../workspace-api/types.js'
 
 import {err, ok} from '@fro-bot/runtime'
 import {describe, expect, it, vi} from 'vitest'
@@ -9,6 +9,7 @@ import {createRunServer, formatStartFailureReply, needsOperator} from './run-ser
 
 type StartAnswer = Result<void, StartOpencodeError>
 type StopAnswer = Result<StoppedServer, StopOpencodeError>
+type KeptAnswer = Result<StoppedWithDatabase, StopOpencodeError>
 
 function makeLogger(): GatewayLogger {
   return {debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn()}
@@ -19,6 +20,8 @@ function makeServer(
     readonly starts?: readonly StartAnswer[]
     readonly stops?: Readonly<Record<string, StopAnswer>>
     readonly owned?: readonly string[]
+    readonly kept?: KeptAnswer | Promise<KeptAnswer>
+    readonly database?: boolean
   } = {},
 ) {
   const starts = [...(options.starts ?? [])]
@@ -31,15 +34,20 @@ function makeServer(
     calls.push(`stop ${runId}`)
     return options.stops?.[runId] ?? ok('stopped')
   })
+  const stopKeeping = vi.fn(async (runId: string): Promise<KeptAnswer> => {
+    calls.push(`stop-keeping ${runId}`)
+    return options.kept ?? ok({server: 'stopped', database: {available: true, size: 7}})
+  })
   const server = createRunServer({
-    calls: {start, stop},
+    calls: {start, stop, stopKeeping},
     owner: 'acme',
     repo: 'widget',
     runId: 'run-1',
+    database: options.database,
     isRunOwned: runId => (options.owned ?? []).includes(runId),
     logger: makeLogger(),
   })
-  return {server, start, stop, calls}
+  return {server, start, stop, stopKeeping, calls}
 }
 
 const signal = (): AbortSignal => new AbortController().signal
@@ -55,7 +63,11 @@ function makePending(stopAnswer: StopAnswer = ok('none')) {
     return stopAnswer
   })
   const server = createRunServer({
-    calls: {start: async () => start.promise, stop},
+    calls: {
+      start: async () => start.promise,
+      stop,
+      stopKeeping: async () => ok({server: 'stopped', database: {available: false, reason: 'missing'}}),
+    },
     owner: 'acme',
     repo: 'widget',
     runId: 'run-1',
@@ -232,6 +244,7 @@ describe('createRunServer', () => {
         stop: async () => {
           throw new Error('boom')
         },
+        stopKeeping: async () => err({kind: 'network-error'}),
       },
       owner: 'acme',
       repo: 'widget',
@@ -288,6 +301,79 @@ describe('createRunServer', () => {
       await server.start(signal())
 
       await expect(server.stop()).resolves.toEqual({confirmed: true, exited: true, restarting: false})
+    })
+  })
+
+  describe('keeping the database', () => {
+    it('asks the start to use an uploaded database, and only then', async () => {
+      const uploaded = makeServer({database: true})
+      await uploaded.server.start(signal())
+      expect(uploaded.start).toHaveBeenCalledWith({owner: 'acme', repo: 'widget', runId: 'run-1', database: true})
+
+      const fresh = makeServer()
+      await fresh.server.start(signal())
+      expect(fresh.start).toHaveBeenCalledWith({owner: 'acme', repo: 'widget', runId: 'run-1'})
+    })
+
+    it('stops keeping it, and sends no plain stop that would delete it', async () => {
+      const {server, calls} = makeServer()
+      await server.start(signal())
+
+      await expect(server.stop({})).resolves.toEqual({
+        confirmed: true,
+        exited: false,
+        restarting: false,
+        database: true,
+      })
+      expect(calls).toEqual(['start run-1', 'stop-keeping run-1'])
+    })
+
+    it('has nothing to keep for a server that never started', async () => {
+      const {server, stopKeeping} = makeServer({starts: [err({kind: 'start-refused', code: 'server-start-failed'})]})
+      await server.start(signal())
+
+      await server.stop({})
+
+      expect(stopKeeping).not.toHaveBeenCalled()
+    })
+
+    it.each<[string, KeptAnswer, boolean]>([
+      ['the workspace is shutting down', ok({server: 'shutting-down', database: {available: true, size: 7}}), true],
+      ['the workspace has none', ok({server: 'exited', database: {available: false, reason: 'missing'}}), false],
+    ])('offers no database when %s', async (_label, kept, restarting) => {
+      const {server} = makeServer({kept})
+      await server.start(signal())
+
+      const stopped = await server.stop({})
+
+      expect(stopped).toMatchObject({confirmed: true, restarting})
+      expect(stopped.database).toBeUndefined()
+    })
+
+    it.each<KeptAnswer>([err({kind: 'exit-unconfirmed'}), err({kind: 'timeout'})])(
+      'falls back to the plain stop, and saves nothing, when the keeping stop fails (%o)',
+      async kept => {
+        const {server, calls} = makeServer({kept, stops: {'run-1': ok('stopped')}})
+        await server.start(signal())
+
+        const stopped = await server.stop({})
+
+        expect(calls).toEqual(['start run-1', 'stop-keeping run-1', 'stop run-1'])
+        expect(stopped).toMatchObject({confirmed: true})
+        expect(stopped.database).toBeUndefined()
+      },
+    )
+
+    it('does not wait for the database once shutdown aborts', async () => {
+      const {server, calls} = makeServer({kept: new Promise<KeptAnswer>(() => {})})
+      await server.start(signal())
+      const shutdown = new AbortController()
+      const stopping = server.stop({signal: shutdown.signal})
+
+      shutdown.abort()
+
+      await expect(stopping).resolves.toMatchObject({confirmed: true})
+      expect(calls).toEqual(['start run-1', 'stop-keeping run-1', 'stop run-1'])
     })
   })
 
