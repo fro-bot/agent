@@ -1,11 +1,12 @@
-import type {PruningConfig} from '@fro-bot/runtime'
-import type {SessionClientV2} from '@fro-bot/runtime/session-v2'
-import type {Logger} from '../../shared/logger.js'
-import {listSessionsForPruningV2} from '@fro-bot/runtime/session-v2'
-import {toErrorMessage} from '../../shared/errors.js'
+import type {Logger} from '../shared/logger.js'
+import type {PruningConfig} from '../shared/types.js'
+import type {SessionClientV2} from './backend-v2.js'
+import {toErrorMessage} from '../shared/errors.js'
+import {listSessionsForPruningV2} from './storage-v2.js'
 
 /**
- * Session pruning on OpenCode V2, run before the cache save so the saved database does not grow with every run.
+ * Session pruning on OpenCode V2, run before a database is saved (the Action's cache save, the workspace's kept
+ * database) so it does not grow with every run.
  *
  * The retention rule: keep a root session if it was updated within `maxAgeDays` OR it is among the newest
  * `maxSessions`; delete the rest. `DELETE /api/session/:id` is documented to delete the session and its child sessions,

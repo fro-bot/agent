@@ -219,11 +219,15 @@ export interface StartOpencodeRequest {
   readonly owner: string
   readonly repo: string
   readonly runId: string
+  /** A database was uploaded for this run: the workspace refuses the start if it has none. */
+  readonly database?: true
 }
 
 /** The workspace's start refusals, other than `repository-busy`. Mirrors the workspace's `StartRunResult`. */
 export type StartOpencodeRefusal =
   | 'no-checkout'
+  | 'database-damaged'
+  | 'database-missing'
   | 'run-mismatch'
   | 'stopped'
   | 'server-exited'
@@ -252,6 +256,23 @@ export type StoppedServer = 'stopped' | 'exited' | 'none' | 'shutting-down'
 /** Errors `WorkspaceClient.stopOpencode()` can return. None of them confirms that the server is gone. */
 export type StopOpencodeError =
   {readonly kind: 'exit-unconfirmed'; readonly shuttingDown?: true} | WorkspaceTransportError
+
+/** Why a stopped run has no database to download. Mirrors the workspace's `DatabaseUnavailableReason`. */
+export type DatabaseUnavailableReason = 'missing' | 'damaged' | 'not-clean' | 'too-large'
+
+/** The database of a stop that asked to keep it. */
+export type KeptDatabase =
+  | {readonly available: true; readonly size: number}
+  | {readonly available: false; readonly reason: DatabaseUnavailableReason}
+
+export interface StoppedWithDatabase {
+  readonly server: StoppedServer
+  readonly database: KeptDatabase
+}
+
+/** Errors of the database transfers. `reason` is for the log. */
+export type DatabaseTransferError =
+  {readonly kind: 'too-large'} | {readonly kind: 'transfer-failed'; readonly reason: string}
 
 /** POST /update request body. */
 export interface UpdateRequest {

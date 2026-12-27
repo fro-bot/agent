@@ -70,6 +70,7 @@ function harness(
     start: async () => ({ok: true}),
     stop: async () => ({ok: true, server: 'none'}),
     target: () => ({kind: 'unknown'}),
+    databases: {receive: async () => ({ok: true, size: 0}), open: async () => undefined},
     close: async () => {
       callLog.push('runs.close')
     },

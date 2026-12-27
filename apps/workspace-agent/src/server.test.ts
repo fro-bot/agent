@@ -1,6 +1,7 @@
 import type {Mock} from 'vitest'
 import type {CloneHandlerResult} from './clone.js'
 import type {InspectHandlerResult} from './inspect.js'
+import type {OpencodeRunsV2} from './opencode-server-v2.js'
 import type {ExecuteRecoveryDeps} from './recover.js'
 import type {
   CloneExecutorFn,
@@ -26,6 +27,7 @@ import type {
 import type {UpdateHandlerDeps} from './update.js'
 
 import {Buffer} from 'node:buffer'
+import {Readable} from 'node:stream'
 import {describe, expect, it, vi} from 'vitest'
 import {createApp} from './server.js'
 
@@ -2097,6 +2099,8 @@ describe('POST /recover — run attribution and signal plumbing', () => {
   })
 })
 
+type ReceiveResult = Awaited<ReturnType<OpencodeRunsV2['databases']['receive']>>
+
 async function postRun(
   app: ReturnType<typeof createApp>,
   path: string,
@@ -2164,6 +2168,8 @@ describe('POST /opencode/start and /opencode/stop', () => {
     [{ok: false, error: 'repository-busy', runId: 'run-9'}, 409],
     [{ok: false, error: 'run-mismatch'}, 409],
     [{ok: false, error: 'stopped'}, 409],
+    [{ok: false, error: 'database-missing'}, 409],
+    [{ok: false, error: 'database-damaged'}, 500],
     [{ok: false, error: 'no-checkout'}, 404],
     [{ok: false, error: 'server-exited'}, 502],
     [{ok: false, error: 'not-ready'}, 503],
@@ -2212,6 +2218,134 @@ describe('POST /opencode/start and /opencode/stop', () => {
     expect(res.status).toBe(status)
     expect(await res.json()).toEqual({ok: false, error})
     expect(opencodeRuns.start).not.toHaveBeenCalled()
+    expect(opencodeRuns.stop).not.toHaveBeenCalled()
+  })
+})
+
+describe('/opencode/database/:runId and keeping a database', () => {
+  const TOKEN = `auth-token-${'z'.repeat(32)}`
+
+  function runs(
+    receive: ReceiveResult = {ok: true, size: 5},
+    stop: StopRunResult = {ok: true, server: 'stopped', database: {available: false, reason: 'missing'}},
+  ) {
+    const received: string[] = []
+    return {
+      received,
+      start: vi.fn(async () => ({ok: true}) as const),
+      stop: vi.fn(async () => stop),
+      databases: {
+        receive: vi.fn(async (_runId: string, body: AsyncIterable<Uint8Array>) => {
+          for await (const chunk of body) received.push(new TextDecoder().decode(chunk))
+          return receive
+        }),
+        open: vi.fn(async (runId: string) =>
+          runId === 'run-1' ? {stream: Readable.from([Buffer.from('bytes')]), size: 5} : undefined,
+        ),
+      },
+    }
+  }
+
+  const put = async (app: ReturnType<typeof createApp>, path: string, body: string, headers = {}) =>
+    app.request(path, {method: 'PUT', headers: {'Content-Length': String(body.length), ...headers}, body})
+
+  it.each(['PUT', 'GET'])('%s needs the control bearer', async method => {
+    const opencodeRuns = runs()
+    const app = appWithBearerAuth(TOKEN, {opencodeRuns})
+
+    const res = await app.request('/opencode/database/run-1', {method})
+
+    expect(res.status).toBe(401)
+    expect(Object.values(opencodeRuns.databases).every(call => call.mock.calls.length === 0)).toBe(true)
+  })
+
+  it.each(['PUT', 'GET'])('%s refuses a run id that is not one', async method => {
+    const app = appWithoutAuth({opencodeRuns: runs()})
+
+    const res = await app.request('/opencode/database/a%20b', {method})
+
+    expect(res.status).toBe(400)
+    expect(await res.json()).toEqual({ok: false, error: 'invalid-run-id'})
+  })
+
+  it('takes an upload far over the JSON body limit', async () => {
+    const opencodeRuns = runs({ok: true, size: 100_000})
+    const app = appWithoutAuth({opencodeRuns})
+
+    const res = await put(app, '/opencode/database/run-1', 'x'.repeat(100_000))
+
+    expect(res.status).toBe(200)
+    expect(await res.json()).toEqual({ok: true, size: 100_000})
+    expect(opencodeRuns.received.join('')).toHaveLength(100_000)
+    expect(opencodeRuns.databases.receive).toHaveBeenCalledWith('run-1', expect.anything(), 100_000)
+  })
+
+  it.each([
+    ['too-large', 413],
+    ['length-mismatch', 400],
+    ['write-failed', 500],
+    ['not-ready', 503],
+  ] as const)('answers an upload refused as %s with %i', async (error, status) => {
+    const app = appWithoutAuth({opencodeRuns: runs({ok: false, error})})
+
+    const res = await put(app, '/opencode/database/run-1', 'hello')
+
+    expect(res.status).toBe(status)
+    expect(await res.json()).toEqual({ok: false, error})
+  })
+
+  it('refuses an upload without a length', async () => {
+    const opencodeRuns = runs()
+    const app = appWithoutAuth({opencodeRuns})
+
+    const res = await app.request('/opencode/database/run-1', {method: 'PUT', body: 'hello'})
+
+    expect(res.status).toBe(400)
+    expect(opencodeRuns.databases.receive).not.toHaveBeenCalled()
+  })
+
+  it('streams a kept database with its length', async () => {
+    const opencodeRuns = runs()
+    const app = appWithoutAuth({opencodeRuns})
+
+    const res = await app.request('/opencode/database/run-1')
+
+    expect(res.status).toBe(200)
+    expect(res.headers.get('content-length')).toBe('5')
+    expect(await res.text()).toBe('bytes')
+    expect((await app.request('/opencode/database/run-2')).status).toBe(404)
+  })
+
+  it('tells the run holder that a start expects an uploaded database', async () => {
+    const opencodeRuns = runs()
+    const app = appWithoutAuth({opencodeRuns})
+    const start = {owner: 'o', repo: 'r', runId: 'run-1'}
+
+    await postRun(app, '/opencode/start', JSON.stringify({...start, database: true}))
+    const refused = await postRun(app, '/opencode/start', JSON.stringify({...start, database: 'yes'}))
+
+    expect(opencodeRuns.start.mock.calls).toEqual([[{...start, database: true}]])
+    expect(refused.status).toBe(400)
+  })
+
+  it('asks the run holder to keep the database only when the stop says so', async () => {
+    const opencodeRuns = runs()
+    const app = appWithoutAuth({opencodeRuns})
+
+    const res = await postRun(app, '/opencode/stop', JSON.stringify({runId: 'run-1', keepDatabase: true}))
+    await postRun(app, '/opencode/stop', JSON.stringify({runId: 'run-2', keepDatabase: false}))
+
+    expect(await res.json()).toEqual({ok: true, server: 'stopped', database: {available: false, reason: 'missing'}})
+    expect(opencodeRuns.stop.mock.calls).toEqual([['run-1', {keepDatabase: true}], ['run-2']])
+  })
+
+  it('refuses a keepDatabase that is not a boolean, without stopping', async () => {
+    const opencodeRuns = runs()
+    const app = appWithoutAuth({opencodeRuns})
+
+    const res = await postRun(app, '/opencode/stop', JSON.stringify({runId: 'run-1', keepDatabase: 'yes'}))
+
+    expect(res.status).toBe(400)
     expect(opencodeRuns.stop).not.toHaveBeenCalled()
   })
 })

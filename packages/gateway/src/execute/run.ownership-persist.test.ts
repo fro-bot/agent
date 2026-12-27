@@ -256,7 +256,8 @@ describe('run ownership persistence (#2049)', () => {
     await run.finish()
 
     // #then — terminal handling (which starts with heartbeat.stop) waited for the queue to drain, latest snapshot last
-    expect(events).toEqual(['ownership-put', 'ownership-put', 'heartbeat-stop'])
+    // The second stop ends the lease that renews across the session save.
+    expect(events).toEqual(['ownership-put', 'ownership-put', 'heartbeat-stop', 'heartbeat-stop'])
     expect(store.storedOwned()).toEqual([])
   })
 })

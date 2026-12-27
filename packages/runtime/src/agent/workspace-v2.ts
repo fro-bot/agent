@@ -8,11 +8,14 @@ export {
   FRO_BOT_PLUGIN_ID,
   FRO_BOT_PLUGIN_PACKAGE,
   FRO_BOT_PLUGIN_VERSION,
+  MAX_SESSION_DATABASE_BYTES,
   SYSTEMATIC_PACKAGE,
   SYSTEMATIC_V2_PLUGIN_ID,
 } from '../shared/constants.js'
 
 export type {Logger} from '../shared/logger.js'
+
+export {openRegularFileNoFollow, openVerifiedReadStream} from '../shared/safe-read.js'
 
 export {resolveSystematicSkillsDirsV2} from './bundled-skills-dir.js'
 
@@ -40,6 +43,8 @@ export type {RouteMatcher} from './forwardable-target.js'
 export {isGatewayRouteV2, V2_GATEWAY_ROUTES} from './gateway-routes-v2.js'
 
 export type {V2GatewayRoute} from './gateway-routes-v2.js'
+
+export {STORED_DATABASE_STATEMENTS} from './held-claims-v2.js'
 
 export {verifyPermissionRules} from './permission-gate-v2.js'
 

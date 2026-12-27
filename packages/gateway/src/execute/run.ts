@@ -1,4 +1,4 @@
-import type {CoordinationConfig, Result, RunState} from '@fro-bot/runtime'
+import type {CoordinationConfig, Result, RunState, SessionStoreBase} from '@fro-bot/runtime'
 import type {Message} from 'discord.js'
 import type {PermissionRequest} from '../approvals/coordinator.js'
 import type {QuestionAskedRequest} from '../approvals/question-coordinator.js'
@@ -95,6 +95,7 @@ import {RunCoreError} from './run-core-shared.js'
 import {runOpenCodeCoreV2} from './run-core-v2.js'
 import {createRunServer, formatStartFailureReply, needsOperator} from './run-server.js'
 import {toRuntimeLogger} from './runtime-logger.js'
+import {SESSION_NOT_SAVED_REPLY, SESSIONS_UNREADABLE_REPLY, type SessionStore} from './session-store.js'
 import {TERMINAL_WRITE_RETRY, transitionRetryingStaleEtag} from './stale-etag-transition.js'
 import {isRunOwnedByThisProcess} from './stranded-run-sweep.js'
 
@@ -291,6 +292,9 @@ export interface RunMentionDeps {
   readonly startOpencode: WorkspaceClient['startOpencode']
   /** Stop a run's server. A success confirms that no process of it is left; the repo lock is released only then. */
   readonly stopOpencode: WorkspaceClient['stopOpencode']
+  readonly stopOpencodeKeepingDatabase: WorkspaceClient['stopOpencodeKeepingDatabase']
+  /** The channel's stored database: restored before a turn and saved after it. */
+  readonly sessionStore: SessionStore
   /**
    * Aborted shortly before a gateway shutdown gives up on in-flight runs, so each one stops its server, says it was
    * interrupted and releases its lock.
@@ -1381,6 +1385,9 @@ async function executeWorkOnHeldSlot(task: RunTask): Promise<void> {
     let runServer: RunServer | undefined
     let serverStop: RunServerStop = {confirmed: true, exited: false, restarting: false}
     let startFailure: Exclude<RunServerStartFailure, {readonly kind: 'cancelled'}> | undefined
+    let sessionsUnreadable = false
+    /** Set once a server runs on the channel's database: what the restore found, and so the condition of the save. */
+    let saveBase: SessionStoreBase | undefined
     /** The record fields of a run that is held because its server is not confirmed stopped. */
     const quarantineHoldPatch = (): Record<string, unknown> => ({
       quarantined: true,
@@ -1769,8 +1776,20 @@ async function executeWorkOnHeldSlot(task: RunTask): Promise<void> {
         ...(deps.shutdownSignal === undefined ? [] : [deps.shutdownSignal]),
       ])
 
+      // ── The channel's session ───────────────────────────────────────────────────────────
+      // Restored under the lock and handed to the workspace before the start. Counts toward the run's budget.
+      const session = await deps.sessionStore.restore({repo, runId}, effectiveSignal)
+      if (session.success === false) {
+        if (session.error === 'cancelled') {
+          throw new RunCoreError('timeout', 'Run timed out: signal aborted while restoring the session')
+        }
+        sessionsUnreadable = true
+        throw new RunCoreError('unreachable', 'the stored session could not be read')
+      }
+
       runServer = createRunServer({
-        calls: {start: deps.startOpencode, stop: deps.stopOpencode},
+        calls: {start: deps.startOpencode, stop: deps.stopOpencode, stopKeeping: deps.stopOpencodeKeepingDatabase},
+        database: session.data.uploaded,
         owner: workspaceTarget.owner,
         repo: workspaceTarget.repo,
         runId,
@@ -1792,6 +1811,7 @@ async function executeWorkOnHeldSlot(task: RunTask): Promise<void> {
           )
         }
 
+        saveBase = session.data.base
         const client = attachOpencodeV2(attachUrl, attachToken, runId)
         const remainingBudgetMs = Math.max(0, runTimeoutMs - (Date.now() - runStartMs))
 
@@ -1966,8 +1986,9 @@ async function executeWorkOnHeldSlot(task: RunTask): Promise<void> {
         }
       } finally {
         // Every way out of the run passes here, before any terminal write: the heartbeat is still running, so an
-        // unconfirmed stop can be held. A confirmed one is what makes the workspace quiet.
-        serverStop = await runServer.stop()
+        // unconfirmed stop can be held. A confirmed one is what makes the workspace quiet. It keeps the database for the
+        // save below, unless a shutdown means nothing will be saved.
+        serverStop = await runServer.stop(isShutDown() ? undefined : {signal: deps.shutdownSignal})
       }
 
       // ── Succeeded reaction — best-effort, fire-and-forget ────────────────────────────────────
@@ -2380,13 +2401,15 @@ async function executeWorkOnHeldSlot(task: RunTask): Promise<void> {
           // What ended the server, or kept it from starting, explains the failure better than its error kind.
           const serverMessage = wasShutDown
             ? INTERRUPTED_BY_SHUTDOWN_REPLY
-            : startFailure === undefined
-              ? serverStop.exited
-                ? hasVisibleOutput === true
-                  ? SERVER_EXITED_AFTER_OUTPUT_REPLY
-                  : SERVER_EXITED_REPLY
-                : undefined
-              : formatStartFailureReply(startFailure)
+            : sessionsUnreadable
+              ? SESSIONS_UNREADABLE_REPLY
+              : startFailure === undefined
+                ? serverStop.exited
+                  ? hasVisibleOutput === true
+                    ? SERVER_EXITED_AFTER_OUTPUT_REPLY
+                    : SERVER_EXITED_REPLY
+                  : undefined
+                : formatStartFailureReply(startFailure)
           const userMessage = withProvenanceLine(
             serverMessage ??
               (isTimeout === true
@@ -2456,6 +2479,37 @@ async function executeWorkOnHeldSlot(task: RunTask): Promise<void> {
       await statusSink.dispose().catch((error: unknown) => {
         logger.warn({repo, runId, err: String(error)}, 'run: statusController.dispose failed')
       })
+
+      // Save the channel's session: after the reply, and under the lock, which a second lease renews until the save has
+      // ended. Nothing is saved after an unconfirmed stop or during a shutdown.
+      if (quarantined === false && saveBase !== undefined && isShutDown() === false) {
+        let saved = false
+        if (serverStop.database === true) {
+          const lease = createHeartbeatController(
+            coordinationConfig,
+            identity,
+            repo,
+            runId,
+            lockEtag,
+            runEtag,
+            coordLogger,
+            acquisitionToken,
+          )
+          lease.start()
+          saved = await deps.sessionStore.save({repo, runId, acquisitionToken}, saveBase, deps.shutdownSignal)
+          const renewed = await lease.stop().catch(() => null)
+          if (renewed !== null) {
+            lockEtag = renewed.success === true ? renewed.data.lockEtag : renewed.error.lockEtag
+          }
+        }
+        if (saved === false && isShutDown() === false) {
+          try {
+            await replySink.send('thread', {content: SESSION_NOT_SAVED_REPLY})
+          } catch (error: unknown) {
+            logger.warn({repo, runId, err: toErrorMessage(error)}, 'run: failed to say the session was not saved')
+          }
+        }
+      }
 
       // Release lock (best-effort) — SKIPPED when quarantined: the server is not confirmed stopped, so the hold
       // keeps the lock until it is.

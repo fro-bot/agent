@@ -59,6 +59,7 @@ import {recoverStaleRuns} from './execute/recovery.js'
 import {createRepoQuiescenceChecker} from './execute/repo-quiescence.js'
 import {createRunIndex} from './execute/run-index.js'
 import {getInFlightRuns} from './execute/run.js'
+import {createSessionStore} from './execute/session-store.js'
 import {createStrandedRunPass, createStrandedRunSweep, isRunOwnedByThisProcess} from './execute/stranded-run-sweep.js'
 import {getWaitReason, onWaitReasonChange} from './execute/wait-reason-registry.js'
 import {createWorkspaceCalls} from './execute/workspace-calls.js'
@@ -800,8 +801,9 @@ export function makeGatewayProgram(deps: GatewayProgramDeps, config: GatewayConf
     // Aborted during shutdown, so runs still working stop their servers while there is time to say so.
     const runShutdown = new AbortController()
 
+    const runCoordinationConfig = makeCoordinationConfig(s3Adapter, config)
     const runEngineDeps: import('./execute/run.js').RunMentionDeps = {
-      coordinationConfig: makeCoordinationConfig(s3Adapter, config),
+      coordinationConfig: runCoordinationConfig,
       identity: config.identity,
       checkRepoQuiescence,
       concurrency: concurrencyRegistry,
@@ -855,6 +857,15 @@ export function makeGatewayProgram(deps: GatewayProgramDeps, config: GatewayConf
       readyz: async () => workspaceClient.readyz(),
       startOpencode: workspaceClient.startOpencode,
       stopOpencode: workspaceClient.stopOpencode,
+      stopOpencodeKeepingDatabase: workspaceClient.stopOpencodeKeepingDatabase,
+      // Each channel's database lives in the same store as coordination, under this gateway's identity.
+      sessionStore: createSessionStore({
+        coordinationConfig: runCoordinationConfig,
+        identity: config.identity,
+        upload: workspaceClient.uploadOpencodeDatabase,
+        download: workspaceClient.downloadOpencodeDatabase,
+        logger,
+      }),
       shutdownSignal: runShutdown.signal,
       // Ensure workspace checkout exists. Called after the concurrency gate so
       // same-channel mention storms do not each mint GitHub App tokens before

@@ -23,7 +23,10 @@ vi.mock('../../features/agent/drain-v2.js', async importOriginal => ({
 vi.mock('../../features/agent/execution-v2.js', () => ({
   createActionClientV2: (handle: unknown): unknown => mocks.createClient(handle),
 }))
-vi.mock('./prune-v2.js', () => ({pruneSessionsV2: mocks.pruneSessionsV2}))
+vi.mock('@fro-bot/runtime/session-v2', async importOriginal => ({
+  ...(await importOriginal<typeof import('@fro-bot/runtime/session-v2')>()),
+  pruneSessionsV2: mocks.pruneSessionsV2,
+}))
 
 const handle = {
   url: 'http://127.0.0.1:1',

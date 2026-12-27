@@ -13,6 +13,8 @@ import {
   makeDefaultQueue,
   makeDeps,
   makeInMemoryRequest,
+  makeKeepingStopFn,
+  makeSessionStoreFake,
   makeStartOpencodeFn,
   makeStopOpencodeFn,
   mockRunOpenCodeCoreV2,
@@ -619,5 +621,260 @@ describe('the run’s OpenCode server', () => {
       await vi.advanceTimersByTimeAsync(60_000)
       expect(held.stopOpencode.mock.calls.length).toBe(asked)
     })
+  })
+})
+
+// ---------------------------------------------------------------------------
+// The channel's stored database: restored before the start, saved after the reply, under the lock.
+// ---------------------------------------------------------------------------
+
+describe('the channel’s session', () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+    setupHappyPath()
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  const NOT_SAVED = /session wasn’t saved/
+  const restored = ok({base: {kind: 'restored' as const, etag: 'etag-1'}, uploaded: true})
+
+  it('is restored under the lock before the start, and saved after the reply, before the lock is released', async () => {
+    // #given
+    const sessionStore = makeSessionStoreFake()
+    sessionStore.restore.mockResolvedValue(restored)
+    const startOpencode = makeStartOpencodeFn()
+    mockRunOpenCodeCoreV2.mockImplementation(async ({sink}: {sink: {append: (text: string) => void}}) => {
+      sink.append('the answer')
+    })
+    const {launchWork} = await import('./run.js')
+    const request = makeInMemoryRequest()
+    const flush = vi.spyOn(request._replySink, 'flush')
+    const deps = makeDeps({sessionStore, startOpencode})
+
+    // #when
+    const admission = await awaitLaunchWorkRun(launchWork, request, deps)
+    const runId = admission.accepted === true ? admission.runId : ''
+
+    // #then
+    expect(startOpencode).toHaveBeenCalledWith({owner: 'acme', repo: 'widget', runId, database: true})
+    expect(sessionStore.save).toHaveBeenCalledExactlyOnceWith(
+      {repo: 'acme/widget', runId, acquisitionToken: expect.any(String) as unknown},
+      {kind: 'restored', etag: 'etag-1'},
+      undefined,
+    )
+    const order = [
+      firstOrder(mockRuntime.acquireLock),
+      firstOrder(sessionStore.restore),
+      firstOrder(startOpencode),
+      firstOrder(deps.stopOpencodeKeepingDatabase),
+      firstOrder(flush),
+      firstOrder(sessionStore.save),
+      firstOrder(mockRuntime.releaseLock),
+    ]
+    expect(order).toEqual([...order].sort((a, b) => a - b))
+    // #and the lock was renewed across the save, by a second lease that ended before the release
+    expect(mockRuntime.createHeartbeatController).toHaveBeenCalledTimes(2)
+    expect(replies(request)).not.toMatch(NOT_SAVED)
+  })
+
+  it.each([
+    ['failed', () => mockRunOpenCodeCoreV2.mockRejectedValue(new RunCoreError('session-error', 'boom'))],
+    ['timed out', () => mockRunOpenCodeCoreV2.mockRejectedValue(new RunCoreError('timeout', 'late'))],
+    [
+      'cancelled',
+      () =>
+        mockRunOpenCodeCoreV2.mockImplementation(async ({runId = ''}) => {
+          abortRegistry.abort(runId, 'operator cancel')
+          throw new RunCoreError('timeout', 'aborted')
+        }),
+    ],
+  ])('is saved after a turn that %s', async (_label, arrange) => {
+    arrange()
+    const sessionStore = makeSessionStoreFake()
+
+    await launch({sessionStore})
+
+    expect(sessionStore.save).toHaveBeenCalledOnce()
+    expect(lockReleases()).toBe(1)
+  })
+
+  it('is saved after a turn whose server died', async () => {
+    mockRunOpenCodeCoreV2.mockRejectedValue(new RunCoreError('stream-ended', 'lost'))
+    const sessionStore = makeSessionStoreFake()
+
+    const {request} = await launch({sessionStore, stopOpencode: makeStopOpencodeFn('exited')})
+
+    expect(sessionStore.save).toHaveBeenCalledOnce()
+    expect(replies(request)).toMatch(/OpenCode stopped unexpectedly/)
+    expect(replies(request)).not.toMatch(NOT_SAVED)
+    expect(lockReleases()).toBe(1)
+  })
+
+  it('says it was not saved when the server died and left no database', async () => {
+    mockRunOpenCodeCoreV2.mockRejectedValue(new RunCoreError('stream-ended', 'lost'))
+    const sessionStore = makeSessionStoreFake()
+    const stopOpencodeKeepingDatabase = vi.fn<RunMentionDeps['stopOpencodeKeepingDatabase']>(async () =>
+      ok({server: 'exited', database: {available: false, reason: 'damaged'}}),
+    )
+
+    const {request} = await launch({sessionStore, stopOpencodeKeepingDatabase})
+
+    expect(sessionStore.save).not.toHaveBeenCalled()
+    expect(replies(request)).toMatch(/OpenCode stopped unexpectedly/)
+    expect(replies(request)).toMatch(NOT_SAVED)
+    expect(lockReleases()).toBe(1)
+  })
+
+  it('is saved for a web run as for a Discord one', async () => {
+    const sessionStore = makeSessionStoreFake()
+    const {launchWork} = await import('./run.js')
+    const request = {...makeInMemoryRequest({channelId: 'web:acme/widget'}), surface: 'web' as const}
+
+    await awaitLaunchWorkRun(launchWork, request, makeDeps({sessionStore}))
+
+    expect(sessionStore.restore).toHaveBeenCalledWith(
+      {repo: 'acme/widget', runId: expect.any(String) as unknown},
+      expect.any(AbortSignal),
+    )
+    expect(sessionStore.save).toHaveBeenCalledOnce()
+  })
+
+  it('runs no turn when it cannot be read, and says so', async () => {
+    const sessionStore = makeSessionStoreFake()
+    sessionStore.restore.mockResolvedValue(err('unreadable'))
+    const startOpencode = makeStartOpencodeFn()
+
+    const {request} = await launch({sessionStore, startOpencode})
+
+    expect(startOpencode).not.toHaveBeenCalled()
+    expect(mockRunOpenCodeCoreV2).not.toHaveBeenCalled()
+    expect(replies(request)).toMatch(/conversations can’t be read right now/)
+    expect(phases()).toContain('FAILED')
+    expect(sessionStore.save).not.toHaveBeenCalled()
+    expect(lockReleases()).toBe(1)
+  })
+
+  it('runs no turn on a damaged copy, and asks for the operator', async () => {
+    const sessionStore = makeSessionStoreFake()
+    sessionStore.restore.mockResolvedValue(restored)
+    const startOpencode = vi.fn<RunMentionDeps['startOpencode']>(async () =>
+      err({kind: 'start-refused', code: 'database-damaged'}),
+    )
+
+    const {request} = await launch({sessionStore, startOpencode})
+
+    expect(replies(request)).toMatch(/damaged\. The operator has to repair them/)
+    expect(startOpencode).toHaveBeenCalledOnce()
+    expect(sessionStore.save).not.toHaveBeenCalled()
+  })
+
+  it('ends CANCELLED when the run is cancelled during the restore, and starts nothing', async () => {
+    const sessionStore = makeSessionStoreFake()
+    sessionStore.restore.mockImplementation(async ({runId}) => {
+      abortRegistry.abort(runId, 'operator cancel')
+      return err('cancelled')
+    })
+    const startOpencode = makeStartOpencodeFn()
+
+    const {request} = await launch({sessionStore, startOpencode})
+
+    expect(startOpencode).not.toHaveBeenCalled()
+    expect(phases()).toContain('CANCELLED')
+    expect(replies(request)).toBe('')
+    expect(sessionStore.save).not.toHaveBeenCalled()
+    expect(lockReleases()).toBe(1)
+  })
+
+  it.each([
+    ['its server never started', {startOpencode: vi.fn(async () => err({kind: 'timeout' as const}))}],
+    ['the workspace says it is shutting down', {stopOpencode: makeStopOpencodeFn('shutting-down')}],
+  ])('is not saved, and nothing is added, when %s', async (_label, overrides) => {
+    const sessionStore = makeSessionStoreFake()
+
+    const {request} = await launch({sessionStore, ...overrides})
+
+    expect(sessionStore.save).not.toHaveBeenCalled()
+    expect(replies(request)).not.toMatch(NOT_SAVED)
+  })
+
+  it('is not saved while this gateway is shutting down, with no second message', async () => {
+    // #given a turn cut short by the shutdown
+    const shutdown = new AbortController()
+    mockRunOpenCodeCoreV2.mockImplementation(async () => {
+      shutdown.abort()
+      throw new RunCoreError('timeout', 'aborted')
+    })
+    const sessionStore = makeSessionStoreFake()
+    const stopOpencodeKeepingDatabase = makeKeepingStopFn(makeStopOpencodeFn())
+
+    // #when
+    const {request} = await launch({sessionStore, stopOpencodeKeepingDatabase, shutdownSignal: shutdown.signal})
+
+    // #then the server is stopped plainly
+    expect(stopOpencodeKeepingDatabase).not.toHaveBeenCalled()
+    expect(sessionStore.save).not.toHaveBeenCalled()
+    expect(replies(request)).toMatch(/interrupted because the service is restarting/)
+    expect(replies(request)).not.toMatch(NOT_SAVED)
+    expect(lockReleases()).toBe(1)
+  })
+
+  it('is not saved after a stop that cannot be confirmed', async () => {
+    vi.useFakeTimers()
+    const sessionStore = makeSessionStoreFake()
+    const {launchWork} = await import('./run.js')
+    const done = awaitLaunchWorkRun(
+      launchWork,
+      makeInMemoryRequest(),
+      makeDeps({sessionStore, stopOpencode: makeStopOpencodeFn('unconfirmed')}),
+    )
+    await vi.advanceTimersByTimeAsync(100)
+    await done
+    const {QUARANTINE_HOLD_WINDOW_MS} = await import('./run.js')
+    await vi.advanceTimersByTimeAsync(QUARANTINE_HOLD_WINDOW_MS)
+
+    expect(sessionStore.save).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    ['the save fails', {}],
+    [
+      'the workspace has no database',
+      {
+        stopOpencodeKeepingDatabase: vi.fn(async () =>
+          ok({server: 'stopped' as const, database: {available: false as const, reason: 'missing' as const}}),
+        ),
+      },
+    ],
+    ['the keeping stop fails', {stopOpencodeKeepingDatabase: vi.fn(async () => err({kind: 'timeout' as const}))}],
+  ])('says in one line that it was not saved when %s, and the run stays COMPLETED', async (_label, overrides) => {
+    const sessionStore = makeSessionStoreFake()
+    sessionStore.save.mockResolvedValue(false)
+
+    const {request} = await launch({sessionStore, ...overrides})
+
+    expect(
+      request._replySink._sends.filter(send => (send.content ?? '').includes('session wasn’t saved')),
+    ).toHaveLength(1)
+    expect(phases()).toContain('COMPLETED')
+    expect(phases()).not.toContain('FAILED')
+    expect(lockReleases()).toBe(1)
+  })
+
+  it('gives up a save that shutdown overtakes, without a message', async () => {
+    const shutdown = new AbortController()
+    const sessionStore = makeSessionStoreFake()
+    sessionStore.save.mockImplementation(async () => {
+      shutdown.abort()
+      return false
+    })
+
+    const {request} = await launch({sessionStore, shutdownSignal: shutdown.signal})
+
+    expect(sessionStore.save).toHaveBeenCalledWith(expect.anything(), expect.anything(), shutdown.signal)
+    expect(replies(request)).not.toMatch(NOT_SAVED)
+    expect(lockReleases()).toBe(1)
   })
 })

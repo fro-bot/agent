@@ -411,8 +411,15 @@ describe('runMention', () => {
       // #when
       await runMention(message, makeBinding(), deps)
 
-      // #then — exact order: lock acquired, renewal started, THEN checkout prep
-      expect(callOrder).toEqual(['acquireLock', 'heartbeat.start', 'update', 'ensureClone', 'update'])
+      // #then — exact order: lock acquired, renewal started, THEN checkout prep (the last start renews across the save)
+      expect(callOrder).toEqual([
+        'acquireLock',
+        'heartbeat.start',
+        'update',
+        'ensureClone',
+        'update',
+        'heartbeat.start',
+      ])
     })
 
     it('a run that fails to acquire the lock never calls ensureClone', async () => {
@@ -549,7 +556,14 @@ describe('runMention', () => {
       await awaitLaunchWorkRun(launchWork, request, deps)
 
       // #then — exact order matches the Discord adapter path
-      expect(callOrder).toEqual(['acquireLock', 'heartbeat.start', 'update', 'ensureClone', 'update'])
+      expect(callOrder).toEqual([
+        'acquireLock',
+        'heartbeat.start',
+        'update',
+        'ensureClone',
+        'update',
+        'heartbeat.start',
+      ])
     })
   })
 

@@ -650,7 +650,15 @@ describe('checkout provenance', () => {
     await awaitLaunchWorkRun(launchWork, request, deps)
 
     // #then
-    expect(callOrder).toEqual(['acquireLock', 'heartbeat.start', 'update-1', 'ensureClone', 'update-2'])
+    // The last start is the lease that renews the lock across the session save.
+    expect(callOrder).toEqual([
+      'acquireLock',
+      'heartbeat.start',
+      'update-1',
+      'ensureClone',
+      'update-2',
+      'heartbeat.start',
+    ])
   })
 
   it('a no-checkout result on retry (after ensureClone) is treated as a workspace bug, not a transient blip', async () => {

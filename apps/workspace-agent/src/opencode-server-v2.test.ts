@@ -966,8 +966,9 @@ describe('createOpencodeRunsV2', () => {
       expect(await runs.start(WIDGET)).toEqual({ok: false, error: 'exit-unconfirmed'})
       expect(kindOf(runs, 'run-1')).toBe('unknown')
       fake.exit(137)
-      await vi.waitFor(() => expect(runDirectories()).toEqual([]))
+      await vi.waitFor(() => expect(kindOf(runs, 'run-1')).toBe('exited'))
       expect(await runs.stop('run-1')).toEqual({ok: true, server: 'exited'})
+      expect(runDirectories()).toEqual([])
     })
 
     it('ends a start that is still in flight', async () => {
@@ -1047,7 +1048,7 @@ describe('createOpencodeRunsV2', () => {
   })
 
   describe('a server that dies', () => {
-    it('is reported, has its files removed, and is not restarted', async () => {
+    it('is reported, keeps its database until the stop, and is not restarted', async () => {
       // #given
       const fake = createHandle({authorization: 'Basic one'})
       const {boot, startOptions, runDirectories, capture} = setup({servers: [fake]})
@@ -1059,11 +1060,12 @@ describe('createOpencodeRunsV2', () => {
       await vi.waitFor(() => expect(kindOf(runs, 'run-1')).toBe('exited'))
 
       // #then
-      await vi.waitFor(() => expect(runDirectories()).toEqual([]))
+      expect(runDirectories()).toHaveLength(1)
       expect(await runs.start(WIDGET)).toEqual({ok: false, error: 'server-exited'})
       expect(startOptions).toHaveLength(1)
       expect(capture.serialized()).toContain('server exited unexpectedly')
       expect(await runs.stop('run-1')).toEqual({ok: true, server: 'exited'})
+      expect(runDirectories()).toEqual([])
       expect(kindOf(runs, 'run-1')).toBe('unknown')
     })
 

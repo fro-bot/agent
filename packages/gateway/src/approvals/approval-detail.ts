@@ -7,8 +7,9 @@
  *
  * Guarantees:
  *  - Length-capped at APPROVAL_DETAIL_MAX_LENGTH (~4 KB).
- *  - Control characters stripped (U+0000–U+001F, U+007F) so the value cannot
- *    inject ANSI escapes, newlines, or other hostile sequences into an SSE frame.
+ *  - No control characters (U+0000–U+001F, U+007F), so the value cannot inject
+ *    ANSI escapes, newlines, or other hostile sequences into an SSE frame. A line
+ *    break shows as " ⏎ " and a tab as a space, so lines and words stay apart.
  *  - JSON-safe: the result round-trips through JSON.stringify/parse unchanged
  *    (quotes and backslashes are left as-is; JSON.stringify handles them).
  */
@@ -22,8 +23,9 @@ export const APPROVAL_DETAIL_MAX_LENGTH = 4096
  *
  * - Returns `undefined` when the input is `undefined` (or null-ish).
  * - Returns an empty string for an empty string input.
- * - Strips control characters (U+0000–U+001F inclusive, U+007F DEL).
- * - Truncates to `APPROVAL_DETAIL_MAX_LENGTH` characters after stripping.
+ * - Replaces each line break (`\r\n`, `\n` or `\r`) with " ⏎ " and each tab with a space.
+ * - Removes every other control character (U+0000–U+001F inclusive, U+007F DEL).
+ * - Truncates to `APPROVAL_DETAIL_MAX_LENGTH` characters after that conversion.
  *
  * The caller (frame-build site) is responsible for omitting the field when the
  * result is `undefined`.
@@ -33,24 +35,29 @@ export function boundApprovalDetail(value: string | undefined): string | undefin
   // untrusted callers may pass null).
   if (value == null) return undefined
 
-  const stripped = stripControlCharacters(value)
+  const converted = convertControlCharacters(value)
 
-  // Length-cap after stripping (stripping can only shorten, never lengthen).
-  return stripped.length > APPROVAL_DETAIL_MAX_LENGTH ? stripped.slice(0, APPROVAL_DETAIL_MAX_LENGTH) : stripped
+  // Length-cap after conversion, which can lengthen the value.
+  return converted.length > APPROVAL_DETAIL_MAX_LENGTH ? converted.slice(0, APPROVAL_DETAIL_MAX_LENGTH) : converted
 }
 
-function stripControlCharacters(value: string): string {
-  // Strip control characters: U+0000–U+001F (includes \t, \n, \r) and U+007F.
-  // eslint-disable-next-line no-control-regex
-  return value.replaceAll(/[\u0000-\u001F\u007F]/g, '')
+function convertControlCharacters(value: string): string {
+  return (
+    value
+      .replaceAll(/\r\n?|\n/g, ' ⏎ ')
+      .replaceAll('\t', ' ')
+      // eslint-disable-next-line no-control-regex
+      .replaceAll(/[\u0000-\u001F\u007F]/g, '')
+  )
 }
 
 /**
  * `true` when `boundApprovalDetail` cut the value by length, so part of what is being approved is hidden.
- * Stripping control characters with no length cut hides nothing, so it does not count.
+ * The length is measured after control characters are converted or removed.
+ * That change alone hides nothing, so it does not count.
  */
 export function isApprovalDetailTruncated(value: string | undefined): boolean {
-  return value != null && stripControlCharacters(value).length > APPROVAL_DETAIL_MAX_LENGTH
+  return value != null && convertControlCharacters(value).length > APPROVAL_DETAIL_MAX_LENGTH
 }
 
 /** `true` when any detail the operator frame shows for a request (`command`, `filepath`) was cut by length. */

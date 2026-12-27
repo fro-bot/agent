@@ -78,6 +78,8 @@ describe('WorkspaceClient.startOpencode', () => {
     [500, 'permission-gate'],
     [500, 'credential-missing'],
     [500, 'model-config-invalid'],
+    [500, 'database-damaged'],
+    [409, 'database-missing'],
     [500, 'exit-unconfirmed'],
   ])('reports a %i refusal as %s', async (status, error) => {
     // #given

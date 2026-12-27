@@ -10,7 +10,7 @@
 /** Actions whose `resources` are paths (a directory glob for `external_directory`). */
 const PATH_ACTIONS: ReadonlySet<string> = new Set(['external_directory', 'read', 'edit'])
 
-/** Not a newline: `boundApprovalDetail` strips control characters, which would fuse the commands. */
+/** Not a newline: `boundApprovalDetail` shows a line break as " ⏎ ", which also marks line breaks inside one command. */
 const COMMAND_SEPARATOR = '; '
 
 /** Upstream's separator for a multi-file patch (`patch.ts:224`). */

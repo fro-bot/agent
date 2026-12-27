@@ -8,7 +8,7 @@
 import type {BackupsDeps} from './backups.js'
 import type {CloneHandlerDeps, CloneHandlerResult} from './clone.js'
 import type {InspectHandlerDeps, InspectHandlerResult} from './inspect.js'
-import type {OpencodeRunsV2} from './opencode-server-v2.js'
+import type {OpencodeRunsV2, RunDatabases} from './opencode-server-v2.js'
 import type {ExecuteRecoveryDeps, PreviewRecoveryDeps} from './recover.js'
 import type {
   BackupsValidationFailure,
@@ -38,6 +38,7 @@ import type {UpdateHandlerDeps} from './update.js'
 
 import {Buffer} from 'node:buffer'
 import {timingSafeEqual} from 'node:crypto'
+import {Readable} from 'node:stream'
 
 import {Hono, type Context} from 'hono'
 import {deleteBackup, isValidRunId, listBackups} from './backups.js'
@@ -194,6 +195,7 @@ function statusForExecuteRecoveryResult(result: ExecuteRecoveryResult): 200 | 40
 function statusForStartRunResult(result: StartRunResult): 200 | 404 | 409 | 500 | 502 | 503 {
   if (result.ok) return 200
   if (result.error === 'repository-busy' || result.error === 'run-mismatch' || result.error === 'stopped') return 409
+  if (result.error === 'database-missing') return 409
   if (result.error === 'no-checkout') return 404
   if (result.error === 'server-exited') return 502
   if (result.error === 'not-ready' || result.error === 'shutting-down') return 503
@@ -306,8 +308,11 @@ export interface ServerDeps {
     readonly caBundlePath?: string
     readonly proxy?: {readonly https: string; readonly noProxy?: string}
   }
-  /** Starts and stops the per-run OpenCode servers. When absent, the `/opencode/*` routes do not exist. */
-  readonly opencodeRuns?: Pick<OpencodeRunsV2, 'start' | 'stop'>
+  /**
+   * Starts and stops the per-run OpenCode servers. When absent, the `/opencode/*` routes do not exist, and without
+   * `databases` neither do the `/opencode/database/*` ones.
+   */
+  readonly opencodeRuns?: Pick<OpencodeRunsV2, 'start' | 'stop'> & {readonly databases?: RunDatabases}
   /** Whether a start can be accepted. When absent, opencode field is omitted from /healthz. */
   readonly opencodeStatus?: OpencodeStatusRef
   /**
@@ -811,21 +816,54 @@ export function createApp(deps: ServerDeps): Hono {
       if (owner === null) return c.json(invalid('invalid-owner'), 400)
       const repo = sanitizeRepo(read.raw.repo)
       if (repo === null) return c.json(invalid('invalid-repo'), 400)
-      const {runId} = read.raw
+      const {runId, database} = read.raw
       if (!isValidRunId(runId)) return c.json(invalid('invalid-run-id'), 400)
-      const result = await opencodeRuns.start({owner, repo, runId})
+      if (database !== undefined && database !== true) return c.json(invalid('malformed-body'), 400)
+      const result = await opencodeRuns.start({owner, repo, runId, database})
       return c.json(result, statusForStartRunResult(result))
     })
 
-    // POST /opencode/stop — stop a run's server; answers once its process has exited.
+    // POST /opencode/stop — stop a run's server; answers once its process has exited. With `keepDatabase`, once the
+    // database is ready to download or cannot be.
     app.post('/opencode/stop', async c => {
       const read = await readRunBody(c)
       if ('refused' in read) return read.refused
-      const {runId} = read.raw
+      const {runId, keepDatabase = false} = read.raw
       if (!isValidRunId(runId)) return c.json(invalid('invalid-run-id'), 400)
-      const result = await opencodeRuns.stop(runId)
+      if (typeof keepDatabase !== 'boolean') return c.json(invalid('malformed-body'), 400)
+      const result = await (keepDatabase ? opencodeRuns.stop(runId, {keepDatabase}) : opencodeRuns.stop(runId))
       return c.json(result, statusForStopRunResult(result))
     })
+
+    const {databases} = opencodeRuns
+    if (databases !== undefined) {
+      const UPLOAD_STATUS = {'too-large': 413, 'length-mismatch': 400, 'write-failed': 500, 'not-ready': 503} as const
+      const route = '/opencode/database/:runId'
+
+      // PUT — the database the run's start will use. Streamed: the JSON body limit does not apply.
+      app.put(route, async c => {
+        const runId = c.req.param('runId')
+        if (!isValidRunId(runId)) return c.json(invalid('invalid-run-id'), 400)
+        const length = Number(c.req.header('content-length') ?? '')
+        const {body} = c.req.raw
+        if (!Number.isSafeInteger(length) || length <= 0 || body === null) {
+          return c.json({ok: false, error: 'length-mismatch'}, 400)
+        }
+        const result = await databases.receive(runId, body, length)
+        return c.json(result, result.ok ? 200 : UPLOAD_STATUS[result.error])
+      })
+
+      // GET — a kept database. It stays until a stop without `keepDatabase`, so a cut-off download can be repeated.
+      app.get(route, async c => {
+        const runId = c.req.param('runId')
+        if (!isValidRunId(runId)) return c.json(invalid('invalid-run-id'), 400)
+        const opened = await databases.open(runId)
+        if (opened === undefined) return c.json({ok: false, error: 'not-found'}, 404)
+        return new Response(Readable.toWeb(opened.stream), {
+          headers: {'Content-Type': 'application/octet-stream', 'Content-Length': String(opened.size)},
+        })
+      })
+    }
   }
 
   // 404 for unknown routes
