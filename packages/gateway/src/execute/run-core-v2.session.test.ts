@@ -142,3 +142,107 @@ describe('runOpenCodeCoreV2: a thread that has no session yet', () => {
     expect(run.prompt).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({text: 'Fix the bug please'}))
   })
 })
+
+const overflow = {
+  type: 'provider.invalid-request',
+  message: "This model's maximum context length is 100000 tokens. Please reduce the length of the messages.",
+}
+
+async function emit(run: Run, ...events: object[]): Promise<void> {
+  await vi.advanceTimersByTimeAsync(10)
+  run.emit(...events)
+  await vi.advanceTimersByTimeAsync(10_000)
+}
+
+describe('runOpenCodeCoreV2: compaction', () => {
+  it('reports each compaction of the thread’s session, and none of a subagent’s', async () => {
+    // #given
+    const onCompacted = vi.fn()
+    const run = startRun({sessionId: ROOT, onCompacted})
+
+    // #when
+    await emit(
+      run,
+      frames.started(),
+      frames.compaction('started'),
+      frames.compaction('ended', CHILD),
+      frames.compaction('ended'),
+      frames.delta('all done'),
+      frames.succeeded(),
+    )
+
+    // #then
+    expect(succeeded(run)).toBe(true)
+    expect(onCompacted).toHaveBeenCalledOnce()
+  })
+
+  it.each([
+    ['compacting failed', 'failed' as const],
+    ['the compacted session is still too long', 'ended' as const],
+  ])('deletes the session when %s and the request no longer fits', async (_label, stage) => {
+    // #given
+    const run = startRun({sessionId: ROOT})
+
+    // #when
+    await emit(
+      run,
+      frames.started(),
+      frames.compaction('started'),
+      frames.compaction(stage),
+      frames.failed(ROOT, overflow),
+    )
+
+    // #then
+    expect(run.client.removeSession).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({sessionId: ROOT}))
+    expect(run.outcome()).toMatchObject({ok: false, error: {kind: 'session-error', sessionDiscarded: true}})
+  })
+
+  it.each<[string, object[], object]>([
+    ['nothing was compacted', [], overflow],
+    [
+      'the provider rejected something else',
+      [frames.compaction('started')],
+      {type: 'provider.invalid-request', message: 'tools.3.name: string does not match pattern'},
+    ],
+    [
+      'the error is of another type',
+      [frames.compaction('started')],
+      {type: 'provider.internal', message: overflow.message},
+    ],
+    ['the request body was too large', [frames.compaction('started')], {...overflow, message: 'payload too large'}],
+    ['an earlier execution compacted', [frames.compaction('started'), frames.started()], overflow],
+  ])('keeps the session when %s', async (_label, before, error) => {
+    // #given
+    const run = startRun({sessionId: ROOT})
+
+    // #when
+    await emit(run, frames.started(), ...before, frames.failed(ROOT, error as Record<string, unknown>))
+
+    // #then
+    expect(run.client.removeSession).not.toHaveBeenCalled()
+    expect(run.outcome()).toMatchObject({ok: false, error: {kind: 'session-error'}})
+    expect((run.outcome() as {error: {sessionDiscarded?: boolean}}).error.sessionDiscarded).toBeUndefined()
+  })
+
+  it('keeps a session that has no thread to rebuild it from', async () => {
+    // #given
+    const run = startRun({})
+
+    // #when
+    await emit(run, frames.started(), frames.compaction('started'), frames.failed(ROOT, overflow))
+
+    // #then
+    expect(run.client.removeSession).not.toHaveBeenCalled()
+  })
+
+  it('does not say the session was reset when deleting it failed', async () => {
+    // #given
+    const run = startRun({sessionId: ROOT, removeSessionResult: async () => err({kind: 'http', status: 500})})
+
+    // #when
+    await emit(run, frames.started(), frames.compaction('started'), frames.failed(ROOT, overflow))
+
+    // #then
+    expect((run.outcome() as {error: {sessionDiscarded?: boolean}}).error.sessionDiscarded).toBeUndefined()
+  })
+})

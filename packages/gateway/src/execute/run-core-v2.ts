@@ -78,7 +78,7 @@ import {createDrainCompletionV2} from './drain-completion-v2.js'
 import {formatToolPart} from './format-part.js'
 import {reconcileLivePass} from './live-reconcile.js'
 import {synthesizeApprovalMetadata} from './permission-detail-v2.js'
-import {failureFromV2Error} from './provider-failure-v2.js'
+import {failureFromV2Error, isContextLengthFailure} from './provider-failure-v2.js'
 import {createFormDirectoryV2} from './question-client-v2.js'
 import {
   awaitFirstEvent,
@@ -104,6 +104,8 @@ const NO_QUESTION_HANDLER_MESSAGE = 'This client cannot answer questions right n
 
 /** The unsupported-form notice shown to the user. Fixed text: the form title is model- or plugin-controlled. */
 const UNSUPPORTED_FORM_NOTICE = '⚠ An agent request that needs input could not be shown here and was cancelled.'
+
+const SESSION_REMOVE_TIMEOUT_MS = 10_000
 
 /** Bound on the one session read for a title after the run. */
 const TITLE_READ_TIMEOUT_MS = 5_000
@@ -155,6 +157,9 @@ export interface RunCoreV2Params {
   /**
    * The session to continue, created under this id if the server has none. Absent: the run creates a session of its
    * own. Only the session is carried over: the run's ledger, its events and so its answer start empty.
+   *
+   * A session named here is deleted when the provider rejects its request as longer than the model's context even
+   * though OpenCode compacted it: the next run can start it again.
    */
   readonly sessionId?: string
   /**
@@ -162,6 +167,8 @@ export interface RunCoreV2Params {
    * throw.
    */
   readonly newSession?: () => Promise<{readonly title: string; readonly context: string | null}>
+  /** Called each time the root session's history has been compacted. */
+  readonly onCompacted?: () => void
   /**
    * Called with the root session's title: from the stream, or, when the run ends without one, from a single read of
    * the session that the run does not wait for. Never a subagent's. Absent: nothing is read.
@@ -303,6 +310,7 @@ export async function runOpenCodeCoreV2(params: RunCoreV2Params): Promise<void> 
     onBusy,
     onSessionTitle,
     newSession,
+    onCompacted,
     inactivityTimeoutMs,
     streamSilenceTimeoutMs,
     ownershipLedger: providedLedger,
@@ -338,6 +346,8 @@ export async function runOpenCodeCoreV2(params: RunCoreV2Params): Promise<void> 
   // nothing may report a wait reason: a report made after the clear would never be cleared again, leaking the
   // process-global registry entry.
   let tearingDown = false
+  /** OpenCode has tried to compact the root session in its current execution. */
+  let compacting = false
   const outstandingHumanWaits = new Map<string, HumanWaitKind>()
 
   function clearInactivity(): void {
@@ -549,7 +559,11 @@ export async function runOpenCodeCoreV2(params: RunCoreV2Params): Promise<void> 
   function failRun(
     kind: RunCoreErrorKind,
     message: string,
-    options: {readonly providerFailureReason?: ProviderFailureReason; readonly cause?: unknown} = {},
+    options: {
+      readonly providerFailureReason?: ProviderFailureReason
+      readonly cause?: unknown
+      readonly sessionDiscarded?: true
+    } = {},
   ): RunCoreError {
     tearingDown = true
     // Fail-close the human waits first. Neither call is awaited; their replies are bounded by their own timeouts.
@@ -561,19 +575,34 @@ export async function runOpenCodeCoreV2(params: RunCoreV2Params): Promise<void> 
     liveReconcileClosed = true
     reconciler.dispose()
     drain.dispose()
-    return new RunCoreError(kind, message, options.providerFailureReason, options.cause)
+    return new RunCoreError(kind, message, options.providerFailureReason, options.cause, options.sessionDiscarded)
   }
 
   // Fails the run on a provider rejection the server will not recover from (#1836). Reuses `session-error`: a new
   // operator failure kind would be a contract change. Only the fixed `reason` leaves the classifier; the provider's own
   // message is never logged or placed in the error.
-  function failFromProvider(failure: ProviderFailure, source: string): RunCoreError {
+  function failFromProvider(failure: ProviderFailure, source: string, sessionDiscarded?: true): RunCoreError {
     logger.error(
       {sessionId, source, errorName: failure.errorName, reason: failure.reason},
       'run-core: provider rejected the request — failing run',
     )
     clearInactivity()
-    return failRun('session-error', `Provider failure: ${failure.reason}`, {providerFailureReason: failure.reason})
+    return failRun('session-error', `Provider failure: ${failure.reason}`, {
+      providerFailureReason: failure.reason,
+      sessionDiscarded,
+    })
+  }
+
+  /** Whether the thread's session, too long for the model even compacted, was deleted. */
+  async function discardOversizedSession(): Promise<true | undefined> {
+    if (params.sessionId === undefined) return undefined
+    const removed = await client.removeSession({sessionId, signal: AbortSignal.timeout(SESSION_REMOVE_TIMEOUT_MS)})
+    if (removed.success) {
+      logger.warn({sessionId}, 'run-core: deleted a session too long for the model')
+      return true
+    }
+    logger.warn({sessionId, detail: describeCallError(removed.error)}, 'run-core: could not delete the session')
+    return undefined
   }
 
   // ── 2. Subscribe to events (eager) ─────────────────────────────────────────
@@ -1220,8 +1249,16 @@ export async function runOpenCodeCoreV2(params: RunCoreV2Params): Promise<void> 
 
         case 'execution_started': {
           if (event.sessionId === sessionId) {
+            compacting = false
             drain.noteRootActivity()
           }
+          break
+        }
+
+        case 'compaction': {
+          if (event.sessionId !== sessionId) break
+          if (event.stage === 'started') compacting = true
+          else onCompacted?.()
           break
         }
 
@@ -1264,7 +1301,10 @@ export async function runOpenCodeCoreV2(params: RunCoreV2Params): Promise<void> 
 
         case 'execution_failed': {
           if (event.sessionId === sessionId) {
-            throw failFromProvider(failureFromV2Error(event.error), 'session.execution.failed')
+            // Both, or the session is kept: OpenCode tried to make it fit, and the provider still says it does not.
+            const outgrown = compacting && isContextLengthFailure(event.error)
+            const discarded = outgrown ? await discardOversizedSession() : undefined
+            throw failFromProvider(failureFromV2Error(event.error), 'session.execution.failed', discarded)
           }
           if (isOwnedSession(event.sessionId)) {
             // A child's failure does not end the root's turn. It is evidence something went wrong, not proof the child

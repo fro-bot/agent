@@ -30,11 +30,16 @@ const HISTORY_TIMEOUT_MS = 15_000
 export const SESSION_GONE_NOTICE =
   'I no longer have the earlier session for this thread, so I’m starting again from its messages.'
 export const HISTORY_UNREADABLE_NOTICE = 'I couldn’t read this thread’s earlier messages, so I’m starting without them.'
+export const COMPACTED_NOTICE = 'This conversation got long, so OpenCode summarized its earlier part.'
+export const SESSION_OUTGROWN_REPLY =
+  'This conversation no longer fits the model, so I’ve reset it. Mention me again and I’ll start over from this thread’s recent messages.'
 
 /** The bot's own lines that say nothing about the work. Its status message and prompts are told apart by shape. */
 const NOTICES: ReadonlySet<string> = new Set([
   SESSION_GONE_NOTICE,
   HISTORY_UNREADABLE_NOTICE,
+  COMPACTED_NOTICE,
+  SESSION_OUTGROWN_REPLY,
   QUEUED_REPLY,
   JOINED_REPLY,
   DROPPED_BY_CANCEL_NOTICE,

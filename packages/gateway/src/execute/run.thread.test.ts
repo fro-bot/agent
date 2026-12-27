@@ -14,7 +14,7 @@ import {
   mockRuntime,
   setupHappyPath,
 } from './test-helpers.js'
-import {SESSION_GONE_NOTICE} from '../discord/thread-history.js'
+import {COMPACTED_NOTICE, SESSION_GONE_NOTICE, SESSION_OUTGROWN_REPLY} from '../discord/thread-history.js'
 import {createConcurrencyRegistry} from './concurrency.js'
 import {createChannelQueue} from './queue.js'
 import {makeStoredRuns} from './stored-runs.fixture.js'
@@ -232,5 +232,47 @@ describe('what the thread and the agent are told', () => {
 
     // #then
     expect(mockRunOpenCodeCoreV2.mock.calls[0]?.[0].newSession).toBeUndefined()
+  })
+
+  it('tells the agent about its sessions and where to copy the repository', async () => {
+    // #given
+    const {deps, runMention} = await setup()
+
+    // #when
+    await runMention(makeThreadMessage().message, makeBinding(), deps)
+
+    // #then
+    expect(mockRunOpenCodeCoreV2.mock.calls[0]?.[0].promptText).toContain('workspace guidance')
+  })
+
+  it('says in the thread that the conversation was compacted', async () => {
+    // #given
+    const {deps, runMention} = await setup()
+    const {message, channel} = makeThreadMessage()
+    mockRunOpenCodeCoreV2.mockImplementationOnce(async params => params.onCompacted?.())
+
+    // #when
+    await runMention(message, makeBinding(), deps)
+
+    // #then
+    expect(sentTo(channel).filter(content => content === COMPACTED_NOTICE)).toHaveLength(1)
+  })
+
+  it('fails once with a readable message when the session was too long and is gone', async () => {
+    // #given
+    const {deps, store, runMention} = await setup()
+    const {message, channel} = makeThreadMessage()
+    // The error class run.ts is given by the helpers' mock of the run core.
+    const {RunCoreError} = await import('./run-core-shared.js')
+    mockRunOpenCodeCoreV2.mockRejectedValueOnce(
+      Object.assign(new RunCoreError('session-error', 'provider failure'), {sessionDiscarded: true}),
+    )
+
+    // #when
+    await runMention(message, makeBinding(), deps)
+
+    // #then
+    expect(sentTo(channel).filter(content => content.startsWith(SESSION_OUTGROWN_REPLY))).toHaveLength(1)
+    expect(store.records().map(record => record.phase)).toEqual(['FAILED'])
   })
 })

@@ -654,6 +654,7 @@ export async function processEventStreamV2(options: ProcessEventStreamV2Options)
         return true
       }
 
+      case 'compaction':
       case 'permission_replied':
       case 'form_resolved':
       case 'session_moved':

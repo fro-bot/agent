@@ -38,24 +38,31 @@ export type RunCoreErrorKind =
  * closed, fixed-text reason from the provider-failure classifier. `run.ts` reads this typed property and
  * never parses `message`.
  *
+ * `sessionDiscarded`: the session could no longer fit the model and was deleted, so the thread starts over.
+ *
  * `cause` is the underlying error when the failure wraps one (an event stream that rejected, an unexpected
  * throw in the event loop). Like `message`, it is for internal logging only.
  */
 export class RunCoreError extends Error {
   readonly kind: RunCoreErrorKind
   readonly providerFailureReason?: ProviderFailureReason
+  readonly sessionDiscarded?: true
 
   constructor(
     kind: RunCoreErrorKind,
     internalMessage: string,
     providerFailureReason?: ProviderFailureReason,
     cause?: unknown,
+    sessionDiscarded?: true,
   ) {
     super(internalMessage, cause === undefined ? undefined : {cause})
     this.name = 'RunCoreError'
     this.kind = kind
     if (providerFailureReason !== undefined) {
       this.providerFailureReason = providerFailureReason
+    }
+    if (sessionDiscarded !== undefined) {
+      this.sessionDiscarded = sessionDiscarded
     }
   }
 }

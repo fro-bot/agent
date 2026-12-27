@@ -23,6 +23,7 @@ export const V2_GATEWAY_ROUTES: readonly V2GatewayRoute[] = [
   {method: 'POST', path: '/api/session'},
   {method: 'GET', path: '/api/session/active'},
   {method: 'GET', path: '/api/session/:sessionId'},
+  {method: 'DELETE', path: '/api/session/:sessionId'},
   {method: 'POST', path: '/api/session/:sessionId/prompt'},
   {method: 'POST', path: '/api/session/:sessionId/interrupt'},
   {method: 'GET', path: '/api/session/:sessionId/inbox'},

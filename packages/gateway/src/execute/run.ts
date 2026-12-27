@@ -54,7 +54,7 @@ import {setRunReaction} from '../discord/reactions.js'
 import {buildRecoverEntryButton} from '../discord/recover-checkout-button.js'
 import {createStatusController} from '../discord/status-message.js'
 import {createDiscordStreamSink} from '../discord/streaming.js'
-import {startSessionFromThread} from '../discord/thread-history.js'
+import {COMPACTED_NOTICE, SESSION_OUTGROWN_REPLY, startSessionFromThread} from '../discord/thread-history.js'
 import {createThreadTitler} from '../discord/thread-title.js'
 import {
   OPERATOR_LAUNCH_PROMPT_MAX_LENGTH,
@@ -83,7 +83,7 @@ import {
   RECOVER_SUFFIX,
   withRecoveryNote,
 } from './preparation-reply.js'
-import {buildDiscordPrompt, EmptyPromptError} from './prompt.js'
+import {buildDiscordPrompt, EmptyPromptError, WORKSPACE_GUIDANCE} from './prompt.js'
 import {
   formatProvenanceForPrompt,
   formatProvenanceLine,
@@ -1735,7 +1735,8 @@ async function executeWorkOnHeldSlot(task: RunTask): Promise<void> {
       // ── Checkout provenance for the agent — engine-level insertion ─────────────────
       // Appended here, AFTER whichever prompt builder just ran (Discord's or a custom
       // one), so no builder can leave it out.
-      const promptTextWithProvenance = `${promptText}\n\n${formatProvenanceForPrompt(provenance)}`
+      // The workspace guidance goes in the same way, for the same reason.
+      const promptTextWithProvenance = `${promptText}\n\n${WORKSPACE_GUIDANCE}\n\n${formatProvenanceForPrompt(provenance)}`
 
       // ── Remaining budget — single origin for hard abort AND approval deadline ──
       //
@@ -1951,6 +1952,11 @@ async function executeWorkOnHeldSlot(task: RunTask): Promise<void> {
             onSessionTitle: request.onSessionTitle,
             newSession:
               fetchNewSession === undefined ? undefined : async () => fetchNewSession(request.messageIds ?? []),
+            onCompacted: () => {
+              replySink.send('thread', {content: COMPACTED_NOTICE}).catch((error: unknown) => {
+                logger.warn({repo, runId, err: toErrorMessage(error)}, 'run: could not post the compaction notice')
+              })
+            },
             ownershipLedger,
             onOwnershipChange: persistOwnership,
           })
@@ -2387,13 +2393,15 @@ async function executeWorkOnHeldSlot(task: RunTask): Promise<void> {
             ? INTERRUPTED_BY_SHUTDOWN_REPLY
             : sessionsUnreadable
               ? SESSIONS_UNREADABLE_REPLY
-              : startFailure === undefined
-                ? serverStop.exited
-                  ? hasVisibleOutput === true
-                    ? SERVER_EXITED_AFTER_OUTPUT_REPLY
-                    : SERVER_EXITED_REPLY
-                  : undefined
-                : formatStartFailureReply(startFailure)
+              : execError instanceof RunCoreError && execError.sessionDiscarded === true
+                ? SESSION_OUTGROWN_REPLY
+                : startFailure === undefined
+                  ? serverStop.exited
+                    ? hasVisibleOutput === true
+                      ? SERVER_EXITED_AFTER_OUTPUT_REPLY
+                      : SERVER_EXITED_REPLY
+                    : undefined
+                  : formatStartFailureReply(startFailure)
           const userMessage = withProvenanceLine(
             serverMessage ??
               (isTimeout === true

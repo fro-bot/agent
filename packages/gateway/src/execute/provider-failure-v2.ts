@@ -82,3 +82,23 @@ export function failureFromV2Error(error: V2ErrorInfo): ProviderFailure {
   )
   return {reason: toReason(classification.kind), errorName: 'unknown'}
 }
+
+/**
+ * The provider's wording for a request longer than the model's context. OpenCode reports it as
+ * `provider.invalid-request`, the type of every rejected request, so only the message tells it apart. These are the
+ * unambiguous ones of its own list (`packages/ai/src/provider-error.ts`): anything else keeps the session.
+ */
+const CONTEXT_LENGTH_PATTERNS = [
+  /prompt is too long/i,
+  /context[_ ]length[_ ]exceeded/i,
+  /maximum context length/i,
+  /exceeds the context window/i,
+  /context window exceeded/i,
+  /model_context_window_exceeded/i,
+  /input is too long for (?:the )?(?:requested|selected) model/i,
+  /input token count.*exceeds the maximum/i,
+]
+
+export function isContextLengthFailure(error: V2ErrorInfo): boolean {
+  return error.type === 'provider.invalid-request' && CONTEXT_LENGTH_PATTERNS.some(p => p.test(error.message))
+}

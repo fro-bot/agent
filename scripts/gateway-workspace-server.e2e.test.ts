@@ -80,6 +80,8 @@ const HOLD_TEXT = 'HOLD-THE-TURN'
 /** A prompt containing this starts the provider's background shell job, then is held like `HOLD_TEXT`. */
 const SHELL_TEXT = 'RUN-A-BACKGROUND-JOB'
 const ANSWER = 'the service answered'
+/** A request holding this is refused as longer than the model's context. */
+const OVERFLOW_TEXT = 'TOO-LONG-FOR-THE-MODEL'
 
 const cleanups: (() => Promise<void> | void)[] = []
 
@@ -148,6 +150,13 @@ async function startProvider() {
       if ((body.tools?.length ?? 0) > 0) {
         requests += 1
         turns.push({model: body.model ?? '', messages: JSON.stringify(body.messages ?? [])})
+      }
+      if (asked.includes(OVERFLOW_TEXT)) {
+        const message =
+          "This model's maximum context length is 100000 tokens. Please reduce the length of the messages."
+        res.writeHead(400, {'content-type': 'application/json'})
+        res.end(JSON.stringify({error: {message, type: 'invalid_request_error', code: 'context_length_exceeded'}}))
+        return
       }
       res.writeHead(200, {'content-type': 'text/event-stream', 'cache-control': 'no-cache'})
       res.write(chunk({role: 'assistant', content: ''}))
@@ -678,6 +687,29 @@ describe.skipIf(!hasBinary)('one server per run: the gateway against the real wo
     expect(service.provider.lastTurn().messages).not.toContain('never shown to the model again')
     expect(await storedSessions(store)).toHaveLength(1)
   }, 90_000)
+
+  it('resets a session that no longer fits the model, once, and starts again from the thread', async () => {
+    // #given a thread with a session
+    const {deps, store} = makeGateway(service)
+    const discord = makeDiscordMentions('widget')
+    await runMention(discord.inThread('remember the codeword PLUM'), discord.binding, deps)
+
+    // #when the provider refuses the conversation as too long, compacted or not
+    await runMention(discord.inThread(OVERFLOW_TEXT), discord.binding, deps)
+
+    // #then the turn fails once, readably, and the session is gone from the stored database
+    expect(discord.sends.filter(content => content.includes('no longer fits the model'))).toHaveLength(1)
+    expect(await storedSessions(store)).toEqual([])
+
+    // #when the thread is mentioned again
+    discord.said('Ana', 'the codeword was PLUM')
+    await runMention(discord.inThread('what was it?'), discord.binding, deps)
+
+    // #then it works, on a new session made from the thread
+    expect(service.provider.lastTurn().messages).toContain('Ana: the codeword was PLUM')
+    expect(service.provider.lastTurn().messages).not.toContain('remember the codeword')
+    expect(store.runRecords().map(record => record.phase)).toEqual(['COMPLETED', 'FAILED', 'COMPLETED'])
+  }, 120_000)
 
   it('takes the next mention in a thread normally after a cancelled turn and after a dead server', async () => {
     // #given
