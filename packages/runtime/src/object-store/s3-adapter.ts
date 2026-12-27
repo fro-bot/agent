@@ -149,7 +149,7 @@ export function createS3Adapter(config: ObjectStoreConfig, logger: Logger): Obje
   const effectiveEncryption = getEffectiveEncryption(config)
 
   return {
-    upload: async (key, localPath, condition) => {
+    upload: async (key, localPath, condition, options) => {
       logger.debug('Uploading object store file', {key, localPath})
 
       let stream: Readable | undefined
@@ -188,7 +188,7 @@ export function createS3Adapter(config: ObjectStoreConfig, logger: Logger): Obje
           ...commandInput,
         })
 
-        await client.send(command)
+        await client.send(command, ...abortOptions(options?.signal))
         logger.info('Uploaded object store file', {key})
         return ok(undefined)
       } catch (error) {
@@ -198,7 +198,7 @@ export function createS3Adapter(config: ObjectStoreConfig, logger: Logger): Obje
         stream?.destroy()
       }
     },
-    download: async (key, localPath) => {
+    download: async (key, localPath, options) => {
       logger.debug('Downloading object store file', {key, localPath})
 
       try {
@@ -209,12 +209,14 @@ export function createS3Adapter(config: ObjectStoreConfig, logger: Logger): Obje
             ExpectedBucketOwner: config.expectedBucketOwner,
             Key: key,
           }),
+          ...abortOptions(options?.signal),
         )
 
         if (response.Body instanceof Readable === false) {
           return err(createObjectStoreOperationError('Object store download failed: response body was not readable'))
         }
 
+        const stopWatching = destroyOnAbort(response.Body, options?.signal)
         try {
           await pipeline(response.Body, fs.createWriteStream(localPath))
         } catch (pipelineError) {
@@ -234,6 +236,8 @@ export function createS3Adapter(config: ObjectStoreConfig, logger: Logger): Obje
           // not silent corruption, and this is believed rare in practice.
           await fsp.unlink(localPath).catch(() => {})
           throw pipelineError
+        } finally {
+          stopWatching()
         }
 
         logger.info('Downloaded object store file', {key, localPath})
@@ -270,6 +274,7 @@ export function createS3Adapter(config: ObjectStoreConfig, logger: Logger): Obje
               ExpectedBucketOwner: config.expectedBucketOwner,
               Prefix: prefix,
             }),
+            ...abortOptions(options?.signal),
           )
 
           for (const object of response.Contents ?? []) {

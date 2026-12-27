@@ -163,7 +163,8 @@ describe('runMention', () => {
       const heartbeats = mockRuntime.createHeartbeatController.mock.calls.map((call: unknown[]) => call[7])
       expect(acquired).toHaveLength(2)
       expect(acquired[0]).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/)
-      expect(heartbeats).toEqual(acquired)
+      // Each run has two leases: its own, then the one that renews across the session save.
+      expect(heartbeats).toEqual(acquired.flatMap(token => [token, token]))
       expect(acquired[1]).not.toBe(acquired[0])
     })
 
@@ -183,9 +184,9 @@ describe('runMention', () => {
       // #when
       await runMention(message, makeBinding(), deps)
 
-      // #then
-      expect(startMock).toHaveBeenCalledOnce()
-      expect(stopMock).toHaveBeenCalledOnce()
+      // #then — the run's lease, then the one that renews across the session save
+      expect(startMock).toHaveBeenCalledTimes(2)
+      expect(stopMock).toHaveBeenCalledTimes(2)
     })
   })
 

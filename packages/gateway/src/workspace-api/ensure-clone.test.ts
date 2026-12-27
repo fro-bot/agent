@@ -86,6 +86,9 @@ function makeWorkspaceClient(
     deleteBackup: vi.fn(),
     startOpencode: vi.fn(),
     stopOpencode: vi.fn(),
+    stopOpencodeKeepingDatabase: vi.fn(),
+    uploadOpencodeDatabase: vi.fn(),
+    downloadOpencodeDatabase: vi.fn(),
   }
 }
 

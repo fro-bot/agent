@@ -766,6 +766,52 @@ describe('createS3Adapter', () => {
     expect(sentOptions).toEqual([{abortSignal: controller.signal}, {abortSignal: controller.signal}, undefined])
   })
 
+  it('passes the abort signal to the SDK for upload, download and list, and nothing without one', async () => {
+    // #given
+    sendMock.mockImplementation(async () => ({Body: Readable.from(['x']), ETag: 'etag-1'}))
+    const adapter = createS3Adapter(baseConfig, createLogger())
+    const {signal} = new AbortController()
+    const directory = await fs.mkdtemp(path.join(os.tmpdir(), 's3-signal-'))
+    const file = path.join(directory, 'f')
+    await fs.writeFile(file, 'x')
+
+    // #when
+    await adapter.upload('k', file, undefined, {signal})
+    await adapter.download('k', file, {signal})
+    await adapter.list('p/', {signal})
+    await adapter.upload('k', file)
+    await adapter.download('k', file)
+    await adapter.list('p/')
+
+    // #then
+    const withSignal = {abortSignal: signal}
+    expect(sentOptions).toEqual([withSignal, withSignal, withSignal, undefined, undefined, undefined])
+    await fs.rm(directory, {recursive: true, force: true})
+  })
+
+  it('aborts a download whose body never ends, and leaves no file', async () => {
+    // #given
+    const body = new Readable({read() {}})
+    body.push('partial')
+    sendMock.mockResolvedValue({Body: body, ETag: 'etag-1'})
+    const adapter = createS3Adapter(baseConfig, createLogger())
+    const controller = new AbortController()
+    const directory = await fs.mkdtemp(path.join(os.tmpdir(), 's3-abort-'))
+    const file = path.join(directory, 'f')
+
+    // #when
+    const pending = adapter.download('k', file, {signal: controller.signal})
+    await vi.waitFor(async () => expect(await fs.readFile(file, 'utf8')).toBe('partial'))
+    controller.abort()
+    const result = await pending
+
+    // #then
+    expect(result.success).toBe(false)
+    expect(body.destroyed).toBe(true)
+    await expect(fs.access(file)).rejects.toThrow()
+    await fs.rm(directory, {recursive: true, force: true})
+  })
+
   it('aborts an in-progress body read instead of hanging', async () => {
     // #given a response whose body never ends
     const body = new Readable({read() {}})

@@ -519,7 +519,17 @@ export interface StartRunRequest {
   readonly owner: string
   readonly repo: string
   readonly runId: string
+  /** A database was uploaded for this run: without it, do not start. */
+  readonly database?: true
 }
+
+/** Why a stopped run has no database to download. */
+export type DatabaseUnavailableReason = 'missing' | 'damaged' | 'not-clean' | 'too-large'
+
+/** The database of a stop that asked to keep it. */
+export type DatabaseOffer =
+  | {readonly available: true; readonly size: number}
+  | {readonly available: false; readonly reason: DatabaseUnavailableReason}
 
 /**
  * POST /opencode/start answer. `ok` means the server is ready and the :9200 proxy forwards requests that carry the run
@@ -541,6 +551,10 @@ export type StartRunResult =
         /** This run id already names another repository. */
         | 'run-mismatch'
         | 'no-checkout'
+        /** The uploaded database is not a readable database. No server was started. */
+        | 'database-damaged'
+        /** The start expects an uploaded database and there is none. No server was started. */
+        | 'database-missing'
         /** A stop arrived for this run. */
         | 'stopped'
         /** This run's server died. It is not restarted. */
@@ -559,7 +573,12 @@ export type StartRunResult =
  * died), `none` (no server is registered for the run id).
  */
 export type StopRunResult = (
-  | {readonly ok: true; readonly server: 'stopped' | 'exited' | 'none'}
+  | {
+      readonly ok: true
+      readonly server: 'stopped' | 'exited' | 'none'
+      /** Present when the stop asked to keep the database. */
+      readonly database?: DatabaseOffer
+    }
   | {readonly ok: false; readonly error: 'exit-unconfirmed'}
 ) & {
   /** Set while the service is closing: it is ending every process in its container, whatever this answer says. */

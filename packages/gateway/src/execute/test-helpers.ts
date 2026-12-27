@@ -608,7 +608,26 @@ export function makeStopOpencodeFn(
   )
 }
 
+/** A channel with nothing stored, whose saves succeed. */
+export function makeSessionStoreFake() {
+  return {
+    restore: vi.fn<RunMentionDeps['sessionStore']['restore']>(async () =>
+      ok({base: {kind: 'empty' as const}, uploaded: false}),
+    ),
+    save: vi.fn<RunMentionDeps['sessionStore']['save']>(async () => true),
+  }
+}
+
+/** The stop that keeps the database answers as the given plain stop does, with a database on a confirmed one. */
+export function makeKeepingStopFn(stop: RunMentionDeps['stopOpencode']) {
+  return vi.fn<RunMentionDeps['stopOpencodeKeepingDatabase']>(async runId => {
+    const stopped = await stop(runId)
+    return stopped.success ? ok({server: stopped.data, database: {available: true, size: 1}}) : stopped
+  })
+}
+
 export function makeDeps(overrides: Partial<RunMentionDeps> = {}): RunMentionDeps {
+  const stopOpencode = overrides.stopOpencode ?? makeStopOpencodeFn()
   return {
     coordinationConfig: {} as CoordinationConfig,
     identity: 'discord-gateway',
@@ -627,7 +646,9 @@ export function makeDeps(overrides: Partial<RunMentionDeps> = {}): RunMentionDep
     statusMode: overrides.statusMode ?? 'live-status',
     ensureClone: overrides.ensureClone ?? makeEnsureCloneFn('success'),
     startOpencode: overrides.startOpencode ?? makeStartOpencodeFn(),
-    stopOpencode: overrides.stopOpencode ?? makeStopOpencodeFn(),
+    stopOpencode,
+    stopOpencodeKeepingDatabase: overrides.stopOpencodeKeepingDatabase ?? makeKeepingStopFn(stopOpencode),
+    sessionStore: overrides.sessionStore ?? makeSessionStoreFake(),
     readyz: overrides.readyz ?? makeReadyzFn('ready'),
     update: overrides.update ?? makeUpdateFn('ready'),
     previewRecovery: overrides.previewRecovery ?? makePreviewRecoveryFn(),

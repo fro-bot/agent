@@ -18,6 +18,8 @@ import type {
   CloneRequest,
   CloneSuccess,
   CloneWorkspaceError,
+  DatabaseTransferError,
+  DatabaseUnavailableReason,
   DeleteBackupResult,
   DeleteBackupWorkspaceError,
   ExecuteRecoveryRequest,
@@ -29,6 +31,7 @@ import type {
   InspectSuccess,
   InspectWorkspaceError,
   JournalInProgressPhase,
+  KeptDatabase,
   ListBackupsResult,
   ListBackupsWorkspaceError,
   PreviewRecoveryRequest,
@@ -43,6 +46,7 @@ import type {
   StartOpencodeRequest,
   StopOpencodeError,
   StoppedServer,
+  StoppedWithDatabase,
   UpdateRefusalReason,
   UpdateRequest,
   UpdateResult,
@@ -51,7 +55,9 @@ import type {
   WorkspaceTransportError,
 } from './types.js'
 
-import {err, ok} from '@fro-bot/runtime'
+import {open, rename, rm} from 'node:fs/promises'
+import {pipeline} from 'node:stream/promises'
+import {err, MAX_SESSION_DATABASE_BYTES, ok, openVerifiedReadStream} from '@fro-bot/runtime'
 import {isValidSha} from './sha.js'
 
 export interface WorkspaceClientOptions {
@@ -87,6 +93,9 @@ export interface WorkspaceClientOptions {
 const START_OPENCODE_TIMEOUT_MS = 300_000
 /** A stop answers once the process has exited: about 20 seconds at worst. */
 const STOP_OPENCODE_TIMEOUT_MS = 30_000
+/** A stop that keeps the database also prunes (10s) and cleans and checks it (60s). */
+const KEEP_DATABASE_STOP_TIMEOUT_MS = 200_000
+const DATABASE_TRANSFER_TIMEOUT_MS = 300_000
 
 export interface WorkspaceClient {
   readonly clone: (request: CloneRequest) => Promise<Result<CloneSuccess, CloneWorkspaceError>>
@@ -184,8 +193,23 @@ export interface WorkspaceClient {
    * joins it. Giving up does not cancel the start: stop the run.
    */
   readonly startOpencode: (request: StartOpencodeRequest) => Promise<Result<void, StartOpencodeError>>
-  /** Stop a run's server via POST /opencode/stop; resolves once its process has exited. Safe to repeat. */
+  /**
+   * Stop a run's server via POST /opencode/stop; resolves once its process has exited. Safe to repeat. Removes any
+   * database the workspace still holds for the run.
+   */
   readonly stopOpencode: (runId: string) => Promise<Result<StoppedServer, StopOpencodeError>>
+  /**
+   * The same stop, asking to keep the run's database, and resolving once it can be downloaded or cannot be. Safe to
+   * repeat. A failure says nothing new about the server: `stopOpencode` still stops it.
+   */
+  readonly stopOpencodeKeepingDatabase: (runId: string) => Promise<Result<StoppedWithDatabase, StopOpencodeError>>
+  /** Stream a database file to the workspace. Then call `startOpencode` with `database: true`. */
+  readonly uploadOpencodeDatabase: (runId: string, filePath: string) => Promise<Result<void, DatabaseTransferError>>
+  /**
+   * Stream a kept database to `filePath` and resolve with its size. The file appears only when complete, and only then
+   * is the workspace's copy removed (by `stopOpencode`), so a failed download can be repeated.
+   */
+  readonly downloadOpencodeDatabase: (runId: string, filePath: string) => Promise<Result<number, DatabaseTransferError>>
 }
 
 const DEFAULT_TIMEOUT_MS = 300_000 // 5 minutes
@@ -312,9 +336,21 @@ function isAbortError(error: unknown): boolean {
   return error instanceof Error && (error.name === 'AbortError' || error.name === 'TimeoutError')
 }
 
+function transferFailed(reason: string): Result<never, DatabaseTransferError> {
+  return err({kind: 'transfer-failed', reason})
+}
+
+/** `timeout`, the system error code of a file or socket, or `network-error`. */
+function failureReason(error: unknown): string {
+  if (isAbortError(error)) return 'timeout'
+  return error instanceof Error && 'code' in error ? String(error.code) : 'network-error'
+}
+
 /** The status each refusal arrives with, matching the workspace's `statusForStartRunResult`. */
 const START_REFUSALS: Readonly<Record<StartOpencodeRefusal, number>> = {
   'no-checkout': 404,
+  'database-damaged': 500,
+  'database-missing': 409,
   'run-mismatch': 409,
   stopped: 409,
   'server-exited': 502,
@@ -720,27 +756,113 @@ export function createWorkspaceClient(options: WorkspaceClientOptions): Workspac
     return parseStartOpencodeResult(fetched.data.parsed, fetched.data.status)
   }
 
-  async function stopOpencode(runId: string): Promise<Result<StoppedServer, StopOpencodeError>> {
+  /** The answer of a confirmed stop, with the rest of its body. */
+  async function postStop(
+    body: Readonly<Record<string, unknown>>,
+    timeoutMs: number,
+  ): Promise<
+    Result<{readonly server: StoppedServer; readonly body: Readonly<Record<string, unknown>>}, StopOpencodeError>
+  > {
     const fetched = await postJsonWithin({
       url: `${baseUrl}/opencode/stop`,
-      body: JSON.stringify({runId}),
-      timeoutMs: STOP_OPENCODE_TIMEOUT_MS,
+      body: JSON.stringify(body),
+      timeoutMs,
       isAcceptedStatus: status => status === 200 || status === 500,
     })
     if (fetched.success === false) return fetched
     const {parsed, status} = fetched.data
     if (typeof parsed !== 'object' || parsed === null) return err({kind: 'parse-error'})
-    const body = parsed as Record<string, unknown>
-    const server = body.server
-    if (status === 200 && body.ok === true && (server === 'stopped' || server === 'exited' || server === 'none')) {
-      return ok(body.shuttingDown === true ? 'shutting-down' : server)
+    const answer = parsed as Record<string, unknown>
+    const server = answer.server
+    if (status === 200 && answer.ok === true && (server === 'stopped' || server === 'exited' || server === 'none')) {
+      return ok({server: answer.shuttingDown === true ? 'shutting-down' : server, body: answer})
     }
-    if (status === 500 && body.ok === false && body.error === 'exit-unconfirmed') {
+    if (status === 500 && answer.ok === false && answer.error === 'exit-unconfirmed') {
       return err(
-        body.shuttingDown === true ? {kind: 'exit-unconfirmed', shuttingDown: true} : {kind: 'exit-unconfirmed'},
+        answer.shuttingDown === true ? {kind: 'exit-unconfirmed', shuttingDown: true} : {kind: 'exit-unconfirmed'},
       )
     }
     return err({kind: 'parse-error'})
+  }
+
+  async function stopOpencode(runId: string): Promise<Result<StoppedServer, StopOpencodeError>> {
+    const stopped = await postStop({runId}, STOP_OPENCODE_TIMEOUT_MS)
+    return stopped.success ? ok(stopped.data.server) : stopped
+  }
+
+  async function stopOpencodeKeepingDatabase(runId: string): Promise<Result<StoppedWithDatabase, StopOpencodeError>> {
+    const stopped = await postStop({runId, keepDatabase: true}, KEEP_DATABASE_STOP_TIMEOUT_MS)
+    if (stopped.success === false) return stopped
+    const database = parseKeptDatabase(stopped.data.body.database)
+    return database === undefined ? err({kind: 'parse-error'}) : ok({server: stopped.data.server, database})
+  }
+
+  const databaseUrl = (runId: string): string => `${baseUrl}/opencode/database/${encodeURIComponent(runId)}`
+
+  async function uploadOpencodeDatabase(runId: string, filePath: string): Promise<Result<void, DatabaseTransferError>> {
+    let opened: Awaited<ReturnType<typeof openVerifiedReadStream>> | undefined
+    try {
+      opened = await openVerifiedReadStream(filePath)
+      if (opened.size > MAX_SESSION_DATABASE_BYTES) return err({kind: 'too-large'})
+      const response = await fetch(databaseUrl(runId), {
+        method: 'PUT',
+        headers: {Authorization: `Bearer ${token}`, 'Content-Length': String(opened.size)},
+        body: opened.stream,
+        duplex: 'half',
+        signal: AbortSignal.timeout(DATABASE_TRANSFER_TIMEOUT_MS),
+      })
+      await response.body?.cancel()
+      if (response.status === 200) return ok(undefined)
+      return response.status === 413 ? err({kind: 'too-large'}) : transferFailed(`http ${response.status}`)
+    } catch (error) {
+      return transferFailed(failureReason(error))
+    } finally {
+      opened?.stream.destroy()
+    }
+  }
+
+  async function downloadOpencodeDatabase(
+    runId: string,
+    filePath: string,
+  ): Promise<Result<number, DatabaseTransferError>> {
+    const part = `${filePath}.part`
+    const controller = new AbortController()
+    try {
+      const response = await fetch(databaseUrl(runId), {
+        headers: {Authorization: `Bearer ${token}`},
+        signal: AbortSignal.any([controller.signal, AbortSignal.timeout(DATABASE_TRANSFER_TIMEOUT_MS)]),
+      })
+      if (response.status !== 200) return transferFailed(`http ${response.status}`)
+      const declared = Number(response.headers.get('content-length') ?? '')
+      if (declared > MAX_SESSION_DATABASE_BYTES) return err({kind: 'too-large'})
+      if (!Number.isSafeInteger(declared) || declared <= 0 || response.body === null) {
+        return transferFailed('length-mismatch')
+      }
+      // Created before the transfer starts, so a failure at any point finds it to remove.
+      const file = await open(part, 'w', 0o600)
+      let size = 0
+      await pipeline(
+        response.body,
+        async function* counted(source: AsyncIterable<Uint8Array>) {
+          for await (const chunk of source) {
+            size += chunk.byteLength
+            yield chunk
+          }
+        },
+        file.createWriteStream(),
+      )
+      if (size !== declared) return transferFailed('length-mismatch')
+      await rename(part, filePath)
+      // It arrived, so the workspace's copy can go. If this is lost, the repository's next start removes it.
+      await stopOpencode(runId)
+      return ok(size)
+    } catch (error) {
+      return transferFailed(failureReason(error))
+    } finally {
+      // Ends the request when its body was not read.
+      controller.abort()
+      await rm(part, {force: true}).catch(() => undefined)
+    }
   }
 
   return {
@@ -754,6 +876,9 @@ export function createWorkspaceClient(options: WorkspaceClientOptions): Workspac
     deleteBackup,
     startOpencode,
     stopOpencode,
+    stopOpencodeKeepingDatabase,
+    uploadOpencodeDatabase,
+    downloadOpencodeDatabase,
   }
 }
 
@@ -775,6 +900,24 @@ function parseStartOpencodeResult(value: unknown, status: number): Result<void, 
   }
   if (!isStartRefusal(body.error) || START_REFUSALS[body.error] !== status) return err({kind: 'parse-error'})
   return err({kind: 'start-refused', code: body.error})
+}
+
+const UNAVAILABLE_REASONS: ReadonlySet<string> = new Set<DatabaseUnavailableReason>([
+  'missing',
+  'damaged',
+  'not-clean',
+  'too-large',
+])
+
+function isUnavailableReason(value: unknown): value is DatabaseUnavailableReason {
+  return typeof value === 'string' && UNAVAILABLE_REASONS.has(value)
+}
+
+function parseKeptDatabase(value: unknown): KeptDatabase | undefined {
+  if (typeof value !== 'object' || value === null) return undefined
+  const {available, size, reason} = value as Record<string, unknown>
+  if (available === true && typeof size === 'number') return {available, size}
+  return available === false && isUnavailableReason(reason) ? {available, reason} : undefined
 }
 
 function isReadyzResponse(value: unknown): value is ReadyzResponse {
