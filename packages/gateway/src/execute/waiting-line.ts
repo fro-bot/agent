@@ -24,22 +24,39 @@ export const DROPPED_BY_CLOSED_THREAD_NOTICE = 'This thread is closed to replies
 /** Joined messages stop here; the next one waits as a turn of its own. */
 const JOINED_PROMPT_MAX_LENGTH = 16_000
 
-const admissions = new WeakMap<object, Map<string, Promise<unknown>>>()
+/** What a dropped request says: its drop's notice, until the thread has been told once. */
+type Drop = () => string | null
+
+interface Line {
+  last: Promise<unknown>
+  /** The drops that hit each admission under way; gone with its admission. */
+  readonly underWay: Set<Map<string, Drop>>
+}
+
+const lines = new WeakMap<object, Map<string, Line>>()
 
 /**
  * Run `admit` after the channel's earlier admissions, so the line keeps the order of arrival and a mention can join a
- * request that is still being admitted.
+ * request that is still being admitted. `droppedBy` tells it whether its thread was dropped meanwhile.
  */
-export async function inArrivalOrder<T>(queue: object, channelId: string, admit: () => Promise<T>): Promise<T> {
-  const channels = admissions.get(queue) ?? new Map<string, Promise<unknown>>()
-  admissions.set(queue, channels)
-  const result = (channels.get(channelId) ?? Promise.resolve()).then(admit)
-  const ended = result.catch(() => undefined)
-  channels.set(channelId, ended)
+export async function inArrivalOrder<T>(
+  queue: object,
+  channelId: string,
+  admit: (droppedBy: (threadId: string | undefined) => Drop | undefined) => Promise<T>,
+): Promise<T> {
+  const channels = lines.get(queue) ?? new Map<string, Line>()
+  lines.set(queue, channels)
+  const line: Line = channels.get(channelId) ?? {last: Promise.resolve(), underWay: new Set()}
+  channels.set(channelId, line)
+  const drops = new Map<string, Drop>()
+  line.underWay.add(drops)
+  const result = line.last.then(async () => admit(threadId => drops.get(threadId ?? '')))
+  line.last = result.catch(() => undefined)
   try {
     return await result
   } finally {
-    if (channels.get(channelId) === ended) channels.delete(channelId)
+    line.underWay.delete(drops)
+    if (line.underWay.size === 0) channels.delete(channelId)
   }
 }
 
@@ -124,18 +141,20 @@ export async function dropThread(
   notice: string,
 ): Promise<void> {
   if (threadId === '') return
+  const dropped: RunTask[] = []
   const ofThread = (task: RunTask): boolean => task.threadId === threadId
-  const take = (): RunTask[] => {
-    const taken: RunTask[] = []
-    for (let task = deps.queue.removeBy(channelId, ofThread); task; task = deps.queue.removeBy(channelId, ofThread)) {
-      taken.push(task)
-    }
-    return taken
+  for (let task = deps.queue.removeBy(channelId, ofThread); task; task = deps.queue.removeBy(channelId, ofThread)) {
+    dropped.push(task)
   }
-  // At once, so no hand-off starts them; and again for a message sent before this that was still being admitted.
-  const waiting = take()
-  const arriving = await inArrivalOrder(deps.queue, channelId, async () => take())
-  await closeDropped(deps, [...waiting, ...arriving], notice)
+  // A request still being admitted was sent before this: it finds the mark before it reaches the line.
+  let told = dropped.length > 0
+  const drop: Drop = () => {
+    const say = told ? null : notice
+    told = true
+    return say
+  }
+  for (const drops of lines.get(deps.queue)?.get(channelId)?.underWay ?? []) drops.set(threadId, drop)
+  await closeDropped(deps, dropped, notice)
 }
 
 /**

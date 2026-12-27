@@ -2687,11 +2687,15 @@ export async function launchWork(request: LaunchWorkRequest, deps: RunMentionDep
     return {accepted: false, reason: OPERATOR_LAUNCH_PROMPT_TOO_LONG}
   }
 
-  return inArrivalOrder(deps.queue, request.channelId, async () => admit(request, deps))
+  return inArrivalOrder(deps.queue, request.channelId, async droppedBy => admit(request, deps, droppedBy))
 }
 
 /** Admit a request: join it to a waiting one, start it, or queue it. */
-async function admit(request: LaunchWorkRequest, deps: RunMentionDeps): Promise<LaunchAdmission> {
+async function admit(
+  request: LaunchWorkRequest,
+  deps: RunMentionDeps,
+  droppedBy: (threadId: string | undefined) => (() => string | null) | undefined,
+): Promise<LaunchAdmission> {
   const {concurrency, queue, coordinationConfig, identity, logger} = deps
   const channelId = request.channelId
   const binding = request.binding
@@ -2815,6 +2819,17 @@ async function admit(request: LaunchWorkRequest, deps: RunMentionDeps): Promise<
   // ── Dispatch based on disposition ────────────────────────────────────────────
 
   const task: RunTask = {request, deps, runId, adoptionEtag, threadId}
+
+  // Its thread was dropped while it was being admitted. Nothing is awaited between this look and the line.
+  const drop = willBeRefused ? undefined : droppedBy(request.threadId)
+  if (drop !== undefined) {
+    if (slotResult === 'ok') {
+      concurrency.release(channelId)
+      startQueuedIfIdle(deps, channelId)
+    }
+    await closeDropped(deps, [task], drop())
+    return {accepted: true, runId}
+  }
 
   if (slotResult === 'ok') {
     // Immediate path — slot already acquired. The in-flight set owns the promise; launchWork returns admission early.

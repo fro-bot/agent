@@ -112,6 +112,25 @@ function start(mention: Promise<unknown>): void {
   mention.catch(() => {})
 }
 
+/** The operator cancels the run that is working. */
+async function cancelThreadRun(deps: RunMentionDeps, store: ReturnType<typeof makeStoredRuns>): Promise<void> {
+  const running = store.records().find(record => record.phase === 'EXECUTING')
+  await cancelRun(
+    {runId: running?.run_id ?? '', actor: {kind: 'discord-user', discordUserId: 'u'}, logger: deps.logger},
+    {
+      coordinationConfig: deps.coordinationConfig,
+      identity: deps.identity,
+      runIndex: {lookup: async () => ({repo: 'acme/widget', surface: 'discord' as const, startedAt: ''})},
+      queue: deps.queue,
+      abortRegistry,
+      inFlightCancels: createInFlightCancels(),
+      isRunQuarantined: () => false,
+      approvalRegistry: deps.approvalRegistry,
+      postCancelNotice: async () => {},
+    },
+  )
+}
+
 const said = (mock: ReturnType<typeof vi.fn>): string[] =>
   mock.mock.calls.map(([options]) => (options as {content?: string}).content ?? '')
 
@@ -443,23 +462,9 @@ describe('what waits and never runs', () => {
     const behind = inThread('t-9', 'behind it')
     await mention(behind.message)
     await mention(inThread('t-2', 'another thread').message)
-    const running = store.records().find(record => record.phase === 'EXECUTING')
 
     // #when
-    await cancelRun(
-      {runId: running?.run_id ?? '', actor: {kind: 'discord-user', discordUserId: 'u'}, logger: deps.logger},
-      {
-        coordinationConfig: deps.coordinationConfig,
-        identity: deps.identity,
-        runIndex: {lookup: async () => ({repo: 'acme/widget', surface: 'discord' as const, startedAt: ''})},
-        queue: deps.queue,
-        abortRegistry,
-        inFlightCancels: createInFlightCancels(),
-        isRunQuarantined: () => false,
-        approvalRegistry: deps.approvalRegistry,
-        postCancelNotice: async () => {},
-      },
-    )
+    await cancelThreadRun(deps, store)
 
     // #then
     expect(said(behind.send)).toEqual([expect.stringContaining('was cancelled') as unknown])
@@ -473,6 +478,40 @@ describe('what waits and never runs', () => {
         .filter(record => record.thread_id === 't-9')
         .map(record => record.phase),
     ).toEqual(['CANCELLED', 'CANCELLED'])
+  })
+
+  it('does not run a follow-up still being admitted when the cancelled run has already let go', async () => {
+    // #given a running turn, and a follow-up whose record is still being written
+    const {deps, store, mention, held} = await setup()
+    start(mention(inThread('t-9', 'running').message))
+    await held.started(1)
+    const written = Promise.withResolvers<undefined>()
+    const create = mockRuntime.createRun.getMockImplementation() as NonNullable<
+      ReturnType<typeof mockRuntime.createRun.getMockImplementation>
+    >
+    mockRuntime.createRun.mockImplementationOnce(async (...args) => {
+      await written.promise
+      return create(...args)
+    })
+    const late = inThread('t-9', 'and this')
+    const admitting = mention(late.message)
+    await vi.waitFor(() => expect(mockRuntime.createRun).toHaveBeenCalledTimes(2))
+
+    // #when the run is cancelled, and its slot is free before that write ends
+    await cancelThreadRun(deps, store)
+    await vi.waitFor(() => expect(deps.concurrency.activeCount()).toBe(0))
+    written.resolve(undefined)
+    await admitting
+
+    // #then
+    expect(held.turns).toHaveLength(1)
+    expect(said(late.send)).toEqual([expect.stringContaining('was cancelled') as unknown])
+    expect(phases(store)).toEqual(['CANCELLED', 'CANCELLED'])
+
+    // #and a mention sent afterwards runs
+    start(mention(inThread('t-9', 'another try').message))
+    await held.started(2)
+    await held.finishAll()
   })
 
   it('drops what waits in the thread of a run the workspace restarted under', async () => {

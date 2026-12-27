@@ -1005,38 +1005,36 @@ describe('cancelRun — executing run with queued work behind it', () => {
 })
 
 describe('cancelRun — a message for the cancelled thread that is still being admitted', () => {
-  it('is dropped with what already waited, and the thread is told once', async () => {
-    // #given run-1 executing in thread-1, one message waiting there, and another whose admission is held open
+  it('does not wait for it: it is marked, and the thread is told once', async () => {
+    // #given run-1 executing in thread-1, one message waiting there, and another still on its way
     const queue = createChannelQueue<RunTask>()
     const replySink = makeInMemoryReplySink()
-    const waiting = (runId: string): RunTask =>
-      ({
-        runId,
-        threadId: 'thread-1',
-        adoptionEtag: 'etag',
-        request: {...makeInMemoryRequest({channelId: 'ch-a', replySink}), runId},
-      }) as unknown as RunTask
-    queue.enqueue('ch-a', waiting('run-early'))
+    queue.enqueue('ch-a', {
+      runId: 'run-early',
+      threadId: 'thread-1',
+      adoptionEtag: 'etag',
+      request: {...makeInMemoryRequest({channelId: 'ch-a', replySink}), runId: 'run-early'},
+    } as unknown as RunTask)
     const admitted = Promise.withResolvers<undefined>()
-    const admitting = inArrivalOrder(queue, 'ch-a', async () => {
+    const marks: unknown[] = []
+    const underWay = inArrivalOrder(queue, 'ch-a', async droppedBy => {
       await admitted.promise
-      queue.enqueue('ch-a', waiting('run-late'))
+      marks.push(droppedBy('thread-1')?.(), droppedBy('thread-2'))
     })
     const abortRegistry = createAbortRegistry()
     abortRegistry.register('run-1')
     const deps = makeDeps({runState: makeRunState({phase: 'EXECUTING', thread_id: 'thread-1'}), queue, abortRegistry})
 
     // #when
-    const cancelling = cancelRun({runId: 'run-1', actor: makeDiscordActor(), logger: makeLogger()}, deps)
+    await cancelRun({runId: 'run-1', actor: makeDiscordActor(), logger: makeLogger()}, deps)
 
-    // #then what waited is taken at once, so no hand-off can start it
-    await vi.waitFor(() => expect(queue.pendingCount('ch-a')).toBe(0))
-    expect(replySink._sends).toEqual([])
-
-    // #and what is admitted afterwards is taken too, and the thread hears of both once
-    admitted.resolve(undefined)
-    await Promise.all([admitting, cancelling])
+    // #then
     expect(queue.pendingCount('ch-a')).toBe(0)
     expect(replySink._sends.map(send => send.content)).toEqual([DROPPED_BY_CANCEL_NOTICE])
+    // The one under way finds the mark, and has nothing more to tell; a later one finds none.
+    const later = inArrivalOrder(queue, 'ch-a', async droppedBy => marks.push(droppedBy('thread-1')))
+    admitted.resolve(undefined)
+    await Promise.all([underWay, later])
+    expect(marks).toEqual([null, undefined, undefined])
   })
 })
