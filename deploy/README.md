@@ -364,7 +364,7 @@ The parent channel's repository and permissions apply in every thread. Subagents
 
 - A mention that has to wait gets its thread at once, and is told there.
 - More mentions in a waiting thread are added to its waiting task, and arrive together, each under its sender's name. A mention while that thread's task is running waits for the next turn.
-- `/fro-bot cancel` of a running task also drops what waits in its thread. So does a restart of the workspace. `/fro-bot clear-queue`, in the channel or any of its threads, drops the whole line. Each affected thread is told.
+- `/fro-bot cancel` of a running task also drops what waits in its thread. So does a restart of the workspace. A message sent in the same moment as the cancel can still run. `/fro-bot clear-queue`, in the channel or any of its threads, drops the whole line. Each affected thread is told.
 - A waiting task whose thread is deleted or locked is dropped.
 - After a restart of the gateway nothing that waited runs by itself: each waiting thread is told to send its message again.
 
