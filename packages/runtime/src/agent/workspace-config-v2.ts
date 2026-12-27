@@ -6,13 +6,13 @@ import {err, ok} from '@bfra.me/es/result'
 
 import {buildConfigContentV2, buildPermissionRulesV2, FORBIDDEN_TOOL_ACTIONS_V2} from './permission-rules-v2.js'
 
-/** The workspace server's per-location memory is released after 10 minutes idle (upstream default is 60). */
 /**
  * Where a gateway agent makes its own copies of a repository: outside the checkouts, in the container's own filesystem,
  * so they go away with the container. Allowed without approval.
  */
 export const WORKSPACE_SCRATCH_DIR = '/home/opencode/scratch'
 
+/** The workspace server's per-location memory is released after 10 minutes idle (upstream default is 60). */
 export const WORKSPACE_LOCATION_IDLE_TIMEOUT_V2 = '10 minutes'
 
 export interface WorkspaceConfigV2Inputs {

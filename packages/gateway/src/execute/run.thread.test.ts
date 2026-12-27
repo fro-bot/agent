@@ -14,7 +14,7 @@ import {
   mockRuntime,
   setupHappyPath,
 } from './test-helpers.js'
-import {COMPACTED_NOTICE, SESSION_GONE_NOTICE, SESSION_OUTGROWN_REPLY} from '../discord/thread-history.js'
+import {COMPACTED_NOTICE, NO_SAVED_SESSION_NOTICE, SESSION_TOO_LONG_REPLY} from '../discord/thread-history.js'
 import {createConcurrencyRegistry} from './concurrency.js'
 import {createChannelQueue} from './queue.js'
 import {makeStoredRuns} from './stored-runs.fixture.js'
@@ -220,7 +220,7 @@ describe('what the thread and the agent are told', () => {
       title: 'login bug',
       context: expect.stringContaining('Bo: the login is broken') as unknown,
     })
-    expect(sentTo(channel)).toContain(SESSION_GONE_NOTICE)
+    expect(sentTo(channel)).toContain(NO_SAVED_SESSION_NOTICE)
   })
 
   it('has no history to read for the thread it has just opened', async () => {
@@ -258,21 +258,21 @@ describe('what the thread and the agent are told', () => {
     expect(sentTo(channel).filter(content => content === COMPACTED_NOTICE)).toHaveLength(1)
   })
 
-  it('fails once with a readable message when the session was too long and is gone', async () => {
+  it('fails with a readable message when the conversation no longer fits the model', async () => {
     // #given
     const {deps, store, runMention} = await setup()
     const {message, channel} = makeThreadMessage()
     // The error class run.ts is given by the helpers' mock of the run core.
     const {RunCoreError} = await import('./run-core-shared.js')
     mockRunOpenCodeCoreV2.mockRejectedValueOnce(
-      Object.assign(new RunCoreError('session-error', 'provider failure'), {sessionDiscarded: true}),
+      Object.assign(new RunCoreError('session-error', 'provider failure'), {conversationTooLong: true}),
     )
 
     // #when
     await runMention(message, makeBinding(), deps)
 
     // #then
-    expect(sentTo(channel).filter(content => content.startsWith(SESSION_OUTGROWN_REPLY))).toHaveLength(1)
+    expect(sentTo(channel).filter(content => content.startsWith(SESSION_TOO_LONG_REPLY))).toHaveLength(1)
     expect(store.records().map(record => record.phase)).toEqual(['FAILED'])
   })
 })

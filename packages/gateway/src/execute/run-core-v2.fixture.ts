@@ -396,7 +396,6 @@ export interface StartOptions {
   readonly sessionId?: string
   /** What the read of that session answers; absent, the session exists. */
   readonly findSessionResult?: () => ReturnType<RemoteOpenCodeV2Client['getSession']>
-  readonly removeSessionResult?: () => ReturnType<RemoteOpenCodeV2Client['removeSession']>
   readonly newSession?: () => Promise<{readonly title: string; readonly context: string | null}>
   readonly onCompacted?: () => void
   readonly subscribeResult?: () => ReturnType<RemoteOpenCodeV2Client['subscribeEvents']>
@@ -519,7 +518,6 @@ export function startRun(options: StartOptions = {}): Run {
       }),
     },
     createSession: vi.fn(options.createSessionResult ?? (async () => ok({id: ROOT}))),
-    removeSession: vi.fn(options.removeSessionResult ?? (async () => ok(undefined))),
     getSession: vi.fn(async ({sessionId}: {readonly sessionId: string}) => {
       if (options.findSessionResult !== undefined) return options.findSessionResult()
       return ok({

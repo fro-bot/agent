@@ -38,7 +38,6 @@ const CALLS: ClientCalls = {
     client.replyPermission({sessionId: 'ses_abc123', requestId: 'per_abc123', decision: 'once'}),
   replyForm: async client => client.replyForm({sessionId: 'ses_abc123', formId: 'frm_abc123', answer: {}}),
   cancelForm: async client => client.cancelForm({sessionId: 'ses_abc123', formId: 'frm_abc123', message: 'no'}),
-  removeSession: async client => client.removeSession({sessionId: 'ses_abc123'}),
   listSessionInbox: async client => client.listSessionInbox({sessionId: 'ses_abc123'}),
   listShells: async client => client.listShells({directory: DIRECTORY}),
   getShell: async client => client.getShell({directory: DIRECTORY, shellId: 'shl_abc123'}),
@@ -149,7 +148,6 @@ describe('isGatewayRouteV2', () => {
     ['GET', '/api/event'],
     ['POST', '/api/session/ses_abc/permission/per_1/reply'],
     ['POST', '/api/session/ses_abc/form/frm_1/reply'],
-    ['DELETE', '/api/session/ses_abc'],
     ['DELETE', '/api/session/ses_abc/form/frm_1'],
     ['GET', '/api/session/ses_abc/inbox'],
     ['GET', '/api/shell'],
@@ -160,7 +158,7 @@ describe('isGatewayRouteV2', () => {
   })
 
   it.each([
-    ['DELETE', '/api/session'],
+    ['DELETE', '/api/session/ses_abc'],
     ['PUT', '/api/session'],
     ['PATCH', '/api/session/ses_abc'],
     ['POST', '/api/session/active'],

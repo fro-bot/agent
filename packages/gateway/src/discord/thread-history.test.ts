@@ -193,7 +193,7 @@ describe('startSessionFromThread', () => {
     expect(started.context?.match(/the post/g)).toHaveLength(1)
   })
 
-  it('says the session is gone when the bot started the thread', async () => {
+  it('says there is no saved session when the bot started the thread', async () => {
     // #given
     const {channel, sent} = thread({owner: BOT, starter: {id: 1, text: 'fix the login'}})
 
@@ -201,9 +201,7 @@ describe('startSessionFromThread', () => {
     const started = await read(channel)
 
     // #then
-    expect(sent).toEqual([
-      'I no longer have the earlier session for this thread, so I’m starting again from its messages.',
-    ])
+    expect(sent).toEqual(['I have no saved session for this thread, so I’m starting from its messages.'])
     expect(started.context).toContain('fix the login')
   })
 
@@ -235,10 +233,13 @@ describe('startSessionFromThread', () => {
     expect(sent).toEqual([])
   })
 
-  it('says so when the history cannot be read, and still starts', async () => {
+  it.each([
+    ['the bot', BOT],
+    ['someone else', 'user-Ana'],
+  ])('says so when the history of a thread %s started cannot be read, and still starts', async (_label, owner) => {
     // #given the bot may not read the thread’s history
     const {channel, sent} = thread({
-      owner: BOT,
+      owner,
       fetch: async () => {
         throw Object.assign(new Error('Missing Access'), {code: 50001})
       },
@@ -247,8 +248,34 @@ describe('startSessionFromThread', () => {
     // #when
     const started = await read(channel)
 
-    // #then
+    // #then — one notice, true whether or not there was ever a session
     expect(started).toEqual({title: 'login keeps failing', context: null})
-    expect(sent).toEqual(['I couldn’t read this thread’s earlier messages, so I’m starting without them.'])
+    expect(sent).toEqual([
+      'I have no saved session for this thread and couldn’t read its earlier messages, so I’m starting without them.',
+    ])
+  })
+
+  it.each<[string, Parameters<typeof thread>[0]]>([
+    ['the history is read', {owner: BOT, messages: [{id: 2}]}],
+    [
+      'the history cannot be read',
+      {
+        fetch: async () => {
+          throw new Error('Missing Access')
+        },
+      },
+    ],
+  ])('does not wait for Discord to take its notices when %s', async (_label, options) => {
+    // #given a send that never settles
+    const {channel} = thread(options)
+    const send = vi.fn(async () => new Promise<never>(() => {}))
+    Object.assign(channel, {send})
+
+    // #when
+    const started = await read(channel)
+
+    // #then
+    expect(started.title).toBe('login keeps failing')
+    expect(send).toHaveBeenCalled()
   })
 })

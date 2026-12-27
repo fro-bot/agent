@@ -54,7 +54,7 @@ import {setRunReaction} from '../discord/reactions.js'
 import {buildRecoverEntryButton} from '../discord/recover-checkout-button.js'
 import {createStatusController} from '../discord/status-message.js'
 import {createDiscordStreamSink} from '../discord/streaming.js'
-import {COMPACTED_NOTICE, SESSION_OUTGROWN_REPLY, startSessionFromThread} from '../discord/thread-history.js'
+import {COMPACTED_NOTICE, SESSION_TOO_LONG_REPLY, startSessionFromThread} from '../discord/thread-history.js'
 import {createThreadTitler} from '../discord/thread-title.js'
 import {
   OPERATOR_LAUNCH_PROMPT_MAX_LENGTH,
@@ -2393,8 +2393,8 @@ async function executeWorkOnHeldSlot(task: RunTask): Promise<void> {
             ? INTERRUPTED_BY_SHUTDOWN_REPLY
             : sessionsUnreadable
               ? SESSIONS_UNREADABLE_REPLY
-              : execError instanceof RunCoreError && execError.sessionDiscarded === true
-                ? SESSION_OUTGROWN_REPLY
+              : execError instanceof RunCoreError && execError.conversationTooLong === true
+                ? SESSION_TOO_LONG_REPLY
                 : startFailure === undefined
                   ? serverStop.exited
                     ? hasVisibleOutput === true

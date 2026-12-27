@@ -537,7 +537,7 @@ async function launch(deps: RunMentionDeps, repo: string, promptText: string) {
 }
 
 /** One user's mentions of the bot: in the bound channel, and in the thread the first of them opens. */
-function makeDiscordMentions(repo: string) {
+function makeDiscordMentions(repo: string, threadId = `thread-${repo}`) {
   const channelId = `channel-${repo}`
   const sends: string[] = []
   const send = async (options: {content?: string}) => {
@@ -558,7 +558,7 @@ function makeDiscordMentions(repo: string) {
     components: [],
   })
   const thread = {
-    id: `thread-${repo}`,
+    id: threadId,
     name: 'the login keeps failing',
     ownerId: 'user-1',
     send,
@@ -688,27 +688,39 @@ describe.skipIf(!hasBinary)('one server per run: the gateway against the real wo
     expect(await storedSessions(store)).toHaveLength(1)
   }, 90_000)
 
-  it('resets a session that no longer fits the model, once, and starts again from the thread', async () => {
+  it('says a conversation is too long for the model, keeps its session, and a new thread can read it', async () => {
     // #given a thread with a session
     const {deps, store} = makeGateway(service)
     const discord = makeDiscordMentions('widget')
     await runMention(discord.inThread('remember the codeword PLUM'), discord.binding, deps)
+    const tooLong = (sends: readonly string[]) => sends.filter(content => content.includes('too long for the model'))
 
-    // #when the provider refuses the conversation as too long, compacted or not
+    // #when the provider refuses the conversation as longer than its context, and the thread is mentioned again
     await runMention(discord.inThread(OVERFLOW_TEXT), discord.binding, deps)
-
-    // #then the turn fails once, readably, and the session is gone from the stored database
-    expect(discord.sends.filter(content => content.includes('no longer fits the model'))).toHaveLength(1)
-    expect(await storedSessions(store)).toEqual([])
-
-    // #when the thread is mentioned again
-    discord.said('Ana', 'the codeword was PLUM')
+    expect(tooLong(discord.sends)).toHaveLength(1)
     await runMention(discord.inThread('what was it?'), discord.binding, deps)
 
-    // #then it works, on a new session made from the thread
-    expect(service.provider.lastTurn().messages).toContain('Ana: the codeword was PLUM')
-    expect(service.provider.lastTurn().messages).not.toContain('remember the codeword')
-    expect(store.runRecords().map(record => record.phase)).toEqual(['COMPLETED', 'FAILED', 'COMPLETED'])
+    // #then each turn fails with that message, and the session is still stored
+    expect(tooLong(discord.sends)).toHaveLength(2)
+    expect(store.runRecords().map(record => record.phase)).toEqual(['COMPLETED', 'FAILED', 'FAILED'])
+    const id = `ses_discord_${discord.threadId}`
+    expect((await storedSessions(store)).map(session => session.id)).toEqual([id])
+
+    // #when a new thread of the channel takes a turn
+    const next = makeDiscordMentions('widget', 'thread-next')
+    const requests = service.provider.requests()
+    const turn = runMention(next.inThread(HOLD_TEXT), next.binding, deps)
+    await until(() => service.provider.requests() > requests, 'the model request')
+    const running = store.runRecords().find(record => record.phase === 'EXECUTING')
+    const old = await fetch(`${service.proxyUrl}/api/session/${id}`, {
+      headers: {Authorization: `Bearer ${GATEWAY_BEARER}`, 'x-fro-bot-run-id': running?.run_id ?? ''},
+    })
+    service.provider.answerHeld()
+    await turn
+
+    // #then its server has the old session
+    expect(old.status).toBe(200)
+    expect((await storedSessions(store)).map(session => session.id).sort()).toEqual(['ses_discord_thread-next', id])
   }, 120_000)
 
   it('takes the next mention in a thread normally after a cancelled turn and after a dead server', async () => {

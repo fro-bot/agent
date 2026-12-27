@@ -234,11 +234,6 @@ export interface RemoteOpenCodeV2Client {
     readonly sessionId: string
     readonly signal?: AbortSignal
   }) => Promise<Result<V2SessionSummary, V2CallError>>
-  /** Deletes the session and its history. A later create under its id starts empty. */
-  readonly removeSession: (input: {
-    readonly sessionId: string
-    readonly signal?: AbortSignal
-  }) => Promise<Result<undefined, V2CallError>>
   readonly prompt: (input: {
     readonly sessionId: string
     readonly text: string
@@ -528,13 +523,6 @@ export function createRemoteOpenCodeV2Client(options: RemoteOpenCodeV2ClientOpti
       const id = getStringProperty(getObjectProperty(result.data, 'data'), 'id')
       return id === null ? err({kind: 'parse'}) : ok({id})
     },
-
-    removeSession: async ({sessionId, signal}) =>
-      sendNoContent({
-        method: 'DELETE',
-        path: `/api/session/${encodeURIComponent(sessionId)}`,
-        ...(signal === undefined ? {} : {signal}),
-      }),
 
     getSession: async ({sessionId, signal}) => {
       const result = await sendJson({

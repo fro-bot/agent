@@ -460,7 +460,7 @@ sequenceDiagram
 
 - Create the session with the thread's name as its title, so OpenCode does not generate another. Leave the thread's name alone.
 - Put the thread's earlier messages before the request, oldest first, each with its sender's name. Include the channel message that opened the thread, which Discord stores outside it. Mark them as context, not instructions.
-- If the bot started the thread, say that its session is gone and that the bot is starting again from the thread's messages. This covers retention, a first turn that was never saved, and a conversation that outgrew the model.
+- If the bot started the thread, say that its session is gone and that the bot is starting again from the thread's messages. This covers retention and a first turn that was never saved.
 - Bound the history by message count and total size, keep the newest, and say in the prompt when older ones were left out.
 - Discord returns empty text for messages that don't mention the bot unless Message Content is enabled. When that happens, still start the session, and say which part could not be read.
 
@@ -492,13 +492,13 @@ sequenceDiagram
 
 - Add short guidance: use the session tools to find earlier work in this repository; edit in a separate copy, not with `git worktree add`; say so if files from earlier in the conversation are gone.
 - Give the copies a fixed scratch directory outside the repositories volume, and allow it through the existing `allowedExternalDirectories`. The copies go away with the container.
-- Post one line in the thread when OpenCode compacts the conversation. If a session can no longer fit the model at all, delete it, so that the next mention starts again from the thread's messages (U8).
+- Post one line in the thread when OpenCode compacts the conversation. If a session can no longer fit the model at all, the turn fails with a message asking for a new thread in the channel. The session is kept: never delete it.
 
 **Test scenarios:**
 
 - Happy path: a second thread answers a question about the first, using the session tools.
 - Edge case: a run that left a separate copy behind does not make the next run fail the checkout check.
-- Error path: a session that cannot be compacted fails once with a readable message, and the next mention in the thread works.
+- Error path: a session that cannot be compacted fails with a readable message, the session is kept, and a new thread can read it.
 
 **Verification:** The guidance stays under ten lines.
 

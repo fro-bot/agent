@@ -777,17 +777,19 @@ describe('isFatalV2Event', () => {
 describe('mapV2Event: compaction', () => {
   const event = (type: string, data: object) => ({id: 'evt_1', type, data})
 
-  it.each(['started', 'ended'] as const)('reports a compaction that %s', stage => {
-    expect(mapV2Event(event(`session.compaction.${stage}`, {sessionID: 'ses_1', reason: 'auto'}))).toEqual({
+  it('reports a finished compaction', () => {
+    expect(mapV2Event(event('session.compaction.ended', {sessionID: 'ses_1', reason: 'auto'}))).toEqual({
       kind: 'compaction',
       sessionId: 'ses_1',
-      stage,
     })
   })
 
-  it.each(['session.compaction.delta', 'session.compaction.failed'])('ignores %s', type => {
-    expect(mapV2Event(event(type, {sessionID: 'ses_1'}))).toBeNull()
-  })
+  it.each(['session.compaction.started', 'session.compaction.delta', 'session.compaction.failed'])(
+    'ignores %s',
+    type => {
+      expect(mapV2Event(event(type, {sessionID: 'ses_1'}))).toBeNull()
+    },
+  )
 
   it('rejects a compaction that names no session', () => {
     expect(mapV2Event(event('session.compaction.ended', {}))).toMatchObject({kind: 'malformed'})

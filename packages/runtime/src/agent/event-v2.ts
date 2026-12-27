@@ -37,7 +37,7 @@ import {classifySubagentNoticeItem} from './subagent-notice.js'
  *
  * Events that need no consumer are ignored (mapped to `null`): `session.text.started`, `session.tool.input.delta` and
  * `.ended` (superseded by `session.tool.called`, which carries the parsed input), `session.step.started/streamed/ended`,
- * usage, inbox cancelled, compaction deltas, and the project, VCS, plugin and agent update families.
+ * usage, inbox cancelled, the other compaction events, and the project, VCS, plugin and agent update families.
  *
  * `session.renamed` is a new title for one session, the server's generated one among them. It is per session, so a
  * subagent's arrives too: the consumer picks the session it cares about.
@@ -180,8 +180,8 @@ export type V2DomainEvent =
    * Such a child has no `subagent` tool call to name it. A `subagent` child is not mapped: its dispatch adopts it.
    */
   | {readonly kind: 'script_child_created'; readonly sessionId: string; readonly parentSessionId: string}
-  /** OpenCode shortens a session's history when it nears the model's limit, or the provider says it passed it. */
-  | {readonly kind: 'compaction'; readonly sessionId: string; readonly stage: 'ended' | 'started'}
+  /** OpenCode has shortened a session's history, as it nears the model's limit or the provider says it passed it. */
+  | {readonly kind: 'compaction'; readonly sessionId: string}
   | {readonly kind: 'execution_started'; readonly sessionId: string}
   | {readonly kind: 'execution_succeeded'; readonly sessionId: string}
   | {readonly kind: 'execution_failed'; readonly sessionId: string; readonly error: V2ErrorInfo}
@@ -684,12 +684,9 @@ export function mapV2Event(frame: unknown): V2DomainEvent | null {
     case 'session.created':
       return mapSessionCreated(data)
 
-    case 'session.compaction.started':
     case 'session.compaction.ended': {
       const sessionId = getStringProperty(data, 'sessionID')
-      return sessionId === null
-        ? malformed(type, data, 'missing sessionID')
-        : {kind: 'compaction', sessionId, stage: type === 'session.compaction.started' ? 'started' : 'ended'}
+      return sessionId === null ? malformed(type, data, 'missing sessionID') : {kind: 'compaction', sessionId}
     }
 
     case 'session.execution.started':

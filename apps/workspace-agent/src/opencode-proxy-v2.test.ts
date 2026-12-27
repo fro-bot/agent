@@ -834,11 +834,12 @@ describe('opencode-proxy-v2', () => {
       expect(JSON.stringify(lines)).not.toContain('secret-repo')
     })
 
-    it('does not forward location evict or location reload: no gateway client calls them', async () => {
+    it('does not forward session delete, location evict or location reload: no gateway client calls them', async () => {
       // #given
       const {upstream, url, lines} = await setup()
 
       // #when
+      await request(url, {method: 'DELETE', path: '/api/session/ses_abc123', headers: BEARER})
       await request(url, {method: 'DELETE', path: '/api/debug/location?location[directory]=%2Fa', headers: BEARER})
       await request(url, {method: 'POST', path: '/api/location/reload', headers: BEARER})
 

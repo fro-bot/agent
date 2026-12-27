@@ -1013,3 +1013,63 @@ describe('classifyProviderFailure — text matching stays linear on long message
     }
   })
 })
+
+describe('classifyProviderFailure: a request longer than the model’s context, told by its message', () => {
+  const classify = (message: string, status?: number) =>
+    classifyProviderFailure(
+      terminalSignalFromPayload({
+        name: 'provider.invalid-request',
+        message,
+        ...(status === undefined ? {} : {status}),
+      }),
+    )
+
+  // OpenCode's own cases (`packages/ai/test/provider-error.test.ts` at v2.6.7).
+  it.each([
+    'Requested input length 600010 exceeds maximum input length 131071',
+    "Input length (265330) exceeds model's maximum context length (262144).",
+    'Input length 131393 exceeds the maximum allowed input length of 131040 tokens.',
+    "The input (516368 tokens) is longer than the model's context length (262144 tokens).",
+    "The input is longer than the model's context length trace_id: 39d8c3a5c6c91dbc8dd9055f0b37e084",
+    'Prompt has 5,958,968 tokens, but the configured context size is 256,000 tokens',
+    'Range of input length should be [1, 129024]',
+    'Too many tokens',
+    'Input validation error: `inputs` tokens + `max_new_tokens` must be <= 131073. Given: 600035 `inputs` tokens',
+    'Token limit exceeded',
+    'Prompt exceeds max length',
+    'The input is too long for the selected model.',
+    "This text request is too large for the model's configured input limit.",
+    '[400003] Input tokens exceed the model context limit.',
+    "The number of input tokens exceeds the model's context limit.",
+    'litellm.ContextWindowExceededError: Context Window exceeded for given call.',
+    "This model's maximum context length is 100000 tokens. Please reduce the length of the messages.",
+    'context_length_exceeded',
+    'prompt is too long: 210000 tokens > 200000 maximum',
+  ])('labels %s', message => {
+    expect(classify(message)).toMatchObject({kind: 'context-overflow', evidence: 'text', stop: false})
+  })
+
+  it.each([
+    'payload too large',
+    'request entity too large',
+    'Request size exceeds the limit of 64 MiB',
+    'Too many tokens, please wait before trying again.',
+    'Rate limit reached: too many tokens per minute',
+    'max_tokens must be less than 4096: too many tokens',
+    'tools.3.name: string does not match pattern',
+  ])('does not label %s', message => {
+    expect(classify(message).kind).not.toBe('context-overflow')
+  })
+
+  it('does not label a throttled request', () => {
+    expect(classify('Too many tokens', 429).kind).not.toBe('context-overflow')
+  })
+
+  it('leaves the error a text match reports as it was: only the structured marker is surface policy', () => {
+    const labelled = classify('prompt is too long')
+    const unlabelled = classify('something else went wrong')
+
+    expect(labelled.errorInfo).toEqual(unlabelled.errorInfo)
+    expect(labelled.classificationPath).toBe(unlabelled.classificationPath)
+  })
+})

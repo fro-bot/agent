@@ -1774,4 +1774,16 @@ describe('classifyV2Error', () => {
     // #then
     expect(JSON.stringify(observed.error)).not.toContain('secret-body')
   })
+
+  it('does not treat an overflow told only by its message as the context-overflow the Action restarts on', () => {
+    // #given the V2 error for a request longer than the model's context
+    const error = {...base, type: 'provider.invalid-request', message: 'prompt is too long'}
+
+    // #when
+    const observed = classifyV2Error(error, null)
+
+    // #then — the same as for any other rejected request
+    expect(observed).toEqual(classifyV2Error({...error, message: 'x'}, null))
+    expect(observed.terminal).toBe(false)
+  })
 })

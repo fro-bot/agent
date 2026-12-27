@@ -27,19 +27,19 @@ export const HISTORY_CHAR_LIMIT = 20_000
 /** A read that hangs does not hold the turn. */
 const HISTORY_TIMEOUT_MS = 15_000
 
-export const SESSION_GONE_NOTICE =
-  'I no longer have the earlier session for this thread, so I’m starting again from its messages.'
-export const HISTORY_UNREADABLE_NOTICE = 'I couldn’t read this thread’s earlier messages, so I’m starting without them.'
+export const NO_SAVED_SESSION_NOTICE = 'I have no saved session for this thread, so I’m starting from its messages.'
+export const HISTORY_UNREADABLE_NOTICE =
+  'I have no saved session for this thread and couldn’t read its earlier messages, so I’m starting without them.'
 export const COMPACTED_NOTICE = 'This conversation got long, so OpenCode summarized its earlier part.'
-export const SESSION_OUTGROWN_REPLY =
-  'This conversation no longer fits the model, so I’ve reset it. Mention me again and I’ll start over from this thread’s recent messages.'
+export const SESSION_TOO_LONG_REPLY =
+  'This conversation is too long for the model now. Mention me in the channel to start a new thread; I can still look this one up there.'
 
 /** The bot's own lines that say nothing about the work. Its status message and prompts are told apart by shape. */
 const NOTICES: ReadonlySet<string> = new Set([
-  SESSION_GONE_NOTICE,
+  NO_SAVED_SESSION_NOTICE,
   HISTORY_UNREADABLE_NOTICE,
   COMPACTED_NOTICE,
-  SESSION_OUTGROWN_REPLY,
+  SESSION_TOO_LONG_REPLY,
   QUEUED_REPLY,
   JOINED_REPLY,
   DROPPED_BY_CANCEL_NOTICE,
@@ -133,17 +133,21 @@ export async function startSessionFromThread(
   options: ThreadSessionOptions,
 ): Promise<NewThreadSession> {
   const {botUserId, logger} = options
-  const say = async (content: string) => sendMessage(thread, {content}, logger)
+  // Not waited for: a slow Discord must not hold up the turn. `sendMessage` logs a failure.
+  const say = (content: string): void => {
+    // eslint-disable-next-line no-void
+    void sendMessage(thread, {content}, logger)
+  }
   let timer: ReturnType<typeof setTimeout> | undefined
   try {
     const timedOut = new Promise<never>((_, reject) => {
       timer = setTimeout(() => reject(new Error('timed out')), HISTORY_TIMEOUT_MS)
     })
     const {entries, omitted, empty} = await Promise.race([readEarlier(thread, options), timedOut])
-    if (thread.ownerId === botUserId) await say(SESSION_GONE_NOTICE)
+    if (thread.ownerId === botUserId) say(NO_SAVED_SESSION_NOTICE)
     if (empty > 0) {
       const count = empty === 1 ? '1 earlier message' : `${empty} earlier messages`
-      await say(
+      say(
         `${count} here came through empty, so I started without ${empty === 1 ? 'it' : 'them'}. An operator can turn on the Message Content intent.`,
       )
     }
@@ -153,7 +157,7 @@ export async function startSessionFromThread(
       {threadId: thread.id, err: error instanceof Error ? error.message : typeof error},
       'thread-history: could not read the thread’s messages',
     )
-    await say(HISTORY_UNREADABLE_NOTICE)
+    say(HISTORY_UNREADABLE_NOTICE)
     return {title: thread.name, context: null}
   } finally {
     clearTimeout(timer)
