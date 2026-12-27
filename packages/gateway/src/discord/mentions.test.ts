@@ -60,6 +60,7 @@ function makeMessage(
     replyFn: ReturnType<typeof vi.fn>
     startThreadFn: ReturnType<typeof vi.fn>
     content: string
+    parentId: string | null
   }> = {},
 ): Message {
   const {
@@ -70,14 +71,16 @@ function makeMessage(
     replyFn = makeReplyFn(),
     startThreadFn = vi.fn().mockResolvedValue({id: 'thread-1', send: vi.fn().mockResolvedValue(undefined)}),
     content = 'please do the thing',
+    parentId = CHANNEL_ID,
   } = overrides
 
   const guild = guildOverride === undefined ? makeGuild(guildMember) : guildOverride
 
   return {
     channel: {
-      id: CHANNEL_ID,
+      id: isThread ? 'thread-7' : CHANNEL_ID,
       isThread: () => isThread,
+      ...(isThread ? {parentId} : {}),
     } as unknown as TextChannel,
     mentions: {
       has: (id: string) => mentionsBot && id === BOT_USER_ID,
@@ -220,21 +223,6 @@ describe('handleMention', () => {
   // ── Early guards ────────────────────────────────────────────────────────────
 
   describe('early guards', () => {
-    it('skips (no-op) when message is already in a thread', async () => {
-      // #given
-      const {handleMention} = await import('./mentions.js')
-      const replyFn0 = makeReplyFn()
-      const message = makeMessage({isThread: true, replyFn: replyFn0})
-      const deps = makeDeps()
-
-      // #when
-      await Effect.runPromise(handleMention(message, BOT_USER_ID, deps))
-
-      // #then — no reply, no runMention
-      expect(replyFn0).not.toHaveBeenCalled()
-      expect(runMentionMock).not.toHaveBeenCalled()
-    })
-
     it('skips (no-op) when bot is not actually mentioned (reply-chain only)', async () => {
       // #given
       const {handleMention} = await import('./mentions.js')
@@ -536,5 +524,103 @@ describe('handleMention', () => {
       await Effect.runPromise(handleMention(message, BOT_USER_ID, deps))
       expectSafeReply(replyFn)
     })
+  })
+  describe('in a thread', () => {
+    const run = async (message: Message, store = makeBindingsStore('found')) => {
+      const {handleMention} = await import('./mentions.js')
+      await Effect.runPromise(handleMention(message, BOT_USER_ID, makeDeps({bindingsStore: store})))
+      return store
+    }
+
+    it.each([`<@${BOT_USER_ID}> now add tests`, `<@!${BOT_USER_ID}> now add tests`, `and <@${BOT_USER_ID}>`])(
+      'accepts a typed mention, with the binding of the parent channel (%s)',
+      async content => {
+        // #given
+        const {runMention} = await import('../execute/run.js')
+        const message = makeMessage({isThread: true, content})
+
+        // #when
+        const store = await run(message)
+
+        // #then
+        expect(store.getBindingByChannelId).toHaveBeenCalledExactlyOnceWith(CHANNEL_ID)
+        expect(vi.mocked(runMention)).toHaveBeenCalledExactlyOnceWith(message, expect.anything(), expect.anything())
+      },
+    )
+
+    it.each([
+      ['a reply that only pings the bot', 'thanks, looks good'],
+      ['@everyone', '@everyone standup in five'],
+      ['@here', '@here anyone?'],
+      ['a role ping', '<@&role-bots> please look'],
+      ['another user’s mention', '<@someone-else> please look'],
+    ])('ignores %s', async (_label, content) => {
+      // #given — Discord still counts the bot as mentioned
+      const {runMention} = await import('../execute/run.js')
+      const reply = makeReplyFn()
+      const message = makeMessage({isThread: true, mentionsBot: true, content, replyFn: reply})
+
+      // #when
+      await run(message)
+
+      // #then
+      expect(vi.mocked(runMention)).not.toHaveBeenCalled()
+      expect(reply).not.toHaveBeenCalled()
+    })
+
+    it('refuses someone without permission, as in the channel', async () => {
+      // #given
+      const {runMention} = await import('../execute/run.js')
+      const reply = makeReplyFn()
+      const message = makeMessage({
+        isThread: true,
+        content: `<@${BOT_USER_ID}> now add tests`,
+        guildMember: makeGuildMember(),
+        replyFn: reply,
+      })
+
+      // #when
+      await run(message)
+
+      // #then
+      expect(vi.mocked(runMention)).not.toHaveBeenCalled()
+      expect(reply).toHaveBeenCalledWith(
+        expect.objectContaining({content: 'You are not authorized to run tasks here.'}),
+      )
+    })
+
+    it.each<[string, string | null, 'found' | 'not-found']>([
+      ['the parent channel is not bound', CHANNEL_ID, 'not-found'],
+      ['the thread has no parent', null, 'found'],
+    ])('runs nothing when %s', async (_label, parentId, bound) => {
+      // #given
+      const {runMention} = await import('../execute/run.js')
+      const reply = makeReplyFn()
+      const message = makeMessage({
+        isThread: true,
+        parentId,
+        content: `<@${BOT_USER_ID}> now add tests`,
+        replyFn: reply,
+      })
+
+      // #when
+      await run(message, makeBindingsStore(bound))
+
+      // #then
+      expect(vi.mocked(runMention)).not.toHaveBeenCalled()
+      expect(reply).toHaveBeenCalledOnce()
+    })
+  })
+
+  it('still accepts in a channel a mention that was not typed, as before', async () => {
+    // #given
+    const {runMention} = await import('../execute/run.js')
+    const {handleMention} = await import('./mentions.js')
+
+    // #when
+    await Effect.runPromise(handleMention(makeMessage({content: 'no typed mention here'}), BOT_USER_ID, makeDeps()))
+
+    // #then
+    expect(vi.mocked(runMention)).toHaveBeenCalledOnce()
   })
 })

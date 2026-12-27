@@ -36,6 +36,7 @@ import type {
   OwnershipLedger,
   ReconcileLedgerOptions,
   RemoteOpenCodeV2Client,
+  Result,
   V2CallError,
   V2DomainEvent,
   V2FormField,
@@ -60,6 +61,7 @@ import {
   mapV2Event,
   mapV2EventStream,
   observeDirectoryV2,
+  ok,
   ownedSessionIdsOf,
   readBackgroundDispatch,
   readBackgroundShellDispatch,
@@ -151,6 +153,11 @@ export interface RunCoreV2Params {
   /** Called when the busy state changes. */
   readonly onBusy?: (busy: boolean) => void
   /**
+   * The session to continue, created under this id if the server has none. Absent: the run creates a session of its
+   * own. Only the session is carried over: the run's ledger, its events and so its answer start empty.
+   */
+  readonly sessionId?: string
+  /**
    * Called with the root session's title: from the stream, or, when the run ends without one, from a single read of
    * the session that the run does not wait for. Never a subagent's. Absent: nothing is read.
    */
@@ -240,6 +247,28 @@ function describeCallError(error: V2CallError): string {
   return error.kind === 'auth' || error.kind === 'http' ? `${error.kind} ${error.status}` : error.kind
 }
 
+/**
+ * The session `sessionId` names, or a new one under that id. Only a 404 means there is none: any other failure is
+ * returned, so an unreadable session is never replaced by an empty one.
+ */
+async function openSession(
+  client: RemoteOpenCodeV2Client,
+  input: {readonly sessionId: string | undefined; readonly directory: string; readonly signal: AbortSignal},
+): Promise<Result<{readonly id: string; readonly resumed: boolean}, V2CallError>> {
+  const {sessionId, directory, signal} = input
+  if (sessionId !== undefined) {
+    const found = await client.getSession({sessionId, signal})
+    if (found.success) return ok({id: found.data.id, resumed: true})
+    if (found.error.kind !== 'http' || found.error.status !== 404) return found
+  }
+  const created = await client.createSession({
+    ...(sessionId === undefined ? {} : {id: sessionId}),
+    directory,
+    signal,
+  })
+  return created.success ? ok({id: created.data.id, resumed: false}) : created
+}
+
 // ---------------------------------------------------------------------------
 // Core
 // ---------------------------------------------------------------------------
@@ -318,11 +347,11 @@ export async function runOpenCodeCoreV2(params: RunCoreV2Params): Promise<void> 
     throw new RunCoreError('timeout', 'Run timed out: signal was already aborted before session creation')
   }
 
-  // ── 1. Create session ──────────────────────────────────────────────────────
-  // The session is created at `directory`. That exact string is also what the quiescence join matches on.
+  // ── 1. Open session ────────────────────────────────────────────────────────
+  // A new session is created at `directory`. That exact string is also what the quiescence join matches on.
   let sessionId: string
   try {
-    const created = await client.createSession({directory, signal: combinedSignal})
+    const created = await openSession(client, {sessionId: params.sessionId, directory, signal: combinedSignal})
     if (!created.success) {
       if (created.error.kind === 'auth') {
         logger.error({detail: 'session.create 401'}, 'run-core: workspace proxy rejected bearer token')
@@ -336,7 +365,7 @@ export async function runOpenCodeCoreV2(params: RunCoreV2Params): Promise<void> 
     sessionId = created.data.id
     // Ownership (root or an adopted descendant) is what event routing consults; an unowned session reaches no handler.
     coordinator.addOwnedSession(sessionId)
-    logger.info({sessionId}, 'run-core: session created')
+    logger.info({sessionId, resumed: created.data.resumed}, 'run-core: session open')
   } catch (error) {
     if (error instanceof RunCoreError) throw error
     const message = toErrorMessage(error)

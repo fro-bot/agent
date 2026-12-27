@@ -1,5 +1,5 @@
 import type {CoordinationConfig, Result, RunState, SessionStoreBase} from '@fro-bot/runtime'
-import type {Message} from 'discord.js'
+import type {AnyThreadChannel, Message} from 'discord.js'
 import type {PermissionRequest} from '../approvals/coordinator.js'
 import type {QuestionAskedRequest} from '../approvals/question-coordinator.js'
 import type {QuestionRegistry} from '../approvals/question-registry.js'
@@ -1966,6 +1966,8 @@ async function executeWorkOnHeldSlot(task: RunTask): Promise<void> {
             onBusy: (busy: boolean) => {
               statusSink.setBusy(busy)
             },
+            // A thread and its session share an identity. Web runs have no thread and create their own session.
+            sessionId: request.surface === 'discord' && threadId !== '' ? `ses_discord_${threadId}` : undefined,
             onSessionTitle: request.onSessionTitle,
             ownershipLedger,
             onOwnershipChange: persistOwnership,
@@ -2744,7 +2746,8 @@ export async function launchWork(request: LaunchWorkRequest, deps: RunMentionDep
   const initialRunState = {
     run_id: runId,
     surface: request.surface,
-    thread_id: '', // thread not yet created at admission time; updated after threadFactory runs
+    // A mention in a thread knows it now; a new thread's id is written when the run is adopted.
+    thread_id: request.threadId ?? '',
     entity_ref: repo,
     phase: 'PENDING' as const,
     started_at: now,
@@ -2984,7 +2987,9 @@ async function ackEnqueueResult(request: LaunchWorkRequest, result: 'queued' | '
  */
 export async function runMention(message: Message, binding: RepoBinding, deps: RunMentionDeps): Promise<void> {
   const {logger, botUserId} = deps
-  const channelId = message.channel.id
+  // A mention in a thread continues that thread's session. It waits in its parent channel's line, under its binding.
+  const existingThread = message.channel.isThread() ? message.channel : null
+  const channelId = existingThread?.parentId ?? message.channel.id
 
   // ── Empty-prompt fail-fast ────────────────────────────────────────────────
   // Strip the bot mention from the message content. If the result is empty,
@@ -3060,6 +3065,8 @@ export async function runMention(message: Message, binding: RepoBinding, deps: R
   // Creates the Discord thread, initializes real sinks, returns the thread ID.
   // The engine never imports Discord types — it only calls this opaque factory.
   const threadFactory: LaunchWorkRequest['threadFactory'] = async () => {
+    // The thread a mention was made in keeps its name.
+    if (existingThread !== null) return openSinks(existingThread)
     let rawThread: Awaited<ReturnType<Message['startThread']>>
     const createdName = `fro-bot: ${binding.repo}`
     try {
@@ -3068,8 +3075,16 @@ export async function runMention(message: Message, binding: RepoBinding, deps: R
       return {ok: false, error: String(threadError)}
     }
 
-    const thread: SinkThread = rawThread
     setThreadTitle = createThreadTitler({thread: rawThread, createdName, logger})
+    return openSinks(rawThread)
+  }
+
+  /** The sinks of the run's thread: the one the mention was made in, or the one just created for it. */
+  function openSinks(rawThread: AnyThreadChannel): {
+    readonly ok: true
+    readonly threadId: string
+  } {
+    const thread: SinkThread = rawThread
 
     // Initialize real StatusSink wrapping createStatusController
     const statusController = createStatusController({
@@ -3120,7 +3135,9 @@ export async function runMention(message: Message, binding: RepoBinding, deps: R
     statusSink,
     replySink,
     threadFactory,
-    onSessionTitle: title => setThreadTitle?.(title),
+    ...(existingThread === null
+      ? {onSessionTitle: (title: string) => setThreadTitle?.(title)}
+      : {threadId: existingThread.id}),
   }
 
   // ── Delegate to launchWork (the transport-agnostic front door) ────────────

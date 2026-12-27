@@ -487,9 +487,14 @@ export interface LaunchWorkRequest {
   readonly onSessionTitle?: (title: string) => void
 
   /**
-   * The channel ID scoping the per-channel FIFO queue and concurrency slot.
-   *
-   * Derived from `message.channel.id` (`:205`, `:807` in `run.ts`).
+   * The thread a mention was made in, when it was made in one. The run record holds it from admission, and
+   * `threadFactory` returns it. Absent: the thread, if any, is created for this run.
+   */
+  readonly threadId?: string
+
+  /**
+   * The channel ID scoping the per-channel FIFO queue and concurrency slot: the bound channel, also for a mention made
+   * in one of its threads.
    */
   readonly channelId: string
 

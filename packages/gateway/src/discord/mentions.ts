@@ -1,11 +1,11 @@
 /**
- * Discord mention router — handles `@fro-bot` mentions in guild channels.
+ * Discord mention router — handles `@fro-bot` mentions in guild channels and their threads.
  *
  * Responsibility boundary:
- * - Early guards: skip if message is in a thread, or if bot is not actually mentioned.
+ * - Early guards: skip if the bot is not mentioned; in a thread, only a mention typed in the message counts.
  * - Trigger authorization gate: resolve the invoking member via REST and check the
  *   configured trigger role (or guild-level ManageChannels as fallback).
- * - Binding lookup: resolve the repo binding for the source channel.
+ * - Binding lookup: resolve the repo binding for the source channel, or a thread's parent channel.
  * - Hand off to `runMention` in `execute/run.ts` for the full execution lifecycle.
  *   `runMention` owns: concurrency gate, ensure-clone, readyz, lock, run-state, execution.
  *
@@ -91,7 +91,7 @@ export async function userIsAuthorized(
 // ---------------------------------------------------------------------------
 
 /**
- * Handle a direct `@fro-bot` mention in a guild channel.
+ * Handle a direct `@fro-bot` mention in a guild channel or one of its threads.
  *
  * Returns an `Effect` so the caller (program.ts) can handle failures uniformly.
  * Internal errors are logged; coarse user-visible messages are posted to Discord.
@@ -104,15 +104,16 @@ export async function userIsAuthorized(
 export function handleMention(message: Message, botUserId: string, deps: MentionDeps): Effect.Effect<void, Error> {
   const {bindingsStore, triggerRoleId, run: runDeps, logger} = deps
 
-  // ── Guard 1: Skip if already in a thread ────────────────────────────────
-  if (message.channel.isThread()) {
+  // ── Guard: skip if the bot is not mentioned ──────────────────────────────
+  // In a thread only a typed mention counts: a reply ping, @everyone or a role ping reaches the bot too, and would turn
+  // ordinary talk into a task.
+  const inThread = message.channel.isThread()
+  const mentioned = inThread ? new RegExp(`<@!?${botUserId}>`).test(message.content) : message.mentions.has(botUserId)
+  if (mentioned === false) {
     return Effect.void
   }
-
-  // ── Guard 2: Skip if bot is not actually mentioned (reply-chain only) ────
-  if (message.mentions.has(botUserId) === false) {
-    return Effect.void
-  }
+  // A thread has no binding or permissions of its own: both are its parent channel's.
+  const channelId = message.channel.isThread() ? message.channel.parentId : message.channel.id
 
   return Effect.tryPromise({
     try: async () => {
@@ -132,11 +133,12 @@ export function handleMention(message: Message, botUserId: string, deps: Mention
       }
 
       // ── Step 3: Binding lookup ───────────────────────────────────────────
-      const bindingResult = await bindingsStore.getBindingByChannelId(message.channel.id)
+      const bindingResult =
+        channelId === null ? {success: true as const, data: null} : await bindingsStore.getBindingByChannelId(channelId)
 
       if (bindingResult.success === false) {
         // Store error — fail safely without leaking internal details.
-        logger.error({channelId: message.channel.id, err: bindingResult.error.message}, 'mention: binding store error')
+        logger.error({channelId, err: bindingResult.error.message}, 'mention: binding store error')
         await sendMessage(message, {content: 'Something went wrong looking up this channel. Please try again.'}, logger)
         return
       }
@@ -152,7 +154,7 @@ export function handleMention(message: Message, botUserId: string, deps: Mention
       }
 
       const binding = bindingResult.data
-      logger.info({channelId: message.channel.id, repo: `${binding.owner}/${binding.repo}`}, 'mention: binding found')
+      logger.info({channelId, repo: `${binding.owner}/${binding.repo}`}, 'mention: binding found')
 
       // ── Steps 4–12: Execution lifecycle ─────────────────────────────────
       // runMention owns: concurrency gate → ensure-clone → readyz → lock → run-state → execution.
