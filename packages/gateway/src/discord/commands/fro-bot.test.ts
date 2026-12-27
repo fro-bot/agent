@@ -357,6 +357,20 @@ describe('/fro-bot clear-queue', () => {
     expect(replyArg.content).toMatch(/running task will finish/)
   })
 
+  it('clears the parent channel’s line when run in one of its threads', async () => {
+    // #given — tasks asked for in a thread wait in the parent channel's line
+    const queue = makeQueue()
+    const command = createFroBotCommand(makeDeps({queue}))
+    const {interaction} = makeInteraction('clear-queue', 'thread-7')
+    Object.assign(interaction, {channel: {isThread: () => true, parentId: 'ch-parent'}})
+
+    // #when
+    await Effect.runPromise(command.execute(interaction))
+
+    // #then
+    expect(queue.clear).toHaveBeenCalledExactlyOnceWith('ch-parent')
+  })
+
   it('queue.clear was called with interaction.channelId exactly', async () => {
     // #given
     const queue = makeQueue(2)

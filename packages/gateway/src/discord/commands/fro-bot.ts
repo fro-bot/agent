@@ -200,8 +200,10 @@ export function createFroBotCommand(deps: FroBotDeps): SlashCommand {
       denialCopy: 'You do not have permission to clear the queue.',
       work: ctx =>
         Effect.gen(function* () {
-          const channelId = ctx.interaction.channelId
-          const dropped = deps.queue.clear(channelId)
+          // A thread's tasks wait in its parent channel's line.
+          const channel = ctx.interaction.channel
+          const parentId = channel?.isThread() === true ? channel.parentId : null
+          const dropped = deps.queue.clear(parentId ?? ctx.interaction.channelId)
           yield* editInteraction(
             ctx.interaction,
             {content: `Cleared ${dropped} queued task(s). The running task will finish.`},

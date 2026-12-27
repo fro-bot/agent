@@ -351,7 +351,7 @@ The gateway auto-discovers the installation ID at runtime — you do not need to
 - **In that thread**, mention it again to continue: it remembers the earlier turns. A thread and its session are the same thing. Only a mention typed in the message counts in a thread, so replying to the bot, `@everyone`, `@here` and role pings start nothing.
 - **In another thread** of a bound channel, a typed mention starts a session for that thread. The bot does not yet read the messages already in it.
 
-The parent channel's repository and permissions apply in every thread. Threads of one channel share its waiting line: one task runs at a time. Subagents and "always allow" approvals do not carry over to the next turn.
+The parent channel's repository and permissions apply in every thread. Threads of one channel share its waiting line: one task runs at a time, and `/fro-bot clear-queue` in any of them clears that line. Subagents and "always allow" approvals do not carry over to the next turn.
 
 ### Dispatching an Action run
 
