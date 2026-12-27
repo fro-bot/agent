@@ -98,7 +98,14 @@ import {toRuntimeLogger} from './runtime-logger.js'
 import {SESSION_NOT_SAVED_REPLY, SESSIONS_UNREADABLE_REPLY, type SessionStore} from './session-store.js'
 import {TERMINAL_WRITE_RETRY, transitionRetryingStaleEtag} from './stale-etag-transition.js'
 import {isRunOwnedByThisProcess} from './stranded-run-sweep.js'
-import {closeDropped, dropThreadAfterRestart, inArrivalOrder, JOINED_REPLY, joinWaiting} from './waiting-line.js'
+import {
+  closeDropped,
+  DROPPED_BY_CLOSED_THREAD_NOTICE,
+  dropThreadAfterRestart,
+  inArrivalOrder,
+  JOINED_REPLY,
+  joinWaiting,
+} from './waiting-line.js'
 
 // ---------------------------------------------------------------------------
 // Public interfaces
@@ -990,7 +997,8 @@ async function executeWorkOnHeldSlot(task: RunTask): Promise<void> {
     // Nothing runs for a thread that was deleted or closed to replies while the request waited.
     if (task.waited === true && (await request.threadGone?.()) === true) {
       logger.info({repo, runId}, 'run: the thread of a waiting request is gone or locked — dropping it')
-      await closeDropped(deps, [task], null)
+      // A deleted thread cannot be told; the send then fails and is logged.
+      await closeDropped(deps, [task], DROPPED_BY_CLOSED_THREAD_NOTICE)
       return
     }
 
@@ -2820,7 +2828,8 @@ async function admit(request: LaunchWorkRequest, deps: RunMentionDeps): Promise<
 
   // Queued path (slotResult === 'busy' or hasPending was true).
   // The slot was NOT acquired (tryAcquire returned 'busy' or was skipped due to FIFO gate).
-  const enqueueResult = queue.enqueue(channelId, {...task, waited: true})
+  // A refusal decided above stays one, also if a place came free meanwhile: such a request has no thread.
+  const enqueueResult = willBeRefused ? 'full' : queue.enqueue(channelId, {...task, waited: true})
 
   if (enqueueResult === 'full') {
     // Queue is full — the just-admitted PENDING run-state is now orphaned.

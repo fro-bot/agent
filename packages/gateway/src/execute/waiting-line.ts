@@ -19,6 +19,7 @@ export const DROPPED_BY_CANCEL_NOTICE =
 export const DROPPED_BY_WORKSPACE_RESTART_NOTICE =
   'The workspace restarted, so your waiting message was not run. Please send it again.'
 export const DROPPED_BY_CLEAR_NOTICE = 'The queue was cleared, so your waiting message was not run.'
+export const DROPPED_BY_CLOSED_THREAD_NOTICE = 'This thread is closed to replies, so your waiting message was not run.'
 
 /** Joined messages stop here; the next one waits as a turn of its own. */
 const JOINED_PROMPT_MAX_LENGTH = 16_000
@@ -123,12 +124,18 @@ export async function dropThread(
   notice: string,
 ): Promise<void> {
   if (threadId === '') return
-  const dropped: RunTask[] = []
   const ofThread = (task: RunTask): boolean => task.threadId === threadId
-  for (let task = deps.queue.removeBy(channelId, ofThread); task; task = deps.queue.removeBy(channelId, ofThread)) {
-    dropped.push(task)
+  const take = (): RunTask[] => {
+    const taken: RunTask[] = []
+    for (let task = deps.queue.removeBy(channelId, ofThread); task; task = deps.queue.removeBy(channelId, ofThread)) {
+      taken.push(task)
+    }
+    return taken
   }
-  await closeDropped(deps, dropped, notice)
+  // At once, so no hand-off starts them; and again for a message sent before this that was still being admitted.
+  const waiting = take()
+  const arriving = await inArrivalOrder(deps.queue, channelId, async () => take())
+  await closeDropped(deps, [...waiting, ...arriving], notice)
 }
 
 /**

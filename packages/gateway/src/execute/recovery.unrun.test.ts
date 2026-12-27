@@ -93,6 +93,67 @@ describe('closeUnrunRequests', () => {
     expect(deps.checkRepoQuiescence).not.toHaveBeenCalled()
   })
 
+  it('tells a thread before it closes its records', async () => {
+    // #given
+    const {deps, admit, phases} = await setup()
+    await admit('first', 'thread-1', new Date(Date.now() - 5_000))
+    let phasesWhenTold: unknown
+    const told: RecoverStaleRunsDeps = {
+      ...deps,
+      resolveThread: async () => ({
+        send: async () => {
+          phasesWhenTold = phases()
+        },
+      }),
+    }
+
+    // #when
+    await closeUnrunRequests(told, new Date())
+
+    // #then
+    expect(phasesWhenTold).toEqual({first: 'PENDING'})
+    expect(phases()).toEqual({first: 'FAILED'})
+  })
+
+  it('leaves a thread it could not tell for the next start', async () => {
+    // #given two waiting threads, and a send to one of them that fails
+    const {deps, sends, admit, phases} = await setup()
+    const before = new Date(Date.now() - 5_000)
+    await admit('first', 'thread-1', before)
+    await admit('second', 'thread-1', before)
+    await admit('other', 'thread-2', before)
+    const failing: RecoverStaleRunsDeps = {
+      ...deps,
+      resolveThread: async threadId =>
+        threadId === 'thread-1'
+          ? {send: async () => Promise.reject(new Error('unavailable'))}
+          : deps.resolveThread(threadId),
+    }
+
+    // #when
+    await closeUnrunRequests(failing, new Date())
+
+    // #then
+    expect(phases()).toEqual({first: 'PENDING', second: 'PENDING', other: 'FAILED'})
+
+    // #when the next start can send
+    await closeUnrunRequests(deps, new Date())
+
+    // #then
+    expect(phases()).toEqual({first: 'FAILED', second: 'FAILED', other: 'FAILED'})
+    expect(sends.get('thread-1')).toHaveLength(1)
+    expect(sends.get('thread-2')).toHaveLength(1)
+  })
+
+  it('closes the records of a thread that cannot be found', async () => {
+    const {deps, admit, phases} = await setup()
+    await admit('first', 'thread-1', new Date(Date.now() - 5_000))
+
+    await closeUnrunRequests({...deps, resolveThread: async () => null}, new Date())
+
+    expect(phases()).toEqual({first: 'FAILED'})
+  })
+
   it('tells nothing a second time', async () => {
     // #given
     const {deps, sends, admit} = await setup()

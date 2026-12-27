@@ -22,6 +22,8 @@ import {createRequestGate} from '../approvals/request-gate.js'
 import {createAbortRegistry} from './abort-registry.js'
 import {cancelRun, createInFlightCancels} from './cancel.js'
 import {createChannelQueue} from './queue.js'
+import {makeInMemoryReplySink, makeInMemoryRequest} from './test-helpers.js'
+import {DROPPED_BY_CANCEL_NOTICE, inArrivalOrder} from './waiting-line.js'
 
 // ---------------------------------------------------------------------------
 // Factories
@@ -999,5 +1001,42 @@ describe('cancelRun — executing run with queued work behind it', () => {
     expect(abortRegistry.isAborted('run-1')).toBe(true)
     expect(queue.pendingCount('ch-a')).toBe(1)
     expect(queue.takeNext('ch-a')).toBe(queuedTask)
+  })
+})
+
+describe('cancelRun — a message for the cancelled thread that is still being admitted', () => {
+  it('is dropped with what already waited, and the thread is told once', async () => {
+    // #given run-1 executing in thread-1, one message waiting there, and another whose admission is held open
+    const queue = createChannelQueue<RunTask>()
+    const replySink = makeInMemoryReplySink()
+    const waiting = (runId: string): RunTask =>
+      ({
+        runId,
+        threadId: 'thread-1',
+        adoptionEtag: 'etag',
+        request: {...makeInMemoryRequest({channelId: 'ch-a', replySink}), runId},
+      }) as unknown as RunTask
+    queue.enqueue('ch-a', waiting('run-early'))
+    const admitted = Promise.withResolvers<undefined>()
+    const admitting = inArrivalOrder(queue, 'ch-a', async () => {
+      await admitted.promise
+      queue.enqueue('ch-a', waiting('run-late'))
+    })
+    const abortRegistry = createAbortRegistry()
+    abortRegistry.register('run-1')
+    const deps = makeDeps({runState: makeRunState({phase: 'EXECUTING', thread_id: 'thread-1'}), queue, abortRegistry})
+
+    // #when
+    const cancelling = cancelRun({runId: 'run-1', actor: makeDiscordActor(), logger: makeLogger()}, deps)
+
+    // #then what waited is taken at once, so no hand-off can start it
+    await vi.waitFor(() => expect(queue.pendingCount('ch-a')).toBe(0))
+    expect(replySink._sends).toEqual([])
+
+    // #and what is admitted afterwards is taken too, and the thread hears of both once
+    admitted.resolve(undefined)
+    await Promise.all([admitting, cancelling])
+    expect(queue.pendingCount('ch-a')).toBe(0)
+    expect(replySink._sends.map(send => send.content)).toEqual([DROPPED_BY_CANCEL_NOTICE])
   })
 })
