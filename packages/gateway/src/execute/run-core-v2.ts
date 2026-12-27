@@ -158,6 +158,11 @@ export interface RunCoreV2Params {
    */
   readonly sessionId?: string
   /**
+   * Asked only when `sessionId` names no session yet: the new one's title, and what goes before the prompt. Does not
+   * throw.
+   */
+  readonly newSession?: () => Promise<{readonly title: string; readonly context: string | null}>
+  /**
    * Called with the root session's title: from the stream, or, when the run ends without one, from a single read of
    * the session that the run does not wait for. Never a subagent's. Absent: nothing is read.
    */
@@ -249,24 +254,32 @@ function describeCallError(error: V2CallError): string {
 
 /**
  * The session `sessionId` names, or a new one under that id. Only a 404 means there is none: any other failure is
- * returned, so an unreadable session is never replaced by an empty one.
+ * returned, so an unreadable session is never replaced by an empty one. `context` is what a new one starts from.
  */
 async function openSession(
   client: RemoteOpenCodeV2Client,
-  input: {readonly sessionId: string | undefined; readonly directory: string; readonly signal: AbortSignal},
-): Promise<Result<{readonly id: string; readonly resumed: boolean}, V2CallError>> {
-  const {sessionId, directory, signal} = input
+  input: {
+    readonly sessionId: string | undefined
+    readonly newSession: RunCoreV2Params['newSession']
+    readonly directory: string
+    readonly signal: AbortSignal
+  },
+): Promise<Result<{readonly id: string; readonly resumed: boolean; readonly context: string | null}, V2CallError>> {
+  const {sessionId, newSession, directory, signal} = input
   if (sessionId !== undefined) {
     const found = await client.getSession({sessionId, signal})
-    if (found.success) return ok({id: found.data.id, resumed: true})
+    if (found.success) return ok({id: found.data.id, resumed: true, context: null})
     if (found.error.kind !== 'http' || found.error.status !== 404) return found
   }
+  const initial = sessionId === undefined ? undefined : await newSession?.()
   const created = await client.createSession({
     ...(sessionId === undefined ? {} : {id: sessionId}),
+    // A session with a title is not given a generated one.
+    ...(initial === undefined ? {} : {title: initial.title}),
     directory,
     signal,
   })
-  return created.success ? ok({id: created.data.id, resumed: false}) : created
+  return created.success ? ok({id: created.data.id, resumed: false, context: initial?.context ?? null}) : created
 }
 
 // ---------------------------------------------------------------------------
@@ -289,6 +302,7 @@ export async function runOpenCodeCoreV2(params: RunCoreV2Params): Promise<void> 
     onActivity,
     onBusy,
     onSessionTitle,
+    newSession,
     inactivityTimeoutMs,
     streamSilenceTimeoutMs,
     ownershipLedger: providedLedger,
@@ -350,8 +364,15 @@ export async function runOpenCodeCoreV2(params: RunCoreV2Params): Promise<void> 
   // ── 1. Open session ────────────────────────────────────────────────────────
   // A new session is created at `directory`. That exact string is also what the quiescence join matches on.
   let sessionId: string
+  /** What a new thread session starts from, put before the prompt. */
+  let earlierContext: string | null = null
   try {
-    const created = await openSession(client, {sessionId: params.sessionId, directory, signal: combinedSignal})
+    const created = await openSession(client, {
+      sessionId: params.sessionId,
+      newSession,
+      directory,
+      signal: combinedSignal,
+    })
     if (!created.success) {
       if (created.error.kind === 'auth') {
         logger.error({detail: 'session.create 401'}, 'run-core: workspace proxy rejected bearer token')
@@ -363,6 +384,7 @@ export async function runOpenCodeCoreV2(params: RunCoreV2Params): Promise<void> 
       throw new RunCoreError('unreachable', `Session create failed: ${describeCallError(created.error)}`)
     }
     sessionId = created.data.id
+    earlierContext = created.data.context
     // Ownership (root or an adopted descendant) is what event routing consults; an unowned session reaches no handler.
     coordinator.addOwnedSession(sessionId)
     logger.info({sessionId, resumed: created.data.resumed}, 'run-core: session open')
@@ -621,7 +643,8 @@ export async function runOpenCodeCoreV2(params: RunCoreV2Params): Promise<void> 
   // stop. (What holds once the prompt request has returned, the session listed running, is pinned in
   // `server-v2.integration.test.ts`; the in-flight window is not.)
   try {
-    const prompted = await client.prompt({sessionId, text: promptText, directory, signal: combinedSignal})
+    const text = earlierContext === null ? promptText : `${earlierContext}\n\n${promptText}`
+    const prompted = await client.prompt({sessionId, text, directory, signal: combinedSignal})
     if (!prompted.success) {
       const detail = describeCallError(prompted.error)
       if (prompted.error.kind === 'aborted' && combinedSignal.aborted) {

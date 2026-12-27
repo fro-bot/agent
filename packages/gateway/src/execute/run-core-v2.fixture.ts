@@ -394,6 +394,7 @@ export interface StartOptions {
   readonly sessionId?: string
   /** What the read of that session answers; absent, the session exists. */
   readonly findSessionResult?: () => ReturnType<RemoteOpenCodeV2Client['getSession']>
+  readonly newSession?: () => Promise<{readonly title: string; readonly context: string | null}>
   readonly subscribeResult?: () => ReturnType<RemoteOpenCodeV2Client['subscribeEvents']>
   /** Sessions in the active list before any interrupt. Defaults to the root, so the interrupt has something to stop. */
   readonly active?: readonly string[]
@@ -563,6 +564,7 @@ export function startRun(options: StartOptions = {}): Run {
     ...(options.onOwnershipChange === undefined ? {} : {onOwnershipChange: options.onOwnershipChange}),
     ...(options.onHumanWaitTerminal === undefined ? {} : {onHumanWaitTerminal: options.onHumanWaitTerminal}),
     ...(options.onSessionTitle === undefined ? {} : {onSessionTitle: options.onSessionTitle}),
+    ...(options.newSession === undefined ? {} : {newSession: options.newSession}),
     directoryStability: options.directoryStability ?? FIXTURE_DIRECTORY_STABILITY,
   }).then(
     () => {

@@ -98,3 +98,47 @@ describe('runOpenCodeCoreV2: the session of a thread', () => {
     expect(run.coordinator.addOwnedSession).toHaveBeenCalledExactlyOnceWith(ROOT)
   })
 })
+
+const missing = async () => err({kind: 'http', status: 404} as const)
+
+describe('runOpenCodeCoreV2: a thread that has no session yet', () => {
+  it('names the new session after the thread and puts its earlier messages before the request', async () => {
+    // #given
+    const newSession = vi.fn(async () => ({title: 'login keeps failing', context: 'EARLIER'}))
+    const run = startRun({sessionId: ROOT, findSessionResult: missing, newSession})
+
+    // #when
+    await finish(run)
+
+    // #then
+    expect(run.client.createSession).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({id: ROOT, title: 'login keeps failing'}),
+    )
+    expect(run.prompt).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({text: 'EARLIER\n\nFix the bug please'}))
+  })
+
+  it('leaves the request as it is when there is no earlier message', async () => {
+    // #given
+    const newSession = async () => ({title: 'a thread', context: null})
+    const run = startRun({sessionId: ROOT, findSessionResult: missing, newSession})
+
+    // #when
+    await finish(run)
+
+    // #then
+    expect(run.prompt).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({text: 'Fix the bug please'}))
+  })
+
+  it('asks for no history when the session exists', async () => {
+    // #given
+    const newSession = vi.fn(async () => ({title: 'a thread', context: 'EARLIER'}))
+    const run = startRun({sessionId: ROOT, newSession})
+
+    // #when
+    await finish(run)
+
+    // #then
+    expect(newSession).not.toHaveBeenCalled()
+    expect(run.prompt).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({text: 'Fix the bug please'}))
+  })
+})

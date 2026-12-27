@@ -30,7 +30,6 @@ import type {RepoQuiescenceChecker} from './repo-quiescence.js'
 import type {RunCoreErrorKind} from './run-core-shared.js'
 import type {RunIndex} from './run-index.js'
 import type {RunServer, RunServerStartFailure, RunServerStop} from './run-server.js'
-
 import {
   acquireLock,
   createHeartbeatController,
@@ -45,6 +44,7 @@ import {
   toErrorMessage,
   transitionRun,
 } from '@fro-bot/runtime'
+
 import {createPermissionCoordinator} from '../approvals/coordinator.js'
 import {createDiscordApprovalOnPending} from '../approvals/discord-transport.js'
 import {createQuestionCoordinator} from '../approvals/question-coordinator.js'
@@ -54,6 +54,7 @@ import {setRunReaction} from '../discord/reactions.js'
 import {buildRecoverEntryButton} from '../discord/recover-checkout-button.js'
 import {createStatusController} from '../discord/status-message.js'
 import {createDiscordStreamSink} from '../discord/streaming.js'
+import {startSessionFromThread} from '../discord/thread-history.js'
 import {createThreadTitler} from '../discord/thread-title.js'
 import {
   OPERATOR_LAUNCH_PROMPT_MAX_LENGTH,
@@ -105,6 +106,7 @@ import {
   inArrivalOrder,
   JOINED_REPLY,
   joinWaiting,
+  QUEUED_REPLY,
 } from './waiting-line.js'
 
 // ---------------------------------------------------------------------------
@@ -1921,6 +1923,7 @@ async function executeWorkOnHeldSlot(task: RunTask): Promise<void> {
                 onRegistered: buildQuestionOnRegistered(),
               })
 
+        const fetchNewSession = request.newSession
         try {
           await runOpenCodeCoreV2({
             client,
@@ -1946,6 +1949,8 @@ async function executeWorkOnHeldSlot(task: RunTask): Promise<void> {
             // A thread and its session share an identity. Web runs have no thread and create their own session.
             sessionId: request.surface === 'discord' && threadId !== '' ? `ses_discord_${threadId}` : undefined,
             onSessionTitle: request.onSessionTitle,
+            newSession:
+              fetchNewSession === undefined ? undefined : async () => fetchNewSession(request.messageIds ?? []),
             ownershipLedger,
             onOwnershipChange: persistOwnership,
           })
@@ -2871,7 +2876,7 @@ async function admit(
   }
 
   await request.replySink.send(noticeTarget(request, threadId), {
-    content: "Queued — I'll start this when the current task finishes.",
+    content: QUEUED_REPLY,
   })
   return {accepted: true, runId}
 }
@@ -3197,7 +3202,12 @@ export async function runMention(message: Message, binding: RepoBinding, deps: R
     sender: message.member?.displayName ?? message.author.displayName,
     ...(existingThread === null
       ? {onSessionTitle: (title: string) => setThreadTitle?.(title)}
-      : {threadId: existingThread.id}),
+      : {
+          threadId: existingThread.id,
+          messageIds: [message.id],
+          newSession: async (requestMessageIds: readonly string[]) =>
+            startSessionFromThread(existingThread, {botUserId: deps.botUserId, requestMessageIds, logger}),
+        }),
   }
 
   // ── Delegate to launchWork (the transport-agnostic front door) ────────────

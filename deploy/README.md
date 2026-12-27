@@ -349,9 +349,12 @@ The gateway auto-discovers the installation ID at runtime — you do not need to
 
 - **In a bound channel**, mention `@fro-bot` with the task. The bot opens a thread and answers there.
 - **In that thread**, mention it again to continue: it remembers the earlier turns. A thread and its session are the same thing. Only a mention typed in the message counts in a thread, so replying to the bot, `@everyone`, `@here` and role pings start nothing.
-- **In another thread** of a bound channel, a typed mention starts a session for that thread. The bot does not yet read the messages already in it.
+- **In a thread people were already using**, the first typed mention makes that thread a session, named after the thread. The bot reads the earlier messages as background, including the channel message the thread was opened on: up to the newest 100, and about 20,000 characters. Attachments are named, not read.
+- **If the bot no longer has a thread's session** (removed by retention or never saved), it says so and starts again from the thread's messages.
 
 The parent channel's repository and permissions apply in every thread. Subagents and "always allow" approvals do not carry over to the next turn.
+
+**Permissions and intents.** Reading a thread's earlier messages needs **View Channel** and **Read Message History** on the bound channel; without them the bot says it could not read the history, and answers anyway. It also needs the **Message Content** intent (below): without it Discord sends other people's messages empty unless they mention the bot, and the bot says how many it could not read. Turn it on for the application in the Discord developer portal and add `MessageContent` to `deploy/secrets/discord-privileged-intents`.
 
 **Waiting.** A channel runs one task at a time, because its threads share one checkout; different channels run side by side, up to the limit. Tasks started from the dashboard wait in the same line.
 

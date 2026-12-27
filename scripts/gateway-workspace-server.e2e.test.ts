@@ -27,6 +27,7 @@ import {execFileSync} from 'node:child_process'
 import {existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync} from 'node:fs'
 import {readFile} from 'node:fs/promises'
 import http from 'node:http'
+import {createRequire} from 'node:module'
 import os from 'node:os'
 import path from 'node:path'
 import process from 'node:process'
@@ -418,6 +419,26 @@ function createStore() {
   return {config, write, locks, runRecords, objects: () => [...objects.keys()]}
 }
 
+/** The sessions in the channel's stored database. */
+async function storedSessions(store: ReturnType<typeof createStore>): Promise<{id: string; title: string}[]> {
+  const key = store.objects().find(name => name.endsWith('/sessions-v2/opencode.db'))
+  if (key === undefined) return []
+  const file = path.join(mkdtempSync(path.join(os.tmpdir(), 'e2e-db-')), 'opencode.db')
+  const fetched = await store.config.storeAdapter.download(key, file)
+  if (!fetched.success) throw fetched.error
+  const {DatabaseSync} = createRequire(import.meta.url)('node:sqlite') as typeof import('node:sqlite')
+  const database = new DatabaseSync(file)
+  try {
+    return database
+      .prepare('SELECT id, title FROM session_v2 WHERE parent_id IS NULL')
+      .all()
+      .map(row => ({id: String(row.id), title: String(row.title)}))
+  } finally {
+    database.close()
+    rmSync(path.dirname(file), {recursive: true, force: true})
+  }
+}
+
 function makeGateway(service: Service) {
   const store = createStore()
   const deps: RunMentionDeps = {
@@ -514,11 +535,34 @@ function makeDiscordMentions(repo: string) {
     sends.push(options.content ?? '')
     return {edit: async () => {}, delete: async () => {}}
   }
-  const thread = {id: `thread-${repo}`, send, sendTyping: async () => {}, setName: async () => {}}
+  /** What people wrote in the thread, oldest first, and who opened it. */
+  const history: {id: string; text: string; from: string}[] = []
+  let nextId = 1_000
+  const asHistory = (entry: {id: string; text: string; from: string}) => ({
+    id: entry.id,
+    system: false,
+    author: {id: entry.from, bot: false, displayName: entry.from},
+    member: null,
+    cleanContent: entry.text,
+    attachments: new Map<string, never>(),
+    stickers: new Map<string, never>(),
+    components: [],
+  })
+  const thread = {
+    id: `thread-${repo}`,
+    name: 'the login keeps failing',
+    ownerId: 'user-1',
+    send,
+    sendTyping: async () => {},
+    setName: async () => {},
+    messages: {fetch: async () => new Map(history.map(entry => [entry.id, asHistory(entry)]))},
+    fetchStarterMessage: async () => null,
+  }
   const base = {author: {id: 'user-1', bot: false}, guild: null, reply: send, react: async () => {}}
   const message = (content: string, channel: object): Message =>
     ({
       ...base,
+      id: String((nextId += 1)),
       content,
       channel,
       startThread: async () => thread,
@@ -526,6 +570,8 @@ function makeDiscordMentions(repo: string) {
   return {
     threadId: thread.id,
     sends,
+    /** Something said in the thread without mentioning the bot. */
+    said: (from: string, text: string) => history.push({id: String((nextId += 1)), text, from}),
     binding: {owner: 'acme', repo, channelId, workspacePath: '/unused'} as RepoBinding,
     inChannel: (content: string) => message(content, {id: channelId, isThread: () => false}),
     inThread: (content: string) => message(content, {...thread, parentId: channelId, isThread: () => true}),
@@ -603,6 +649,34 @@ describe.skipIf(!hasBinary)('one server per run: the gateway against the real wo
       ['COMPLETED', discord.threadId],
     ])
     expect(discord.sends.join('\n')).not.toMatch(/wasn’t saved/)
+  }, 90_000)
+
+  it('makes a thread people were using into a session named after it, from its earlier messages', async () => {
+    // #given people discussed a bug in a thread of the bound channel
+    const {deps, store} = makeGateway(service)
+    const discord = makeDiscordMentions('widget')
+    discord.said('Ana', 'login fails since the deploy')
+    discord.said('Bo', 'it is the clock skew again')
+
+    // #when
+    await runMention(discord.inThread('fix this'), discord.binding, deps)
+
+    // #then the model read the discussion, and the session has the thread's name
+    const turn = service.provider.lastTurn()
+    expect(turn.messages).toContain('Ana: login fails since the deploy')
+    expect(turn.messages).toContain('Bo: it is the clock skew again')
+    expect(turn.messages.indexOf('clock skew')).toBeLessThan(turn.messages.indexOf('fix this'))
+    expect(await storedSessions(store)).toEqual([
+      {id: `ses_discord_${discord.threadId}`, title: 'the login keeps failing'},
+    ])
+
+    // #when the next mention finds the session
+    discord.said('Ana', 'never shown to the model again')
+    await runMention(discord.inThread('and add a test'), discord.binding, deps)
+
+    // #then the history is not read a second time
+    expect(service.provider.lastTurn().messages).not.toContain('never shown to the model again')
+    expect(await storedSessions(store)).toHaveLength(1)
   }, 90_000)
 
   it('takes the next mention in a thread normally after a cancelled turn and after a dead server', async () => {
