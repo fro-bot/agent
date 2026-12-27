@@ -147,7 +147,7 @@ export function createFroBotCommand(deps: FroBotDeps): SlashCommand {
     .addSubcommand(sub =>
       sub
         .setName('cancel')
-        .setDescription('Cancel the running task in this channel or run thread (queued tasks are unaffected)'),
+        .setDescription('Cancel the running task in this channel or thread, and drop what waits in that thread'),
     )
     .addSubcommand(sub =>
       sub
