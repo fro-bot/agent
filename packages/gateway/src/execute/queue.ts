@@ -43,11 +43,21 @@ export interface ChannelQueue<T> {
    */
   readonly takeNext: (channelId: string) => T | undefined
   /**
-   * Drop ALL pending tasks for the channel and return the count dropped.
-   * Returns `0` for unknown or already-empty channels.
+   * Drop ALL pending tasks for the channel and return them, oldest first.
    * Does not affect the in-flight run (which holds the concurrency slot, not the queue).
    */
-  readonly clear: (channelId: string) => number
+  readonly clear: (channelId: string) => readonly T[]
+  /** Whether `enqueue` would refuse a task for the channel now. */
+  readonly isFull: (channelId: string) => boolean
+  /**
+   * Replace the NEWEST pending task matching `predicate` with what `update` returns, in its place. `undefined`, and
+   * nothing changed, when no task matches or `update` returns `undefined`.
+   */
+  readonly updateLast: (
+    channelId: string,
+    predicate: (task: T) => boolean,
+    update: (task: T) => T | undefined,
+  ) => T | undefined
   /**
    * Remove the FIRST pending task for the channel matching `predicate`
    * (head/middle/tail — the whole array is searched) and return it.
@@ -104,12 +114,21 @@ export function createChannelQueue<T>(maxDepth: number = DEFAULT_MAX_QUEUE_DEPTH
       return task
     },
 
-    clear: (channelId: string): number => {
-      const existing = queues.get(channelId)
-      if (existing === undefined) return 0
-      const count = existing.length
+    clear: (channelId: string): readonly T[] => {
+      const existing = queues.get(channelId) ?? []
       queues.delete(channelId)
-      return count
+      return existing
+    },
+
+    isFull: (channelId: string): boolean => (queues.get(channelId)?.length ?? 0) >= maxDepth,
+
+    updateLast: (channelId: string, predicate: (task: T) => boolean, update: (task: T) => T | undefined) => {
+      const existing = queues.get(channelId) ?? []
+      const index = existing.findLastIndex(predicate)
+      const found = existing[index]
+      const updated = found === undefined ? undefined : update(found)
+      if (updated !== undefined) existing[index] = updated
+      return updated
     },
 
     removeBy: (channelId: string, predicate: (task: T) => boolean): T | undefined => {

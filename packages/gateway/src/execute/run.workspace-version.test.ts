@@ -79,10 +79,9 @@ describe('run: workspace OpenCode version gate', () => {
     await runMention(message, makeBinding(), deps)
 
     // #then the operator sees the not-ready reply, and nothing was started
-    expect(message.reply).toHaveBeenCalledOnce()
-    const call = (message.reply as ReturnType<typeof vi.fn>).mock.calls[0]?.[0] as {content: string}
+    expect(message._thread.send).toHaveBeenCalledOnce()
+    const call = message._thread.send.mock.calls[0]?.[0] as {content: string}
     expect(call.content).toContain('not reachable')
-    expect(message.startThread).not.toHaveBeenCalled()
     expect(mockRuntime.acquireLock).not.toHaveBeenCalled()
     expect(ensureClone).not.toHaveBeenCalled()
     expect(attachOpencodeV2).not.toHaveBeenCalled()

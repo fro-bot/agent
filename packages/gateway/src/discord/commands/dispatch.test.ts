@@ -32,6 +32,8 @@ function makeQueue(): ChannelQueue<RunTask> {
     takeNext: vi.fn(),
     clear: vi.fn(),
     removeBy: vi.fn(),
+    isFull: vi.fn(() => false),
+    updateLast: vi.fn(() => undefined),
   }
 }
 

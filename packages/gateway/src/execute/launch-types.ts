@@ -459,16 +459,16 @@ export interface LaunchWorkRequest {
    * Optional thread factory called by the engine after `readyz` passes, before
    * lock acquisition.
    *
-   * The Discord adapter provides this to create the response thread at the right
-   * point in the pipeline (after gates pass, before lock). The factory creates the
-   * Discord thread, initializes the real `StatusSink`/`ReplySink` implementations
+   * The Discord adapter provides this to create the response thread when the
+   * request is accepted, also when it has to wait, and before its record is
+   * written. The factory creates the Discord thread, initializes the real `StatusSink`/`ReplySink` implementations
    * (replacing any deferred proxies), and returns the thread ID for run-state.
    *
    * When absent (e.g. in-memory sink tests or future web transports that don't
    * need a thread), the engine uses an empty string as the thread ID in run-state.
    *
    * This is the seam that keeps thread creation in the adapter while letting the
-   * engine trigger it at the correct pipeline stage. The engine never imports
+   * engine decide when it happens. The engine never imports
    * Discord types — it only calls this opaque factory.
    *
    * Returns `{ok: true, threadId}` on success or `{ok: false, error}` on failure.
@@ -492,9 +492,15 @@ export interface LaunchWorkRequest {
    */
   readonly threadId?: string
 
+  /** Who sent `promptText`, to label it when later messages join it. Absent once labelled, and for web launches. */
+  readonly sender?: string
+
+  /** Whether the run's thread was deleted or closed to replies. Asked before a request that waited is started. */
+  readonly threadGone?: () => Promise<boolean>
+
   /**
    * The channel ID scoping the per-channel FIFO queue and concurrency slot: the bound channel, also for a mention made
-   * in one of its threads.
+   * in one of its threads and for a web launch.
    */
   readonly channelId: string
 

@@ -351,7 +351,15 @@ The gateway auto-discovers the installation ID at runtime — you do not need to
 - **In that thread**, mention it again to continue: it remembers the earlier turns. A thread and its session are the same thing. Only a mention typed in the message counts in a thread, so replying to the bot, `@everyone`, `@here` and role pings start nothing.
 - **In another thread** of a bound channel, a typed mention starts a session for that thread. The bot does not yet read the messages already in it.
 
-The parent channel's repository and permissions apply in every thread. Threads of one channel share its waiting line: one task runs at a time, and `/fro-bot clear-queue` in any of them clears that line. Subagents and "always allow" approvals do not carry over to the next turn.
+The parent channel's repository and permissions apply in every thread. Subagents and "always allow" approvals do not carry over to the next turn.
+
+**Waiting.** A channel runs one task at a time, because its threads share one checkout; different channels run side by side, up to the limit. Tasks started from the dashboard wait in the same line.
+
+- A mention that has to wait gets its thread at once, and is told there.
+- More mentions in a waiting thread are added to its waiting task, and arrive together, each under its sender's name. A mention while that thread's task is running waits for the next turn.
+- `/fro-bot cancel` of a running task also drops what waits in its thread. So does a restart of the workspace. `/fro-bot clear-queue`, in the channel or any of its threads, drops the whole line. Each affected thread is told.
+- A waiting task whose thread is deleted or locked is dropped.
+- After a restart of the gateway nothing that waited runs by itself: each waiting thread is told to send its message again.
 
 ### Dispatching an Action run
 

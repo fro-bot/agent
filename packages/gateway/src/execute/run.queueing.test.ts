@@ -51,17 +51,18 @@ describe('runMention', () => {
 
       // #then — task enqueued
       expect(queue.enqueue).toHaveBeenCalledOnce()
-      // #and — queued ack sent (not the old terminal reject)
-      expect(message.reply).toHaveBeenCalledOnce()
-      const call = (message.reply as ReturnType<typeof vi.fn>).mock.calls[0]?.[0] as {
+      // #and — queued ack sent (not the old terminal reject), in the thread opened for the mention
+      expect(message.reply).not.toHaveBeenCalled()
+      expect(message._thread.send).toHaveBeenCalledOnce()
+      const call = message._thread.send.mock.calls[0]?.[0] as {
         content: string
         allowedMentions: unknown
       }
       expect(call.content).toMatch(/queue/i)
       expect(call.content).not.toContain('already a task')
       expect(call.allowedMentions).toEqual({parse: []})
-      // #and — startRun pipeline NOT invoked synchronously
-      expect(message.startThread).not.toHaveBeenCalled()
+      // #and — its thread is opened, and the pipeline does not run
+      expect(message.startThread).toHaveBeenCalledOnce()
       expect(mockRunOpenCodeCoreV2).not.toHaveBeenCalled()
     })
 
@@ -70,6 +71,7 @@ describe('runMention', () => {
       const {runMention} = await import('./run.js')
       const queue = makeDefaultQueue()
       ;(queue.enqueue as ReturnType<typeof vi.fn>).mockReturnValue('full')
+      ;(queue.isFull as ReturnType<typeof vi.fn>).mockReturnValue(true)
       const deps = makeDeps({
         concurrency: {
           tryAcquire: vi.fn().mockReturnValue('busy'),
@@ -128,11 +130,10 @@ describe('runMention', () => {
         tryAcquireFn.mock.invocationCallOrder[0] as number,
       )
       // #and — startRun pipeline NOT invoked
-      expect(message.startThread).not.toHaveBeenCalled()
       expect(mockRunOpenCodeCoreV2).not.toHaveBeenCalled()
-      // #and — queued ack sent
-      expect(message.reply).toHaveBeenCalledOnce()
-      const call = (message.reply as ReturnType<typeof vi.fn>).mock.calls[0]?.[0] as {content: string}
+      // #and — queued ack sent in the thread opened for the mention
+      expect(message._thread.send).toHaveBeenCalledOnce()
+      const call = message._thread.send.mock.calls[0]?.[0] as {content: string}
       expect(call.content).toMatch(/queue/i)
     })
 
@@ -602,6 +603,7 @@ describe('handoff unit tests (F8)', () => {
     const queue = makeDefaultQueue()
     ;(queue.pendingCount as ReturnType<typeof vi.fn>).mockReturnValue(1)
     ;(queue.enqueue as ReturnType<typeof vi.fn>).mockReturnValue('full')
+    ;(queue.isFull as ReturnType<typeof vi.fn>).mockReturnValue(true)
 
     const deps = makeDeps({queue})
     const message = makeMessage()

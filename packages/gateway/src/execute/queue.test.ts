@@ -84,7 +84,7 @@ describe('createChannelQueue', () => {
       const queue = createChannelQueue<{id: string}>(5)
 
       // #when / #then
-      expect(queue.clear('ch-unknown')).toBe(0)
+      expect(queue.clear('ch-unknown')).toEqual([])
     })
 
     it('clear on a drained channel returns 0', () => {
@@ -94,7 +94,7 @@ describe('createChannelQueue', () => {
       queue.takeNext('ch-a')
 
       // #when / #then
-      expect(queue.clear('ch-a')).toBe(0)
+      expect(queue.clear('ch-a')).toEqual([])
     })
   })
 
@@ -413,11 +413,11 @@ describe('createChannelQueue', () => {
       const dropped = queue.clear('ch-a')
 
       // #then — only the 2 remaining were dropped
-      expect(dropped).toBe(2)
+      expect(dropped).toEqual([task2, task3])
       expect(queue.pendingCount('ch-a')).toBe(0)
     })
 
-    it('clear returns the exact count of dropped tasks', () => {
+    it('clear returns every dropped task, oldest first', () => {
       // #given
       const queue = createChannelQueue<{id: string}>(5)
       queue.enqueue('ch-a', {id: 'task-1'})
@@ -428,7 +428,7 @@ describe('createChannelQueue', () => {
       const dropped = queue.clear('ch-a')
 
       // #then
-      expect(dropped).toBe(3)
+      expect(dropped.map(task => task.id)).toEqual(['task-1', 'task-2', 'task-3'])
       expect(queue.pendingCount('ch-a')).toBe(0)
     })
 
@@ -441,6 +441,57 @@ describe('createChannelQueue', () => {
       // #when / #then
       expect(queue.takeNext('ch-a')).toBeUndefined()
       expect(queue.pendingCount('ch-a')).toBe(0)
+    })
+  })
+  describe('isFull and updateLast', () => {
+    it('is full only at the depth cap', () => {
+      const queue = createChannelQueue<string>(2)
+      expect(queue.isFull('ch-a')).toBe(false)
+      queue.enqueue('ch-a', 'one')
+      expect(queue.isFull('ch-a')).toBe(false)
+      queue.enqueue('ch-a', 'two')
+      expect(queue.isFull('ch-a')).toBe(true)
+      expect(queue.isFull('ch-b')).toBe(false)
+    })
+
+    it('replaces the newest match in its place', () => {
+      // #given
+      const queue = createChannelQueue<string>(5)
+      for (const task of ['a1', 'b', 'a2', 'c']) queue.enqueue('ch', task)
+
+      // #when
+      const updated = queue.updateLast(
+        'ch',
+        task => task.startsWith('a'),
+        task => `${task}!`,
+      )
+
+      // #then
+      expect(updated).toBe('a2!')
+      expect(queue.clear('ch')).toEqual(['a1', 'b', 'a2!', 'c'])
+    })
+
+    it('changes nothing without a match, or when the update declines', () => {
+      // #given
+      const queue = createChannelQueue<string>(5)
+      queue.enqueue('ch', 'a')
+
+      // #when / #then
+      expect(
+        queue.updateLast(
+          'ch',
+          task => task === 'z',
+          () => 'changed',
+        ),
+      ).toBeUndefined()
+      expect(
+        queue.updateLast(
+          'ch',
+          () => true,
+          () => undefined,
+        ),
+      ).toBeUndefined()
+      expect(queue.clear('ch')).toEqual(['a'])
     })
   })
 })

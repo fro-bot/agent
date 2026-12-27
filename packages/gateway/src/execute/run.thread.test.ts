@@ -1,7 +1,5 @@
-import type {CoordinationConfig, RunState} from '@fro-bot/runtime'
 import type {Message} from 'discord.js'
 
-import {err, ok} from '@fro-bot/runtime'
 import {beforeEach, describe, expect, it, vi} from 'vitest'
 /* eslint-disable perfectionist/sort-imports -- ./test-helpers.js must import before any real module
    it mocks, to register vi.mock() side effects before those modules are evaluated */
@@ -18,6 +16,7 @@ import {
 } from './test-helpers.js'
 import {createConcurrencyRegistry} from './concurrency.js'
 import {createChannelQueue} from './queue.js'
+import {makeStoredRuns} from './stored-runs.fixture.js'
 /* eslint-enable perfectionist/sort-imports */
 
 // ---------------------------------------------------------------------------
@@ -26,42 +25,6 @@ import {createChannelQueue} from './queue.js'
 // ---------------------------------------------------------------------------
 
 const THREAD_ID = 'thread-77'
-
-function makeStoredRuns() {
-  const objects = new Map<string, {data: string; etag: string}>()
-  let version = 0
-  const config: CoordinationConfig = {
-    storeAdapter: {
-      upload: vi.fn(async () => ok(undefined)),
-      download: vi.fn(async () => ok(undefined)),
-      list: vi.fn(async () => ok([])),
-      getObject: vi.fn(async (key: string) => {
-        const found = objects.get(key)
-        return found === undefined ? err(new Error('NoSuchKey')) : ok({...found})
-      }),
-      conditionalPut: vi.fn(async (key: string, data: string, options: {ifNoneMatch?: string; ifMatch?: string}) => {
-        const found = objects.get(key)
-        if (options.ifNoneMatch === '*' && found !== undefined) return err(new Error('precondition failed'))
-        if (options.ifMatch !== undefined && options.ifMatch !== found?.etag) {
-          return err(new Error('precondition failed'))
-        }
-        version += 1
-        objects.set(key, {data, etag: `etag-${version}`})
-        return ok({etag: `etag-${version}`})
-      }),
-    },
-    storeConfig: {enabled: true, bucket: 'test-bucket', region: 'us-east-1', prefix: 'fro-bot-state'},
-    lockTtlSeconds: 900,
-    heartbeatIntervalMs: 30_000,
-    staleThresholdMs: 60_000,
-    pendingStaleThresholdMs: 30 * 60_000,
-  }
-  const records = (): RunState[] =>
-    [...objects.entries()]
-      .filter(([key]) => key.includes('/runs/'))
-      .map(([, object]) => JSON.parse(object.data) as RunState)
-  return {config, records}
-}
 
 async function setup() {
   const actual = await vi.importActual<typeof import('@fro-bot/runtime')>('@fro-bot/runtime')

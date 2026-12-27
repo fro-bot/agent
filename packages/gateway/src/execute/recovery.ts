@@ -130,6 +130,70 @@ async function readFreshRun(
 }
 
 // ---------------------------------------------------------------------------
+// closeUnrunRequests
+// ---------------------------------------------------------------------------
+
+export const UNRUN_NOTE = 'The bot restarted before your message was run. Please send it again.'
+
+/**
+ * Close the records of requests admitted before this process started and never begun: the line they waited in was in
+ * memory. Each of their threads is told once. No server is stopped, because a PENDING run never had one. Runs once at
+ * startup, before `recoverStaleRuns`, which would only reach these records once they had aged.
+ */
+export async function closeUnrunRequests(deps: RecoverStaleRunsDeps, startedBefore: Date): Promise<void> {
+  const {coordinationConfig, identity, bindingsStore, resolveThread, logger} = deps
+  const coordLogger = toRuntimeLogger(logger)
+  const bindings = await bindingsStore.listBindings()
+  if (bindings.success === false) {
+    logger.error({err: bindings.error.message}, 'recovery: listBindings failed — waiting requests left unclosed')
+    return
+  }
+  const threads = new Set<string>()
+  for (const binding of bindings.data) {
+    const repo = `${binding.owner}/${binding.repo}`
+    try {
+      // Every PENDING record, however fresh: its age says nothing once the process that queued it is gone.
+      const found = await findStaleRuns(
+        {...coordinationConfig, pendingStaleThresholdMs: 0},
+        identity,
+        repo,
+        coordLogger,
+      )
+      if (found.success === false) {
+        logger.warn({repo, err: found.error.message}, 'recovery: could not list the waiting requests')
+        continue
+      }
+      for (const run of found.data) {
+        if (run.phase !== 'PENDING' || Date.parse(run.started_at) >= startedBefore.getTime()) continue
+        const key = getRunKey(coordinationConfig, identity, repo, run.run_id)
+        const fresh = key.success ? await readFreshRun(coordinationConfig, key.data, logger) : null
+        if (fresh?.state.phase !== 'PENDING') continue
+        const closed = await transitionRun(
+          coordinationConfig,
+          identity,
+          repo,
+          run.run_id,
+          'FAILED',
+          fresh.etag,
+          coordLogger,
+        )
+        if (closed.success && run.thread_id !== '') threads.add(run.thread_id)
+      }
+    } catch (error: unknown) {
+      logger.warn({repo, err: toErrorMessage(error)}, 'recovery: closing waiting requests failed — continuing')
+    }
+  }
+  for (const threadId of threads) {
+    try {
+      const thread = await resolveThread(threadId)
+      await thread?.send({content: UNRUN_NOTE, allowedMentions: {parse: []}})
+    } catch (error: unknown) {
+      logger.warn({threadId, err: toErrorMessage(error)}, 'recovery: could not tell a waiting thread')
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
 // recoverStaleRuns
 // ---------------------------------------------------------------------------
 

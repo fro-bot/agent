@@ -233,7 +233,9 @@ export function makeDefaultQueue(): ChannelQueue<RunTask> {
     enqueue: vi.fn().mockReturnValue('queued'),
     pendingCount: vi.fn().mockReturnValue(0),
     takeNext: vi.fn().mockReturnValue(undefined),
-    clear: vi.fn().mockReturnValue(0),
+    clear: vi.fn().mockReturnValue([]),
+    isFull: vi.fn().mockReturnValue(false),
+    updateLast: vi.fn().mockReturnValue(undefined),
     removeBy: vi.fn().mockReturnValue(undefined),
   }
 }
@@ -283,6 +285,7 @@ export function makePendingTask(message: Message, binding: RepoBinding, deps: Ru
     request: makeMinimalRequest(message, binding),
     deps,
     runId: crypto.randomUUID(),
+    threadId: '',
     adoptionEtag: 'test-adoption-etag',
   }
 }

@@ -89,8 +89,10 @@ function makeQueue(overrides: Partial<ChannelQueue<RunTask>> = {}): ChannelQueue
     enqueue: vi.fn().mockReturnValue('queued'),
     pendingCount: vi.fn().mockReturnValue(0),
     takeNext: vi.fn().mockReturnValue(undefined),
-    clear: vi.fn().mockReturnValue(0),
+    clear: vi.fn().mockReturnValue([]),
     removeBy: vi.fn().mockReturnValue(undefined),
+    isFull: vi.fn(() => false),
+    updateLast: vi.fn(() => undefined),
     ...overrides,
   }
 }

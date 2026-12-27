@@ -55,7 +55,7 @@ import {totalRecoveryBudgetMs} from './execute/checkout-recovery.js'
 import {createConcurrencyRegistry} from './execute/concurrency.js'
 import {isRunQuarantined, listLiveRuns} from './execute/live-run-registry.js'
 import {createChannelQueue, DEFAULT_MAX_QUEUE_DEPTH} from './execute/queue.js'
-import {recoverStaleRuns} from './execute/recovery.js'
+import {closeUnrunRequests, recoverStaleRuns} from './execute/recovery.js'
 import {createRepoQuiescenceChecker} from './execute/repo-quiescence.js'
 import {createRunIndex} from './execute/run-index.js'
 import {getInFlightRuns} from './execute/run.js'
@@ -910,6 +910,9 @@ export function makeGatewayProgram(deps: GatewayProgramDeps, config: GatewayConf
       },
     }
 
+    // Requests admitted before this instant were waiting in an earlier process's line.
+    const bootedAt = new Date()
+
     // Track in-flight mention run promises so SIGTERM can await them before tearing down.
     const inFlightRuns = new Set<Promise<void>>()
 
@@ -1289,6 +1292,10 @@ export function makeGatewayProgram(deps: GatewayProgramDeps, config: GatewayConf
       },
       logger,
     }
+    yield* Effect.tryPromise({
+      try: async () => closeUnrunRequests(recoverDeps, bootedAt),
+      catch: error => (error instanceof Error ? error : new Error(String(error))),
+    })
     yield* Effect.tryPromise({
       try: async () => recoverStaleRuns(recoverDeps),
       catch: error => (error instanceof Error ? error : new Error(String(error))),

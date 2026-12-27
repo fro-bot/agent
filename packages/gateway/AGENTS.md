@@ -206,7 +206,7 @@ When a guild member `@fro-bot`s in a channel, `discord/mentions.ts` handles the 
 3. **Binding lookup** — resolves the channel to a `RepoBinding` via the object-store index. If the channel has no binding the user is told to run `/fro-bot add-project` first.
 4. **`runMention`** (`execute/run.ts`) — manages the full execution lifecycle inside a `finally`-guarded resource block:
    - Global concurrency cap + per-channel in-flight guard (in-memory, resets on restart; stale-run recovery handles crash-time stranding).
-   - Thread creation on the source message. A mention made in a thread uses that thread, without renaming it, and its id is in the run record from admission; its queue and concurrency key is the parent channel, which `/fro-bot clear-queue` also clears when run in a thread.
+   - Thread creation on the source message, at admission (see "Concurrent-run semantics"). A mention made in a thread uses that thread, without renaming it, and its id is in the run record from admission; its queue and concurrency key is the parent channel, which `/fro-bot clear-queue` also clears when run in a thread.
    - **A thread is its session**: every Discord run works in `ses_discord_<thread id>`. The run core reads it and continues it; only a 404 creates it (under that id), and any other failure fails the run rather than starting an empty session. Nothing else carries over: the ownership ledger, the reply and "always" grants start empty each run. Web runs have no thread and create their own session.
    - Repo lock acquisition via S3-conditional-write (`coordination/lock.ts`, default `repo.json` scope); each acquisition mints a random `acquisition_token` that the lock record and every heartbeat renewal carry. Gateway runs exclude each other per repo (shared checkout); GitHub Action runs lock `action.json` instead and are not excluded by, nor exclude, the gateway.
    - Run-state lifecycle: PENDING → ACKNOWLEDGED → EXECUTING, with a heartbeat (`createHeartbeatController`, a RunState layer over the runtime lease loop) that renews the lock lease every `HEARTBEAT_INTERVAL_MS`.
@@ -249,15 +249,21 @@ Both ports are loopback-bound inside the sandbox network. The egress proxy (`mit
 
 ### Concurrent-run semantics
 
-Each channel runs tasks serially via a per-channel FIFO queue. When a mention arrives:
+Each channel runs tasks serially via a per-channel FIFO queue, shared by its threads and by web launches (the key is the bound channel's id; a repository has one bound channel). When a mention arrives:
 
 - **cap** — global `GATEWAY_MAX_CONCURRENT_RUNS` limit reached (default `DEFAULT_MAX_CONCURRENT_RUNS`, 2: each run has its own OpenCode server, so the workspace's memory bounds it) and this channel has no run → terminal "at capacity, try again shortly" reply. No queue entry is created.
-- **busy** — this channel already has an active run → the new task is enqueued (up to the per-channel queue depth). The user receives a "Queued" ack and the task starts automatically when the current run finishes.
+- **busy** — this channel already has an active run → the new task is enqueued (up to the per-channel queue depth). The "Queued" ack goes into the mention's thread, and the task starts automatically when the current run finishes.
+- **joined** — a mention in a thread that already has a request waiting is added to it (`joinWaiting`, `execute/waiting-line.ts`): one turn, the messages in order, each under its sender's name, up to 16,000 characters before another waiting request is started. Only a request still in the queue can be joined; the check and the change are synchronous.
 - **pending work present** — even if a slot appears free, a new mention is enqueued rather than starting immediately, so older queued work is never leapfrogged.
 - **the run ahead ended during admission** — admission writes the run record between **busy** and the enqueue. So after queueing (and after releasing a slot for a run that was never admitted) `startQueuedIfIdle` starts the oldest queued task of a channel with no run. If another channel has taken the slot, the task is taken back, recorded `FAILED` and answered "at capacity". Nothing starts once shutdown has begun.
+- **order of arrival** — `inArrivalOrder` admits one request per channel at a time, so a slow thread creation cannot let a later mention overtake, and a mention can join a request that is still being admitted.
+
+Admission opens the request's thread before it writes the run record, so the record holds the thread id from the start (none for a refused request). A thread that cannot be opened fails the run. A request that waited has its thread looked at again before it starts: deleted or locked, it is recorded `CANCELLED` and the next one runs.
+
+What waits in a thread is dropped, recorded `CANCELLED` and the thread told once, when its running turn is cancelled (`cancelRun`) or the workspace restarts under it; `clear-queue` does the same for the whole line.
 - **waiting** — the repo lock is held by another run → "another task in progress for this repo, try again when it completes".
 
-On completion, the finishing run atomically hands the channel slot to the next queued task (if any) without releasing and re-acquiring it. This closes the window where a concurrent mention could slip in ahead of queued work. The queue is in-memory only — a gateway restart drops any pending tasks.
+On completion, the finishing run atomically hands the channel slot to the next queued task (if any) without releasing and re-acquiring it. This closes the window where a concurrent mention could slip in ahead of queued work. The queue is in-memory only: what a restart leaves of it is closed at startup by `closeUnrunRequests` (`execute/recovery.ts`), which records every `PENDING` run admitted before this process started as `FAILED` and tells each waiting thread once. Nothing runs by itself.
 
 On graceful shutdown (SIGTERM), pending queued tasks are dropped: the handoff is suppressed and the channel slot is released immediately. Runs in flight (`getInFlightRuns` in `execute/run.ts` holds every started run, queued hand-offs included) have `SHUTDOWN_STOP_RUNS_AFTER_MS` to finish, then are aborted: each stops its server, writes its record, replies and releases its lock. No new runs start. A run that fails once the service is restarting is recorded with no failure kind and told so: shutdown has begun here (the abort or not), or the workspace said it is closing (`restarting` from `run-server.ts`; a deploy stops the workspace first, so often only that is known). A `shutting-down` start refusal also counts as no server: no stop, no hold. An operator cancel and a finished answer keep their own outcome. This is consistent with the `messageCreate` guard that refuses new mentions once shutdown is requested. The in-memory queue is lossy by design; dropping pending tasks on shutdown matches that contract.
 
@@ -270,6 +276,8 @@ The `/fro-bot force-release-lock` subcommand lets a ManageChannels operator clea
 Releasing is always done in a `finally` block so crashes leave the system in a recoverable state.
 
 ### Startup stale-run recovery
+
+`closeUnrunRequests` runs first: every `PENDING` record admitted before this process started belonged to a line that is gone, so it is recorded `FAILED` and its thread told once, whatever its age. No server is stopped for it: a run that never left `PENDING` never had one.
 
 `execute/recovery.ts` (`recoverStaleRuns`) runs once after Discord login on every gateway startup. It scans all bound repos for runs left in `EXECUTING`, `PENDING`, or `ACKNOWLEDGED` by a prior crash. The repo lock is acquired before the `PENDING`→`ACKNOWLEDGED` transition and held across `ensureClone` (which can run for minutes), so a crash can strand the lock under any of the three phases, not just `EXECUTING`. For each stranded run it:
 
@@ -374,7 +382,7 @@ A run on OpenCode V2 (`execute/run-core-v2.ts`) has two separate questions. **Is
   Discord-independent execution primitive and caller surface is deferred until a
   non-Discord caller exists.
 
-- **In-memory queue only.** The per-channel FIFO queue is in-memory and does not survive a gateway restart. Any pending queued tasks are silently dropped on restart; users must re-mention to retry. The global concurrency cap (`cap` path) is still terminal — no queue entry is created when the cap is reached.
+- **In-memory queue only.** The per-channel FIFO queue is in-memory and does not survive a gateway restart. A waiting request is not run after one; its thread is told to send it again. The global concurrency cap (`cap` path) is still terminal — no queue entry is created when the cap is reached.
 
 - **Tool approval does not survive a restart.** A pending approval is held in memory by the per-run coordinator. If the gateway or workspace restarts while a permission prompt is in flight, the pending approval is abandoned: the coordinator's deadline fires (or the process exits fail-closed), the Discord embed is settled with `rejected`, and the run surfaces as interrupted. Re-mention to retry.
 

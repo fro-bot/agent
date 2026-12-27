@@ -1458,7 +1458,7 @@ describe('thread creation: message.startThread called for a valid run', () => {
     expect(call.name).toBe(`fro-bot: ${REPO}`)
   })
 
-  it('startThread is NOT called when workspace is not ready (pre-thread gate)', async () => {
+  it('the thread exists when the workspace is not ready, and holds the notice', async () => {
     // #given — workspace not ready
     const {runMention} = await import('./run.js')
     const readyz = makeReadyzFn('not-ready')
@@ -1468,8 +1468,11 @@ describe('thread creation: message.startThread called for a valid run', () => {
     // #when
     await runMention(message, makeBinding(), deps)
 
-    // #then — startThread never called (gate fires before thread creation)
-    expect(message.startThread).not.toHaveBeenCalled()
+    // #then — opened at acceptance, before the readiness gate
+    expect(message.startThread).toHaveBeenCalledOnce()
+    expect(message._thread.send).toHaveBeenCalledWith(
+      expect.objectContaining({content: expect.stringContaining('not reachable') as unknown}),
+    )
   })
 })
 

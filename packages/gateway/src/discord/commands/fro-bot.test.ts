@@ -17,9 +17,11 @@ import type {RunTask} from '../../execute/run.js'
 import type {DispatchWorkflow} from '../../github/dispatch.js'
 import type {FroBotDeps} from './fro-bot.js'
 
+import {createRun} from '@fro-bot/runtime'
 import {Effect} from 'effect'
 import {describe, expect, it, vi} from 'vitest'
 
+import {makeStoredRuns} from '../../execute/stored-runs.fixture.js'
 import {createFroBotCommand} from './fro-bot.js'
 import {dispatchCommand, getCommandRegistry} from './index.js'
 
@@ -27,13 +29,25 @@ import {dispatchCommand, getCommandRegistry} from './index.js'
 // Helpers
 // ---------------------------------------------------------------------------
 
+/** A task as the queue hands it back when it is cleared. */
+function queuedTask(runId: string, send = vi.fn(async () => undefined)): RunTask {
+  return {
+    runId,
+    adoptionEtag: 'etag',
+    threadId: `thread-of-${runId}`,
+    request: {binding: {owner: 'acme', repo: 'widget'}, replySink: {send}},
+  } as unknown as RunTask
+}
+
 function makeQueue(clearReturnValue = 0): ChannelQueue<RunTask> {
   return {
     enqueue: vi.fn().mockReturnValue('queued'),
     pendingCount: vi.fn().mockReturnValue(0),
     takeNext: vi.fn().mockReturnValue(undefined),
-    clear: vi.fn().mockReturnValue(clearReturnValue),
+    clear: vi.fn().mockReturnValue(Array.from({length: clearReturnValue}, (_, index) => queuedTask(`run-${index}`))),
     removeBy: vi.fn().mockReturnValue(undefined),
+    isFull: vi.fn(() => false),
+    updateLast: vi.fn(() => undefined),
   }
 }
 
@@ -357,6 +371,66 @@ describe('/fro-bot clear-queue', () => {
     expect(replyArg.content).toMatch(/running task will finish/)
   })
 
+  it('tells the thread of each request it drops that the message was not run', async () => {
+    // #given two waiting requests, each in its own thread
+    const sends = [vi.fn(async () => undefined), vi.fn(async () => undefined)]
+    const queue = makeQueue()
+    vi.mocked(queue.clear).mockReturnValue([queuedTask('one', sends[0]), queuedTask('two', sends[1])])
+    const command = createFroBotCommand(makeDeps({queue}))
+    const {interaction} = makeInteraction('clear-queue', 'ch-abc')
+
+    // #when
+    await Effect.runPromise(command.execute(interaction))
+
+    // #then
+    for (const send of sends) {
+      expect(send).toHaveBeenCalledExactlyOnceWith('thread', {
+        content: 'The queue was cleared, so your waiting message was not run.',
+      })
+    }
+  })
+
+  it('closes the record of each dropped request and tells the run’s watchers', async () => {
+    // #given a waiting dashboard run with its record stored
+    const store = makeStoredRuns()
+    const log = {debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn()}
+    const created = await createRun(
+      store.config,
+      'discord-gateway',
+      'acme/widget',
+      {
+        run_id: 'web-1',
+        surface: 'web',
+        thread_id: '',
+        entity_ref: 'acme/widget',
+        phase: 'PENDING',
+        started_at: new Date().toISOString(),
+        last_heartbeat: new Date().toISOString(),
+        holder_id: 'discord-gateway',
+        details: {},
+      },
+      log,
+    )
+    if (created.success === false) throw created.error
+    const queue = makeQueue()
+    vi.mocked(queue.clear).mockReturnValue([{...queuedTask('web-1'), adoptionEtag: created.data.etag, threadId: ''}])
+    const observe = vi.fn(async () => undefined)
+    const base = makeDeps({queue})
+    const command = createFroBotCommand({
+      ...base,
+      coordinationConfig: store.config,
+      identity: 'discord-gateway',
+      cancelRunDeps: {...base.cancelRunDeps, runObserver: {observe}},
+    })
+
+    // #when
+    await Effect.runPromise(command.execute(makeInteraction('clear-queue', 'ch-abc').interaction))
+
+    // #then
+    expect(store.records().map(record => record.phase)).toEqual(['CANCELLED'])
+    expect(observe).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({run_id: 'web-1', phase: 'CANCELLED'}))
+  })
+
   it('clears the parent channel’s line when run in one of its threads', async () => {
     // #given — tasks asked for in a thread wait in the parent channel's line
     const queue = makeQueue()
@@ -515,6 +589,8 @@ describe('/fro-bot clear-queue — infra-failure path', () => {
         throw infraError
       }),
       removeBy: vi.fn().mockReturnValue(undefined),
+      isFull: vi.fn(() => false),
+      updateLast: vi.fn(() => undefined),
     }
     const deps = makeDeps({queue})
     const cmd = createFroBotCommand(deps)
