@@ -35,6 +35,7 @@ import type {GatewayLogger} from '../discord/client.js'
 import type {SinkThread} from '../discord/streaming.js'
 import type {RepoQuiescenceChecker} from './repo-quiescence.js'
 import {findStaleRuns, getRunKey, isRunStale, parseRunState, toErrorMessage, transitionRun} from '@fro-bot/runtime'
+import {DiscordAPIError, RESTJSONErrorCodes, type Client} from 'discord.js'
 import {toRuntimeLogger} from './runtime-logger.js'
 
 // ---------------------------------------------------------------------------
@@ -135,6 +136,22 @@ async function readFreshRun(
 
 export const UNRUN_NOTE = 'The bot restarted before your message was run. Please send it again.'
 
+/** What the pass after `closeUnrunRequests` recovers at startup: `PENDING` records are that function's alone. */
+export const STARTUP_RECOVERY: RecoverStaleRunsOptions = {phases: new Set(['EXECUTING', 'ACKNOWLEDGED'])}
+
+/** `null` only for a thread that is gone or takes no messages. Any other failure is the caller's to judge. */
+export function createThreadResolver(client: Client): (threadId: string) => Promise<SinkThread | null> {
+  return async threadId => {
+    try {
+      const channel = await client.channels.fetch(threadId)
+      return channel !== null && 'send' in channel ? channel : null
+    } catch (error: unknown) {
+      if (error instanceof DiscordAPIError && error.code === RESTJSONErrorCodes.UnknownChannel) return null
+      throw error
+    }
+  }
+}
+
 /**
  * Close the records of requests admitted before this process started and never begun: the line they waited in was in
  * memory. Each of their threads is told once per start. No server is stopped, because a PENDING run never had one. Runs once at
@@ -172,8 +189,8 @@ export async function closeUnrunRequests(deps: RecoverStaleRunsDeps, startedBefo
       logger.warn({repo, err: toErrorMessage(error)}, 'recovery: listing waiting requests failed — continuing')
     }
   }
-  // Told first and closed after, so a crash in between repeats the notice instead of losing it. A thread the send
-  // failed for keeps its records for the next start.
+  // Told first and closed after, so a crash in between repeats the notice instead of losing it. A thread that could
+  // not be told keeps its records for the next start, unless Discord refused: that would not get better.
   for (const [threadId, runs] of waiting) {
     if (threadId !== '') {
       try {
@@ -181,7 +198,7 @@ export async function closeUnrunRequests(deps: RecoverStaleRunsDeps, startedBefo
         await thread?.send({content: UNRUN_NOTE, allowedMentions: {parse: []}})
       } catch (error: unknown) {
         logger.warn({threadId, err: toErrorMessage(error)}, 'recovery: could not tell a waiting thread')
-        continue
+        if ((error instanceof DiscordAPIError && error.status < 500) === false) continue
       }
     }
     for (const {repo, runId} of runs) {

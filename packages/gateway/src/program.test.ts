@@ -3703,7 +3703,8 @@ describe('stranded-run sweep wiring', () => {
     await bootPlain()
 
     // #then
-    const {closeUnrunRequests, recoverStaleRuns} = await import('./execute/recovery.js')
+    const {closeUnrunRequests, recoverStaleRuns, STARTUP_RECOVERY} = await import('./execute/recovery.js')
+    expect(recoverStaleRuns).toHaveBeenLastCalledWith(expect.anything(), STARTUP_RECOVERY)
     const closed = vi.mocked(closeUnrunRequests).mock.invocationCallOrder.at(-1) ?? Number.POSITIVE_INFINITY
     expect(vi.mocked(recoverStaleRuns).mock.invocationCallOrder.at(-1)).toBeGreaterThan(closed)
   })

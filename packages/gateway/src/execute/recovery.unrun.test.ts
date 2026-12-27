@@ -4,13 +4,22 @@
  */
 
 import type {Surface} from '@fro-bot/runtime'
+import type {Client} from 'discord.js'
 import type {BindingsStore} from '../bindings/store.js'
 import type {SinkThread} from '../discord/streaming.js'
 
 import {createRun, transitionRun} from '@fro-bot/runtime'
+import {DiscordAPIError} from 'discord.js'
 import {describe, expect, it, vi} from 'vitest'
 
-import {closeUnrunRequests, type RecoverStaleRunsDeps} from './recovery.js'
+import {
+  closeUnrunRequests,
+  createThreadResolver,
+  recoverStaleRuns,
+  STARTUP_RECOVERY,
+  UNRUN_NOTE,
+  type RecoverStaleRunsDeps,
+} from './recovery.js'
 import {toRuntimeLogger} from './runtime-logger.js'
 import {makeStoredRuns} from './stored-runs.fixture.js'
 
@@ -165,5 +174,100 @@ describe('closeUnrunRequests', () => {
 
     // #then
     expect(sends.get('thread-1')).toHaveLength(1)
+  })
+})
+
+/** What discord.js throws for an API error with a status. */
+function apiError(status: number, code: number): DiscordAPIError {
+  return new DiscordAPIError({message: 'refused', code}, code, status, 'GET', 'https://discord.test', {
+    body: undefined,
+    files: undefined,
+  })
+}
+
+/** The two startup passes, as the program runs them. */
+async function startUp(deps: RecoverStaleRunsDeps): Promise<void> {
+  await closeUnrunRequests(deps, new Date())
+  await recoverStaleRuns(deps, STARTUP_RECOVERY)
+}
+
+describe('startup while Discord fails', () => {
+  it('keeps an old waiting request through both passes, and tells its thread at the next start', async () => {
+    // #given a request that has waited far past the stale threshold
+    const {deps, sends, admit, phases} = await setup()
+    await admit('first', 'thread-1', new Date(Date.now() - 2 * 60 * 60_000))
+    const unreachable = async (): Promise<never> => {
+      throw new TypeError('fetch failed')
+    }
+
+    // #when, with a workspace that confirms nothing of this repository still runs
+    const quiet: RecoverStaleRunsDeps = {
+      ...deps,
+      checkRepoQuiescence: async () => ({
+        kind: 'clear',
+        source: 'workspace-server-stop',
+        directory: '/workspace/repos/acme/widget',
+        checkedAt: new Date().toISOString(),
+      }),
+    }
+    await startUp({...quiet, resolveThread: unreachable})
+
+    // #then
+    expect(phases()).toEqual({first: 'PENDING'})
+
+    // #when the next start reaches Discord
+    await startUp(quiet)
+
+    // #then
+    expect(phases()).toEqual({first: 'FAILED'})
+    expect(sends.get('thread-1')).toEqual([UNRUN_NOTE])
+  })
+
+  it.each([
+    ['closes the records when Discord refuses', apiError(403, 50_001), 'FAILED'],
+    ['keeps them when Discord itself fails', apiError(503, 0), 'PENDING'],
+  ])('%s', async (_name, failure, phase) => {
+    const {deps, admit, phases} = await setup()
+    await admit('first', 'thread-1', new Date(Date.now() - 5_000))
+
+    await closeUnrunRequests(
+      {
+        ...deps,
+        resolveThread: async () => {
+          throw failure
+        },
+      },
+      new Date(),
+    )
+
+    expect(phases()).toEqual({first: phase})
+  })
+})
+
+describe('createThreadResolver', () => {
+  const resolve = async (fetch: () => Promise<unknown>) =>
+    createThreadResolver({channels: {fetch}} as unknown as Client)('thread-1')
+
+  it('answers a thread that takes messages, and null for one that is gone or takes none', async () => {
+    const thread = {send: vi.fn()}
+
+    expect(await resolve(async () => thread)).toBe(thread)
+    expect(await resolve(async () => null)).toBeNull()
+    expect(await resolve(async () => ({}))).toBeNull()
+    expect(
+      await resolve(async () => {
+        throw apiError(404, 10_003)
+      }),
+    ).toBeNull()
+  })
+
+  it('lets every other failure out, for the caller to judge', async () => {
+    const failure = apiError(403, 50_001)
+
+    await expect(
+      resolve(async () => {
+        throw failure
+      }),
+    ).rejects.toBe(failure)
   })
 })
