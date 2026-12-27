@@ -2,6 +2,7 @@ import type {Result} from '@fro-bot/runtime'
 import type {GatewayLogger} from '../discord/client.js'
 import type {StartOpencodeError, StopOpencodeError, StoppedServer, StoppedWithDatabase} from '../workspace-api/types.js'
 
+import {getEventListeners} from 'node:events'
 import {err, ok} from '@fro-bot/runtime'
 import {describe, expect, it, vi} from 'vitest'
 
@@ -426,6 +427,21 @@ describe('createRunServer', () => {
       // #then
       await expect(pending.server.stop()).resolves.toMatchObject({confirmed: true})
     })
+  })
+})
+
+describe('the signal that bounds a keeping stop', () => {
+  it('keeps no listener of a stop that has answered: the gateway uses one for every turn', async () => {
+    const {signal: shutdown} = new AbortController()
+
+    for (let turn = 0; turn < 3; turn++) {
+      const {server, stopKeeping} = makeServer()
+      await server.start(signal())
+      await server.stop({signal: shutdown})
+      expect(stopKeeping).toHaveBeenCalledOnce()
+    }
+
+    expect(getEventListeners(shutdown, 'abort')).toHaveLength(0)
   })
 })
 

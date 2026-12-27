@@ -86,11 +86,13 @@ async function withTempFiles<T>(work: (files: TempFiles) => Promise<T>): Promise
 
 /** `undefined` as soon as `signal` aborts; the work is left to end by itself. */
 export async function unlessAborted<T>(work: Promise<T>, signal: AbortSignal | undefined): Promise<T | undefined> {
+  // The signal can outlive many races (the gateway's shutdown signal does), so the listener goes with this one.
+  const settled = new AbortController()
   const aborted = new Promise<undefined>(resolve => {
     if (signal?.aborted === true) resolve(undefined)
-    else signal?.addEventListener('abort', () => resolve(undefined), {once: true})
+    else signal?.addEventListener('abort', () => resolve(undefined), {once: true, signal: settled.signal})
   })
-  return Promise.race([aborted, work])
+  return Promise.race([aborted, work]).finally(() => settled.abort())
 }
 
 export function createSessionStore(options: SessionStoreOptions): SessionStore {
