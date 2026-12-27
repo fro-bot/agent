@@ -1,7 +1,9 @@
 import type {Message} from 'discord.js'
+import type {BindingsStore} from '../bindings/store.js'
 import type {RunMentionDeps} from './run.js'
 
 import {ok} from '@fro-bot/runtime'
+import {Effect} from 'effect'
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest'
 /* eslint-disable perfectionist/sort-imports -- ./test-helpers.js must import before any real module
    it mocks, to register vi.mock() side effects before those modules are evaluated */
@@ -18,6 +20,7 @@ import {
 import {cancelRun, createInFlightCancels} from './cancel.js'
 import {createConcurrencyRegistry} from './concurrency.js'
 import * as promptModule from './prompt.js'
+import {LOOKUP_TIMEOUT_MS} from '../discord/mentions.js'
 import {createChannelQueue} from './queue.js'
 import {abortRegistry} from './abort-registry.js'
 import {makeStoredRuns} from './stored-runs.fixture.js'
@@ -533,6 +536,99 @@ describe('what waits and never runs', () => {
     expect(said(behind.send)).toEqual([expect.stringContaining('workspace restarted') as unknown])
     expect(store.records().filter(record => record.thread_id === 't-9')).toHaveLength(2)
     expect(phases(store)).toContain('CANCELLED')
+    await held.finishAll()
+  })
+})
+
+describe('mentions whose lookups answer out of order', () => {
+  interface Answer {
+    readonly success: true
+    readonly data: ReturnType<typeof makeBinding>
+  }
+  const bound = async (): Promise<Answer> => ({success: true, data: makeBinding()})
+
+  /** A typed mention from a member who may run tasks, through the handler that does the lookups. */
+  async function typed(deps: RunMentionDeps, message: Message, getBindingByChannelId = bound): Promise<void> {
+    const {handleMention} = await import('../discord/mentions.js')
+    const guild = {members: {fetch: async () => ({roles: {cache: {has: () => true}}})}}
+    const content = `<@bot-123> ${message.content}`
+    return Effect.runPromise(
+      handleMention({...message, content, guild} as unknown as Message, 'bot-123', {
+        bindingsStore: {getBindingByChannelId} as unknown as BindingsStore,
+        triggerRoleId: 'role',
+        run: deps,
+        logger: deps.logger,
+      }),
+    )
+  }
+
+  /** A lookup that answers when told to. */
+  function heldLookup() {
+    const answered = Promise.withResolvers<Answer>()
+    return {lookup: async () => answered.promise, answer: async () => answered.resolve(await bound())}
+  }
+
+  const settled = async () => new Promise(resolve => setTimeout(resolve, 20))
+
+  it('are admitted in the order they arrived', async () => {
+    // #given a channel made busy by a mention, and a next one whose lookup is held
+    const {deps, held} = await setup()
+    start(typed(deps, inThread('t-1', 'busy').message))
+    await held.started(1)
+    const slow = heldLookup()
+    const first = typed(deps, inThread('t-9', 'first').message, slow.lookup)
+
+    // #when a second one in the thread gets through its lookups meanwhile
+    const second = typed(deps, inThread('t-9', 'second').message)
+    await settled()
+    await slow.answer()
+    await Promise.all([first, second])
+
+    // #then
+    await held.finishAll()
+    expect(held.turn(1).prompt).toMatch(/first[\s\S]*second/)
+  })
+
+  it('go on without one whose lookup does not answer in time, which is told to try again', async () => {
+    // #given a mention whose lookup never answers, and one behind it
+    const {deps, held} = await setup()
+    const bound = new AbortController()
+    const timeout = vi.spyOn(AbortSignal, 'timeout').mockReturnValueOnce(bound.signal)
+    const hung = inThread('t-9', 'hangs')
+    const first = typed(deps, hung.message, async () => new Promise<never>(() => {}))
+    start(typed(deps, inThread('t-9', 'next').message))
+    await settled()
+    expect(held.turns).toHaveLength(0)
+
+    // #when the bound passes
+    bound.abort()
+
+    // #then
+    await held.started(1)
+    expect(held.turn(0).prompt).toContain('next')
+    await first
+    expect(said(hung.reply)).toEqual([expect.stringContaining('Please try again') as unknown])
+    expect(timeout).toHaveBeenNthCalledWith(1, LOOKUP_TIMEOUT_MS)
+    timeout.mockRestore()
+    await held.finishAll()
+  })
+
+  it('do not wait for another channel’s', async () => {
+    // #given a held lookup in one channel
+    const {deps, held} = await setup()
+    const slow = heldLookup()
+    const first = typed(deps, inThread('t-9', 'here').message, slow.lookup)
+    const elsewhere = inThread('t-2', 'there').message
+    Object.assign(elsewhere.channel, {parentId: 'another-channel'})
+
+    // #when a mention arrives in another one
+    start(typed(deps, elsewhere))
+
+    // #then it runs
+    await held.started(1)
+    expect(held.turn(0).prompt).toContain('there')
+    await slow.answer()
+    start(first)
     await held.finishAll()
   })
 })

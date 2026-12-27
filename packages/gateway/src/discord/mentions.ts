@@ -22,12 +22,15 @@
 import type {Guild, Message} from 'discord.js'
 
 import type {BindingsStore} from '../bindings/store.js'
+import type {RepoBinding} from '../bindings/types.js'
 import type {RunMentionDeps} from '../execute/run.js'
 import type {GatewayLogger} from './client.js'
 import {toErrorMessage} from '@fro-bot/runtime'
 import {PermissionFlagsBits} from 'discord.js'
 import {Effect} from 'effect'
 import {runMention} from '../execute/run.js'
+import {unlessAborted} from '../execute/session-store.js'
+import {inArrivalOrder} from '../execute/waiting-line.js'
 import {sendMessage} from './io.js'
 
 // ---------------------------------------------------------------------------
@@ -48,6 +51,14 @@ export interface MentionDeps {
   readonly run: RunMentionDeps
   readonly logger: GatewayLogger
 }
+
+/** How long a mention's lookups may take, which is also how long they can hold back the mentions after it. */
+export const LOOKUP_TIMEOUT_MS = 10_000
+
+const LOOKUP_FAILED_REPLY = 'Something went wrong looking up this channel. Please try again.'
+
+/** Keys the per-channel order of mentions, apart from the order of admissions that `runMention` enters. */
+const mentionOrder = {}
 
 // ---------------------------------------------------------------------------
 // Authorization gate
@@ -115,9 +126,37 @@ export function handleMention(message: Message, botUserId: string, deps: Mention
   // A thread has no binding or permissions of its own: both are its parent channel's.
   const channelId = message.channel.isThread() ? message.channel.parentId : message.channel.id
 
+  /** The repo to run in, or the reply that says why not. */
+  const lookUp = async (guild: Guild): Promise<RepoBinding | string> => {
+    // ── Step 2: Trigger authorization gate ──────────────────────────────
+    const authorized = await userIsAuthorized(guild, message.author.id, triggerRoleId, logger)
+    if (authorized === false) {
+      logger.info({userId: message.author.id}, 'mention: unauthorized user')
+      return 'You are not authorized to run tasks here.'
+    }
+
+    // ── Step 3: Binding lookup ───────────────────────────────────────────
+    const bindingResult =
+      channelId === null ? {success: true as const, data: null} : await bindingsStore.getBindingByChannelId(channelId)
+
+    if (bindingResult.success === false) {
+      // Store error — fail safely without leaking internal details.
+      logger.error({channelId, err: bindingResult.error.message}, 'mention: binding store error')
+      return LOOKUP_FAILED_REPLY
+    }
+
+    if (bindingResult.data === null) {
+      // No binding — channel not connected to a repo.
+      return 'This channel is not bound to a repository. Use `/fro-bot add-project` first.'
+    }
+
+    const binding = bindingResult.data
+    logger.info({channelId, repo: `${binding.owner}/${binding.repo}`}, 'mention: binding found')
+    return binding
+  }
+
   return Effect.tryPromise({
     try: async () => {
-      // ── Step 2: Trigger authorization gate ──────────────────────────────
       // Guild is always present for guild channel messages; narrowing is defensive.
       const guild = message.guild
       if (guild === null) {
@@ -125,42 +164,22 @@ export function handleMention(message: Message, botUserId: string, deps: Mention
         return
       }
 
-      const authorized = await userIsAuthorized(guild, message.author.id, triggerRoleId, logger)
-      if (authorized === false) {
-        logger.info({userId: message.author.id}, 'mention: unauthorized user')
-        await sendMessage(message, {content: 'You are not authorized to run tasks here.'}, logger)
-        return
-      }
-
-      // ── Step 3: Binding lookup ───────────────────────────────────────────
-      const bindingResult =
-        channelId === null ? {success: true as const, data: null} : await bindingsStore.getBindingByChannelId(channelId)
-
-      if (bindingResult.success === false) {
-        // Store error — fail safely without leaking internal details.
-        logger.error({channelId, err: bindingResult.error.message}, 'mention: binding store error')
-        await sendMessage(message, {content: 'Something went wrong looking up this channel. Please try again.'}, logger)
-        return
-      }
-
-      if (bindingResult.data === null) {
-        // No binding — channel not connected to a repo.
-        await sendMessage(
-          message,
-          {content: 'This channel is not bound to a repository. Use `/fro-bot add-project` first.'},
-          logger,
-        )
-        return
-      }
-
-      const binding = bindingResult.data
-      logger.info({channelId, repo: `${binding.owner}/${binding.repo}`}, 'mention: binding found')
-
-      // ── Steps 4–12: Execution lifecycle ─────────────────────────────────
-      // runMention owns: concurrency gate → ensure-clone → readyz → lock → run-state → execution.
-      // Passing the raw binding; the engine derives the canonical session directory from owner/repo and never
-      // uses the stored workspacePath as an OpenCode directory.
-      await runMention(message, binding, runDeps)
+      // Lookups run at once; what follows them takes its turn, so mentions are admitted in the order they arrived.
+      const found = unlessAborted(lookUp(guild), AbortSignal.timeout(LOOKUP_TIMEOUT_MS))
+      found.catch(() => {})
+      let handedOn: Promise<unknown> = Promise.resolve()
+      await inArrivalOrder(mentionOrder, channelId ?? message.channel.id, async () => {
+        const answer = (await found) ?? LOOKUP_FAILED_REPLY
+        // ── Steps 4–12: Execution lifecycle ───────────────────────────────
+        // runMention owns: concurrency gate → ensure-clone → readyz → lock → run-state → execution. It gets the raw
+        // binding, and never uses the stored workspacePath as an OpenCode directory. Not awaited here: its admission
+        // is entered before this turn ends.
+        handedOn =
+          typeof answer === 'string'
+            ? sendMessage(message, {content: answer}, logger)
+            : runMention(message, answer, runDeps)
+      })
+      await handedOn
     },
     catch: (error: unknown) => (error instanceof Error ? error : new Error(String(error))),
   })
