@@ -108,6 +108,7 @@ import {
   joinWaiting,
   QUEUED_REPLY,
 } from './waiting-line.js'
+import {createWebMirror, holdTerminal} from './web-mirror.js'
 
 // ---------------------------------------------------------------------------
 // Public interfaces
@@ -190,10 +191,9 @@ export interface RunMentionDeps {
   readonly createQuestionOnRegistered?: (context: QuestionTransportContext) => (request: QuestionAskedRequest) => void
   /**
    * Builds the per-run hook that announces a newly registered approval on the run's operator stream (open frame
-   * plus the settle renderer), the approval analog of `createQuestionOnRegistered`. Used only when the run raises
-   * its approvals through the Discord transport: a launch that supplies its own `createApprovalOnPending` (web)
-   * announces for itself. Runs after the registry holds the entry and before the Discord card is posted. Absent:
-   * a Discord run's approvals still register and are decidable in Discord, just not visible to the dashboard.
+   * plus the settle renderer), the approval analog of `createQuestionOnRegistered`. Runs after the registry holds the
+   * entry and before the Discord card is posted. Absent: approvals still register and are decidable in Discord, just
+   * not visible to the dashboard.
    */
   readonly createApprovalOnRegistered?: (context: ApprovalAnnounceContext) => (request: PermissionRequest) => void
   /**
@@ -239,6 +239,8 @@ export interface RunMentionDeps {
    * subscribe, shutdown, or abortSubscription on the manager.
    */
   readonly runObserver?: {readonly observe: (runState: RunState) => Promise<void>}
+  /** Streams a turn's output to its web subscribers. Absent when the operator web surface is off. */
+  readonly observeRunOutput?: (runId: string, text: string, options?: {readonly final?: boolean}) => void
   /**
    * Ensure the workspace checkout exists for the given owner/repo.
    * Called after the concurrency gate acquires a slot, before readyz/execution.
@@ -723,11 +725,23 @@ export function getInFlightRuns(): ReadonlySet<Promise<void>> {
 
 /** Run `task` on a slot it already holds, in the in-flight set until it settles. The promise never rejects. */
 async function startRunOnHeldSlot(task: RunTask, failureMessage: string): Promise<void> {
-  const runPromise = executeWorkOnHeldSlot(task).catch((error: unknown) => {
+  // A turn shown on the web ends its stream with what the thread was told, so its terminal status waits for that.
+  const web = task.request.web?.shown() === true ? task.request.web : undefined
+  const observer = task.deps.runObserver
+  const held = web === undefined || observer === undefined ? undefined : holdTerminal(observer)
+  const run = executeWorkOnHeldSlot(
+    held === undefined ? task : {...task, deps: {...task.deps, runObserver: held}},
+  ).catch((error: unknown) => {
     task.deps.logger.error(
       {channelId: task.request.channelId, runId: task.runId, err: toErrorMessage(error)},
       failureMessage,
     )
+  })
+  const runPromise = run.finally(async () => {
+    web?.finish()
+    await held?.release().catch((error: unknown) => {
+      task.deps.logger.warn({runId: task.runId, err: errorNameOf(error)}, 'run: runObserver.observe failed')
+    })
   })
   inFlightRuns.add(runPromise)
   // eslint-disable-next-line no-void
@@ -1258,15 +1272,11 @@ async function executeWorkOnHeldSlot(task: RunTask): Promise<void> {
 
     // ── Provenance delivery helpers ─────────────────────────────────────────────────
     // `provenanceLine` is deterministic and code-generated (never written by the model).
-    // It must reach EVERY final reply on EVERY transport. The reply sink's buffer
-    // (append/flush) is the one delivery channel guaranteed on both surfaces: Discord's
-    // flush() posts the buffer, and the web ReplySink's flush() is its ONLY final-answer
-    // channel (its send() is a no-op — see web-sinks.ts). Appending into the buffer
-    // BEFORE flush() (or before reading `buffered()` as `finalText`) guarantees delivery
-    // without any transport-specific code. Separately, `withProvenanceLine` appends the
-    // same text to the literal failure-note strings (`userMessage`/`quarantineMessage`)
-    // that Discord delivers via `resolveToFailure`/`send` — a channel the web transport
-    // does not use (its resolveToFailure/send are no-ops), so it needs no such handling.
+    // It must reach EVERY final reply. The reply sink's buffer (append/flush) is the delivery channel: flush() posts
+    // the buffer in the thread, and what is appended is shown on the web too. Appending into the buffer BEFORE flush()
+    // (or before reading `buffered()` as `finalText`) guarantees delivery. Separately, `withProvenanceLine` appends the
+    // same text to the literal failure-note strings (`userMessage`/`quarantineMessage`) delivered via
+    // `resolveToFailure`/`send`.
     let provenanceLineAppended = false
     function appendProvenanceLineToBuffer(): void {
       if (provenanceLine === undefined || provenanceLineAppended) return
@@ -1325,10 +1335,7 @@ async function executeWorkOnHeldSlot(task: RunTask): Promise<void> {
       // a client timeout or maintenance-hold, which point nowhere useful for the operator to click.
       // Only the Discord transport gets it - a web launch has no button surface and persists
       // `checkoutPreparation` alone (see `buildRecoverEntryButton`'s own doc comment).
-      const components =
-        request.surface === 'discord' && replyText.endsWith(RECOVER_SUFFIX)
-          ? [buildRecoverEntryButton({channelId})]
-          : undefined
+      const components = replyText.endsWith(RECOVER_SUFFIX) ? [buildRecoverEntryButton({channelId})] : undefined
       await request.replySink
         .send('thread', components === undefined ? {content: replyText} : {content: replyText, components})
         .catch((error: unknown) => {
@@ -1717,20 +1724,13 @@ async function executeWorkOnHeldSlot(task: RunTask): Promise<void> {
       // ── Execute prompt via OpenCode ─────────────────────────────────────────────────────────────────────────────────────────
 
       // Built before the server starts: a prompt that cannot be built needs no server.
-      const promptText =
-        request.promptBuilder === undefined
-          ? buildDiscordPrompt({
-              messageText: request.promptText,
-              owner: binding.owner,
-              repo: binding.repo,
-              botUserId,
-              persona,
-            })
-          : request.promptBuilder({
-              messageText: request.promptText,
-              owner: binding.owner,
-              repo: binding.repo,
-            })
+      const promptText = buildDiscordPrompt({
+        messageText: request.promptText,
+        owner: binding.owner,
+        repo: binding.repo,
+        botUserId,
+        persona,
+      })
 
       // ── Checkout provenance for the agent — engine-level insertion ─────────────────
       // Appended here, AFTER whichever prompt builder just ran (Discord's or a custom
@@ -1798,17 +1798,9 @@ async function executeWorkOnHeldSlot(task: RunTask): Promise<void> {
         // ── Approval coordinator — per-run, wired to the program-scoped registry ──
         const approvalDeadlineMs = computeApprovalDeadlineMs(remainingBudgetMs)
 
-        // ── Approval transport selection ──────────────────────────────────────────
-        //
-        // The engine's onPending hook is the transport-neutral extension point.
-        // When the request carries a `createApprovalOnPending` factory (e.g. a web
-        // transport), the engine calls it with all engine-owned context and uses
-        // the returned callback. When absent (the default for Discord), the engine
-        // constructs the Discord approval transport.
-        //
-        // The factory shape ensures the web transport receives canonical directory,
-        // deadline, runId/repo, registry, and postReply factory — without the
-        // transport duplicating engine internals or using stale binding paths.
+        // ── Approval transport ────────────────────────────────────────────────────
+        // Every run posts its approvals in its thread, and announces each to its web stream once registered
+        // (`createApprovalOnRegistered`). One registry entry, so the first answer from either side wins.
         //
         // AbortSignal.timeout(10_000) avoids the dangling-timer leak from the old
         // Promise.race approach. AbortSignal.timeout is self-cleaning.
@@ -1822,43 +1814,31 @@ async function executeWorkOnHeldSlot(task: RunTask): Promise<void> {
         const upstreamReplyFactory: PostReplyFactory = createPostReplyFactoryV2(client)
         const postReplyFactory = scopeAlwaysToRun(upstreamReplyFactory, runGrants)
 
-        // ── Approval transport selection — resolved before coordinator creation ──────
-        // `resolvedApprovalOnPending` is resolved first. If the factory throws, the outer
-        // catch handles it; the inner try/finally (which calls coordinator.dispose) is never
-        // entered, so there is no risk of accessing an uninitialized coordinator.
-        const resolvedApprovalOnPending: (req: PermissionRequest) => void =
-          request.createApprovalOnPending === undefined
-            ? createDiscordApprovalOnPending({
-                approvalRegistry,
-                replySink,
-                threadId,
-                runId,
-                onRegistered: deps.createApprovalOnRegistered?.({approvalRegistry, runId, repo}),
-                directory: sessionDirectory,
-                approvalDeadlineMs,
-                onDeadlineSettled: async () => {
-                  // markVisibleOutputSent AFTER the send succeeds so flush() still
-                  // adds _(no output)_ if the send fails (user needs the fallback).
-                  const deadlineResult = await replySink.send('thread', {
-                    content: 'Approval timed out — the task could not continue.',
-                  })
-                  const dr = deadlineResult as {success?: boolean} | undefined
-                  if (dr?.success === true) {
-                    replySink.markVisibleOutputSent()
-                  }
-                },
-                postReplyFactory,
-                logger,
-              })
-            : request.createApprovalOnPending({
-                approvalRegistry,
-                directory: sessionDirectory,
-                approvalDeadlineMs,
-                runId,
-                repo,
-                replySink,
-                postReplyFactory,
-              })
+        // ── Resolved before coordinator creation ──────
+        // If the announce hook throws here, the outer catch handles it; the inner try/finally (which calls
+        // coordinator.dispose) is never entered, so there is no risk of accessing an uninitialized coordinator.
+        const resolvedApprovalOnPending: (req: PermissionRequest) => void = createDiscordApprovalOnPending({
+          approvalRegistry,
+          replySink,
+          threadId,
+          runId,
+          onRegistered: deps.createApprovalOnRegistered?.({approvalRegistry, runId, repo}),
+          directory: sessionDirectory,
+          approvalDeadlineMs,
+          onDeadlineSettled: async () => {
+            // markVisibleOutputSent AFTER the send succeeds so flush() still
+            // adds _(no output)_ if the send fails (user needs the fallback).
+            const deadlineResult = await replySink.send('thread', {
+              content: 'Approval timed out — the task could not continue.',
+            })
+            const dr = deadlineResult as {success?: boolean} | undefined
+            if (dr?.success === true) {
+              replySink.markVisibleOutputSent()
+            }
+          },
+          postReplyFactory,
+          logger,
+        })
 
         const coordinator = createPermissionCoordinator({
           logger,
@@ -1917,7 +1897,7 @@ async function executeWorkOnHeldSlot(task: RunTask): Promise<void> {
                 logger,
                 registry: deps.questionRegistry,
                 effects: createQuestionEffectsV2({client, forms: v2Forms}),
-                scopeId: request.surface === 'discord' ? threadId : runId,
+                scopeId: threadId === '' ? runId : threadId,
                 runId,
                 computeDeadlineMs: () =>
                   computeApprovalDeadlineMs(Math.max(0, runTimeoutMs - (Date.now() - runStartMs))),
@@ -1948,7 +1928,7 @@ async function executeWorkOnHeldSlot(task: RunTask): Promise<void> {
               statusSink.setBusy(busy)
             },
             // A thread and its session share an identity. Web runs have no thread and create their own session.
-            sessionId: request.surface === 'discord' && threadId !== '' ? `ses_discord_${threadId}` : undefined,
+            sessionId: threadId === '' ? undefined : `ses_discord_${threadId}`,
             onSessionTitle: request.onSessionTitle,
             newSession:
               fetchNewSession === undefined ? undefined : async () => fetchNewSession(request.messageIds ?? []),
@@ -2768,6 +2748,14 @@ async function admit(
   // notices. None for a request the full line is about to refuse.
   const willBeRefused = slotResult !== 'ok' && queue.isFull(channelId)
   const threadId = willBeRefused ? '' : await openThread(request, repo, logger)
+  // A web launch that cannot have its thread is refused, and leaves no record.
+  if (threadId === null && request.surface === 'web') {
+    if (slotResult === 'ok') {
+      concurrency.release(channelId)
+      startQueuedIfIdle(deps, channelId)
+    }
+    return {accepted: false, reason: 'thread-unavailable'}
+  }
 
   const runId = request.runId !== undefined && request.runId !== '' ? request.runId : crypto.randomUUID()
   const now = new Date().toISOString()
@@ -3028,6 +3016,198 @@ async function failAdmittedRun(
 /** Discord's error code for a channel that does not exist. */
 const UNKNOWN_CHANNEL_CODE = 10_003
 
+/** A turn in a thread of a bound channel, asked for by a mention or from the web. */
+export interface ThreadTurn {
+  readonly binding: RepoBinding
+  /** The bound channel: the line the turn waits in. */
+  readonly channelId: string
+  /** The request, without the bot mention. */
+  readonly promptText: string
+  readonly surface: 'discord' | 'web'
+  readonly requester: LaunchWorkRequest['requester']
+  readonly sender: string
+  readonly runId?: string
+  readonly guildId: string | undefined
+  readonly persistOperatorPrompt?: boolean
+  readonly existingThread: AnyThreadChannel | null
+  /** Creates the turn's thread under `name`. Called only when there is no `existingThread`. */
+  readonly openThread: (name: string) => Promise<AnyThreadChannel>
+  /** The message the turn is about, which reactions and replies go to. A web launch's new thread has none until opened. */
+  readonly source: () => Message | undefined
+  /** The request's own messages in an existing thread: not part of its history. */
+  readonly messageIds: readonly string[]
+  readonly client: () => Message['client']
+}
+
+/**
+ * The launch request for a turn in a thread. Until the thread exists, only replies to the source message reach Discord.
+ * What reaches Discord is also shown on the web, for a turn the web asked for or joined.
+ */
+export function createThreadRequest(turn: ThreadTurn, deps: RunMentionDeps): LaunchWorkRequest {
+  const {binding, channelId, existingThread} = turn
+  const {logger} = deps
+  const runId = turn.runId ?? crypto.randomUUID()
+  const web = createWebMirror((text, options) => deps.observeRunOutput?.(runId, text, options))
+  if (turn.surface === 'web') web.show()
+  const react = (state: Parameters<StatusSink['setReaction']>[0]): void => {
+    const source = turn.source()
+    // eslint-disable-next-line no-void
+    if (source !== undefined) void setRunReaction(source, state, logger)
+  }
+  // ── Deferred proxy sinks ──────────────────────────────────────────────────
+  // Before the thread exists, proxy sinks route 'source' sends to the message
+  // and no-op everything else. After threadFactory runs, real sinks take over.
+  let realStatusSink: StatusSink | null = null
+  let realReplySink: ReplySink | null = null
+  let setThreadTitle: ((title: string) => void) | null = null
+  let openedThreadId: string | undefined
+
+  const statusSink: StatusSink = {
+    noteActivity: (summary: string) => {
+      realStatusSink?.noteActivity(summary)
+    },
+    setBusy: (busy: boolean) => {
+      realStatusSink?.setBusy(busy)
+    },
+    resolveToAnswer: async (text: string) => {
+      if (realStatusSink !== null) return realStatusSink.resolveToAnswer(text)
+      return {transition: 'delegated' as const}
+    },
+    resolveToFailure: async (note: string) => {
+      if (realStatusSink === null) return {transition: 'delegated' as const}
+      const result = await realStatusSink.resolveToFailure(note)
+      // Edited into the status message, so no send will carry it.
+      if (result.transition === 'handled') web.notice(note)
+      return result
+    },
+    dispose: async () => {
+      if (realStatusSink !== null) await realStatusSink.dispose()
+    },
+    setReaction: react,
+  }
+
+  const replySink: ReplySink = {
+    send: async (target, options) => {
+      // Cards (approvals, questions) have their own frames on the web.
+      if (options.content !== undefined && options.embeds === undefined) web.notice(options.content)
+      const source = turn.source()
+      if (target === 'source' && source !== undefined) return sendMessage(source, options, logger)
+      if (realReplySink !== null) return realReplySink.send(target, options)
+      return undefined
+    },
+    append: (text: string) => {
+      web.append(text)
+      realReplySink?.append(text)
+    },
+    flush: async options => {
+      if (realReplySink !== null) return realReplySink.flush(options)
+      return undefined
+    },
+    buffered: () => realReplySink?.buffered() ?? '',
+    hasVisibleOutput: () => realReplySink?.hasVisibleOutput() ?? false,
+    markVisibleOutputSent: () => {
+      realReplySink?.markVisibleOutputSent()
+    },
+    markVisibleOutputPending: () => {
+      if (realReplySink !== null) return realReplySink.markVisibleOutputPending()
+      return (_delivered: boolean) => {
+        /* no-op settle handle — thread not yet created */
+      }
+    },
+  }
+
+  // Called by the engine at admission, before the run record. The engine never imports Discord types.
+  const threadFactory: LaunchWorkRequest['threadFactory'] = async () => {
+    // A thread the turn was asked for in keeps its name.
+    if (existingThread !== null) return openSinks(existingThread)
+    let rawThread: AnyThreadChannel
+    const createdName = `fro-bot: ${binding.repo}`
+    try {
+      rawThread = await turn.openThread(createdName)
+    } catch (threadError) {
+      return {ok: false, error: String(threadError)}
+    }
+
+    setThreadTitle = createThreadTitler({thread: rawThread, createdName, logger})
+    openedThreadId = rawThread.id
+    return openSinks(rawThread)
+  }
+
+  /** The sinks of the run's thread: the one the mention was made in, or the one just created for it. */
+  function openSinks(rawThread: AnyThreadChannel): {
+    readonly ok: true
+    readonly threadId: string
+  } {
+    const thread: SinkThread = rawThread
+
+    // Initialize real StatusSink wrapping createStatusController
+    const statusController = createStatusController({
+      thread: rawThread,
+      mode: deps.statusMode,
+      logger,
+    })
+    realStatusSink = {
+      noteActivity: (summary: string) => statusController.noteActivity(summary),
+      setBusy: (busy: boolean) => statusController.setBusy(busy),
+      resolveToAnswer: async (text: string) => statusController.resolveToAnswer(text),
+      resolveToFailure: async (note: string) => statusController.resolveToFailure(note),
+      dispose: async () => statusController.dispose(),
+      setReaction: react,
+    }
+
+    // Initialize real ReplySink wrapping createDiscordStreamSink + sendMessage
+    const streamSink = createDiscordStreamSink(thread, {logger})
+    realReplySink = {
+      send: async (_target, options) => sendMessage(rawThread, options, logger),
+      append: (text: string) => streamSink.append(text),
+      flush: async options => streamSink.flush(options),
+      buffered: () => streamSink.buffered(),
+      hasVisibleOutput: () => streamSink.hasVisibleOutput(),
+      markVisibleOutputSent: () => streamSink.markVisibleOutputSent(),
+      markVisibleOutputPending: () => streamSink.markVisibleOutputPending(),
+    }
+
+    return {ok: true, threadId: rawThread.id}
+  }
+
+  // Whether the thread was deleted, or locked, while the request waited. Anything else is no reason to drop it.
+  const threadGone = async (): Promise<boolean> => {
+    const threadId = openedThreadId ?? existingThread?.id
+    if (threadId === undefined) return false
+    try {
+      const channel = await turn.client().channels.fetch(threadId, {force: true})
+      return channel === null || (channel.isThread() && channel.locked === true)
+    } catch (error: unknown) {
+      return typeof error === 'object' && error !== null && 'code' in error && error.code === UNKNOWN_CHANNEL_CODE
+    }
+  }
+
+  return {
+    promptText: turn.promptText,
+    channelId,
+    guildId: turn.guildId,
+    surface: turn.surface,
+    binding,
+    requester: turn.requester,
+    runId,
+    ...(turn.persistOperatorPrompt === undefined ? {} : {persistOperatorPrompt: turn.persistOperatorPrompt}),
+    statusSink,
+    replySink,
+    threadFactory,
+    threadGone,
+    web,
+    sender: turn.sender,
+    ...(existingThread === null
+      ? {onSessionTitle: (title: string) => setThreadTitle?.(title)}
+      : {
+          threadId: existingThread.id,
+          messageIds: turn.messageIds,
+          newSession: async (requestMessageIds: readonly string[]) =>
+            startSessionFromThread(existingThread, {botUserId: deps.botUserId, requestMessageIds, logger}),
+        }),
+  }
+}
+
 /**
  * Thin Discord adapter for mention-triggered runs.
  *
@@ -3083,163 +3263,23 @@ export async function runMention(message: Message, binding: RepoBinding, deps: R
     return
   }
 
-  // ── Deferred proxy sinks ──────────────────────────────────────────────────
-  // Before the thread exists, proxy sinks route 'source' sends to the message
-  // and no-op everything else. After threadFactory runs, real sinks take over.
-  let realStatusSink: StatusSink | null = null
-  let realReplySink: ReplySink | null = null
-  let setThreadTitle: ((title: string) => void) | null = null
-  let openedThreadId: string | undefined
-
-  const statusSink: StatusSink = {
-    noteActivity: (summary: string) => {
-      realStatusSink?.noteActivity(summary)
+  const request = createThreadRequest(
+    {
+      binding,
+      channelId,
+      promptText: strippedPrompt,
+      surface: 'discord',
+      requester: {kind: 'discord-user', userId: message.author.id},
+      sender: message.member?.displayName ?? message.author.displayName,
+      guildId: message.guild?.id,
+      existingThread,
+      openThread: async name => message.startThread({name}),
+      source: () => message,
+      messageIds: [message.id],
+      client: () => message.client,
     },
-    setBusy: (busy: boolean) => {
-      realStatusSink?.setBusy(busy)
-    },
-    resolveToAnswer: async (text: string) => {
-      if (realStatusSink !== null) return realStatusSink.resolveToAnswer(text)
-      return {transition: 'delegated' as const}
-    },
-    resolveToFailure: async (note: string) => {
-      if (realStatusSink !== null) return realStatusSink.resolveToFailure(note)
-      return {transition: 'delegated' as const}
-    },
-    dispose: async () => {
-      if (realStatusSink !== null) await realStatusSink.dispose()
-    },
-    setReaction: state => {
-      // eslint-disable-next-line no-void
-      void setRunReaction(message, state, logger)
-    },
-  }
-
-  const replySink: ReplySink = {
-    send: async (target, options) => {
-      if (target === 'source') return sendMessage(message, options, logger)
-      if (realReplySink !== null) return realReplySink.send(target, options)
-      return undefined
-    },
-    append: (text: string) => {
-      realReplySink?.append(text)
-    },
-    flush: async options => {
-      if (realReplySink !== null) return realReplySink.flush(options)
-      return undefined
-    },
-    buffered: () => realReplySink?.buffered() ?? '',
-    hasVisibleOutput: () => realReplySink?.hasVisibleOutput() ?? false,
-    markVisibleOutputSent: () => {
-      realReplySink?.markVisibleOutputSent()
-    },
-    markVisibleOutputPending: () => {
-      if (realReplySink !== null) return realReplySink.markVisibleOutputPending()
-      return (_delivered: boolean) => {
-        /* no-op settle handle — thread not yet created */
-      }
-    },
-  }
-
-  // ── Thread factory ────────────────────────────────────────────────────────
-  // Called by the engine after readyz passes, before lock acquisition.
-  // Creates the Discord thread, initializes real sinks, returns the thread ID.
-  // The engine never imports Discord types — it only calls this opaque factory.
-  const threadFactory: LaunchWorkRequest['threadFactory'] = async () => {
-    // The thread a mention was made in keeps its name.
-    if (existingThread !== null) return openSinks(existingThread)
-    let rawThread: Awaited<ReturnType<Message['startThread']>>
-    const createdName = `fro-bot: ${binding.repo}`
-    try {
-      rawThread = await message.startThread({name: createdName})
-    } catch (threadError) {
-      return {ok: false, error: String(threadError)}
-    }
-
-    setThreadTitle = createThreadTitler({thread: rawThread, createdName, logger})
-    openedThreadId = rawThread.id
-    return openSinks(rawThread)
-  }
-
-  /** The sinks of the run's thread: the one the mention was made in, or the one just created for it. */
-  function openSinks(rawThread: AnyThreadChannel): {
-    readonly ok: true
-    readonly threadId: string
-  } {
-    const thread: SinkThread = rawThread
-
-    // Initialize real StatusSink wrapping createStatusController
-    const statusController = createStatusController({
-      thread: rawThread,
-      mode: deps.statusMode,
-      logger,
-    })
-    realStatusSink = {
-      noteActivity: (summary: string) => statusController.noteActivity(summary),
-      setBusy: (busy: boolean) => statusController.setBusy(busy),
-      resolveToAnswer: async (text: string) => statusController.resolveToAnswer(text),
-      resolveToFailure: async (note: string) => statusController.resolveToFailure(note),
-      dispose: async () => statusController.dispose(),
-      setReaction: state => {
-        // eslint-disable-next-line no-void
-        void setRunReaction(message, state, logger)
-      },
-    }
-
-    // Initialize real ReplySink wrapping createDiscordStreamSink + sendMessage
-    const streamSink = createDiscordStreamSink(thread, {logger})
-    realReplySink = {
-      send: async (target, options) => {
-        if (target === 'source') return sendMessage(message, options, logger)
-        return sendMessage(rawThread, options, logger)
-      },
-      append: (text: string) => streamSink.append(text),
-      flush: async options => streamSink.flush(options),
-      buffered: () => streamSink.buffered(),
-      hasVisibleOutput: () => streamSink.hasVisibleOutput(),
-      markVisibleOutputSent: () => streamSink.markVisibleOutputSent(),
-      markVisibleOutputPending: () => streamSink.markVisibleOutputPending(),
-    }
-
-    return {ok: true, threadId: rawThread.id}
-  }
-
-  // Whether the thread was deleted, or locked, while the request waited. Anything else is no reason to drop it.
-  const threadGone = async (): Promise<boolean> => {
-    const threadId = openedThreadId ?? existingThread?.id
-    if (threadId === undefined) return false
-    try {
-      const channel = await message.client.channels.fetch(threadId, {force: true})
-      return channel === null || (channel.isThread() && channel.locked === true)
-    } catch (error: unknown) {
-      return typeof error === 'object' && error !== null && 'code' in error && error.code === UNKNOWN_CHANNEL_CODE
-    }
-  }
-
-  // ── Build the LaunchWorkRequest ───────────────────────────────────────────
-  // promptText is the already-stripped prompt (mention removed, trimmed).
-  // The engine does not re-strip or re-validate.
-  const request: LaunchWorkRequest = {
-    promptText: strippedPrompt,
-    channelId,
-    guildId: message.guild?.id,
-    surface: 'discord',
-    binding,
-    requester: {kind: 'discord-user', userId: message.author.id},
-    statusSink,
-    replySink,
-    threadFactory,
-    threadGone,
-    sender: message.member?.displayName ?? message.author.displayName,
-    ...(existingThread === null
-      ? {onSessionTitle: (title: string) => setThreadTitle?.(title)}
-      : {
-          threadId: existingThread.id,
-          messageIds: [message.id],
-          newSession: async (requestMessageIds: readonly string[]) =>
-            startSessionFromThread(existingThread, {botUserId: deps.botUserId, requestMessageIds, logger}),
-        }),
-  }
+    deps,
+  )
 
   // ── Delegate to launchWork (the transport-agnostic front door) ────────────
   // Pre-thread acks (cap/queue) go via replySink.send('source', ...) which

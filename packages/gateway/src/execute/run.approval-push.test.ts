@@ -16,7 +16,6 @@ import {
   mockRuntime,
   setupHappyPath,
 } from './test-helpers.js'
-import {createWebApprovalOnPending} from '../web/operator/web-approval.js'
 import {createDedupeCache} from '../web/operator-push/dedupe-cache.js'
 import {createPushDispatcher} from '../web/operator-push/dispatcher.js'
 import {shouldNotify} from '../web/operator-push/trigger-policy.js'
@@ -133,21 +132,14 @@ describe('approval push — real dispatcher + real onPending', () => {
     expect(sent()[0]?.data).toEqual({type: 'approval', route: `/operator#${runId}`, runId})
   })
 
-  it('a web run: the push deep-links to the run, and the web transport still registers the approval', async () => {
-    // #given — the real web approval transport next to the real dispatcher
+  it('a web run: the push deep-links to the run, and the approval is registered like a Discord run’s', async () => {
+    // #given — a web run next to the real dispatcher
     const {launchWork} = await import('./run.js')
     setupHappyPath()
     const approvalRegistry = makeApprovalRegistry()
     const {dispatcher, sent} = makeRealDispatcher()
     fireApprovals([makeRequest('req-1')])
-    const request = {
-      ...makeInMemoryRequest(),
-      surface: 'web' as const,
-      createApprovalOnPending: createWebApprovalOnPending({
-        observeApproval: vi.fn(),
-        logger: {debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn()},
-      }),
-    }
+    const request = {...makeInMemoryRequest(), surface: 'web' as const}
 
     // #when
     await awaitLaunchWorkRun(launchWork, request, makeDeps({operatorPushDispatcher: dispatcher, approvalRegistry}))
@@ -156,7 +148,7 @@ describe('approval push — real dispatcher + real onPending', () => {
     // #then
     const runId = createdRunId()
     expect(sent()[0]?.data).toEqual({type: 'approval', route: `/operator#${runId}`, runId})
-    expect(approvalRegistry.register).toHaveBeenCalledWith(expect.objectContaining({approvalScopeId: runId}))
+    expect(approvalRegistry.register).toHaveBeenCalledWith(expect.objectContaining({runId}))
   })
 
   it('the same approvalId asked twice is one send; two approvals on one run are two sends', async () => {

@@ -57,7 +57,7 @@ import {editMessage} from '../discord/io.js'
 /**
  * Re-export `PostReplyFactory` from `launch-types.ts` for backwards compatibility.
  *
- * The canonical definition lives in `launch-types.ts` so `ApprovalTransportContext`
+ * The canonical definition lives in `launch-types.ts` so the launch types
  * can reference it without creating a circular import with this module.
  */
 export type {PostReplyFactory}

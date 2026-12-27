@@ -914,34 +914,36 @@ describe('GET /operator/runs — waiting overlay', () => {
     expect(statuses).toEqual({'run-q': 'queued', 'run-s': 'succeeded', 'run-f': 'failed', 'run-c': 'cancelled'})
   })
 
-  it('scopes Discord runs by thread id and web runs by run id', async () => {
-    // #given an entry registered under the thread id and one under a web run id
+  it('scopes every gateway run by its thread, and by its id only when it has none', async () => {
+    // #given
     const discord = makeRunState('acme', 'alpha', 'run-d', '2024-01-02T00:00:00Z', {
       surface: 'discord',
       thread_id: 'thread-9',
     })
-    const web = makeRunState('acme', 'alpha', 'run-w', '2024-01-01T00:00:00Z', {surface: 'web'})
-    // a Discord entry keyed by run id and a web entry keyed by a thread id must not match
-    const discordByRunId = makeRunState('acme', 'alpha', 'run-d2', '2024-01-03T00:00:00Z', {
-      surface: 'discord',
-      thread_id: 'thread-10',
-    })
-    const webByThreadId = makeRunState('acme', 'alpha', 'run-w2', '2024-01-04T00:00:00Z', {
+    const web = makeRunState('acme', 'alpha', 'run-w', '2024-01-04T00:00:00Z', {
       surface: 'web',
       thread_id: 'thread-11',
     })
+    const threadless = makeRunState('acme', 'alpha', 'run-old', '2024-01-01T00:00:00Z', {
+      surface: 'web',
+      thread_id: '',
+    })
+    const byRunId = makeRunState('acme', 'alpha', 'run-d2', '2024-01-03T00:00:00Z', {
+      surface: 'discord',
+      thread_id: 'thread-10',
+    })
 
     // #when
-    const statuses = await listStatuses([discord, web, discordByRunId, webByThreadId], {
-      approval: new Set(['thread-9', 'run-w', 'run-d2', 'thread-11']),
+    const statuses = await listStatuses([discord, web, threadless, byRunId], {
+      approval: new Set(['thread-9', 'thread-11', 'run-old', 'run-d2']),
     })
 
     // #then
     expect(statuses).toEqual({
       'run-d': 'waiting_for_approval',
       'run-w': 'waiting_for_approval',
+      'run-old': 'waiting_for_approval',
       'run-d2': 'running',
-      'run-w2': 'running',
     })
   })
 

@@ -29,8 +29,8 @@ function clampFieldValue(value: string): string {
 }
 
 /**
- * Shown on a card whose request the operator cannot see in full; the card then offers Deny only. The dashboard can't
- * decide a Discord run's approvals (it keys decisions by run id, Discord by thread), so rejecting is the only way out.
+ * Shown on a card whose request the operator cannot see in full; the card then offers Deny only. The request is one
+ * entry for both surfaces, so the dashboard can only reject it too.
  */
 const TOO_LONG_NOTE = 'Too long to show here, so it can only be rejected.'
 

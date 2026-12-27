@@ -32,14 +32,11 @@ export interface WaitingPredicates {
 // ---------------------------------------------------------------------------
 
 /**
- * Derives the approval scope id for a run. Discord runs are thread-scoped
- * (the approval flow keys on the thread); other surfaces key on the run id.
+ * Derives the approval scope id for a run. The gateway's runs (Discord and web) are turns in threads, and the approval
+ * flow keys on the thread; a run without one keys on its id.
  */
 export function scopeIdFor(runState: RunState): string {
-  if (runState.surface === 'discord') {
-    return runState.thread_id
-  }
-  return runState.run_id
+  return runState.surface !== 'github' && runState.thread_id !== '' ? runState.thread_id : runState.run_id
 }
 
 // ---------------------------------------------------------------------------

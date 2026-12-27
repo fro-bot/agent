@@ -77,7 +77,7 @@ describe('checkout provenance', () => {
     })
   })
 
-  it("the agent's prompt carries provenance on the Discord builder path (no request.promptBuilder)", async () => {
+  it("the agent's prompt carries provenance", async () => {
     // #given
     const {launchWork} = await import('./run.js')
     setupHappyPath()
@@ -92,23 +92,6 @@ describe('checkout provenance', () => {
     const promptText = mockRunOpenCodeCoreV2.mock.calls[0]?.[0]?.promptText as string
     expect(promptText).toContain('Checkout provenance')
     expect(promptText).toContain('Remote checked: default branch')
-  })
-
-  it("the agent's prompt carries provenance on a custom/web promptBuilder path — proves engine-level insertion", async () => {
-    // #given — a custom builder that returns fixed text unrelated to provenance
-    const {launchWork} = await import('./run.js')
-    setupHappyPath()
-    const request = {...makeInMemoryRequest(), promptBuilder: () => 'CUSTOM WEB PROMPT'}
-    const deps = makeDeps({update: makeUpdateFn('ready')})
-
-    // #when
-    await awaitLaunchWorkRun(launchWork, request, deps)
-
-    // #then — the engine appended provenance AFTER the custom builder ran; the builder
-    // itself never mentions provenance, so this proves the engine inserted it, not the builder.
-    const promptText = mockRunOpenCodeCoreV2.mock.calls[0]?.[0]?.promptText as string
-    expect(promptText).toContain('CUSTOM WEB PROMPT')
-    expect(promptText).toContain('Checkout provenance')
   })
 
   it('the final reply carries the deterministic checked-ready line on success (buffer channel — the ONLY channel the web transport uses)', async () => {

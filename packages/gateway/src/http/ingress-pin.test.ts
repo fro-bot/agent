@@ -266,6 +266,7 @@ function makeBrowserGuardStubDeps(): OperatorServerDeps {
     },
     // Provide getBindingByRepo and launchWorkDeps so the launch route is registered.
     getBindingByRepo: vi.fn(async () => ({success: true as const, data: null})),
+    webThreads: {openTurn: async () => ({kind: 'unavailable' as const})},
     launchWorkDeps: {
       coordinationConfig: {} as import('../execute/run.js').RunMentionDeps['coordinationConfig'],
       identity: 'stub-identity',

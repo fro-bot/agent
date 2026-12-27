@@ -335,13 +335,6 @@ describe('/fro-bot cancel — targeting', () => {
       'clear-queue',
     ],
     [
-      'a dashboard-launched run in the same repo',
-      BOUND_CHANNEL,
-      PLAIN_CHANNEL,
-      [makeRun({surface: 'web', thread_id: '', channelId: 'web:acme/widget'})],
-      'No run is executing',
-    ],
-    [
       'a run in another channel of the repo',
       BOUND_CHANNEL,
       PLAIN_CHANNEL,

@@ -22,6 +22,7 @@ import {
   senderName,
 } from '../execute/waiting-line.js'
 import {sendMessage} from './io.js'
+import {parseWebPrompt} from './web-prompt.js'
 
 /** One page, the most Discord returns at once. */
 export const HISTORY_MESSAGE_LIMIT = 100
@@ -79,10 +80,13 @@ function toEntry(message: Message, botUserId: string): string | null | 'empty' {
   const files = [...message.attachments.values()].map(file => `[attachment: ${file.name}]`)
   const body = [text, ...files].filter(part => part !== '').join(' ')
   if (body === '') return message.author.bot || message.stickers.size > 0 ? null : 'empty'
+  // A web launch's prompt is posted by the bot, in the operator's words.
+  const web = own ? parseWebPrompt(body) : null
+  const sender = web?.login ?? senderName(message.member?.displayName ?? message.author.displayName)
   // The `@` keeps a member who is named like the bot apart from it.
-  const name = own ? 'fro-bot (you)' : `@${senderName(message.member?.displayName ?? message.author.displayName)}`
+  const name = own && web === null ? 'fro-bot (you)' : `@${sender}`
   // Continuation lines are indented, so no message can pose as another entry or as the end of the history.
-  return `${name}: ${body.replaceAll('\n', '\n  ')}`
+  return `${name}: ${(web?.text ?? body).replaceAll('\n', '\n  ')}`
 }
 
 async function readEarlier(thread: AnyThreadChannel, options: ThreadSessionOptions) {

@@ -2006,7 +2006,7 @@ describe('launchWork — operator prompt persistence (contract 1.12.0)', () => {
   })
 
   it('with the opt-in, stores the prompt exactly as submitted, not the built or provenance-wrapped text', async () => {
-    // #given — a web-style request with a prompt builder that adds framing, and surrounding whitespace
+    // #given — a web request whose prompt has surrounding whitespace
     const {launchWork} = await import('./run.js')
     setupHappyPath()
     const submitted = '  fix the flaky test\n'
@@ -2014,8 +2014,6 @@ describe('launchWork — operator prompt persistence (contract 1.12.0)', () => {
       ...makeInMemoryRequest({promptText: submitted}),
       surface: 'web' as const,
       persistOperatorPrompt: true,
-      promptBuilder: (args: {readonly messageText: string; readonly owner: string; readonly repo: string}) =>
-        `Repository: ${args.owner}/${args.repo}\n\n${args.messageText}`,
     }
 
     // #when

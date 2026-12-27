@@ -89,6 +89,8 @@ export function joinWaiting(
       const {sender, ...waiting} = task.request
       const promptText = `${labelled(sender, waiting.promptText)}\n\n${labelled(request.sender, request.promptText)}`
       if (promptText.length > JOINED_PROMPT_MAX_LENGTH) return undefined
+      // A web launch that joins a turn asked for in Discord: show that turn to it.
+      if (request.surface === 'web') waiting.web?.show()
       const messageIds = [...(waiting.messageIds ?? []), ...(request.messageIds ?? [])]
       return {...task, request: {...waiting, promptText, messageIds}}
     },
@@ -111,6 +113,7 @@ export async function closeDropped(
 ): Promise<void> {
   const {coordinationConfig, identity, logger} = deps
   const threads = new Map<string, RunTask>()
+  const records: {readonly task: RunTask; readonly state: RunState}[] = []
   for (const task of tasks) {
     const {owner, repo} = task.request.binding
     try {
@@ -123,19 +126,27 @@ export async function closeDropped(
         task.adoptionEtag,
         toRuntimeLogger(logger),
       )
-      if (closed.success) await deps.runObserver?.observe(closed.data.state)
+      if (closed.success) records.push({task, state: closed.data.state})
       else logger.warn({runId: task.runId, err: closed.error.message}, 'waiting-line: record not closed')
     } catch (error: unknown) {
       logger.warn({runId: task.runId, err: toErrorMessage(error)}, 'waiting-line: record not closed')
     }
     if (task.threadId !== '') threads.set(task.threadId, task)
   }
-  if (notice === null) return
-  for (const task of threads.values()) {
+  for (const task of notice === null ? [] : threads.values()) {
     try {
-      await task.request.replySink.send('thread', {content: notice})
+      await task.request.replySink.send('thread', {content: notice ?? ''})
     } catch (error: unknown) {
       logger.warn({runId: task.runId, err: toErrorMessage(error)}, 'waiting-line: could not tell a thread')
+    }
+  }
+  // Told first: a run's web subscribers are closed by its terminal status.
+  for (const {task, state} of records) {
+    task.request.web?.finish()
+    try {
+      await deps.runObserver?.observe(state)
+    } catch (error: unknown) {
+      logger.warn({runId: task.runId, err: toErrorMessage(error)}, 'waiting-line: record not observed')
     }
   }
 }
