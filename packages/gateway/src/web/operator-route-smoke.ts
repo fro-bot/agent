@@ -52,6 +52,8 @@ export const EXPECTED_OPERATOR_ROUTES: readonly {readonly method: string; readon
   {method: 'GET', path: '/operator/session/csrf'},
   {method: 'GET', path: '/operator/session'},
   {method: 'GET', path: '/operator/repos'},
+  {method: 'GET', path: '/operator/repos/:owner/:repo/threads'},
+  {method: 'GET', path: '/operator/repos/:owner/:repo/threads/:threadId/messages'},
   {method: 'GET', path: '/operator/runs'},
   {method: 'POST', path: '/operator/runs'},
   {method: 'POST', path: '/operator/dispatch'},
@@ -190,7 +192,11 @@ function makeStubLaunchWorkDeps() {
 
 function makeStubWebThreads(): NonNullable<Parameters<typeof buildOperatorServerInputs>[0]['webThreads']> {
   // Registration only checks that the dep is present; no route is called here.
-  return {openTurn: async () => ({kind: 'unavailable' as const})}
+  return {
+    openTurn: async () => ({kind: 'unavailable' as const}),
+    list: async () => ({kind: 'unavailable' as const}),
+    read: async () => ({kind: 'unavailable' as const}),
+  }
 }
 
 function makeStubOperatorPush(): NonNullable<Parameters<typeof buildOperatorServerInputs>[0]['operatorPush']> {

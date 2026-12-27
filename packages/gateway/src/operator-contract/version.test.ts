@@ -6,7 +6,7 @@ describe('OPERATOR_CONTRACT_VERSION', () => {
     // #given the contract version constant
     // #when read at import time
     // #then it is exactly the pinned literal
-    expect(OPERATOR_CONTRACT_VERSION).toBe('1.16.0')
+    expect(OPERATOR_CONTRACT_VERSION).toBe('1.17.0')
   })
 
   it('is importable from the contract barrel', async () => {

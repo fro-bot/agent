@@ -125,6 +125,8 @@ const EXPECTED_OPERATOR_ROUTES_WITH_BROWSER_GUARD: readonly {method: string; pat
   {method: 'GET', path: '/operator/repos'},
   {method: 'GET', path: '/operator/runs'},
   {method: 'POST', path: '/operator/runs'},
+  {method: 'GET', path: '/operator/repos/:owner/:repo/threads'},
+  {method: 'GET', path: '/operator/repos/:owner/:repo/threads/:threadId/messages'},
   {method: 'POST', path: '/operator/dispatch'},
   {method: 'POST', path: '/operator/runs/:runId/approvals/:requestId/decision'},
   {method: 'POST', path: '/operator/runs/:runId/cancel'},
@@ -266,7 +268,11 @@ function makeBrowserGuardStubDeps(): OperatorServerDeps {
     },
     // Provide getBindingByRepo and launchWorkDeps so the launch route is registered.
     getBindingByRepo: vi.fn(async () => ({success: true as const, data: null})),
-    webThreads: {openTurn: async () => ({kind: 'unavailable' as const})},
+    webThreads: {
+      openTurn: async () => ({kind: 'unavailable' as const}),
+      list: async () => ({kind: 'unavailable' as const}),
+      read: async () => ({kind: 'unavailable' as const}),
+    },
     launchWorkDeps: {
       coordinationConfig: {} as import('../execute/run.js').RunMentionDeps['coordinationConfig'],
       identity: 'stub-identity',

@@ -180,7 +180,7 @@ The store distinguishes "nothing there" from "could not read it", for the same r
 
 `apps/workspace-agent/src/database-store.ts` handles the file in transit. Transfers are streamed and capped at 512 MiB. Before a database is offered for download, the workspace prunes it through the live server, stops that server, and removes anything a later server would resume or deliver: execution claims, background-job rows, queued inbox messages, and wake flags (`STORED_DATABASE_STATEMENTS` in `packages/runtime/src/agent/held-claims-v2.ts`). SQLite's `quick_check` then has to pass. A restored database is cleaned and checked again before its server starts, and a damaged one refuses the start instead of being replaced with an empty one.
 
-Within that database, a Discord thread is its session. Every run in a thread uses the session id `ses_discord_<thread id>`, so a new mention there continues the earlier conversation. Only a "not found" answer creates the session; any other read failure ends the run. Ownership records, "always" approval grants, and the reply all start empty each time. Web runs have no thread and create their own session. [[Operator Web Control Surface]] describes the shared line that orders these turns.
+Within that database, a Discord thread is its session. Every run in a thread uses the session id `ses_discord_<thread id>`, so a new mention there continues the earlier conversation. Only a "not found" answer creates the session; any other read failure ends the run. Ownership records, "always" approval grants, and the reply all start empty each time. A web run is a turn in a thread too: the one it names, or one it opens. [[Operator Web Control Surface]] describes the shared line that orders these turns.
 
 ## Session Operations
 

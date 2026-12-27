@@ -61,6 +61,7 @@ import {
   OPERATOR_LAUNCH_PROMPT_MAX_LENGTH,
   OPERATOR_LAUNCH_PROMPT_TOO_LONG,
 } from '../../operator-contract/launch-prompt.js'
+import {OPERATOR_DISCORD_UNAVAILABLE, OPERATOR_THREAD_CLOSED} from '../../operator-contract/threads.js'
 import {getOperatorAuthContext, registerOperatorRoute} from '../operator-route.js'
 import {notFoundResponse, rateLimitedResponse} from '../safe-response.js'
 import {IDEMPOTENCY_KEY_MAX_LENGTH, IDEMPOTENCY_MAX_ENTRIES, IDEMPOTENCY_TTL_MS} from './idempotency.js'
@@ -355,8 +356,8 @@ export function buildLaunchRoute(app: Hono, deps: LaunchRouteDeps): void {
         if (turn.kind !== 'ready') {
           deps.logger.warn({...logged, gate: `thread-${turn.kind}`}, 'launch: rejected — thread')
           if (turn.kind === 'not-found') return {status: 404, body: {error: 'not found'}}
-          if (turn.kind === 'closed') return {status: 409, body: {error: 'conflict', reason: 'thread-closed'}}
-          return {status: 503, body: {error: 'unavailable', reason: 'discord-unavailable'}}
+          if (turn.kind === 'closed') return {status: 409, body: {error: 'conflict', reason: OPERATOR_THREAD_CLOSED}}
+          return {status: 503, body: {error: 'unavailable', reason: OPERATOR_DISCORD_UNAVAILABLE}}
         }
 
         const admission = await launchWork(turn.request, deps.launchWorkDeps)
@@ -371,7 +372,7 @@ export function buildLaunchRoute(app: Hono, deps: LaunchRouteDeps): void {
           return {status: 503, body: {error: 'unavailable'}}
         }
         if (admission.reason === 'thread-unavailable') {
-          return {status: 503, body: {error: 'unavailable', reason: 'discord-unavailable'}}
+          return {status: 503, body: {error: 'unavailable', reason: OPERATOR_DISCORD_UNAVAILABLE}}
         }
         // The route already enforces the prompt bounds above; launchWork re-checks them.
         if (admission.reason === OPERATOR_LAUNCH_PROMPT_TOO_LONG) {

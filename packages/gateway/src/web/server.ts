@@ -76,6 +76,7 @@ import {buildPendingQuestionsRoute} from './operator/pending-questions-route.js'
 import {buildQuestionDecisionRoute} from './operator/question-decision-route.js'
 import {buildReposRoute} from './operator/repos-route.js'
 import {buildRunsRoute} from './operator/runs-route.js'
+import {buildThreadRoutes} from './operator/threads-route.js'
 import {
   badRequestResponse,
   notFoundResponse,
@@ -413,6 +414,8 @@ function isTrustedPeer(socketAddress: string | undefined, policy: OperatorIngres
  *   - GET /operator/session: when browser guard deps are set
  *   - GET /operator/repos: when browser guard + sessionStore + denylistCache + listBindings are set
  *   - GET /operator/runs: when browser guard + sessionStore + denylistCache + listBindings + runIndex are set
+ *   - GET /operator/repos/:owner/:repo/threads[/:threadId/messages]: when browser guard + denylistCache +
+ *     getBindingByRepo + webThreads are set
  *   - POST /operator/runs: when browser guard + sessionStore + denylistCache + getBindingByRepo + launchWorkDeps are set
  *   - POST /operator/dispatch: when browser guard + sessionStore + denylistCache + getBindingByRepo + dispatchWorkflow are set
  *   - GET /operator/runs/:runId/stream: when browser guard + sessionStore + denylistCache + bindingsLookup + runObservationManager + runIndex are set
@@ -917,6 +920,25 @@ export function buildOperatorApp(deps: OperatorServerDeps, config: OperatorServe
       logger: deps.logger,
       now: clock,
       webThreads: deps.webThreads,
+    })
+  }
+
+  // ── Thread routes ─────────────────────────────────────────────────────────
+  // The bound channel's threads and one thread's messages. Same gates as the launch route for the repository.
+  if (
+    browserGuardDeps !== undefined &&
+    deps.denylistCache !== undefined &&
+    deps.getBindingByRepo !== undefined &&
+    deps.webThreads !== undefined &&
+    deps.allowlist !== undefined &&
+    deps.auditLogger !== undefined
+  ) {
+    buildThreadRoutes(app, {
+      bindingsLookup: {getBindingByRepo: deps.getBindingByRepo},
+      denylistCache: deps.denylistCache,
+      webThreads: deps.webThreads,
+      logger: deps.logger,
+      now: deps.sessionDeps?.clock ?? (() => Date.now()),
     })
   }
 

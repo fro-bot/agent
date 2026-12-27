@@ -2398,7 +2398,11 @@ function makeFullPrivilegedDeps(sessionStore: Awaited<ReturnType<typeof createTe
     listBindings: async () => ({success: true, data: []}),
     getBindingByRepo: async () => ({success: true, data: null}),
     launchWorkDeps: makeStubLaunchWorkDeps(),
-    webThreads: {openTurn: async () => ({kind: 'unavailable' as const})},
+    webThreads: {
+      openTurn: async () => ({kind: 'unavailable' as const}),
+      list: async () => ({kind: 'unavailable' as const}),
+      read: async () => ({kind: 'unavailable' as const}),
+    },
     dispatchWorkflow: async (owner: string, repo: string) => ({outcome: 'accepted' as const, owner, repo}),
     approvalRegistry: makeStubApprovalRegistry(),
     questionRegistry: makeStubQuestionRegistry(),

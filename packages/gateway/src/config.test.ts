@@ -3907,7 +3907,7 @@ describe('operatorPush config', () => {
     const {OPERATOR_CONTRACT_VERSION} = await import('./operator-contract/index.js')
 
     // #when / #then
-    expect(OPERATOR_CONTRACT_VERSION).toBe('1.16.0')
+    expect(OPERATOR_CONTRACT_VERSION).toBe('1.17.0')
   })
 })
 
