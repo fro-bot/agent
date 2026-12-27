@@ -1361,9 +1361,9 @@ describe.skipIf(!hasBinary)('the workspace V2 servers against the real stock bin
       expect(withDatabase(left, waiting).result).toMatchObject({inbox: 1})
       expect(withDatabase(bytes, waiting).result).toMatchObject({inbox: 0, job: 0, owed: 0})
 
-      // #and the next prompt on it does not deliver the message
+      // #and the next prompt does not deliver the message, even on the copy that still holds it: the restore cleans too
       provider?.setHold(false)
-      const next = await startOn(workspace, bytes)
+      const next = await startOn(workspace, left)
       const created = provider?.requests().length ?? 0
       await promptAndSettle(workspace, next, session, 'after')
       const sent = provider?.requests().slice(created).join('\n') ?? ''

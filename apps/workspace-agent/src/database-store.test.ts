@@ -136,9 +136,14 @@ describe('an uploaded database', {timeout: SPAWN_TIMEOUT_MS}, () => {
     // #when the run starts
     const first = await store.restore('run-1', target)
 
-    // #then the database is in place and the upload is gone
+    // #then the database is in place, without what a server would resume or deliver, and the upload is gone
     expect(first).toBe('restored')
-    expect(readFileSync(target)).toEqual(bytes)
+    expect(rows(readFileSync(target), root)).toEqual({
+      sessions: [{time_suspended: null, resume_attempts: 0, doorbell: 0}],
+      inbox: 0,
+      job: 0,
+      kv: ['other'],
+    })
     expect(transferFiles(base)).toEqual([])
     expect(await store.restore('run-1', path.join(root, 'again.db'))).toBe('none')
   })
@@ -202,6 +207,17 @@ describe('an uploaded database', {timeout: SPAWN_TIMEOUT_MS}, () => {
     expect(await store.restore('run-old', path.join(root, 'old.db'))).toBe('none')
     expect(await store.restore('run-fresh', path.join(root, 'fresh.db'))).not.toBe('none')
     expect(await store.restore('run-new', path.join(root, 'new.db'))).not.toBe('none')
+  })
+
+  it('is not reported as damaged when it only cannot be cleaned: the restore fails', async () => {
+    const {root, store} = setup()
+    const source = runDatabase(root, 'source')
+    const db = new DatabaseSync(source)
+    db.exec("CREATE TRIGGER keep_jobs BEFORE DELETE ON job BEGIN SELECT RAISE(ABORT, 'no'); END")
+    db.close()
+    await upload(store, 'run-1', readFileSync(source))
+
+    await expect(store.restore('run-1', path.join(root, 'opencode.db'))).rejects.toThrow('could not be checked')
   })
 
   it('is removed when its run is removed', async () => {

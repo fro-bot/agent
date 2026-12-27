@@ -3,6 +3,7 @@
  * the test can act as soon as cleaning has finished.
  */
 
+import type {Readable} from 'node:stream'
 import type {Logger} from './types.js'
 
 import {
@@ -20,6 +21,7 @@ import os from 'node:os'
 import path from 'node:path'
 import process from 'node:process'
 import {DatabaseSync} from 'node:sqlite'
+import {buffer} from 'node:stream/consumers'
 
 import {afterEach, describe, expect, it, vi} from 'vitest'
 
@@ -64,7 +66,7 @@ afterEach(() => {
   for (const root of roots.splice(0)) rmSync(root, {recursive: true, force: true})
 })
 
-function setup() {
+function setup(identity: {readonly uid: number; readonly gid: number} = {uid: 4242, gid: 4343}) {
   const root = mkdtempSync(path.join(os.tmpdir(), 'ws-dbrace-'))
   roots.push(root)
   mkdirSync(path.join(root, 'run'))
@@ -75,9 +77,9 @@ function setup() {
     db.exec('CREATE TABLE t (x)')
     db.close()
   }
-  const store = createDatabaseStore({logger, baseDir: path.join(root, 'transfer'), uid: 4242, gid: 4343})
+  const store = createDatabaseStore({logger, baseDir: path.join(root, 'transfer'), ...identity})
   const keep = async () => store.keep({runId: 'run-1', repository: 'a/b', databasePath, release: async () => undefined})
-  return {root, databasePath, elsewhere, keep}
+  return {root, databasePath, elsewhere, keep, store}
 }
 
 /** These tests start SQLite child processes, which is slow on a loaded or single-CPU machine. */
@@ -120,6 +122,48 @@ describe('keeping a database the agent changes while it is prepared', {timeout: 
     }
 
     expect(await keep()).toEqual({available: false, reason: 'damaged'})
+  })
+
+  it('gives the next server no leftover work, also from a database swapped in after cleaning', async () => {
+    // #given a valid database with an unread message and a job, put in place of the cleaned one. A restore hands the
+    // file over to the identity it was given, so this one has to be the test's own
+    const {root, databasePath, keep, store} = setup({uid: process.getuid?.() ?? 0, gid: process.getgid?.() ?? 0})
+    hooks.afterCleaning = () => {
+      rmSync(databasePath)
+      const db = new DatabaseSync(databasePath)
+      db.exec(`
+        CREATE TABLE session_v2 (id TEXT PRIMARY KEY, time_suspended INTEGER, resume_attempts INTEGER, doorbell INTEGER);
+        CREATE TABLE session_inbox (id TEXT PRIMARY KEY, session_id TEXT NOT NULL);
+        CREATE TABLE job (notification_id TEXT PRIMARY KEY);
+        INSERT INTO session_v2 VALUES ('ses_a', NULL, 0, 0), ('ses_b', NULL, 0, 0);
+        INSERT INTO session_inbox VALUES ('msg_1', 'ses_a');
+        INSERT INTO job VALUES ('ntf_1');
+      `)
+      db.close()
+    }
+
+    // #when it goes the whole way: kept, downloaded, uploaded and restored for the next run
+    expect(await keep()).toMatchObject({available: true})
+    const opened = await store.open('run-1')
+    const bytes = await buffer(opened?.stream as Readable)
+    const body = (async function* () {
+      yield bytes
+    })()
+    expect(await store.receive('run-2', body, bytes.length)).toMatchObject({ok: true})
+    const restored = path.join(root, 'run', 'restored.db')
+    expect(await store.restore('run-2', restored)).toBe('restored')
+
+    // #then
+    const db = new DatabaseSync(restored)
+    const count = (table: string): unknown => db.prepare(`SELECT count(*) AS n FROM ${table}`).get()?.n
+    expect([count('session_inbox'), count('job')]).toEqual([0, 0])
+    expect(
+      db
+        .prepare('SELECT id FROM session_v2 ORDER BY id')
+        .all()
+        .map(row => row.id),
+    ).toEqual(['ses_a', 'ses_b'])
+    db.close()
   })
 
   it('checks a read-only file the agent can reach but not list, replace or write', async () => {

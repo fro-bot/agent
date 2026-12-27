@@ -33,21 +33,24 @@ const UPLOAD_MAX_AGE_MS = 5 * 60_000
 const DATABASE_FILE = 'opencode.db'
 
 /**
- * With statements: run those whose table and column exist. Closing the only connection checkpoints the log.
- * Without: `quick_check`, reading the one file and writing nothing. 11 and 26 are SQLite's "corrupt" and "not a
- * database".
+ * With statements: run those whose table and column exist, then `quick_check` if a third argument asks for it. Closing
+ * the only connection checkpoints the log. Without: `quick_check`, reading the one file and writing nothing. 11 and 26
+ * are SQLite's "corrupt" and "not a database".
  */
 const SQLITE_SCRIPT = `
 const {DatabaseSync} = require('node:sqlite')
 const {pathToFileURL} = require('node:url')
-const [file, statements] = process.argv.slice(1)
+const [file, statements, check] = process.argv.slice(1)
 let status = 'ok'
+const quickCheck = db => {
+  const rows = db.prepare('PRAGMA quick_check').all()
+  if (rows.length !== 1 || rows[0].quick_check !== 'ok') status = 'damaged'
+}
 try {
   if (statements === undefined) {
     const url = pathToFileURL(file)
     url.searchParams.set('immutable', '1')
-    const rows = new DatabaseSync(url, {readOnly: true}).prepare('PRAGMA quick_check').all()
-    if (rows.length !== 1 || rows[0].quick_check !== 'ok') status = 'damaged'
+    quickCheck(new DatabaseSync(url, {readOnly: true}))
   } else {
     const db = new DatabaseSync(file)
     db.exec('PRAGMA busy_timeout = 5000')
@@ -55,6 +58,7 @@ try {
     const has = db.prepare('SELECT 1 FROM pragma_table_info(?) WHERE ? IS NULL OR name = ?')
     for (const {table, column = null, sql} of JSON.parse(statements)) if (has.get(table, column, column)) db.exec(sql)
     db.exec('COMMIT')
+    if (check !== undefined) quickCheck(db)
     db.close()
   }
 } catch (error) {
@@ -91,7 +95,7 @@ export interface KeepDatabaseRequest {
 export interface DatabaseStore {
   /** Stores a run's upload. Only a body of exactly `length` bytes is kept. */
   readonly receive: (runId: string, body: AsyncIterable<Uint8Array>, length: number) => Promise<ReceiveDatabaseResult>
-  /** Moves the run's upload to `databasePath` and checks it. Throws when it could not be checked. */
+  /** Moves the run's upload to `databasePath`, cleans and checks it. Throws when it could not be. */
   readonly restore: (runId: string, databasePath: string) => Promise<'none' | 'restored' | 'damaged'>
   /** Cleans, checks and moves a stopped database. Never rejects; `offer` answers the same from the call on. */
   readonly keep: (request: KeepDatabaseRequest) => Promise<DatabaseOffer>
@@ -278,7 +282,9 @@ export function createDatabaseStore(options: DatabaseStoreOptions): DatabaseStor
         // Handed over while still out of the agent's reach. `rename` replaces whatever was planted at the destination.
         await chown(file, uid, gid)
         await rename(file, databasePath)
-        const checked = await runSqlite([databasePath])
+        // Cleaned again, whatever was done to the stored copy since it was cleaned: the new server must have nothing to
+        // resume or deliver.
+        const checked = await runSqlite([databasePath, JSON.stringify(STORED_DATABASE_STATEMENTS), 'check'])
         if (checked === 'failed') throw new Error('the uploaded database could not be checked')
         return checked === 'ok' ? 'restored' : 'damaged'
       } finally {
