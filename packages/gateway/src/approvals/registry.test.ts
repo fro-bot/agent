@@ -1895,7 +1895,7 @@ describe('reject-only requests (truncated detail)', () => {
 
   it('accepts approve for a command under the cap, and for one that only had control characters stripped', async () => {
     // #given a long raw command that is within the cap once control characters are stripped
-    const stripped = `${'a'.repeat(4096)}${'\n'.repeat(20)}`
+    const stripped = `${'a'.repeat(4096)}${'\u0000'.repeat(20)}`
     for (const command of ['echo hi', stripped]) {
       const {registry, effects} = registerTruncated({request: makeRequest({permission: 'bash', command})})
 
