@@ -38,6 +38,9 @@ function makeMockDeps(): FroBotDeps {
       deleteBackup: vi.fn(),
       startOpencode: vi.fn(),
       stopOpencode: vi.fn(),
+      stopOpencodeKeepingDatabase: vi.fn(),
+      uploadOpencodeDatabase: vi.fn(),
+      downloadOpencodeDatabase: vi.fn(),
     },
     installUrl: 'https://github.com/apps/fro-bot-agent/installations/new',
     logger: {

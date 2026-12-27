@@ -25,6 +25,7 @@ import type {RunMentionDeps, RunTask} from '../packages/gateway/src/execute/run.
 import {Buffer} from 'node:buffer'
 import {execFileSync} from 'node:child_process'
 import {existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync} from 'node:fs'
+import {readFile} from 'node:fs/promises'
 import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
@@ -33,6 +34,7 @@ import {createRun, err, getLockKey, ok, startOpenCodeV2Server, verifyPermissionR
 import {serve} from '@hono/node-server'
 import {afterAll, beforeAll, describe, expect, it, vi} from 'vitest'
 
+import {createDatabaseStore} from '../apps/workspace-agent/src/database-store.js'
 import {prepareKeyFiles} from '../apps/workspace-agent/src/opencode-credentials-v2.js'
 import {createOpencodeProxyV2} from '../apps/workspace-agent/src/opencode-proxy-v2.js'
 import {createOpencodeRunsV2, prepareRunDatabase} from '../apps/workspace-agent/src/opencode-server-v2.js'
@@ -46,6 +48,7 @@ import {recoverStaleRuns} from '../packages/gateway/src/execute/recovery.js'
 import {createRepoQuiescenceChecker} from '../packages/gateway/src/execute/repo-quiescence.js'
 import {launchWork} from '../packages/gateway/src/execute/run.js'
 import {toRuntimeLogger} from '../packages/gateway/src/execute/runtime-logger.js'
+import {createSessionStore} from '../packages/gateway/src/execute/session-store.js'
 import {isRunOwnedByThisProcess} from '../packages/gateway/src/execute/stranded-run-sweep.js'
 import {createWorkspaceClient} from '../packages/gateway/src/workspace-api/client.js'
 
@@ -248,6 +251,7 @@ async function startWorkspaceService() {
       readSpawnConfig: () => ({model: 'fake/fixture-model', authenticatedProviders: ['fake']}),
       clearLeftovers: async () => {},
       prepareDatabase: async () => prepareRunDatabase({baseDir: path.join(root, 'db'), uid, gid}),
+      databases: createDatabaseStore({logger: workspaceLogger, baseDir: path.join(root, 'transfer'), uid, gid}),
       prepareKeyFiles: async entries =>
         prepareKeyFiles({entries, logger: workspaceLogger, baseDir: path.join(root, 'keys'), uid, gid}),
       // With no plugin to wait for, the gate can read the rules before the server has applied the config.
@@ -336,8 +340,22 @@ function createStore() {
   }
   const config: CoordinationConfig = {
     storeAdapter: {
-      upload: async () => ok(undefined),
-      download: async () => ok(undefined),
+      // Only the channel's database goes through these two, with the condition the real adapter passes on.
+      upload: async (key: string, localPath: string, condition?: {ifNoneMatch?: string; ifMatch?: string}) => {
+        const found = objects.get(key)
+        const refused =
+          (condition?.ifNoneMatch === '*' && found !== undefined) ||
+          (condition?.ifMatch !== undefined && condition.ifMatch !== found?.etag)
+        if (refused) return err(Object.assign(new Error('precondition failed'), {name: 'PreconditionFailed'}))
+        write(key, (await readFile(localPath)).toString('base64'))
+        return ok(undefined)
+      },
+      download: async (key: string, localPath: string) => {
+        const found = objects.get(key)
+        if (found === undefined) return err(new Error('NoSuchKey'))
+        writeFileSync(localPath, Buffer.from(found.data, 'base64'))
+        return ok({etag: found.etag})
+      },
       list: async (prefix: string) => ok([...objects.keys()].filter(key => key.startsWith(prefix))),
       getObject: async (key: string) => {
         const found = objects.get(key)
@@ -368,7 +386,7 @@ function createStore() {
     [...objects.entries()]
       .filter(([key]) => key.includes('/runs/'))
       .map(([, value]) => JSON.parse(value.data) as RunState)
-  return {config, write, locks, runRecords}
+  return {config, write, locks, runRecords, objects: () => [...objects.keys()]}
 }
 
 function makeGateway(service: Service) {
@@ -409,6 +427,14 @@ function makeGateway(service: Service) {
     readyz: service.client.readyz,
     startOpencode: service.client.startOpencode,
     stopOpencode: service.client.stopOpencode,
+    stopOpencodeKeepingDatabase: service.client.stopOpencodeKeepingDatabase,
+    sessionStore: createSessionStore({
+      coordinationConfig: store.config,
+      identity: 'discord-gateway',
+      upload: service.client.uploadOpencodeDatabase,
+      download: service.client.downloadOpencodeDatabase,
+      logger: silentLogger,
+    }),
   }
   return {deps, store}
 }
@@ -457,6 +483,44 @@ describe.skipIf(!hasBinary)('one server per run: the gateway against the real wo
   beforeAll(async () => {
     service = await startWorkspaceService()
   }, 120_000)
+
+  it('starts the next turn of a channel on the database the last one saved', async () => {
+    // #given
+    const {deps, store} = makeGateway(service)
+    const sessionIds = async (runId: string): Promise<string[]> => {
+      const response = await fetch(`${service.proxyUrl}/api/session`, {
+        headers: {
+          Authorization: `Bearer ${GATEWAY_BEARER}`,
+          'x-fro-bot-run-id': runId,
+          'x-opencode-directory': encodeURIComponent(path.join(e2eCheckouts.root as string, 'acme', 'widget')),
+        },
+      })
+      if (!response.ok) throw new Error(`session list: HTTP ${response.status}`)
+      return ((await response.json()) as {data: {id: string}[]}).data.map(session => session.id)
+    }
+    /** One held turn: its server's sessions while it runs. */
+    const turn = async (): Promise<{sessions: string[]; sends: string[]}> => {
+      const requests = service.provider.requests()
+      const run = await launch(deps, 'widget', HOLD_TEXT)
+      await until(() => service.provider.requests() > requests, 'the model request')
+      const sessions = await sessionIds(run.runId)
+      service.provider.answerHeld()
+      await run.done
+      return {sessions, sends: run.sends}
+    }
+
+    // #when
+    const first = await turn()
+    const second = await turn()
+
+    // #then
+    expect(first.sessions).toHaveLength(1)
+    expect(second.sessions).toContain(first.sessions[0])
+    expect(second.sessions).toHaveLength(2)
+    expect([...first.sends, ...second.sends].join('\n')).not.toMatch(/wasn’t saved/)
+    expect(store.objects().filter(key => key.endsWith('/sessions-v2/opencode.db'))).toHaveLength(1)
+    expect(store.locks()).toEqual([])
+  }, 90_000)
 
   it('runs on two repositories at once and leaves no server behind', async () => {
     // #given

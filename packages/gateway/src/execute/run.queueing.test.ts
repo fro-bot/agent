@@ -684,10 +684,11 @@ describe('drain (Unit 6) — slot/heartbeat/ownership-persistence integration', 
     // kill the subagents — firing it while owned work is outstanding would be a bug.
     expect(stopFn).not.toHaveBeenCalled()
 
-    // #and — once drain completes (runOpenCodeCoreV2 resolves), stop() fires exactly once.
+    // #and — once drain completes (runOpenCodeCoreV2 resolves), stop() fires: for the run's lease, then for the one
+    // that renews across the session save.
     resolveRun?.()
     await runPromise
-    expect(stopFn).toHaveBeenCalledOnce()
+    expect(stopFn).toHaveBeenCalledTimes(2)
   })
 
   it('ownership is persisted onto run state as entries are adopted, not only at completion', async () => {

@@ -98,6 +98,27 @@ describe('content sync', () => {
     )
   })
 
+  it('hands a signal to the list, the download and the upload', async () => {
+    const key = `${prefixV2}opencode.db`
+    const {signal} = new AbortController()
+    const list = vi.fn<ObjectStoreAdapter['list']>(async () => ok([key]))
+    const download = vi.fn<ObjectStoreAdapter['download']>(async (_key, localPath) => {
+      await fs.writeFile(localPath, 'db')
+      return ok({etag: 'etag-1'})
+    })
+    const upload = vi.fn<ObjectStoreAdapter['upload']>(async () => ok(undefined))
+    const adapter = createAdapter({list, download, upload})
+    const logger = createLogger()
+
+    await syncSessionsFromStore(adapter, config, 'github', 'owner/repo', storagePath, logger, signal)
+    await syncSessionsToStore(adapter, config, 'github', 'owner/repo', storagePath, logger, {kind: 'empty'}, signal)
+
+    const local = path.join(dbDir, 'opencode.db')
+    expect(list).toHaveBeenCalledWith(prefixV2, {requireComplete: true, signal})
+    expect(download).toHaveBeenCalledWith(key, local, {signal})
+    expect(upload).toHaveBeenCalledWith(key, local, {ifNoneMatch: '*'}, {signal})
+  })
+
   it('uploads the main db with no condition when the caller gives no base', async () => {
     await fs.writeFile(path.join(dbDir, 'opencode.db'), 'db')
     const upload = vi.fn<ObjectStoreAdapter['upload']>(async () => ok(undefined))

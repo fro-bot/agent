@@ -195,11 +195,14 @@ resolve_svc_pid() {
   esac
 }
 
-# No OpenCode server exists until a run starts one. start_run <run-id> makes the same calls as the workspace smoke
-# steps in ci.yaml: wait for /readyz (a start can be accepted), create an agent-owned checkout under a root-owned owner
-# directory, POST /opencode/start and require {"ok":true}.
+# No OpenCode server exists until a run starts one. start_run <run-id> [database] makes the same calls as the workspace
+# smoke steps in ci.yaml: wait for /readyz (a start can be accepted), create an agent-owned checkout under a root-owned
+# owner directory, POST /opencode/start and require {"ok":true}. With `database`, the server starts on the database
+# uploaded for the run.
 start_run() {
   local run_id="$1" ready=false started checkout="/workspace/repos/${RUN_CHECKOUT_OWNER}/${RUN_CHECKOUT_REPO}"
+  local database_field=""
+  if [ "${2:-}" = "database" ]; then database_field=',"database":true'; fi
   for _ in $(seq 1 90); do
     if timeout 10 docker exec "$MAIN_CID" curl -fsS -o /dev/null --max-time 5 http://127.0.0.1:9100/readyz 2>/dev/null; then
       ready=true
@@ -215,12 +218,21 @@ start_run() {
   # Its own bound: a start outlasts EXEC_TIMEOUT_S.
   started="$(timeout 200 docker exec "$MAIN_CID" curl -sS --max-time 180 \
     -H "Authorization: Bearer ${WORKSPACE_BEARER}" -H 'content-type: application/json' \
-    -d "{\"owner\":\"${RUN_CHECKOUT_OWNER}\",\"repo\":\"${RUN_CHECKOUT_REPO}\",\"runId\":\"${run_id}\"}" \
+    -d "{\"owner\":\"${RUN_CHECKOUT_OWNER}\",\"repo\":\"${RUN_CHECKOUT_REPO}\",\"runId\":\"${run_id}\"${database_field}}" \
     http://127.0.0.1:9100/opencode/start 2>&1 || true)"
   if [ "$started" != '{"ok":true}' ]; then
     docker logs "$MAIN_CID" >&2 2>&1 || true
     fail "startup: POST /opencode/start for run ${run_id} did not start a server — got: ${started}"
   fi
+}
+
+# workspace_api <max-seconds> <curl args...> makes an authenticated request to the service or its proxy, inside the
+# container as root. Prints the response; a failed request prints curl's own error, which no assertion accepts.
+workspace_api() {
+  local max="$1"
+  shift
+  timeout $((max + 20)) docker exec --user 0:0 "$MAIN_CID" curl -sS --max-time "$max" \
+    -H "Authorization: Bearer ${WORKSPACE_BEARER}" "$@" 2>&1 || true
 }
 
 # resolve_oc_pid sets OC_PID to the started server, found inside the container's own pid namespace (pidof runs via
@@ -716,6 +728,101 @@ if grep -q 'WORKSPACE_OPENCODE_TOKEN' <<<"$oc_environ"; then
   fail "service behavior: WORKSPACE_OPENCODE_TOKEN* is present in OpenCode's own environ (should be allowlisted out — see buildOpencodeEnv)"
 fi
 pass "the bearer token is absent from the server's own /proc/<pid>/environ"
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Phase 4a: the session database survives a stop and a start
+#
+# The root service (production's capability set) hands a database between two runs' servers: SQLite runs as uid 10001,
+# on a file in a directory it can pass through but not list. The unit and integration tests run service and agent as one
+# user, so only this proves the owners and modes.
+# ─────────────────────────────────────────────────────────────────────────────
+log "phase 4a: the session database survives a stop and a start"
+
+TRANSFER_DIR=/var/lib/workspace-agent/opencode-v2-transfer
+RUN_DB_DIR=/var/lib/workspace-agent/opencode-v2-db
+SNAPSHOT=/tmp/isolation-harness-session.db
+RESTORED_RUN_ID="isolation-harness-run-restored"
+RUN_DIRECTORY="/workspace/repos/${RUN_CHECKOUT_OWNER}/${RUN_CHECKOUT_REPO}"
+DIRECTORY_HEADER="x-opencode-directory: ${RUN_DIRECTORY//\//%2F}"
+
+# A session needs no model call. It is a row in the database, so only a copy of that database can carry it over.
+created="$(workspace_api 20 -H "x-fro-bot-run-id: ${MAIN_RUN_ID}" -H "$DIRECTORY_HEADER" -H 'content-type: application/json' \
+  -d "{\"location\":{\"directory\":\"${RUN_DIRECTORY}\"}}" http://127.0.0.1:9200/api/session)"
+SESSION_ID="$(grep -o '"id":"ses_[^"]*"' <<<"$created" | head -1 | cut -d'"' -f4)" || true
+[ -n "$SESSION_ID" ] || fail "session database: POST /api/session through the proxy created no session — got: ${created}"
+
+kept="$(workspace_api 200 -H 'content-type: application/json' \
+  -d "{\"runId\":\"${MAIN_RUN_ID}\",\"keepDatabase\":true}" http://127.0.0.1:9100/opencode/stop)"
+SIZE="$(grep -o '"database":{"available":true,"size":[0-9]*' <<<"$kept" | grep -o '[0-9]*$')" || true
+if [ -z "$SIZE" ] || [ "$SIZE" -eq 0 ]; then
+  docker logs "$MAIN_CID" >&2 2>&1 || true
+  fail "session database: the keeping stop offered no database — got: ${kept}"
+fi
+pass "a stop with keepDatabase offers the stopped server's database (${SIZE} bytes), cleaned and checked by SQLite as uid 10001"
+
+status="$(workspace_api 60 -o "$SNAPSHOT" -D "${SNAPSHOT}.headers" -w '%{http_code}' "http://127.0.0.1:9100/opencode/database/${MAIN_RUN_ID}")"
+[ "$status" = "200" ] || fail "session database: GET of the kept database returned '${status}', expected 200"
+announced="$(run_exec "$MAIN_CID" "0:0" sh -c "grep -i '^content-length:' ${SNAPSHOT}.headers | tr -dc '0-9'")"
+received="$(run_exec "$MAIN_CID" "0:0" stat -c '%s' "$SNAPSHOT")"
+if [ "$announced" != "$SIZE" ] || [ "$received" != "$SIZE" ]; then
+  fail "session database: offered ${SIZE} bytes, announced '${announced}', received '${received}'"
+fi
+magic="$(run_exec "$MAIN_CID" "0:0" head -c 15 "$SNAPSHOT")"
+[ "$magic" = "SQLite format 3" ] || fail "session database: the download does not start with SQLite's header"
+pass "the kept database downloads whole, at the offered size, with SQLite's header"
+
+KEPT_FILE="$(run_exec "$MAIN_CID" "0:0" find "$TRANSFER_DIR" -name opencode.db)"
+if [ -z "$KEPT_FILE" ] || [ "$(wc -l <<<"$KEPT_FILE")" -ne 1 ]; then
+  fail "session database: expected exactly one kept database under ${TRANSFER_DIR}, found: '${KEPT_FILE}'"
+fi
+KEPT_DIR="$(dirname "$KEPT_FILE")"
+modes="$(run_exec "$MAIN_CID" "0:0" stat -c '%u:%g:%a' "$TRANSFER_DIR" "$KEPT_DIR" "$KEPT_FILE" | tr '\n' ' ')"
+[ "$modes" = "0:0:711 0:0:700 0:0:444 " ] \
+  || fail "session database: transfer dir, database dir and database are '${modes}', expected 0:0:711 0:0:700 0:0:444"
+must_succeed "uid 10001 can pass through the transfer directory (SQLite's check depends on it)" "$MAIN_CID" "$AGENT_USER" \
+  test -x "$TRANSFER_DIR"
+must_succeed "cannot read the kept database" "$MAIN_CID" "0:0" head -c 1 "$KEPT_FILE"
+must_fail "cannot read the kept database" "$MAIN_CID" "$AGENT_USER" head -c 1 "$KEPT_FILE"
+must_fail "cannot overwrite the kept database" "$MAIN_CID" "$AGENT_USER" sh -c ": > ${KEPT_FILE}"
+must_fail "cannot delete the kept database" "$MAIN_CID" "$AGENT_USER" rm -f "$KEPT_FILE"
+must_fail "cannot add a file beside the kept database" "$MAIN_CID" "$AGENT_USER" sh -c "echo x > ${KEPT_DIR}/planted"
+must_fail "cannot move the kept database's directory" "$MAIN_CID" "$AGENT_USER" mv "$KEPT_DIR" "${TRANSFER_DIR}/moved"
+must_fail "cannot list the transfer directory" "$MAIN_CID" "$AGENT_USER" ls "$TRANSFER_DIR"
+must_fail "cannot list the kept database's directory" "$MAIN_CID" "$AGENT_USER" ls "$KEPT_DIR"
+pass "uid 10001 cannot read, replace, delete or list a kept database"
+
+# The stop the gateway sends once its download is complete. Nothing of the first run may be left.
+dropped="$(workspace_api 60 -H 'content-type: application/json' -d "{\"runId\":\"${MAIN_RUN_ID}\"}" http://127.0.0.1:9100/opencode/stop)"
+[ "$dropped" = '{"ok":true,"server":"none"}' ] || fail "session database: the plain stop after the download answered: ${dropped}"
+left="$(run_exec "$MAIN_CID" "0:0" find "$TRANSFER_DIR" "$RUN_DB_DIR" -mindepth 1)"
+[ -z "$left" ] || fail "session database: left after the first run's plain stop: ${left}"
+
+uploaded="$(workspace_api 60 -H 'Content-Type: application/octet-stream' -H 'Expect:' -T "$SNAPSHOT" "http://127.0.0.1:9100/opencode/database/${RESTORED_RUN_ID}")"
+[ "$uploaded" = "{\"ok\":true,\"size\":${SIZE}}" ] || fail "session database: the upload for a new run answered: ${uploaded}"
+start_run "$RESTORED_RUN_ID" database
+resolve_oc_pid
+server_env="$(run_exec "$MAIN_CID" "$AGENT_USER" sh -c "tr '\\0' '\\n' </proc/${OC_PID}/environ")"
+SERVER_DB="$(sed -n 's/^OPENCODE_DB=//p' <<<"$server_env")"
+case "$SERVER_DB" in
+  "${RUN_DB_DIR}"/*) ;;
+  *) fail "session database: the restored server's OPENCODE_DB is '${SERVER_DB}', expected a file under ${RUN_DB_DIR}" ;;
+esac
+server_db_owner="$(run_exec "$MAIN_CID" "0:0" stat -c '%u:%g' "$SERVER_DB")"
+[ "$server_db_owner" = "${AGENT_UID}:${AGENT_GID}" ] \
+  || fail "session database: the restored database is owned by ${server_db_owner}, expected ${AGENT_UID}:${AGENT_GID}"
+found="$(workspace_api 20 -w ' %{http_code}' -H "x-fro-bot-run-id: ${RESTORED_RUN_ID}" -H "$DIRECTORY_HEADER" \
+  "http://127.0.0.1:9200/api/session/${SESSION_ID}")"
+if [[ "$found" != *"\"${SESSION_ID}\""*" 200" ]]; then
+  fail "session database: the restored server does not have session ${SESSION_ID} — got: ${found}"
+fi
+pass "a new run starts on the uploaded database, owned by uid 10001, and has the first run's session"
+
+stopped="$(workspace_api 60 -H 'content-type: application/json' -d "{\"runId\":\"${RESTORED_RUN_ID}\"}" http://127.0.0.1:9100/opencode/stop)"
+[ "$stopped" = '{"ok":true,"server":"stopped"}' ] || fail "session database: the restored run's stop answered: ${stopped}"
+left="$(run_exec "$MAIN_CID" "0:0" find "$TRANSFER_DIR" "$RUN_DB_DIR" -mindepth 1)"
+[ -z "$left" ] || fail "session database: left after both runs ended: ${left}"
+run_exec "$MAIN_CID" "0:0" rm -f "$SNAPSHOT" "${SNAPSHOT}.headers"
+pass "a stop without keepDatabase leaves nothing of either run in the transfer or database directories"
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Phase 4b: /clone hands new checkouts to the agent uid (real /clone, real repo)

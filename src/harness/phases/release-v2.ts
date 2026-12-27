@@ -5,11 +5,11 @@ import type {Logger} from '../../shared/logger.js'
 import type {DrainOutcome, ExecutePhaseResult} from './execute.js'
 import type {ObservedTurnV2} from './observed-turn-v2.js'
 import {DEFAULT_PRUNING_CONFIG} from '@fro-bot/runtime'
+import {pruneSessionsV2} from '@fro-bot/runtime/session-v2'
 import {PRE_SHUTDOWN_REQUEST_TIMEOUT_MS, releaseRunV2} from '../../features/agent/drain-v2.js'
 import {createActionClientV2} from '../../features/agent/execution-v2.js'
 import {getObservedFailureV2} from '../../features/agent/streaming-v2.js'
 import {collectRunUsageV2, USAGE_READ_BUDGET_MS} from '../../features/agent/usage-v2.js'
-import {pruneSessionsV2} from './prune-v2.js'
 import {createSessionReaderV2} from './session-v2.js'
 
 /**

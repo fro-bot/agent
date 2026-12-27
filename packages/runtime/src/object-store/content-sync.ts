@@ -107,7 +107,7 @@ function toUploadCondition(base: SessionStoreBase | undefined): UploadCondition 
 /**
  * Uploads the session database. With a `base`, the canonical database upload is conditional on it and a precondition
  * failure counts as `conflicted` (one warning, the stored object untouched), not `failed`. Without one the upload is
- * unconditional.
+ * unconditional. An upload `signal` aborted counts as `failed`.
  */
 export async function syncSessionsToStore(
   adapter: ObjectStoreAdapter,
@@ -117,6 +117,7 @@ export async function syncSessionsToStore(
   sessionStoragePath: string,
   logger: Logger,
   base?: SessionStoreBase,
+  signal?: AbortSignal,
 ): Promise<{uploaded: number; failed: number; conflicted: number}> {
   const prefix = buildSessionsPrefix(config, identity, repo)
   if (prefix == null) {
@@ -137,7 +138,12 @@ export async function syncSessionsToStore(
     }
 
     const condition = fileName === DB_V2_MAIN_BASENAME ? toUploadCondition(base) : undefined
-    const result = await adapter.upload(`${prefix}${fileName}`, localPath, condition)
+    const result = await adapter.upload(
+      `${prefix}${fileName}`,
+      localPath,
+      condition,
+      ...(signal === undefined ? [] : [{signal}]),
+    )
     if (result.success) {
       uploaded++
       continue
@@ -185,6 +191,7 @@ export async function syncSessionsFromStore(
   repo: string,
   sessionStoragePath: string,
   logger: Logger,
+  signal?: AbortSignal,
 ): Promise<SessionsFromStoreResult> {
   const prefix = buildSessionsPrefix(config, identity, repo)
   if (prefix == null) {
@@ -193,7 +200,7 @@ export async function syncSessionsFromStore(
   }
 
   // A listing cut short could be missing the canonical key, so it must fail rather than read as empty.
-  const listedKeys = await adapter.list(prefix, {requireComplete: true})
+  const listedKeys = await adapter.list(prefix, {requireComplete: true, ...(signal === undefined ? {} : {signal})})
   if (listedKeys.success === false) {
     logger.warning('Failed to list object store session files', {
       prefix,
@@ -241,7 +248,7 @@ export async function syncSessionsFromStore(
     // key's failure may mark the main database failed.
     const downloadResult = await fs
       .mkdir(path.dirname(localPathResult.data), {recursive: true})
-      .then(async () => adapter.download(key, localPathResult.data))
+      .then(async () => adapter.download(key, localPathResult.data, ...(signal === undefined ? [] : [{signal}])))
       .catch((error: unknown) => err(error instanceof Error ? error : new Error(toErrorMessage(error))))
     if (downloadResult.success) {
       downloaded++

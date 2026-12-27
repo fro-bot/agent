@@ -12,11 +12,27 @@ export interface UploadCondition {
 
 export interface ObjectStoreAdapter {
   /** With a `condition`, a failed precondition resolves to an `err` that `isPreconditionFailedError` recognizes, and the stored object is untouched. */
-  readonly upload: (key: string, localPath: string, condition?: UploadCondition) => Promise<Result<void, Error>>
-  /** Resolves to the ETag of the downloaded object; `undefined` from a backend that does not report one. */
-  readonly download: (key: string, localPath: string) => Promise<Result<{readonly etag?: string} | undefined, Error>>
+  /** `signal` aborts the request; an aborted call resolves to `err`, though a PUT already on the wire can still commit. */
+  readonly upload: (
+    key: string,
+    localPath: string,
+    condition?: UploadCondition,
+    options?: {readonly signal?: AbortSignal},
+  ) => Promise<Result<void, Error>>
+  /**
+   * Resolves to the ETag of the downloaded object; `undefined` from a backend that does not report one. `signal` aborts
+   * the request and the body read; an aborted call resolves to `err` and leaves no file.
+   */
+  readonly download: (
+    key: string,
+    localPath: string,
+    options?: {readonly signal?: AbortSignal},
+  ) => Promise<Result<{readonly etag?: string} | undefined, Error>>
   /** `requireComplete` turns a listing that had to be cut short (page cap, or a truncated page with no continuation token) into `err`. */
-  readonly list: (prefix: string, options?: {requireComplete?: boolean}) => Promise<Result<string[], Error>>
+  readonly list: (
+    prefix: string,
+    options?: {requireComplete?: boolean; signal?: AbortSignal},
+  ) => Promise<Result<string[], Error>>
   /**
    * `signal` aborts the in-flight request; an aborted call resolves to `err`. Aborting narrows the window but cannot
    * close it: a PUT already on the wire can still commit server-side and surface here as an error.

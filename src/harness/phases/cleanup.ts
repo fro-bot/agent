@@ -265,7 +265,7 @@ export async function runCleanup(options: CleanupPhaseOptions): Promise<CleanupS
 
     const finalWorkspace = getGitHubWorkspace()
     // Sessions are not pruned here. A run is pruned over `DELETE /api/session/:id` by its release step
-    // (`release-v2.ts` -> `prune-v2.ts`), which runs before this phase because pruning needs a live server and a
+    // (`release-v2.ts` -> the runtime's `prune-v2.ts`), which runs before this phase because pruning needs a live server and a
     // directory already confirmed quiet, and the release shuts the server down.
 
     // Shut down the OpenCode server BEFORE saving the cache.

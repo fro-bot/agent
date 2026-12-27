@@ -11,7 +11,9 @@
  *   fails a gate never serves (opencode-credentials-v2.ts, fro-bot/agent#1992);
  * - stopping a run interrupts what is active (reason `user`) before stdin closes, and answers once the process has
  *   exited;
- * - a server that dies is reported and not restarted.
+ * - a server that dies is reported and not restarted;
+ * - a run may start on an uploaded database, and a stop may ask to keep the database (database-store.ts). Such a stop
+ *   prunes while the server is up; every other stop deletes it.
  *
  * SECURITY INVARIANTS:
  * 1. Each server binds 127.0.0.1 only. The :9200 bearer proxy is the sole externally reachable surface.
@@ -23,12 +25,14 @@
  */
 
 import type {OpenCodeV2ServerHandle, Logger as RuntimeLogger} from '@fro-bot/runtime/workspace-v2'
+import type {DatabaseStore} from './database-store.js'
 import type {CredentialResult, PreparedKeyFiles, ProviderKeyEntry, SpawnConfig} from './opencode-credentials-v2.js'
 import type {Logger, RunTarget, StartRunRequest, StartRunResult, StopRunResult} from './types.js'
 import {chmod, mkdir, mkdtemp, chown as nodeChown, readdir, rm, rmdir, stat, unlink} from 'node:fs/promises'
 import path from 'node:path'
 import process from 'node:process'
 
+import {createSessionReaderV2, DEFAULT_PRUNING_CONFIG, pruneSessionsV2} from '@fro-bot/runtime/session-v2'
 import {
   buildWorkspaceConfigV2,
   DEFAULT_SYSTEMATIC_VERSION,
@@ -44,6 +48,7 @@ import {
   WORKSPACE_TRACING_HOST,
 } from '@fro-bot/runtime/workspace-v2'
 import {MAX_CONFIG_FILE_BYTES, readOptionalBoundedFile, readOptionalSecretBlob} from './config.js'
+import {createDatabaseStore, untilAborted, WORKSPACE_DATABASE_TRANSFER_DIR} from './database-store.js'
 import {
   AGENT_GID,
   AGENT_HOME,
@@ -235,6 +240,8 @@ export interface OpencodeRunsV2Deps {
    * Default: the cache the image build filled, at the pinned Systematic version.
    */
   readonly resolveBundledSkillsDirs: (logger: RuntimeLogger) => Promise<readonly string[]>
+  /** Uploaded and kept databases. Default: `createDatabaseStore()`. */
+  readonly databases: DatabaseStore
 }
 
 export interface OpencodeRunsV2Options {
@@ -251,6 +258,8 @@ export interface OpencodeRunsV2Options {
   readonly requestTimeoutMs?: number
   /** Absolute OpenCode executable. Default: `/usr/local/bin/opencode`. */
   readonly binaryPath?: string
+  /** Bound on pruning before a database is kept. Default 10000. */
+  readonly pruneTimeoutMs?: number
   /** Literal absolute directories outside the checkout that stay reachable without a prompt. Default none. */
   readonly allowedExternalDirectories?: readonly string[]
   readonly deps?: Partial<OpencodeRunsV2Deps>
@@ -261,18 +270,28 @@ export interface OpencodeRunsV2 {
   readonly open: () => Promise<void>
   /** Starts the run's server and answers when it is ready. Safe to repeat. */
   readonly start: (request: StartRunRequest) => Promise<StartRunResult>
-  /** Interrupts, stops and confirms the exit of the run's server, also one still starting. Safe to repeat. */
-  readonly stop: (runId: string) => Promise<StopRunResult>
+  /**
+   * Interrupts, stops and confirms the exit of the run's server, also one still starting. Safe to repeat. With
+   * `keepDatabase` the answer waits for the database and says whether there is one to download.
+   */
+  readonly stop: (runId: string, options?: {readonly keepDatabase?: boolean}) => Promise<StopRunResult>
+  readonly databases: RunDatabases
   /** Where the proxy sends the run's requests. Read on every request. */
   readonly target: (runId: string) => RunTarget
   /** Service shutdown: refuses new starts and stops every server. */
   readonly close: () => Promise<void>
 }
 
+/** The control API's side of the database store. */
+export type RunDatabases = Pick<DatabaseStore, 'receive' | 'open'>
+
 interface RunningServer {
   readonly handle: OpenCodeV2ServerHandle
+  readonly databasePath: string
   /** Removes the run's files. Call only once the process is gone. */
   readonly release: () => Promise<void>
+  /** Removes only its key files, for a server that died: a stop may still ask to keep its database. */
+  readonly releaseKeys: () => Promise<void>
 }
 
 /** One registered run. Its mutable fields are the lifecycle; only this module writes them. */
@@ -281,6 +300,8 @@ interface Run {
   /** `owner/repo`. */
   readonly repository: string
   readonly directory: string
+  /** The start said a database was uploaded for it. */
+  readonly expectsDatabase: boolean
   /** Aborted by a stop: it cancels a start in flight and the gates. */
   readonly abort: AbortController
   /** `unconfirmed`: the process may still be alive, so the repository stays held. */
@@ -289,6 +310,8 @@ interface Run {
   started?: Promise<StartRunResult>
   server?: RunningServer
   stopping?: Promise<StopRunResult>
+  /** A stop asked to keep the database. */
+  keep: boolean
 }
 
 /** How many stopped run ids are remembered, the oldest dropped first. */
@@ -332,24 +355,11 @@ function toRuntimeLogger(logger: Logger): RuntimeLogger {
 /** Bound on the active-session listing a shutdown does before it interrupts. */
 const ACTIVE_LISTING_TIMEOUT_MS = 5000
 
+/** Bound on pruning before a database is kept. A stop that did not ask for the database can be waiting behind it. */
+const PRUNE_TIMEOUT_MS = 10_000
+
 /** Per-request bound for the runtime's own calls and for the permission-gate read. */
 const REQUEST_TIMEOUT_MS = 5000
-
-/**
- * Settles with `work`, or rejects as soon as `signal` aborts, whichever comes first. A response whose body stalls
- * after the headers arrived is covered even when the transport underneath ignores the signal.
- */
-async function untilAborted<T>(signal: AbortSignal, work: Promise<T>): Promise<T> {
-  return new Promise<T>((resolve, reject) => {
-    const onAbort = (): void => reject(signal.reason)
-    if (signal.aborted) {
-      onAbort()
-      return
-    }
-    signal.addEventListener('abort', onAbort, {once: true})
-    work.then(resolve, reject).finally(() => signal.removeEventListener('abort', onAbort))
-  })
-}
 
 /**
  * Every session still active on this server. A server runs one run, so every active session on it belongs to that run.
@@ -400,13 +410,18 @@ export function createOpencodeRunsV2(options: OpencodeRunsV2Options): OpencodeRu
     requestTimeoutMs = REQUEST_TIMEOUT_MS,
     binaryPath = OPENCODE_EXECUTABLE_PATH,
     allowedExternalDirectories = [],
+    pruneTimeoutMs = PRUNE_TIMEOUT_MS,
   } = options
   const {
     startServer = startOpenCodeV2Server,
     verifyRules = verifyPermissionRules,
     prepareDatabase = async () => prepareRunDatabase(),
     clearLeftovers = async () =>
-      clearRunLeftovers([WORKSPACE_OPENCODE_V2_DB_DIR, WORKSPACE_OPENCODE_V2_KEY_DIR], logger),
+      clearRunLeftovers(
+        [WORKSPACE_OPENCODE_V2_DB_DIR, WORKSPACE_OPENCODE_V2_KEY_DIR, WORKSPACE_DATABASE_TRANSFER_DIR],
+        logger,
+      ),
+    databases = createDatabaseStore({logger}),
     readAuthBlob = () => readOptionalSecretBlob(authFilePath(parentEnv)),
     readSpawnConfig = () => readSpawnConfigFromFile(),
     prepareKeyFiles: prepareKeys = async (entries: readonly ProviderKeyEntry[]) => prepareKeyFiles({entries, logger}),
@@ -421,6 +436,8 @@ export function createOpencodeRunsV2(options: OpencodeRunsV2Options): OpencodeRu
   const stoppedRunIds = new Set<string>()
   let boot: Boot | undefined
   let closed = false
+  /** Aborted by shutdown, which does not wait for pruning. */
+  const closing = new AbortController()
 
   /** The config and the credential blob are static, so a failure here is final: no start is ever accepted. */
   const readBoot = async (): Promise<Boot | undefined> => {
@@ -527,6 +544,27 @@ export function createOpencodeRunsV2(options: OpencodeRunsV2Options): OpencodeRu
     })
   }
 
+  /** Session retention, while the server is up. Fail-soft and bounded: it never stands between a run and its save. */
+  const prune = async (run: Run, handle: OpenCodeV2ServerHandle): Promise<void> => {
+    const signal = AbortSignal.any([closing.signal, AbortSignal.timeout(pruneTimeoutMs)])
+    const fetchRoute = async (route: string, init?: RequestInit): Promise<Response> =>
+      handle.fetch(route, {...init, signal: init?.signal ? AbortSignal.any([signal, init.signal]) : signal})
+    try {
+      await untilAborted(
+        signal,
+        pruneSessionsV2({
+          reader: createSessionReaderV2(fetchRoute),
+          fetchRoute,
+          directory: handle.directory,
+          config: DEFAULT_PRUNING_CONFIG,
+          logger: runtimeLogger,
+        }),
+      )
+    } catch {
+      logger.warn('opencode-server-v2: session pruning did not finish', {runId: run.runId})
+    }
+  }
+
   /** Spawns the run's server and passes it through the gates. A failure leaves no process and no file. */
   const launch = async (
     run: Run,
@@ -541,8 +579,13 @@ export function createOpencodeRunsV2(options: OpencodeRunsV2Options): OpencodeRu
     // Once, however many callers: the exit handler and a stop can both ask. Runs after the server's exit, so a database
     // that has to outlive the run is read before this.
     let released: Promise<void> | undefined
+    let keysReleased: Promise<void> | undefined
+    const releaseKeys = async (): Promise<void> => {
+      keysReleased ??= removeKeys()
+      return keysReleased
+    }
     const removeFiles = async (): Promise<void> => {
-      await removeKeys()
+      await releaseKeys()
       if (databasePath !== undefined) await removeRunDirectory(databasePath, logger)
     }
     const release = async (): Promise<void> => {
@@ -569,6 +612,12 @@ export function createOpencodeRunsV2(options: OpencodeRunsV2Options): OpencodeRu
       if (!isCheckout) return await abandon({ok: false, error: 'no-checkout'})
 
       databasePath = await prepareDatabase()
+      const restored = await databases.restore(run.runId, databasePath)
+      if (restored === 'damaged') {
+        logger.error('opencode-server-v2: the uploaded database is damaged', context)
+        return await abandon({ok: false, error: 'database-damaged'})
+      }
+      if (restored === 'none' && run.expectsDatabase) return await abandon({ok: false, error: 'database-missing'})
       const keys = await prepareKeys(keyEntries)
       if (!keys.success) {
         logger.error('opencode-server-v2: cannot write the provider key files', {
@@ -691,7 +740,7 @@ export function createOpencodeRunsV2(options: OpencodeRunsV2Options): OpencodeRu
       }
       if (died) return await abandon({ok: false, error: 'server-exited'})
       logger.info('opencode-server-v2: ready', {...context, pid: serving.pid})
-      return {server: {handle: serving, release}}
+      return {server: {handle: serving, release, releaseKeys, databasePath}}
     } catch (error) {
       logger.error('opencode-server-v2: start threw', {
         ...context,
@@ -721,7 +770,7 @@ export function createOpencodeRunsV2(options: OpencodeRunsV2Options): OpencodeRu
           repository: run.repository,
         })
         run.phase = 'exited'
-        await server.release()
+        await server.releaseKeys()
       },
       () => undefined,
     )
@@ -742,17 +791,32 @@ export function createOpencodeRunsV2(options: OpencodeRunsV2Options): OpencodeRu
     // A start that was cut short has stopped its own server and removed its files.
     const {server} = run
     if (server === undefined) return {ok: true, server: 'stopped'}
+    if (run.keep && !hadExited) await prune(run, server.handle)
     const ended = hadExited ? 'exited' : await stopServer(server.handle)
     if (ended === 'unconfirmed') {
       run.phase = 'unconfirmed'
       return {ok: false, error: 'exit-unconfirmed'}
     }
-    await server.release()
+    // The process is gone, so its keys go now: preparing a database can take a while.
+    await server.releaseKeys()
+    // A server that died, before this stop or as it arrived, still has its database, so it is kept like any other.
+    if (run.keep && !closed) {
+      // Not awaited: the process is gone, which is all that a stop without `keepDatabase` waits for.
+      // eslint-disable-next-line no-void
+      void databases.keep({
+        runId: run.runId,
+        repository: run.repository,
+        databasePath: server.databasePath,
+        release: server.release,
+      })
+    } else {
+      await server.release()
+    }
     runs.delete(run.runId)
     return {ok: true, server: ended}
   }
 
-  const stop = async (runId: string): Promise<StopRunResult> => {
+  const stop: OpencodeRunsV2['stop'] = async (runId, {keepDatabase = false} = {}) => {
     stoppedRunIds.add(runId)
     if (stoppedRunIds.size > STOPPED_RUNS_REMEMBERED) {
       const [oldest] = stoppedRunIds
@@ -761,16 +825,19 @@ export function createOpencodeRunsV2(options: OpencodeRunsV2Options): OpencodeRu
     let result: StopRunResult = {ok: true, server: 'none'}
     const run = runs.get(runId)
     if (run !== undefined) {
+      if (keepDatabase) run.keep = true
       run.stopping ??= teardown(run).finally(() => {
         run.stopping = undefined
       })
       result = await run.stopping
     }
+    if (!keepDatabase) await databases.remove(runId)
+    else if (result.ok) result = {...result, database: await databases.offer(runId)}
     // Read after the teardown: a shutdown that began while it ran is what the caller's run is failing on.
     return closed ? {...result, shuttingDown: true} : result
   }
 
-  const start = async ({owner, repo, runId}: StartRunRequest): Promise<StartRunResult> => {
+  const start = async ({owner, repo, runId, database}: StartRunRequest): Promise<StartRunResult> => {
     if (closed) return {ok: false, error: 'shutting-down'}
     if (boot === undefined) return {ok: false, error: 'not-ready'}
     const repository = `${owner}/${repo}`
@@ -787,8 +854,10 @@ export function createOpencodeRunsV2(options: OpencodeRunsV2Options): OpencodeRu
     for (const other of runs.values()) {
       if (other.repository !== repository) continue
       if (other.phase !== 'exited') return {ok: false, error: 'repository-busy', runId: other.runId}
-      // Its server is gone, so the new run replaces it.
+      // Its server is gone, so the new run replaces it, and the database nobody asked for goes.
       runs.delete(other.runId)
+      // eslint-disable-next-line no-void
+      void other.server?.release()
     }
     // Registered before the first await, so a second start for this run or repository finds it.
     const run: Run = {
@@ -796,8 +865,13 @@ export function createOpencodeRunsV2(options: OpencodeRunsV2Options): OpencodeRu
       repository,
       directory: path.join(rootDir, owner, repo),
       abort: new AbortController(),
+      expectsDatabase: database === true,
       phase: 'starting',
+      keep: false,
     }
+    // Nobody downloaded the last one: the repository's next turn has begun.
+    // eslint-disable-next-line no-void
+    void databases.removeRepository(repository)
     runs.set(runId, run)
     run.started = begin(run, boot)
     return run.started
@@ -806,6 +880,11 @@ export function createOpencodeRunsV2(options: OpencodeRunsV2Options): OpencodeRu
   return {
     start,
     stop,
+    databases: {
+      receive: async (runId, body, length) =>
+        boot === undefined || closed ? {ok: false, error: 'not-ready'} : databases.receive(runId, body, length),
+      open: databases.open,
+    },
 
     async open(): Promise<void> {
       await clearLeftovers()
@@ -828,7 +907,9 @@ export function createOpencodeRunsV2(options: OpencodeRunsV2Options): OpencodeRu
     async close(): Promise<void> {
       closed = true
       statusRef.status = 'down'
-      await Promise.all([...runs.keys()].map(stop))
+      closing.abort()
+      databases.close()
+      await Promise.all([...runs.keys()].map(async runId => stop(runId)))
     },
   }
 }

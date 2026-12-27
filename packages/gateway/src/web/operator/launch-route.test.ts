@@ -147,6 +147,11 @@ function makeLaunchWorkDeps(): RunMentionDeps {
     readyz: vi.fn(async () => ({success: true as const, data: {ready: true as const, opencode: 'ready' as const}})),
     startOpencode: vi.fn().mockResolvedValue({success: true, data: undefined}),
     stopOpencode: vi.fn().mockResolvedValue({success: true, data: 'stopped'}),
+    stopOpencodeKeepingDatabase: vi.fn().mockResolvedValue({success: false, error: {kind: 'network-error'}}),
+    sessionStore: {
+      restore: vi.fn().mockResolvedValue({success: true, data: {base: {kind: 'empty'}, uploaded: false}}),
+      save: vi.fn().mockResolvedValue(true),
+    },
     update: vi.fn(async () => ({
       success: true as const,
       data: {

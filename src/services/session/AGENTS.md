@@ -1,6 +1,6 @@
 # SESSION PERSISTENCE
 
-OpenCode session layer — reads, search, pruning and logical-key continuity over the V2 server's HTTP routes. The code lives in `packages/runtime/src/session/` (published as the `@fro-bot/runtime/session-v2` subpath) and the Action phases `src/harness/phases/{session-v2,prune-v2}.ts`.
+OpenCode session layer — reads, search, pruning and logical-key continuity over the V2 server's HTTP routes. The code lives in `packages/runtime/src/session/` (published as the `@fro-bot/runtime/session-v2` subpath) and the Action phase `src/harness/phases/session-v2.ts`.
 
 ## WHERE TO LOOK
 
@@ -12,7 +12,7 @@ OpenCode session layer — reads, search, pruning and logical-key continuity ove
 | **Search** | `packages/runtime/src/session/search-v2.ts` | `listSessionsV2()`, `searchSessionsV2()`, `getSessionInfoV2()` |
 | **Logical key** | `packages/runtime/src/session/logical-key.ts` | `buildLogicalKey()`, `buildSessionTitle()` |
 | **Resolution** | `src/harness/phases/session-v2.ts` | Logical-key continuity over `handle.fetch` |
-| **Pruning** | `src/harness/phases/prune-v2.ts` | Dual-condition retention (Age OR Count) |
+| **Pruning** | `packages/runtime/src/session/prune-v2.ts` | Dual-condition retention (Age OR Count) |
 | **Types** | `packages/runtime/src/session/types.ts`, `types-v2.ts` | Search and summary shapes; V2 session, message and part shapes |
 | **Version** | `packages/runtime/src/session/version.ts` | Database basenames and generation helpers |
 

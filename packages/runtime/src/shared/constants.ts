@@ -16,6 +16,9 @@ export const DEFAULT_PRUNING_CONFIG: PruningConfig = {
   maxAgeDays: DEFAULT_MAX_AGE_DAYS,
 }
 
+/** The largest session database the gateway and the workspace hand to each other. */
+export const MAX_SESSION_DATABASE_BYTES = 512 * 1024 * 1024
+
 // SDK execution defaults - per RFC-013
 export const DEFAULT_TIMEOUT_MS = 1800000 // 30 minutes
 
