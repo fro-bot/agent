@@ -1,7 +1,7 @@
 ---
 type: convention
-last-updated: "2026-12-21"
-updated-by: "ses_d6a512d51ffezEWOB6iswf9Lcs"
+last-updated: "2026-12-27"
+updated-by: "ses_d462d3dfbffeFQ6vQWzC4R4BfV"
 sources:
   - src/harness/phases/delivery-check.ts
   - src/features/agent/delivery-receipt.ts
@@ -60,7 +60,6 @@ sources:
   - apps/workspace-agent/src/server.ts
   - apps/workspace-agent/src/recover.ts
   - apps/workspace-agent/src/opencode-server-v2.ts
-  - apps/workspace-agent/src/opencode-proxy-v2.ts
   - packages/runtime/src/shared/errors.ts
   - packages/gateway/src/github/app-client.ts
   - docs/solutions/test-failures/gateway-operator-route-health-timeout-flake-2026-07-30.md
@@ -70,6 +69,8 @@ sources:
   - src/shared/cache-save-span.ts
   - src/harness/run.ts
   - src/services/setup/gh-auth.ts
+  - packages/gateway/src/execute/session-store.ts
+  - apps/workspace-agent/src/database-store.ts
 summary: "Common failure symptoms and their causes across action execution, persistence, setup, and gateway runs"
 ---
 
@@ -295,13 +296,20 @@ The coordination lock normally disappears when a run finishes. If a repo stays b
 - A record without an `acquisition_token` was written by an older gateway build and is never adopted; it falls back to its TTL. This lasts only while old and new builds overlap during a deploy.
 - A tick that was still pending when the 5 s stop budget ran out leaves no budget to look for a committed renewal, so the ETag stop reports may be stale. The gateway's release then retries once by ownership (`run: lock released by ownership after a stale ETag`, info): it reads the lock and deletes it only if the holder, run and `acquisition_token` are this run's. A `lock now belongs to another acquisition` line means a successor holds the lock and it was left alone. The retry is bounded at 5 s: if the store stalls, `ownership release did not finish within 5000ms — lock left to its TTL` is logged (warning), then `releaseLock failed`, and the lock lapses by TTL. Only a failure of the retry logs `releaseLock failed`.
 
-To clear a stuck gateway lock sooner, use `/fro-bot force-release-lock`; it deletes the lock only when the lease has expired and the repo's workspace reports `clear`.
+To clear a stuck gateway lock sooner, use `/fro-bot force-release-lock`; it deletes the lock only when the lease has expired and the OpenCode server of the run named in the lock is confirmed stopped.
 
 ## A Gateway Run Was Refused or Cancelled
 
 The gateway admits a run only when the workspace's reported `opencodeVersion` is major 2 or higher. A missing, older or unreadable value, or a failed readiness lookup, is unavailable: the run is not admitted. This also affects the workspace checks used by lock replacement and recovery.
 
-The periodic stranded-run sweep now covers stale `EXECUTING` and `ACKNOWLEDGED` records, leaving `PENDING` alone. It skips runs owned by this process, including live and maintenance runs, and never deletes a lock. A repaired failed status is therefore not evidence that the workspace was cleared. Startup recovery still requires a clear generation-appropriate workspace observation.
+The periodic stranded-run sweep now covers stale `EXECUTING` and `ACKNOWLEDGED` records, leaving `PENDING` alone. It skips runs owned by this process, including live and maintenance runs, and never deletes a lock. Both the sweep and startup recovery first stop the recorded run's server and leave the record alone if that stop is not confirmed. `PENDING` requests are closed once, at startup, and their threads are asked to send the message again.
+
+Some replies concern the channel's stored conversations rather than the run ([[Session Persistence]]):
+
+- **"This channel's conversations can't be read right now."** The gateway could not restore the stored database, so it ran no turn rather than starting with an empty history. `session-store: upload to the workspace failed` and `session-store: restore threw` (warnings) identify failures after the store read.
+- **"This channel's conversations are damaged."** The workspace refused the start as `database-damaged` because the stored copy failed its integrity check. Retrying does not help: an operator has to repair or remove the stored copy.
+- **"This turn's session wasn't saved."** The answer stands, but the next turn will not remember it. `session-store: download from the workspace failed` and `session-store: the lock is no longer held — not saving` name two causes. `session-store: save ended` with `conflicted: true` means the stored copy changed after this turn read it.
+- **"At capacity."** The global `GATEWAY_MAX_CONCURRENT_RUNS` limit was reached. The request was not queued.
 
 When a gateway run ends before the agent starts, or a cancel does not seem to stop the agent, the logs carry the reason without any repository content. Join the lines on `runId` (gateway) and `sessionId` (workspace).
 
@@ -314,8 +322,8 @@ When a gateway run ends before the agent starts, or a cancel does not seem to st
 - **`opencode-proxy-v2: session interrupt forwarded`** (workspace, info) is the only workspace-side trace of an operator cancel, since the gateway interrupts through the proxy. It carries `sessionId`, the `status` the gateway saw, and `durationMs`. Request bodies, headers and the query string are never logged.
 - **`run: terminal transition failed — retrying with the stored ETag`** (gateway, warning) fires before each retry of a terminal RunState write that lost its conditional write or hit a store error. It carries `repo`, `runId`, `phase`, `retry`, `attempts` and `err`. Every terminal write makes up to three attempts, 500 ms then 1 s apart, each bounded to 5 s. **`run: terminal transition failed and the stored run is terminal or not this run — skipping retry`** means the record was already finished (or is another run's) and was left alone. **`run: terminal transition failed but the stored run is already terminal — adopting the stored record`** (gateway, info) means a write that timed out had committed: the stored record, with its own phase, is what observers receive. **`run: transitionRun <PHASE> failed`** (gateway, error) means every attempt failed: the failure reply and the operator push still went out, and the record stays in its last phase for the next recovery to repair; search by `runId`.
 - **`recovery: recovering stale run`** / **`recovery: run transitioned to FAILED`** (gateway) appear at startup and now also from the periodic stranded-run sweep, which repairs an `EXECUTING` record left behind by a failed terminal write or a dead process. **`recovery: run is owned by this process — skipping`** means the sweep saw a stale-looking record for a run still in the abort registry or an in-flight maintenance run and left it alone. **`stranded-run sweep: pass exceeded its bound — aborting it`** (warning) means a pass ran 4 minutes: its signal is aborted and the pass is abandoned, so the next tick starts a new one. **`stranded-run sweep: pass failed`** (error, with `err`) means a pass threw. **`run: operator cancel landed during the FAILED write — skipping the failure reply`** (info) means a cancel arrived while the terminal write was retrying; the cancel notice is the user's only message.
-- **`run-core: event stream did not connect before the prompt`** (gateway, error) means the OpenCode event stream did not announce itself with `server.connected` within 10 s, ended or failed first, or opened with some other frame. It carries `sessionId` and `detail` (`timeout`, `ended`, the transport error's message, or `first frame was <type>`). The prompt was never sent, so the run ends as `unreachable` with the transport error as its cause. A run that owns no other sessions sends no abort and is not quarantined; sessions it already owns from an earlier turn are settled through the termination barrier first, and the run is quarantined if they cannot be confirmed settled.
-- **`run-core: event stream closed before the root finished`** (gateway, error) means the OpenCode event stream ended without the root going idle. It carries `sessionId`, `totalEvents`, `activityEvents`, `lastEventType` and, when the transport reported a failure, `streamError` (the transport error's message, for example `fetch failed`). The stream is not reconnected; the run ends as `stream-ended` after the root is aborted and confirmed quiescent.
+- **`run-core: event stream did not connect before the prompt`** (gateway, error) means the OpenCode event stream did not announce itself with `server.connected` within 10 s, ended or failed first, or opened with some other frame. It carries `sessionId` and `detail` (`timeout`, `ended`, the transport error's message, or `first frame was <type>`). The prompt was never sent, so the run ends as `unreachable` with the transport error as its cause. The run's server is then stopped, as on every other exit.
+- **`run-core: event stream closed before the root finished`** (gateway, error) means the OpenCode event stream ended without the root going idle. It carries `sessionId`, `totalEvents`, `activityEvents`, `lastEventType` and, when the transport reported a failure, `streamError` (the transport error's message, for example `fetch failed`). The stream is not reconnected; the run ends as `stream-ended` and its server is stopped.
 - **`run-core: event stream silent — failing the run`** (gateway, error) means no event at all, heartbeats included, arrived for `silenceMs` (30000). It carries `sessionId`, the event counters and `lastEventType`. The run ends as `stream-ended` ("Event stream silent for 30s") even while an approval or question is pending, and the pending request is rejected as the run fails.
 - **`run-core: event stream announced itself again — stream was replaced`** (gateway, error) means a second `server.connected` arrived on one stream. Events between the two connections were never delivered, so the run ends as `stream-ended`.
 - **`run-server: server stopped`** (gateway, info) is logged for each confirmed stop, with `runId`, `stoppedRunId` and `server` (`stopped`, `exited` for a server that had died, `none`). **`run-server: stop not confirmed`** (warn) carries `err` (`exit-unconfirmed`, or the transport failure). **`run: the run's server is not confirmed stopped — holding the lock`** (error) starts the quarantine hold; restart the workspace container if it does not clear.
