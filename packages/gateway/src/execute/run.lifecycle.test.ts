@@ -1935,6 +1935,35 @@ describe('threadFactory timeout path', () => {
     vi.useRealTimers()
   })
 
+  it('frees the slot for the next request, and starts nothing when the thread arrives late', async () => {
+    // #given one slot, and a thread that does not answer
+    const {launchWork} = await import('./run.js')
+    const {createConcurrencyRegistry} = await import('./concurrency.js')
+    setupHappyPath()
+    const deps = makeDeps({concurrency: createConcurrencyRegistry(1)})
+    const late = Promise.withResolvers<{readonly ok: true; readonly threadId: string}>()
+    const first = makeInMemoryRequest()
+
+    // #when
+    const failing = awaitLaunchWorkRun(launchWork, {...first, threadFactory: async () => late.promise}, deps)
+    await vi.advanceTimersByTimeAsync(THREAD_FACTORY_TIMEOUT_MS + 100)
+    await failing
+
+    // #then the request fails with its message, and the next one runs
+    expect(first._replySink._sends.map(send => send.content).join()).toContain('Could not start the task')
+    expect(mockRunOpenCodeCoreV2).not.toHaveBeenCalled()
+    const next = awaitLaunchWorkRun(launchWork, makeInMemoryRequest(), deps)
+    await vi.advanceTimersByTimeAsync(100)
+    await next
+    expect(mockRunOpenCodeCoreV2).toHaveBeenCalledOnce()
+
+    // #and the thread that arrives afterwards starts nothing
+    late.resolve({ok: true, threadId: 'late-thread'})
+    await vi.advanceTimersByTimeAsync(100)
+    expect(mockRunOpenCodeCoreV2).toHaveBeenCalledOnce()
+    expect(mockRuntime.createRun).toHaveBeenCalledTimes(2)
+  })
+
   it('threadFactory that never resolves → times out, replySink.send called with error, acquireLock NOT called, slot released, run terminalized to FAILED', async () => {
     // #given — threadFactory hangs indefinitely (simulates a hung Discord API call)
     const {runMention} = await import('./run.js')

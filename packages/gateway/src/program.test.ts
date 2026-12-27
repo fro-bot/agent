@@ -18,6 +18,15 @@ const ANY_VALUE: unknown = expect.anything()
 const ANY_FUNCTION: unknown = expect.any(Function)
 const ANY_ARRAY: unknown = expect.any(Array)
 
+vi.mock('./execute/recovery.js', async importOriginal => {
+  const actual = await importOriginal<typeof import('./execute/recovery.js')>()
+  return {
+    ...actual,
+    closeUnrunRequests: vi.fn(actual.closeUnrunRequests),
+    recoverStaleRuns: vi.fn(actual.recoverStaleRuns),
+  }
+})
+
 vi.mock('./discord/client.js', async importOriginal => {
   const actual = await importOriginal<typeof import('./discord/client.js')>()
   return {
@@ -3687,6 +3696,16 @@ describe('stranded-run sweep wiring', () => {
     const loginOrder = deps.login.mock.invocationCallOrder[0] ?? Number.POSITIVE_INFINITY
     const timerOrder = intervalSpy.mock.invocationCallOrder[sweepCall] ?? 0
     expect(timerOrder).toBeGreaterThan(loginOrder)
+  })
+
+  it('closes what waited before this process started, and only then recovers stale runs', async () => {
+    // #given / #when
+    await bootPlain()
+
+    // #then
+    const {closeUnrunRequests, recoverStaleRuns} = await import('./execute/recovery.js')
+    const closed = vi.mocked(closeUnrunRequests).mock.invocationCallOrder.at(-1) ?? Number.POSITIVE_INFINITY
+    expect(vi.mocked(recoverStaleRuns).mock.invocationCallOrder.at(-1)).toBeGreaterThan(closed)
   })
 
   it('clears the timer when the shutdown drain runs', async () => {
