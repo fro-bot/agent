@@ -262,7 +262,7 @@ export function buildCancelRoute(app: Hono, deps: CancelRouteDeps): void {
           // reached a terminal state on its own. Return a coarse transient
           // 503 rather than a misleading success or a distinguishable error.
           // The rendezvous window is short — bounded by ensureClone/readyz/
-          // threadFactory/lock — so a 2s Retry-After is a reasonable hint.
+          // lock — so a 2s Retry-After is a reasonable hint.
           deps.logger.warn({githubUserId, runId, gate: 'cancelRun-retry'}, 'cancel: transient — retry')
           return unavailableResponse(c, 2)
         }

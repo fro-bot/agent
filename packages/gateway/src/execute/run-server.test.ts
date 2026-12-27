@@ -453,3 +453,21 @@ describe('a damaged database at start', () => {
     expect(formatStartFailureReply(failure)).toContain('conversations are damaged')
   })
 })
+
+describe('a workspace that no longer knows a run whose start it confirmed', () => {
+  const unknown = ok({server: 'none' as const, database: {available: false as const, reason: 'missing' as const}})
+
+  it('has been replaced: the run is told the workspace restarted', async () => {
+    const {server} = makeServer({kept: unknown})
+    await server.start(signal())
+
+    await expect(server.stop({})).resolves.toEqual({confirmed: true, exited: false, restarting: true})
+  })
+
+  it('is not assumed from a plain stop: after a keeping stop that timed out, none means that stop had finished', async () => {
+    const {server} = makeServer({kept: err({kind: 'timeout'}), stops: {'run-1': ok('none')}})
+    await server.start(signal())
+
+    await expect(server.stop({})).resolves.toEqual({confirmed: true, exited: false, restarting: false})
+  })
+})

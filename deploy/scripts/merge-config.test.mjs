@@ -431,3 +431,38 @@ test('subagent_depth: neither base nor overlay object is mutated', () => {
   assert.deepEqual(base, baseSnapshot, 'base object must not be mutated')
   assert.deepEqual(overlayObj, overlaySnapshot, 'overlay object must not be mutated')
 })
+
+// A thread's session outlives a model change, so the default agent carries the configured model.
+test('the configured model is named on the default agent', () => {
+  const result = mergeConfig(BASE, '', 'anthropic/claude-sonnet-4-6')
+  assert.deepEqual(result.config.agents, {build: {model: 'anthropic/claude-sonnet-4-6'}})
+})
+
+test('a model the overlay sets is named on the default agent the overlay chooses', () => {
+  const overlay = JSON.stringify({model: 'openai/gpt-5', default_agent: 'plan', agents: {plan: {steps: 3}}})
+  const result = mergeConfig(BASE, overlay, '')
+  assert.deepEqual(result.config.agents, {plan: {steps: 3, model: 'openai/gpt-5'}})
+})
+
+for (const section of ['agents', 'mode', 'agent']) {
+  test(`the default agent's own model under "${section}" is kept`, () => {
+    const overlay = JSON.stringify({[section]: {build: {model: 'openai/gpt-5'}}})
+    const result = mergeConfig(BASE, overlay, 'anthropic/claude-sonnet-4-6')
+    assert.deepEqual(result.config[section], {build: {model: 'openai/gpt-5'}})
+    if (section !== 'agents') assert.equal(result.config.agents, undefined)
+  })
+
+  test(`the model joins the default agent the overlay configures under "${section}"`, () => {
+    const overlay = JSON.stringify({[section]: {build: {system: 'be brief'}, other: {steps: 1}}})
+    const result = mergeConfig(BASE, overlay, 'anthropic/claude-sonnet-4-6')
+    assert.deepEqual(result.config[section], {
+      build: {system: 'be brief', model: 'anthropic/claude-sonnet-4-6'},
+      other: {steps: 1},
+    })
+  })
+}
+
+test('no configured model names none on any agent', () => {
+  const result = mergeConfig(BASE, '', '')
+  assert.equal(result.config.agents, undefined)
+})

@@ -4,7 +4,6 @@ import type {Context} from 'hono'
 import type {RepoBinding} from './bindings/types.js'
 import type {GatewayConfig} from './config.js'
 import type {GatewayLogger} from './discord/client.js'
-import type {SinkThread} from './discord/streaming.js'
 import type {CancelRunDeps} from './execute/cancel.js'
 import type {RunTask} from './execute/run.js'
 import type {DispatchWorkflow} from './github/dispatch.js'
@@ -55,7 +54,7 @@ import {totalRecoveryBudgetMs} from './execute/checkout-recovery.js'
 import {createConcurrencyRegistry} from './execute/concurrency.js'
 import {isRunQuarantined, listLiveRuns} from './execute/live-run-registry.js'
 import {createChannelQueue, DEFAULT_MAX_QUEUE_DEPTH} from './execute/queue.js'
-import {recoverStaleRuns} from './execute/recovery.js'
+import {closeUnrunRequests, createThreadResolver, recoverStaleRuns, STARTUP_RECOVERY} from './execute/recovery.js'
 import {createRepoQuiescenceChecker} from './execute/repo-quiescence.js'
 import {createRunIndex} from './execute/run-index.js'
 import {getInFlightRuns} from './execute/run.js'
@@ -910,6 +909,9 @@ export function makeGatewayProgram(deps: GatewayProgramDeps, config: GatewayConf
       },
     }
 
+    // Requests admitted before this instant were waiting in an earlier process's line.
+    const bootedAt = new Date()
+
     // Track in-flight mention run promises so SIGTERM can await them before tearing down.
     const inFlightRuns = new Set<Promise<void>>()
 
@@ -1277,20 +1279,15 @@ export function makeGatewayProgram(deps: GatewayProgramDeps, config: GatewayConf
       identity: config.identity,
       bindingsStore,
       checkRepoQuiescence,
-      resolveThread: async (threadId: string): Promise<SinkThread | null> => {
-        try {
-          const channel = await client.channels.fetch(threadId)
-          if (channel === null) return null
-          if (!('send' in channel)) return null
-          return channel
-        } catch {
-          return null
-        }
-      },
+      resolveThread: createThreadResolver(client),
       logger,
     }
     yield* Effect.tryPromise({
-      try: async () => recoverStaleRuns(recoverDeps),
+      try: async () => closeUnrunRequests(recoverDeps, bootedAt),
+      catch: error => (error instanceof Error ? error : new Error(String(error))),
+    })
+    yield* Effect.tryPromise({
+      try: async () => recoverStaleRuns(recoverDeps, STARTUP_RECOVERY),
       catch: error => (error instanceof Error ? error : new Error(String(error))),
     })
 

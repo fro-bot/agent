@@ -81,6 +81,9 @@ const ALLOWLISTED_FILES: readonly string[] = [
   // on the sink interface, not on a Discord Thread/Message object.
   'execute/run.ts',
 
+  // The waiting line's notices go through `replySink.send(...)`, the same interface as the engine's.
+  'execute/waiting-line.ts',
+
   // Transport-neutral type definitions.
   // Contains `.send(` only in JSDoc block comments (not line comments) describing
   // the ReplySink interface contract. No runtime Discord calls here.

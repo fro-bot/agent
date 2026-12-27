@@ -22,6 +22,8 @@ import {createRequestGate} from '../approvals/request-gate.js'
 import {createAbortRegistry} from './abort-registry.js'
 import {cancelRun, createInFlightCancels} from './cancel.js'
 import {createChannelQueue} from './queue.js'
+import {makeInMemoryReplySink, makeInMemoryRequest} from './test-helpers.js'
+import {DROPPED_BY_CANCEL_NOTICE, inArrivalOrder} from './waiting-line.js'
 
 // ---------------------------------------------------------------------------
 // Factories
@@ -89,8 +91,10 @@ function makeQueue(overrides: Partial<ChannelQueue<RunTask>> = {}): ChannelQueue
     enqueue: vi.fn().mockReturnValue('queued'),
     pendingCount: vi.fn().mockReturnValue(0),
     takeNext: vi.fn().mockReturnValue(undefined),
-    clear: vi.fn().mockReturnValue(0),
+    clear: vi.fn().mockReturnValue([]),
     removeBy: vi.fn().mockReturnValue(undefined),
+    isFull: vi.fn(() => false),
+    updateLast: vi.fn(() => undefined),
     ...overrides,
   }
 }
@@ -997,5 +1001,40 @@ describe('cancelRun — executing run with queued work behind it', () => {
     expect(abortRegistry.isAborted('run-1')).toBe(true)
     expect(queue.pendingCount('ch-a')).toBe(1)
     expect(queue.takeNext('ch-a')).toBe(queuedTask)
+  })
+})
+
+describe('cancelRun — a message for the cancelled thread that is still being admitted', () => {
+  it('does not wait for it: it is marked, and the thread is told once', async () => {
+    // #given run-1 executing in thread-1, one message waiting there, and another still on its way
+    const queue = createChannelQueue<RunTask>()
+    const replySink = makeInMemoryReplySink()
+    queue.enqueue('ch-a', {
+      runId: 'run-early',
+      threadId: 'thread-1',
+      adoptionEtag: 'etag',
+      request: {...makeInMemoryRequest({channelId: 'ch-a', replySink}), runId: 'run-early'},
+    } as unknown as RunTask)
+    const admitted = Promise.withResolvers<undefined>()
+    const marks: unknown[] = []
+    const underWay = inArrivalOrder(queue, 'ch-a', async droppedBy => {
+      await admitted.promise
+      marks.push(droppedBy('thread-1')?.(), droppedBy('thread-2'))
+    })
+    const abortRegistry = createAbortRegistry()
+    abortRegistry.register('run-1')
+    const deps = makeDeps({runState: makeRunState({phase: 'EXECUTING', thread_id: 'thread-1'}), queue, abortRegistry})
+
+    // #when
+    await cancelRun({runId: 'run-1', actor: makeDiscordActor(), logger: makeLogger()}, deps)
+
+    // #then
+    expect(queue.pendingCount('ch-a')).toBe(0)
+    expect(replySink._sends.map(send => send.content)).toEqual([DROPPED_BY_CANCEL_NOTICE])
+    // The one under way finds the mark, and has nothing more to tell; a later one finds none.
+    const later = inArrivalOrder(queue, 'ch-a', async droppedBy => marks.push(droppedBy('thread-1')))
+    admitted.resolve(undefined)
+    await Promise.all([underWay, later])
+    expect(marks).toEqual([null, undefined, undefined])
   })
 })

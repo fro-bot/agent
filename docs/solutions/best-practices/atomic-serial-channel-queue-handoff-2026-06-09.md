@@ -27,8 +27,8 @@ tags:
 
 The gateway's Discord mention loop runs at most one agent execution per channel at a
 time (a per-channel concurrency slot, layered over a per-repo S3 lock). The queue is keyed
-by `channelId`, which for Discord is the real channel snowflake but for the operator web
-launch transport is a synthetic per-repo key (`web:<owner>/<repo>`) — the same FIFO + cap +
+by `channelId`: the real channel snowflake for Discord, and the bound channel's id for the operator web
+launch transport, so both wait in one line per repository — the same FIFO + cap +
 shutdown discipline applies to both by reuse, not extension. The original behavior rejected
 a second `@`-mention while a channel was busy. Making busy channels
 *queue* instead of reject introduces three correctness hazards that are easy to get
@@ -174,8 +174,9 @@ durable queue (Redis/SQS) — that boundary is acknowledged, not solved here.
 **Durable admission corollary.** Once run admission moved into the launch front door, a
 queued task carries a durable `PENDING` run-state even though the queue entry itself is
 in-memory and lossy. Dropping the queue on shutdown therefore strands those `PENDING`
-records; the startup stale-run sweep recovers them to `FAILED` using a heartbeat-staleness
-freshness window (a just-admitted `PENDING` is excluded so it is never killed mid-admission).
+records; the next start closes them to `FAILED` (`closeUnrunRequests`), however fresh they are, and tells
+their threads. Only records from before that process started are closed, so one it has just admitted is never
+killed mid-admission.
 The lossy-queue contract stands; the durable admission record just gains a recovery owner.
 The gateway also drains an in-flight-run set on shutdown via `Promise.all([...set])`, which
 snapshots the set at call time — a handoff that fires mid-drain escapes the await. That is the

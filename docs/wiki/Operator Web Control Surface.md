@@ -215,7 +215,7 @@ The idempotency guard (`web/operator/idempotency.ts`) namespaces its key by the 
 
 **Prompt storage.** The route sets `persistOperatorPrompt`, so `launchWork` stores the operator's text exactly as submitted (before the Repository framing and checkout provenance are added) at `details.operatorPrompt` on the run record. It rides the record through heartbeats and restarts, and is never written for Discord-launched runs. It is not logged and does not appear in audit events, push payloads or the SSE status frame. The only place it is projected is `RunSummary.prompt`.
 
-Admission itself goes through the gateway's single `launchWork` gate (see [[Execution Lifecycle]] for how that same admission path now records queued and failed runs).
+Admission itself goes through the gateway's single `launchWork` gate (see [[Execution Lifecycle]] for how that same admission path now records queued and failed runs). A web run waits in the same line as the bound channel's Discord mentions, so a run already working there queues it, and `/fro-bot clear-queue` in that channel drops it.
 
 ## Dispatching a GitHub Action Run
 

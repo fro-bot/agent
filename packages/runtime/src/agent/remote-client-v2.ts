@@ -221,6 +221,8 @@ export interface RemoteOpenCodeV2Client {
   /** The ledger adapter's view of the session API. `active` and `list` throw when the request fails. */
   readonly session: V2SessionApi
   readonly createSession: (input: {
+    /** The session's id, when the caller chooses it. A session that already has it is returned unchanged. */
+    readonly id?: string
     readonly directory: string
     /** Session title (`POST /api/session` takes it at creation). */
     readonly title?: string
@@ -503,11 +505,12 @@ export function createRemoteOpenCodeV2Client(options: RemoteOpenCodeV2ClientOpti
   return {
     session: {active, list},
 
-    createSession: async ({directory, title, agent, model, signal}) => {
+    createSession: async ({id: chosenId, directory, title, agent, model, signal}) => {
       const result = await sendJson({
         method: 'POST',
         path: '/api/session',
         body: {
+          ...(chosenId === undefined ? {} : {id: chosenId}),
           location: {directory},
           ...(title === undefined ? {} : {title}),
           ...(agent === undefined ? {} : {agent}),
