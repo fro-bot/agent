@@ -50,7 +50,7 @@ The snippet below is the fire-and-return tail only. In the real route the run id
 const request = {
   promptText: promptField,
   runId,
-  channelId: `web:${owner}/${repo}`,
+  channelId: binding.channelId, // the same waiting line as the channel's mentions
   surface: "web" as const,
   binding,
   requester: operatorIdentity,
@@ -209,7 +209,7 @@ if (body === null || typeof body !== "object" || Array.isArray(body)) return c.j
 - [authenticated-sse-run-observation-2026-06-20.md](authenticated-sse-run-observation-2026-06-20.md) — the **read counterpart** on the same operator surface. Its rules (redaction-before-authz, server-owned resolution, closed-DTO, denylist-prime) apply unchanged here; the difference is fire-and-return vs long-lived stream and the allowance for differentiated post-acceptance errors.
 - [sse-output-streaming-terminal-drain-2026-06-21.md](sse-output-streaming-terminal-drain-2026-06-21.md) — the **observation counterpart's** output/completeness layer: how a launched run's ordered output reaches the operator completely (terminal-as-graceful-drain, ordering, replay cache, coalescing). PR #974.
 - [centralize-s3-key-identity-construction-2026-06-09.md](centralize-s3-key-identity-construction-2026-06-09.md) — `bindingToRepoKey` is a third key family under the same one-owner-one-builder discipline.
-- [atomic-serial-channel-queue-handoff-2026-06-09.md](atomic-serial-channel-queue-handoff-2026-06-09.md) — the launch surface threads `launchWork` with a synthetic per-operator/per-repo `channelId`; the FIFO + cap + shutdown discipline is respected by reuse, not extended.
+- [atomic-serial-channel-queue-handoff-2026-06-09.md](atomic-serial-channel-queue-handoff-2026-06-09.md) — the launch surface threads `launchWork` with the bound channel's `channelId`; the FIFO + cap + shutdown discipline is respected by reuse, not extended.
 - [dependency-gated-route-registration-guard-2026-06-25.md](dependency-gated-route-registration-guard-2026-06-25.md) — the registration regression guard for this surface: `POST /operator/runs` was silently 404 in production because its deps weren't wired at the construction site. The offline route-inventory smoke (sharing the production wiring helper) is what catches that class.
 - PR #1038 — extended the scoped-enumeration rule to both `GET /operator/repos` and `GET /operator/runs`: denylist first, dedup duplicate `owner/repo` bindings before the authz fan-out cap, then authz. This closed the bug where duplicate bindings consumed cap slots and crowded out distinct repos.
 - Shipped via PR #968 under issue #907; the redaction-before-authz invariant is anchored by #950 and the operator-auth authority by #951. Run lifecycle admission moved into `launchWork` (queued/failed runs observable, two-phase idempotency) as a follow-up. Remaining deferred work: #1036 (operator run-index scale follow-ups).

@@ -40,7 +40,7 @@ tags:
 
 ## Solution
 
-Persist the live thread id at run adoption. `threadFactory` produces the real thread id immediately before the `PENDING → ACKNOWLEDGED` transition, so fold it into that same conditional write — no extra round-trip, `ifMatch` etag gate unchanged:
+The fix persisted the live thread id at run adoption, folded into the `PENDING → ACKNOWLEDGED` write. The thread is now opened before the record is created, so admission writes `thread_id` from the start and a waiting request has it too; the adoption write below still carries it:
 
 ```ts
 // packages/gateway/src/execute/run.ts — the ACK transition

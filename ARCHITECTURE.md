@@ -172,12 +172,12 @@ Triggered by an `@fro-bot` mention in a Discord guild channel bound to a repo.
 Discord messageCreate event
   └─→ packages/gateway/src/discord/mentions.ts
         │
-        ├─→ thread guard (skip if already in a thread)
+        ├─→ mention guard (in a thread only a typed mention counts; binding and permission are the parent's)
         ├─→ authorization gate (REST member fetch, role or ManageChannels; fail closed)
         ├─→ binding lookup (S3 object-store index → RepoBinding)
         └─→ runMention (packages/gateway/src/execute/run.ts)
               │
-              ├─→ concurrency cap + per-channel FIFO queue → thread creation on source message
+              ├─→ concurrency cap + per-channel FIFO queue → thread creation (or the mention's thread, whose session continues)
               ├─→ S3 conditional-write lock (coordination/lock.ts; the lease loop renews the lease)
               ├─→ checkout preparation (under the repo lock, before EXECUTING)
               │     POST /update (clone only on `no-checkout`) → CheckoutProvenance persisted

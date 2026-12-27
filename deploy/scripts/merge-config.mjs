@@ -80,7 +80,27 @@ export function mergeConfig(baseObj, overlayRaw, modelRaw) {
   // Model wins if non-empty.
   if (normalizedModel !== '') merged.model = normalizedModel
 
+  pinDefaultAgentModel(merged)
+
   return {ok: true, config: merged, warnings}
+}
+
+/**
+ * Name the configured model on the default agent, unless the operator already named one there. A thread's session
+ * outlives a model change, and without a model on the agent OpenCode keeps a session on the model its last step ran on.
+ * An agent is taken whole from `agents`, else `mode`, else `agent`, so the model goes where the agent is configured.
+ */
+function pinDefaultAgentModel(config) {
+  if (typeof config.model !== 'string' || config.model === '') return
+  const id = typeof config.default_agent === 'string' ? config.default_agent : 'build'
+  const section = ['agents', 'mode', 'agent'].find(key => isObject(config[key]?.[id])) ?? 'agents'
+  const agent = config[section]?.[id] ?? {}
+  if (agent.model !== undefined) return
+  config[section] = {...config[section], [id]: {...agent, model: config.model}}
+}
+
+function isObject(value) {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
 // CLI main guard: node merge-config.mjs <config-file-path>

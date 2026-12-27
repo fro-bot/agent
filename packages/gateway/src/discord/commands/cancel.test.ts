@@ -58,6 +58,8 @@ function makeDeps(runs: readonly RunState[] = [makeRun()], overrides: Partial<Fr
     takeNext: vi.fn(),
     clear: vi.fn(),
     removeBy: vi.fn(),
+    isFull: vi.fn(() => false),
+    updateLast: vi.fn(() => undefined),
   }
   return {
     bindingsStore: {

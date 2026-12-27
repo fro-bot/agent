@@ -345,6 +345,22 @@ The gateway auto-discovers the installation ID at runtime — you do not need to
 - **Under-privileged** (e.g. `contents: none` or missing `actions: write`): the gateway returns an error with a link to the installation settings page. `/fro-bot dispatch` specifically requires `Actions: write`.
 - **Over-privileged** (e.g. `contents: write` when only `read` is required): the gateway logs a `WARN` entry listing the over-privileged scopes but does not block the request. Operators should review and reduce permissions to the minimum needed.
 
+### Talking to the bot
+
+- **In a bound channel**, mention `@fro-bot` with the task. The bot opens a thread and answers there.
+- **In that thread**, mention it again to continue: it remembers the earlier turns. A thread and its session are the same thing. Only a mention typed in the message counts in a thread, so replying to the bot, `@everyone`, `@here` and role pings start nothing.
+- **In another thread** of a bound channel, a typed mention starts a session for that thread. The bot does not yet read the messages already in it.
+
+The parent channel's repository and permissions apply in every thread. Subagents and "always allow" approvals do not carry over to the next turn.
+
+**Waiting.** A channel runs one task at a time, because its threads share one checkout; different channels run side by side, up to the limit. Tasks started from the dashboard wait in the same line.
+
+- A mention that has to wait gets its thread at once, and is told there.
+- More mentions in a waiting thread are added to its waiting task, and arrive together, each under its sender's name. A mention while that thread's task is running waits for the next turn.
+- `/fro-bot cancel` of a running task also drops what waits in its thread. So does a restart of the workspace. `/fro-bot clear-queue`, in the channel or any of its threads, drops the whole line. Each affected thread is told.
+- A waiting task whose thread is deleted or locked is dropped.
+- After a restart of the gateway nothing that waited runs by itself: each waiting thread is told to send its message again.
+
 ### Dispatching an Action run
 
 In a channel bound with `/fro-bot add-project`, an authorized member can request an Action run with:
@@ -586,7 +602,7 @@ Outbound TLS from the workspace flows through `mitmproxy`. The container entrypo
 
 The mention-loop agent needs a model and a provider to talk to. These mirror the GitHub Action's `model` + `opencode-config` inputs and are supplied at deploy time via two environment variables on the `workspace` service (set them in `deploy/.env`):
 
-- `WORKSPACE_OPENCODE_MODEL` — the `provider/model` string (e.g. `anthropic/claude-sonnet-4-6`, `openai/gpt-5.4-mini`).
+- `WORKSPACE_OPENCODE_MODEL` — the `provider/model` string (e.g. `anthropic/claude-sonnet-4-6`, `openai/gpt-5.4-mini`). It is also named on the default agent, unless the overlay already names a model there, so that a thread's session uses the model configured now rather than the one its last turn ran on.
 - `WORKSPACE_OPENCODE_CONFIG` — a JSON object shallow-merged over the baked base config; supply the `provider` block that points OpenCode at your endpoint.
 - `WORKSPACE_OPENCODE_READY_TIMEOUT_MS` — how long (in milliseconds) the workspace agent waits for a run's OpenCode server to become ready before that run fails. Default: `60000` (60 s — sized for a cold boot behind the egress proxy). Absent or empty → default applies (fail-soft). Set to a non-numeric value, zero, or a negative number → startup fails immediately with an explicit error (fail-fast).
 

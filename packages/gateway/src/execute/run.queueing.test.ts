@@ -1,16 +1,19 @@
 import type {RunTask} from './run.js'
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest'
 import {
+  awaitLaunchWorkRun,
   buildMockRunState,
   CHANNEL_ID,
   makeBinding,
   makeDefaultQueue,
   makeDeps,
   makeEnsureCloneFn,
+  makeInMemoryRequest,
   makeMessage,
   makeOwnershipCoordinationConfig,
   makePendingTask,
   mockRunOpenCodeCoreV2,
+  mockRuntime,
   setupHappyPath,
 } from './test-helpers.js'
 
@@ -51,17 +54,18 @@ describe('runMention', () => {
 
       // #then — task enqueued
       expect(queue.enqueue).toHaveBeenCalledOnce()
-      // #and — queued ack sent (not the old terminal reject)
-      expect(message.reply).toHaveBeenCalledOnce()
-      const call = (message.reply as ReturnType<typeof vi.fn>).mock.calls[0]?.[0] as {
+      // #and — queued ack sent (not the old terminal reject), in the thread opened for the mention
+      expect(message.reply).not.toHaveBeenCalled()
+      expect(message._thread.send).toHaveBeenCalledOnce()
+      const call = message._thread.send.mock.calls[0]?.[0] as {
         content: string
         allowedMentions: unknown
       }
       expect(call.content).toMatch(/queue/i)
       expect(call.content).not.toContain('already a task')
       expect(call.allowedMentions).toEqual({parse: []})
-      // #and — startRun pipeline NOT invoked synchronously
-      expect(message.startThread).not.toHaveBeenCalled()
+      // #and — its thread is opened, and the pipeline does not run
+      expect(message.startThread).toHaveBeenCalledOnce()
       expect(mockRunOpenCodeCoreV2).not.toHaveBeenCalled()
     })
 
@@ -70,6 +74,7 @@ describe('runMention', () => {
       const {runMention} = await import('./run.js')
       const queue = makeDefaultQueue()
       ;(queue.enqueue as ReturnType<typeof vi.fn>).mockReturnValue('full')
+      ;(queue.isFull as ReturnType<typeof vi.fn>).mockReturnValue(true)
       const deps = makeDeps({
         concurrency: {
           tryAcquire: vi.fn().mockReturnValue('busy'),
@@ -128,11 +133,10 @@ describe('runMention', () => {
         tryAcquireFn.mock.invocationCallOrder[0] as number,
       )
       // #and — startRun pipeline NOT invoked
-      expect(message.startThread).not.toHaveBeenCalled()
       expect(mockRunOpenCodeCoreV2).not.toHaveBeenCalled()
-      // #and — queued ack sent
-      expect(message.reply).toHaveBeenCalledOnce()
-      const call = (message.reply as ReturnType<typeof vi.fn>).mock.calls[0]?.[0] as {content: string}
+      // #and — queued ack sent in the thread opened for the mention
+      expect(message._thread.send).toHaveBeenCalledOnce()
+      const call = message._thread.send.mock.calls[0]?.[0] as {content: string}
       expect(call.content).toMatch(/queue/i)
     })
 
@@ -602,6 +606,7 @@ describe('handoff unit tests (F8)', () => {
     const queue = makeDefaultQueue()
     ;(queue.pendingCount as ReturnType<typeof vi.fn>).mockReturnValue(1)
     ;(queue.enqueue as ReturnType<typeof vi.fn>).mockReturnValue('full')
+    ;(queue.isFull as ReturnType<typeof vi.fn>).mockReturnValue(true)
 
     const deps = makeDeps({queue})
     const message = makeMessage()
@@ -825,5 +830,68 @@ describe('drain (Unit 6) — slot/heartbeat/ownership-persistence integration', 
     // #then — the second run started only AFTER the first fully resolved
     expect(callOrder).toEqual(['run-1-start', 'run-1-drain-complete', 'run-2-start'])
     expect(releaseFn).toHaveBeenCalledExactlyOnceWith(CHANNEL_ID)
+  })
+})
+
+describe('a waiting line that changes during admission or before the turn', () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+    setupHappyPath()
+  })
+
+  const busyOnce = () => ({
+    tryAcquire: vi.fn().mockReturnValueOnce('busy').mockReturnValue('ok'),
+    release: vi.fn(),
+    activeCount: vi.fn().mockReturnValue(1),
+    max: 3,
+  })
+
+  it('keeps a refusal: a place that comes free while the record is written queues nothing', async () => {
+    // #given a full line, and a record write held open
+    const {launchWork} = await import('./run.js')
+    const {createChannelQueue} = await import('./queue.js')
+    const queue = createChannelQueue<RunTask>(1)
+    const deps = makeDeps({concurrency: busyOnce(), queue})
+    const request = makeInMemoryRequest()
+    queue.enqueue(request.channelId, {request, deps, runId: 'waiting', adoptionEtag: 'etag-w', threadId: ''})
+    const written = Promise.withResolvers<undefined>()
+    mockRuntime.createRun.mockImplementationOnce(async () => {
+      await written.promise
+      return {success: true as const, data: {etag: 'run-etag-v1'}}
+    })
+    const threadFactory = vi.fn()
+    const launching = launchWork({...request, threadFactory}, deps)
+    await vi.waitFor(() => expect(mockRuntime.createRun).toHaveBeenCalledOnce())
+
+    // #when the place comes free before the write ends
+    queue.takeNext(request.channelId)
+    written.resolve(undefined)
+
+    // #then the request is still refused, with no thread and nothing left waiting
+    await expect(launching).resolves.toEqual({accepted: false, reason: 'queue-full'})
+    expect(queue.pendingCount(request.channelId)).toBe(0)
+    expect(threadFactory).not.toHaveBeenCalled()
+    expect(request._replySink._sends.map(send => send.content).join()).toContain('queue is full')
+    expect(mockRuntime.transitionRun.mock.calls.map((call: unknown[]) => call[4])).toEqual(['FAILED'])
+  })
+
+  it('tells a thread that is closed to replies that its waiting message was not run', async () => {
+    // #given a request that waits, and whose thread is locked by the time its turn comes
+    const {launchWork} = await import('./run.js')
+    const {createChannelQueue} = await import('./queue.js')
+    const deps = makeDeps({concurrency: busyOnce(), queue: createChannelQueue<RunTask>()})
+    const request = {...makeInMemoryRequest(), threadId: 'thread-1'}
+
+    // #when
+    await awaitLaunchWorkRun(launchWork, {...request, threadGone: async () => true}, deps)
+
+    // #then
+    expect(mockRunOpenCodeCoreV2).not.toHaveBeenCalled()
+    expect(request._replySink._sends).toContainEqual(
+      expect.objectContaining({
+        target: 'thread',
+        content: 'This thread is closed to replies, so your waiting message was not run.',
+      }),
+    )
   })
 })

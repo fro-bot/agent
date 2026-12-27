@@ -14,6 +14,7 @@
 
 import type {AddressInfo} from 'node:net'
 import type {CoordinationConfig, RunState} from '@fro-bot/runtime'
+import type {Message} from 'discord.js'
 import type {SupervisedStatusRef} from '../apps/workspace-agent/src/opencode-server-v2.js'
 import type {BindingsStore} from '../packages/gateway/src/bindings/store.js'
 import type {RepoBinding} from '../packages/gateway/src/bindings/types.js'
@@ -21,7 +22,6 @@ import type {GatewayLogger} from '../packages/gateway/src/discord/client.js'
 import type {SinkThread} from '../packages/gateway/src/discord/streaming.js'
 import type {LaunchWorkRequest} from '../packages/gateway/src/execute/launch-types.js'
 import type {RunMentionDeps, RunTask} from '../packages/gateway/src/execute/run.js'
-
 import {Buffer} from 'node:buffer'
 import {execFileSync} from 'node:child_process'
 import {existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync} from 'node:fs'
@@ -46,7 +46,7 @@ import {attachOpencodeV2} from '../packages/gateway/src/execute/opencode-attach-
 import {createChannelQueue} from '../packages/gateway/src/execute/queue.js'
 import {recoverStaleRuns} from '../packages/gateway/src/execute/recovery.js'
 import {createRepoQuiescenceChecker} from '../packages/gateway/src/execute/repo-quiescence.js'
-import {launchWork} from '../packages/gateway/src/execute/run.js'
+import {launchWork, runMention} from '../packages/gateway/src/execute/run.js'
 import {toRuntimeLogger} from '../packages/gateway/src/execute/runtime-logger.js'
 import {createSessionStore} from '../packages/gateway/src/execute/session-store.js'
 import {isRunOwnedByThisProcess} from '../packages/gateway/src/execute/stranded-run-sweep.js'
@@ -73,6 +73,8 @@ const hasBinary = BINARY !== undefined && BINARY !== '' && existsSync(BINARY)
 
 const GATEWAY_BEARER = 'e2e-gateway-bearer'
 /** A prompt containing this is not answered until the test says so, which leaves the turn in flight. */
+// Not a literal specifier: the script has no types of its own.
+const MERGE_CONFIG = new URL('../deploy/scripts/merge-config.mjs', import.meta.url).href
 const HOLD_TEXT = 'HOLD-THE-TURN'
 /** A prompt containing this starts the provider's background shell job, then is held like `HOLD_TEXT`. */
 const SHELL_TEXT = 'RUN-A-BACKGROUND-JOB'
@@ -114,6 +116,7 @@ function isProcessAlive(pid: number): boolean {
 /** An OpenAI-compatible provider: one plain answer per request, given for a held prompt only by `answerHeld`. */
 async function startProvider() {
   let requests = 0
+  const turns: {model: string; messages: string}[] = []
   let held: (() => void)[] = []
   let shellCommand = ''
   const chunk = (delta: Record<string, unknown>, finish: string | null = null): string =>
@@ -135,12 +138,16 @@ async function startProvider() {
         return
       }
       const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
+        model?: string
         tools?: unknown[]
         messages?: {role: string}[]
       }
       const asked = JSON.stringify((body.messages ?? []).filter(message => message.role === 'user'))
       // A request without tools is a title generation: it is answered and not counted.
-      if ((body.tools?.length ?? 0) > 0) requests += 1
+      if ((body.tools?.length ?? 0) > 0) {
+        requests += 1
+        turns.push({model: body.model ?? '', messages: JSON.stringify(body.messages ?? [])})
+      }
       res.writeHead(200, {'content-type': 'text/event-stream', 'cache-control': 'no-cache'})
       res.write(chunk({role: 'assistant', content: ''}))
       const answer = (): void => {
@@ -173,6 +180,8 @@ async function startProvider() {
   return {
     baseURL: `http://127.0.0.1:${port}/v1`,
     requests: () => requests,
+    /** The model and messages of the latest turn request. */
+    lastTurn: () => turns.at(-1) ?? {model: '', messages: ''},
     /** The command `SHELL_TEXT` runs as a background job. */
     backgroundShell: (command: string) => {
       shellCommand = command
@@ -237,6 +246,11 @@ async function startWorkspaceService() {
   const uid = process.getuid?.() ?? 0
   const gid = process.getgid?.() ?? 0
   const pids: number[] = []
+  // What `WORKSPACE_OPENCODE_MODEL` would name. The entrypoint's merge also names it on the default agent.
+  let model = 'fake/fixture-model'
+  const {mergeConfig} = (await import(MERGE_CONFIG)) as {
+    mergeConfig: (base: object, overlay: string, model: string) => {config: {agents?: unknown}}
+  }
 
   const runs = createOpencodeRunsV2({
     rootDir: reposRoot,
@@ -277,10 +291,16 @@ async function startWorkspaceService() {
                 npm: '@ai-sdk/openai-compatible',
                 name: 'Fake',
                 options: {baseURL: provider.baseURL, apiKey: 'fake-e2e-key-not-a-credential'},
-                models: {'fixture-model': {name: 'Fixture', tool_call: true, limit: {context: 100_000, output: 8000}}},
+                models: Object.fromEntries(
+                  ['fixture-model', 'second-model'].map(id => [
+                    id,
+                    {name: id, tool_call: true, limit: {context: 100_000, output: 8000}},
+                  ]),
+                ),
               },
             },
-            model: 'fake/fixture-model',
+            model,
+            agents: mergeConfig({}, '', model).config.agents,
           },
         }
         delete (sandboxed as {uid?: number}).uid
@@ -323,7 +343,16 @@ async function startWorkspaceService() {
 
   const client = createWorkspaceClient({baseUrl: `http://127.0.0.1:${controlPort}`, token: GATEWAY_BEARER})
   const proxyUrl = `http://127.0.0.1:${(proxy.server.address() as AddressInfo).port}`
-  return {client, proxyUrl, pids, provider, runs}
+  return {
+    useModel: (next: string) => {
+      model = next
+    },
+    client,
+    proxyUrl,
+    pids,
+    provider,
+    runs,
+  }
 }
 
 type Service = Awaited<ReturnType<typeof startWorkspaceService>>
@@ -477,6 +506,32 @@ async function launch(deps: RunMentionDeps, repo: string, promptText: string) {
   return {runId: admission.runId, done: admission.runPromise ?? Promise.resolve(), sends, answer: () => buffer}
 }
 
+/** One user's mentions of the bot: in the bound channel, and in the thread the first of them opens. */
+function makeDiscordMentions(repo: string) {
+  const channelId = `channel-${repo}`
+  const sends: string[] = []
+  const send = async (options: {content?: string}) => {
+    sends.push(options.content ?? '')
+    return {edit: async () => {}, delete: async () => {}}
+  }
+  const thread = {id: `thread-${repo}`, send, sendTyping: async () => {}, setName: async () => {}}
+  const base = {author: {id: 'user-1', bot: false}, guild: null, reply: send, react: async () => {}}
+  const message = (content: string, channel: object): Message =>
+    ({
+      ...base,
+      content,
+      channel,
+      startThread: async () => thread,
+    }) as unknown as Message
+  return {
+    threadId: thread.id,
+    sends,
+    binding: {owner: 'acme', repo, channelId, workspacePath: '/unused'} as RepoBinding,
+    inChannel: (content: string) => message(content, {id: channelId, isThread: () => false}),
+    inThread: (content: string) => message(content, {...thread, parentId: channelId, isThread: () => true}),
+  }
+}
+
 describe.skipIf(!hasBinary)('one server per run: the gateway against the real workspace service', () => {
   let service: Service
 
@@ -519,6 +574,66 @@ describe.skipIf(!hasBinary)('one server per run: the gateway against the real wo
     expect(second.sessions).toHaveLength(2)
     expect([...first.sends, ...second.sends].join('\n')).not.toMatch(/wasn’t saved/)
     expect(store.objects().filter(key => key.endsWith('/sessions-v2/opencode.db'))).toHaveLength(1)
+    expect(store.locks()).toEqual([])
+  }, 90_000)
+
+  it('continues a channel mention’s session from its thread, on the model configured now', async () => {
+    // #given a turn from the channel
+    const {deps, store} = makeGateway(service)
+    const discord = makeDiscordMentions('widget')
+    await runMention(discord.inChannel('remember the codeword PLUM'), discord.binding, deps)
+    expect(service.provider.lastTurn().model).toBe('fixture-model')
+
+    // #when the model changes, and the thread is mentioned
+    service.useModel('fake/second-model')
+    try {
+      await runMention(discord.inThread('what was the codeword?'), discord.binding, deps)
+    } finally {
+      service.useModel('fake/fixture-model')
+    }
+
+    // #then the request holds the first exchange
+    const turn = service.provider.lastTurn()
+    expect(turn.messages).toContain('remember the codeword PLUM')
+    expect(turn.messages).toContain(ANSWER)
+    expect(turn.messages).toContain('what was the codeword?')
+    expect(turn.model).toBe('second-model')
+    expect(store.runRecords().map(record => [record.phase, record.thread_id])).toEqual([
+      ['COMPLETED', discord.threadId],
+      ['COMPLETED', discord.threadId],
+    ])
+    expect(discord.sends.join('\n')).not.toMatch(/wasn’t saved/)
+  }, 90_000)
+
+  it('takes the next mention in a thread normally after a cancelled turn and after a dead server', async () => {
+    // #given
+    const {deps, store} = makeGateway(service)
+    const discord = makeDiscordMentions('gadget')
+    /** A turn held at the model, then ended by `stop`. */
+    const endedTurn = async (mention: Message, stop: () => void): Promise<void> => {
+      const requests = service.provider.requests()
+      const done = runMention(mention, discord.binding, deps)
+      await until(() => service.provider.requests() > requests, 'the model request')
+      stop()
+      await done
+    }
+    await endedTurn(discord.inChannel(`first ${HOLD_TEXT}`), () => service.provider.answerHeld())
+
+    // #when a turn is cancelled, and the next one's server is killed
+    await endedTurn(discord.inThread(`second ${HOLD_TEXT}`), () => {
+      const running = store.runRecords().find(record => record.phase === 'EXECUTING')
+      abortRegistry.abort(running?.run_id ?? '', 'operator cancel')
+    })
+    await endedTurn(discord.inThread(`third ${HOLD_TEXT}`), () => {
+      process.kill(service.pids.at(-1) as number, 'SIGKILL')
+    })
+    await endedTurn(discord.inThread('fourth'), () => service.provider.answerHeld())
+
+    // #then
+    expect(store.runRecords().map(record => record.phase)).toEqual(['COMPLETED', 'CANCELLED', 'FAILED', 'COMPLETED'])
+    for (const asked of ['first', 'second', 'fourth']) {
+      expect(service.provider.lastTurn().messages).toContain(asked)
+    }
     expect(store.locks()).toEqual([])
   }, 90_000)
 

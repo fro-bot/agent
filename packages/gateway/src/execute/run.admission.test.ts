@@ -142,17 +142,18 @@ describe('runMention', () => {
 
       // #then — task enqueued
       expect(queue.enqueue).toHaveBeenCalledOnce()
-      // #and — queued ack sent (not the old "already a task" reject)
-      expect(message.reply).toHaveBeenCalledOnce()
-      const call = (message.reply as ReturnType<typeof vi.fn>).mock.calls[0]?.[0] as {
+      // #and — queued ack sent (not the old "already a task" reject), in the thread opened for the mention
+      expect(message.reply).not.toHaveBeenCalled()
+      expect(message._thread.send).toHaveBeenCalledOnce()
+      const call = message._thread.send.mock.calls[0]?.[0] as {
         content: string
         allowedMentions: unknown
       }
       expect(call.content).not.toContain('already a task')
       expect(call.content).toMatch(/queue/i)
       expect(call.allowedMentions).toEqual({parse: []})
-      // #and — no thread created (not running immediately)
-      expect(message.startThread).not.toHaveBeenCalled()
+      // #and — its thread is opened, though it does not run yet
+      expect(message.startThread).toHaveBeenCalledOnce()
     })
   })
 
@@ -279,9 +280,9 @@ describe('runMention', () => {
       // #when
       await runMention(message, makeBinding(), deps)
 
-      // #then — queued ack sent; ensureClone never called
-      expect(message.reply).toHaveBeenCalledOnce()
-      const call = (message.reply as ReturnType<typeof vi.fn>).mock.calls[0]?.[0] as {content: string}
+      // #then — queued ack sent in the mention's thread; ensureClone never called
+      expect(message._thread.send).toHaveBeenCalledOnce()
+      const call = message._thread.send.mock.calls[0]?.[0] as {content: string}
       expect(call.content).toMatch(/queue/i)
       expect(ensureClone).not.toHaveBeenCalled()
     })
@@ -585,7 +586,7 @@ describe('runMention', () => {
       expect(mockRunOpenCodeCoreV2).toHaveBeenCalledOnce()
     })
 
-    it('readyz=not-ready → coarse reply, no thread created, concurrency slot released', async () => {
+    it('readyz=not-ready → coarse reply in the thread, concurrency slot released', async () => {
       // #given
       const {runMention} = await import('./run.js')
       const readyz = makeReadyzFn('not-ready')
@@ -604,19 +605,18 @@ describe('runMention', () => {
       // #when
       await runMention(message, makeBinding(), deps)
 
-      // #then — coarse reply; no thread
-      expect(message.reply).toHaveBeenCalledOnce()
-      const call = (message.reply as ReturnType<typeof vi.fn>).mock.calls[0]?.[0] as {
+      // #then — coarse reply, in the thread opened when the mention was accepted
+      expect(message._thread.send).toHaveBeenCalledOnce()
+      const call = message._thread.send.mock.calls[0]?.[0] as {
         content: string
         allowedMentions: unknown
       }
       expect(call.content).toContain('not reachable')
       expect(call.allowedMentions).toEqual({parse: []})
-      expect(message.startThread).not.toHaveBeenCalled()
       expect(releaseFn).toHaveBeenCalledWith(CHANNEL_ID)
     })
 
-    it('readyz throws → fail-closed: coarse reply, no thread created', async () => {
+    it('readyz throws → fail-closed: coarse reply', async () => {
       // #given
       const {runMention} = await import('./run.js')
       const readyz = makeReadyzFn('throws')
@@ -627,10 +627,9 @@ describe('runMention', () => {
       await runMention(message, makeBinding(), deps)
 
       // #then — thrown exception treated as not-ready (fail-closed)
-      expect(message.reply).toHaveBeenCalledOnce()
-      const call = (message.reply as ReturnType<typeof vi.fn>).mock.calls[0]?.[0] as {content: string}
+      expect(message._thread.send).toHaveBeenCalledOnce()
+      const call = message._thread.send.mock.calls[0]?.[0] as {content: string}
       expect(call.content).toContain('not reachable')
-      expect(message.startThread).not.toHaveBeenCalled()
     })
 
     it('ensure-clone is NOT called when readyz fails', async () => {
@@ -2292,16 +2291,17 @@ describe('a mention queued as the run ahead of it ends', () => {
   })
 
   it('is started when the run ahead of it never gets admitted', async () => {
-    // #given the first mention holds the slot at its record write, and a second is queued behind it
+    // #given the first mention holds the slot at its record write, and a second waits to be admitted behind it
     const harness = heldAdmission()
     const {launchWork} = await import('./run.js')
     const record = harness.holdNextRecord()
     const first = launchWork(makeInMemoryRequest(), harness.deps)
-    await launchWork(makeInMemoryRequest(), harness.deps)
+    const second = launchWork(makeInMemoryRequest(), harness.deps)
 
     // #when the first record cannot be written, which releases the slot
     record.fail()
     await expect(first).rejects.toThrow('createRun failed')
+    await second
 
     // #then
     await vi.waitFor(() => expect(harness.turns).toHaveLength(1))
