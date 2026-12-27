@@ -292,7 +292,7 @@ The fully annotated gateway mention-loop tree that [ARCHITECTURE.md](../../ARCHI
 Discord messageCreate event
   └─→ packages/gateway/src/discord/mentions.ts
         │
-        ├─→ thread guard (skip if already in a thread)
+        ├─→ mention guard (in a thread only a typed mention counts; binding and permission are the parent's)
         ├─→ authorization gate
         │     guild.members.fetch() [REST, never cache]
         │     → role check (GATEWAY_TRIGGER_ROLE_ID) or ManageChannels
@@ -304,7 +304,7 @@ Discord messageCreate event
         └─→ runMention (packages/gateway/src/execute/run.ts)
               │
               ├─→ concurrency cap + per-channel FIFO queue
-              ├─→ thread creation on source message
+              ├─→ thread creation (or the mention's thread, whose session continues)
               ├─→ S3 conditional-write lock acquisition
               │     (coordination/lock.ts; heartbeat renews lease; expired takeover needs a clear workspace check)
               │

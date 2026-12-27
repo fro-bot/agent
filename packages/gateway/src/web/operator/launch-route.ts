@@ -353,8 +353,7 @@ export function buildLaunchRoute(app: Hono, deps: LaunchRouteDeps): void {
 
     // ── Gate 9: Await launchWork admission ───────────────────────────────────
     // Build the LaunchWorkRequest with web-specific sinks, real approval transport,
-    // and web prompt builder. The channelId is a deterministic, namespaced,
-    // opaque scope key that cannot equal a Discord snowflake.
+    // and web prompt builder. The channelId is the bound channel's: a web run waits in the same line as its mentions.
     //
     // The web replySink is wired to the run-observation manager so subscribers
     // on GET /operator/runs/:runId/stream receive live output deltas and a
@@ -396,7 +395,7 @@ export function buildLaunchRoute(app: Hono, deps: LaunchRouteDeps): void {
       // The operator's text is shown back on the run card, so launchWork stores it as submitted.
       persistOperatorPrompt: true,
       runId,
-      channelId: `web:${boundOwner}/${boundRepo}`,
+      channelId: binding.channelId,
       guildId: undefined,
       surface: 'web' as const,
       binding,

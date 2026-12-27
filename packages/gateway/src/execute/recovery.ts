@@ -35,6 +35,7 @@ import type {GatewayLogger} from '../discord/client.js'
 import type {SinkThread} from '../discord/streaming.js'
 import type {RepoQuiescenceChecker} from './repo-quiescence.js'
 import {findStaleRuns, getRunKey, isRunStale, parseRunState, toErrorMessage, transitionRun} from '@fro-bot/runtime'
+import {DiscordAPIError, RESTJSONErrorCodes, type Client} from 'discord.js'
 import {toRuntimeLogger} from './runtime-logger.js'
 
 // ---------------------------------------------------------------------------
@@ -127,6 +128,93 @@ async function readFreshRun(
   }
 
   return {state: parsed.data, etag: result.data.etag}
+}
+
+// ---------------------------------------------------------------------------
+// closeUnrunRequests
+// ---------------------------------------------------------------------------
+
+export const UNRUN_NOTE = 'The bot restarted before your message was run. Please send it again.'
+
+/** What the pass after `closeUnrunRequests` recovers at startup: `PENDING` records are that function's alone. */
+export const STARTUP_RECOVERY: RecoverStaleRunsOptions = {phases: new Set(['EXECUTING', 'ACKNOWLEDGED'])}
+
+/** `null` only for a thread that is gone or takes no messages. Any other failure is the caller's to judge. */
+export function createThreadResolver(client: Client): (threadId: string) => Promise<SinkThread | null> {
+  return async threadId => {
+    try {
+      const channel = await client.channels.fetch(threadId)
+      return channel !== null && 'send' in channel ? channel : null
+    } catch (error: unknown) {
+      if (error instanceof DiscordAPIError && error.code === RESTJSONErrorCodes.UnknownChannel) return null
+      throw error
+    }
+  }
+}
+
+/**
+ * Close the records of requests admitted before this process started and never begun: the line they waited in was in
+ * memory. Each of their threads is told once per start. No server is stopped, because a PENDING run never had one. Runs once at
+ * startup, before `recoverStaleRuns`, which would only reach these records once they had aged.
+ */
+export async function closeUnrunRequests(deps: RecoverStaleRunsDeps, startedBefore: Date): Promise<void> {
+  const {coordinationConfig, identity, bindingsStore, resolveThread, logger} = deps
+  const coordLogger = toRuntimeLogger(logger)
+  const bindings = await bindingsStore.listBindings()
+  if (bindings.success === false) {
+    logger.error({err: bindings.error.message}, 'recovery: listBindings failed — waiting requests left unclosed')
+    return
+  }
+  /** Thread id to its unrun requests; `''` for those without a thread. */
+  const waiting = new Map<string, {readonly repo: string; readonly runId: string}[]>()
+  for (const binding of bindings.data) {
+    const repo = `${binding.owner}/${binding.repo}`
+    try {
+      // Every PENDING record, however fresh: its age says nothing once the process that queued it is gone.
+      const found = await findStaleRuns(
+        {...coordinationConfig, pendingStaleThresholdMs: 0},
+        identity,
+        repo,
+        coordLogger,
+      )
+      if (found.success === false) {
+        logger.warn({repo, err: found.error.message}, 'recovery: could not list the waiting requests')
+        continue
+      }
+      for (const run of found.data) {
+        if (run.phase !== 'PENDING' || Date.parse(run.started_at) >= startedBefore.getTime()) continue
+        waiting.set(run.thread_id, [...(waiting.get(run.thread_id) ?? []), {repo, runId: run.run_id}])
+      }
+    } catch (error: unknown) {
+      logger.warn({repo, err: toErrorMessage(error)}, 'recovery: listing waiting requests failed — continuing')
+    }
+  }
+  // Told first and closed after, so a crash in between repeats the notice instead of losing it. A thread that could
+  // not be told keeps its records for the next start, unless Discord refused: that would not get better.
+  for (const [threadId, runs] of waiting) {
+    if (threadId !== '') {
+      try {
+        const thread = await resolveThread(threadId)
+        await thread?.send({content: UNRUN_NOTE, allowedMentions: {parse: []}})
+      } catch (error: unknown) {
+        logger.warn({threadId, err: toErrorMessage(error)}, 'recovery: could not tell a waiting thread')
+        if ((error instanceof DiscordAPIError && error.status < 500) === false) continue
+      }
+    }
+    for (const {repo, runId} of runs) {
+      try {
+        const key = getRunKey(coordinationConfig, identity, repo, runId)
+        const fresh = key.success ? await readFreshRun(coordinationConfig, key.data, logger) : null
+        if (fresh?.state.phase !== 'PENDING') continue
+        await transitionRun(coordinationConfig, identity, repo, runId, 'FAILED', fresh.etag, coordLogger)
+      } catch (error: unknown) {
+        logger.warn(
+          {repo, runId, err: toErrorMessage(error)},
+          'recovery: closing a waiting request failed — continuing',
+        )
+      }
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------

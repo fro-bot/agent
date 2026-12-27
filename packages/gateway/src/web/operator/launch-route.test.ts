@@ -130,8 +130,10 @@ function makeLaunchWorkDeps(): RunMentionDeps {
       enqueue: vi.fn(() => 'queued' as const),
       takeNext: vi.fn(() => undefined),
       pendingCount: vi.fn(() => 0),
-      clear: vi.fn(() => 0),
+      clear: vi.fn(() => []),
       removeBy: vi.fn(() => undefined),
+      isFull: vi.fn(() => false),
+      updateLast: vi.fn(() => undefined),
     },
     attachUrl: 'http://localhost:3000',
     attachToken: 'attach-token',
@@ -621,7 +623,7 @@ describe('POST /operator/runs — case-insensitive repo lookup (D1)', () => {
     expect(response.status).toBe(202)
     expect(bindingsLookup.getBindingByRepo).toHaveBeenCalledExactlyOnceWith('acme', 'widget')
     // ... and nothing downstream sees the request's case: the channel id and the binding use the stored one
-    expect(captured?.channelId).toBe('web:acme/widget')
+    expect(captured?.channelId).toBe(captured?.binding.channelId)
     expect(captured?.binding).toMatchObject({owner: 'acme', repo: 'widget'})
     const logged = JSON.stringify(vi.mocked(deps.logger.info).mock.calls)
     expect(logged).toContain('"owner":"acme"')
@@ -642,7 +644,8 @@ describe('POST /operator/runs — case-insensitive repo lookup (D1)', () => {
     await postRuns(app, {repo: 'ACME/WIDGET', prompt: 'two'})
 
     // #then
-    expect(ids).toEqual(['web:acme/widget', 'web:acme/widget'])
+    expect(ids).toEqual([ids[0], ids[0]])
+    expect(ids[0]).not.toContain('web:')
   })
 })
 

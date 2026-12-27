@@ -390,6 +390,10 @@ export interface StartOptions {
   /** The `prompt` call's reply. */
   readonly promptResult?: () => ReturnType<RemoteOpenCodeV2Client['prompt']>
   readonly createSessionResult?: () => ReturnType<RemoteOpenCodeV2Client['createSession']>
+  /** The session the run is told to continue. Absent: it creates one of its own. */
+  readonly sessionId?: string
+  /** What the read of that session answers; absent, the session exists. */
+  readonly findSessionResult?: () => ReturnType<RemoteOpenCodeV2Client['getSession']>
   readonly subscribeResult?: () => ReturnType<RemoteOpenCodeV2Client['subscribeEvents']>
   /** Sessions in the active list before any interrupt. Defaults to the root, so the interrupt has something to stop. */
   readonly active?: readonly string[]
@@ -510,8 +514,9 @@ export function startRun(options: StartOptions = {}): Run {
       }),
     },
     createSession: vi.fn(options.createSessionResult ?? (async () => ok({id: ROOT}))),
-    getSession: vi.fn(async ({sessionId}: {readonly sessionId: string}) =>
-      ok({
+    getSession: vi.fn(async ({sessionId}: {readonly sessionId: string}) => {
+      if (options.findSessionResult !== undefined) return options.findSessionResult()
+      return ok({
         id: sessionId,
         parentId: null,
         // A session that moved is stored under its destination from then on, as the server does.
@@ -523,8 +528,8 @@ export function startRun(options: StartOptions = {}): Run {
               : null
             : options.outcome(interrupt.mock.calls.length),
         title: options.sessionTitle ?? null,
-      }),
-    ),
+      })
+    }),
     prompt,
     interrupt,
     subscribeEvents: subscribe,
@@ -542,6 +547,7 @@ export function startRun(options: StartOptions = {}): Run {
     client,
     directory: DIRECTORY,
     promptText: 'Fix the bug please',
+    ...(options.sessionId === undefined ? {} : {sessionId: options.sessionId}),
     sink,
     signal: (options.controller ?? new AbortController()).signal,
     logger,

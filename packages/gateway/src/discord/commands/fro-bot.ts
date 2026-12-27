@@ -27,11 +27,10 @@ import type {ConfirmExpiredHolder, LockCoordinationLogger} from '../../runtime-e
 import type {GatewayLogger} from '../client.js'
 import type {AddProjectDeps} from './add-project.js'
 import type {SlashCommand} from './index.js'
-
 import {toErrorMessage} from '@fro-bot/runtime'
 import {PermissionFlagsBits, SlashCommandBuilder} from 'discord.js'
 import {Effect} from 'effect'
-
+import {closeDropped, DROPPED_BY_CLEAR_NOTICE} from '../../execute/waiting-line.js'
 import {editInteraction} from '../io.js'
 import {userIsAuthorized} from '../mentions.js'
 import {executeAddProject} from './add-project.js'
@@ -148,7 +147,7 @@ export function createFroBotCommand(deps: FroBotDeps): SlashCommand {
     .addSubcommand(sub =>
       sub
         .setName('cancel')
-        .setDescription('Cancel the running task in this channel or run thread (queued tasks are unaffected)'),
+        .setDescription('Cancel the running task in this channel or thread, and drop what waits in that thread'),
     )
     .addSubcommand(sub =>
       sub
@@ -200,11 +199,26 @@ export function createFroBotCommand(deps: FroBotDeps): SlashCommand {
       denialCopy: 'You do not have permission to clear the queue.',
       work: ctx =>
         Effect.gen(function* () {
-          const channelId = ctx.interaction.channelId
-          const dropped = deps.queue.clear(channelId)
+          // A thread's tasks wait in its parent channel's line.
+          const channel = ctx.interaction.channel
+          const parentId = channel?.isThread() === true ? channel.parentId : null
+          const dropped = deps.queue.clear(parentId ?? ctx.interaction.channelId)
+          yield* Effect.promise(async () =>
+            closeDropped(
+              {
+                coordinationConfig: deps.coordinationConfig,
+                identity: deps.identity,
+                logger: ctx.log,
+                // A dashboard run waiting here has watchers, who need its final state.
+                runObserver: deps.cancelRunDeps.runObserver,
+              },
+              dropped,
+              DROPPED_BY_CLEAR_NOTICE,
+            ),
+          )
           yield* editInteraction(
             ctx.interaction,
-            {content: `Cleared ${dropped} queued task(s). The running task will finish.`},
+            {content: `Cleared ${dropped.length} queued task(s). The running task will finish.`},
             ctx.log,
           )
         }),

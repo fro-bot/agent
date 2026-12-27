@@ -18,8 +18,7 @@
  * "Executing" is ACKNOWLEDGED or EXECUTING in the run's record. PENDING is queued work and is never targeted
  * (`/fro-bot clear-queue` owns that); a run is marked live slightly before its ACKNOWLEDGED write commits, so the
  * phase filter, not set membership, is what keeps a still-PENDING record out. Dashboard-launched runs (`surface:
- * 'web'`, `channelId: 'web:owner/repo'`) are unreachable: the surface check excludes them, and their channel string
- * can never equal a Discord id.
+ * 'web'`) are unreachable: they share the bound channel's id and line, and the surface check excludes them.
  *
  * The capped scan is consulted only to choose the refusal copy in a thread when no live run matches (finished vs
  * not a run thread vs another channel). A scan that fails by THROWING is `lookup-failed`; one that fails by returning

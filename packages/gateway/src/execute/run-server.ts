@@ -99,6 +99,8 @@ export function createRunServer(options: RunServerOptions): RunServer {
     }
     stopConfirmed(runId, result.data.server)
     const {database, server} = result.data
+    // The workspace confirmed this run's start and no longer knows it: it has been replaced since.
+    if (server === 'none') restarting = true
     if (!database.available) logger.warn({runId, reason: database.reason}, 'run-server: the database was not kept')
     // A workspace that is shutting down may not serve the download, and its copy is not to be trusted.
     return database.available && server !== 'shutting-down'

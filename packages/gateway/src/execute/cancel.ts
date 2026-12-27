@@ -44,6 +44,7 @@ import type {RunTask} from './run.js'
 
 import {getRunKey, parseRunState, toErrorMessage, transitionRun} from '@fro-bot/runtime'
 import {toRuntimeLogger} from './runtime-logger.js'
+import {DROPPED_BY_CANCEL_NOTICE, dropThread} from './waiting-line.js'
 
 // ---------------------------------------------------------------------------
 // Public types
@@ -157,7 +158,7 @@ export interface CancelRunDeps {
  * Bounded strategy for the pre-ACK rendezvous retry: a single retry after the
  * first 412 resolves to EXECUTING. One retry is sufficient because the
  * registration window (dequeue → abort-registry registration) is short and
- * bounded by the pipeline's own gates (readyz/threadFactory/lock/ensureClone);
+ * bounded by the pipeline's own gates (readyz/lock/ensureClone);
  * a run cannot cycle between "not yet registered" and "EXECUTING" more than
  * once within that window. Exceeding the bound returns `{outcome:'retry'}`
  * rather than looping unboundedly — the caller (a future web route) can
@@ -382,10 +383,27 @@ async function attemptRendezvousCancel(
  * the "nobody has started" point.
  */
 export async function cancelRun(params: CancelRunParams, deps: CancelRunDeps): Promise<CancelOutcome> {
-  return deps.inFlightCancels.run(params.runId, async () => cancelRunOnce(params, deps))
+  return deps.inFlightCancels.run(params.runId, async () => {
+    let cancelled: RunState | undefined
+    const outcome = await cancelRunOnce(params, deps, state => {
+      cancelled = state
+    })
+    // What waits in a cancelled run's thread was asked for on top of it, so it is not run either.
+    if (outcome.outcome === 'cancelled' && outcome.wasQueued === false && cancelled !== undefined) {
+      const {thread_id: threadId, details} = cancelled
+      if (typeof details.channelId === 'string') {
+        await dropThread({...deps, logger: params.logger}, details.channelId, threadId, DROPPED_BY_CANCEL_NOTICE)
+      }
+    }
+    return outcome
+  })
 }
 
-async function cancelRunOnce(params: CancelRunParams, deps: CancelRunDeps): Promise<CancelOutcome> {
+async function cancelRunOnce(
+  params: CancelRunParams,
+  deps: CancelRunDeps,
+  onRecord: (state: RunState) => void,
+): Promise<CancelOutcome> {
   const {runId, actor, logger} = params
 
   const location = await deps.runIndex.lookup(runId)
@@ -398,6 +416,7 @@ async function cancelRunOnce(params: CancelRunParams, deps: CancelRunDeps): Prom
   if (initialRead === undefined) {
     return {outcome: 'not-found'}
   }
+  onRecord(initialRead.state)
 
   // ── Idempotent short-circuit — read-then-short-circuit, never attempt a
   // terminal transition (transitionRun rejects it by design anyway). ──────

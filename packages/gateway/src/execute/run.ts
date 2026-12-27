@@ -1,5 +1,5 @@
 import type {CoordinationConfig, Result, RunState, SessionStoreBase} from '@fro-bot/runtime'
-import type {Message} from 'discord.js'
+import type {AnyThreadChannel, Message} from 'discord.js'
 import type {PermissionRequest} from '../approvals/coordinator.js'
 import type {QuestionAskedRequest} from '../approvals/question-coordinator.js'
 import type {QuestionRegistry} from '../approvals/question-registry.js'
@@ -98,6 +98,14 @@ import {toRuntimeLogger} from './runtime-logger.js'
 import {SESSION_NOT_SAVED_REPLY, SESSIONS_UNREADABLE_REPLY, type SessionStore} from './session-store.js'
 import {TERMINAL_WRITE_RETRY, transitionRetryingStaleEtag} from './stale-etag-transition.js'
 import {isRunOwnedByThisProcess} from './stranded-run-sweep.js'
+import {
+  closeDropped,
+  DROPPED_BY_CLOSED_THREAD_NOTICE,
+  dropThreadAfterRestart,
+  inArrivalOrder,
+  JOINED_REPLY,
+  joinWaiting,
+} from './waiting-line.js'
 
 // ---------------------------------------------------------------------------
 // Public interfaces
@@ -341,6 +349,10 @@ export interface RunTask {
    * the latest etag, never this create-etag.
    */
   readonly adoptionEtag: string
+  /** The run's thread, opened at admission. `''` when it has none. */
+  readonly threadId: string
+  /** The task waited in its channel's line, so its thread is looked at again before it starts. */
+  readonly waited?: true
 }
 
 // ---------------------------------------------------------------------------
@@ -951,7 +963,7 @@ async function executeWorkOnHeldSlot(task: RunTask): Promise<void> {
   const runStartMs = Date.now()
 
   // ── Pre-ACK gate section — dual-finally wrapper ──────────────────────────────────────────────
-  // Gates 1-3 (readyz, threadFactory, lock) and gate 4 (ACK transition) all fire while the run
+  // Gates 1-2 (readyz, lock) and gate 3 (ACK transition) all fire while the run
   // is still PENDING (task.adoptionEtag is the current etag). Each explicit-return failure path
   // calls failAdmittedRun before returning. The try/catch below handles the case where a gate
   // THROWS (not just returns) — it terminalizes to FAILED then rethrows.
@@ -982,6 +994,14 @@ async function executeWorkOnHeldSlot(task: RunTask): Promise<void> {
   let provenanceLine: string | undefined
 
   try {
+    // Nothing runs for a thread that was deleted or closed to replies while the request waited.
+    if (task.waited === true && (await request.threadGone?.()) === true) {
+      logger.info({repo, runId}, 'run: the thread of a waiting request is gone or locked — dropping it')
+      // A deleted thread cannot be told; the send then fails and is logged.
+      await closeDropped(deps, [task], DROPPED_BY_CLOSED_THREAD_NOTICE)
+      return
+    }
+
     // ── Workspace readiness gate ──────────────────────────────────────────────────────────────
     // Fail-closed: any error result or thrown exception → treat as not-ready.
     // This prevents creating a thread, acquiring a lock, or creating run-state
@@ -1009,55 +1029,13 @@ async function executeWorkOnHeldSlot(task: RunTask): Promise<void> {
       // Gate 1 failure: terminalize the admitted run to FAILED before replying.
       // 'unreachable' maps to 'workspace-unreachable' via the operator projection.
       await failAdmittedRun(deps, repo, runId, task.adoptionEtag, 'unreachable')
-      await request.replySink.send('source', {
+      await request.replySink.send(noticeTarget(request, task.threadId), {
         content: 'The workspace is not reachable right now. Please try again later.',
       })
       return
     }
 
-    // ── Thread factory (transport-specific, optional) ─────────────────────────────────────────
-    // Called after gates pass, before lock acquisition. The Discord adapter provides this to
-    // create the response thread at the right pipeline stage. Non-Discord callers (in-memory
-    // sinks, future web transports) omit it — the engine uses an empty thread ID in run-state.
-    //
-    // Bounded timeout: a hung threadFactory would pin the concurrency slot indefinitely.
-    // Uses Promise.race with a setTimeout so the timeout is compatible with fake timers in tests.
-    const THREAD_FACTORY_TIMEOUT_MS = 10_000
-    let threadId = ''
-    if (request.threadFactory !== undefined) {
-      let threadResult: Awaited<ReturnType<NonNullable<typeof request.threadFactory>>>
-      try {
-        threadResult = await Promise.race([
-          request.threadFactory(),
-          new Promise<never>((_, reject) => {
-            setTimeout(() => {
-              reject(new Error(`threadFactory timed out after ${THREAD_FACTORY_TIMEOUT_MS}ms`))
-            }, THREAD_FACTORY_TIMEOUT_MS)
-          }),
-        ])
-      } catch (threadError) {
-        // If the timeout fired, threadFactory may still resolve later — after the engine has
-        // already aborted and released the concurrency slot. That late resolution is intentionally
-        // abandoned: the created thread/sinks are orphaned, but the user sees a clean failure
-        // and can retry. This is the safe outcome for a slow-but-not-dead Discord API call.
-        logger.error(
-          {channelId, repo, err: toErrorMessage(threadError)},
-          'run: threadFactory threw or timed out — aborting',
-        )
-        // Gate 2 (throw/timeout) failure: terminalize the admitted run to FAILED before replying.
-        await failAdmittedRun(deps, repo, runId, task.adoptionEtag)
-        await request.replySink.send('source', {content: 'Could not start the task — please try again.'})
-        return
-      }
-      if (threadResult.ok === false) {
-        logger.error({channelId, repo, err: threadResult.error}, 'run: threadFactory failed — aborting')
-        // Gate 2 (ok:false) failure: terminalize the admitted run to FAILED before replying.
-        await failAdmittedRun(deps, repo, runId, task.adoptionEtag)
-        await request.replySink.send('source', {content: 'Could not start the task — please try again.'})
-        return
-      }
-      threadId = threadResult.threadId
-    }
+    const {threadId} = task
 
     // ── Acquire repo lock ─────────────────────────────────────────────────────────────────────────
 
@@ -1100,8 +1078,7 @@ async function executeWorkOnHeldSlot(task: RunTask): Promise<void> {
     // This is the seam between admission (launchWork) and execution (here).
     // thread_id IS now persisted at adoption: it's load-bearing for discord approval-scope
     // resolution (projection.ts scopeIdFor) and recovery thread-notes (recovery.ts resolveThread).
-    // The thread_id was set at createRun time to an empty string (pre-thread); once threadFactory
-    // resolves a live thread id above, fold it into this same conditional write.
+    // The thread is opened at admission, so the record already holds its id; the write carries it too.
     // Owned BEFORE the write is issued: a task queued past the pending threshold carries an old heartbeat, and the
     // ACK can be visible in the store while its response is still pending. From here to the true end of the run (the
     // outer finally, which every exit below reaches, or the quarantine hold's deferred stop) the stranded-run sweep
@@ -1301,7 +1278,7 @@ async function executeWorkOnHeldSlot(task: RunTask): Promise<void> {
 
     // ── Preparation early-termination ── refused/failed/client-timeout, all before EXECUTING ──────
     // Never creates an OpenCode session, never builds or sends a prompt. Structurally mirrors the
-    // pre-ACK gates (readyz/threadFactory/lock): reply via `replySink.send` DIRECTLY, never through
+    // pre-ACK gates (readyz/lock): reply via `replySink.send` DIRECTLY, never through
     // `statusSink.resolveToFailure` — that API takes text only and cannot carry the Recover button
     // (`MessageContentOptions.components`), and no OpenCode output could exist yet to preserve.
     async function terminatePreparationEarly(
@@ -1966,6 +1943,8 @@ async function executeWorkOnHeldSlot(task: RunTask): Promise<void> {
             onBusy: (busy: boolean) => {
               statusSink.setBusy(busy)
             },
+            // A thread and its session share an identity. Web runs have no thread and create their own session.
+            sessionId: request.surface === 'discord' && threadId !== '' ? `ses_discord_${threadId}` : undefined,
             onSessionTitle: request.onSessionTitle,
             ownershipLedger,
             onOwnershipChange: persistOwnership,
@@ -2463,6 +2442,8 @@ async function executeWorkOnHeldSlot(task: RunTask): Promise<void> {
       // abort() call after this point becomes the documented unknown-runId no-op.
       abortRegistry.delete(runId)
 
+      await dropThreadAfterRestart(deps, channelId, task.threadId, serverStop.restarting)
+
       // Stop heartbeat if not yet stopped (defensive — should not normally happen).
       // SKIPPED when quarantined: the lease must keep renewing so the reservation cannot
       // silently lapse via TTL expiry while owned background work is still unconfirmed.
@@ -2683,12 +2664,6 @@ function startQueuedIfIdle(
  * @returns `LaunchAdmission` — the admission decision, resolved before the run completes.
  */
 export async function launchWork(request: LaunchWorkRequest, deps: RunMentionDeps): Promise<LaunchAdmission> {
-  const {concurrency, queue, coordinationConfig, identity, logger} = deps
-  const channelId = request.channelId
-  const binding = request.binding
-  const repo = `${binding.owner}/${binding.repo}`
-  const coordLogger = toRuntimeLogger(logger)
-
   // ── Empty-prompt front-door guard ────────────────────────────────────────────
   // Fail fast before any queue/concurrency/lock/run-state work.
   // The Discord adapter already strips the mention and checks for empty before
@@ -2710,6 +2685,28 @@ export async function launchWork(request: LaunchWorkRequest, deps: RunMentionDep
   // No sink is notified: the prompt is operator-authored and stays out of replies.
   if (request.persistOperatorPrompt === true && request.promptText.length > OPERATOR_LAUNCH_PROMPT_MAX_LENGTH) {
     return {accepted: false, reason: OPERATOR_LAUNCH_PROMPT_TOO_LONG}
+  }
+
+  return inArrivalOrder(deps.queue, request.channelId, async droppedBy => admit(request, deps, droppedBy))
+}
+
+/** Admit a request: join it to a waiting one, start it, or queue it. */
+async function admit(
+  request: LaunchWorkRequest,
+  deps: RunMentionDeps,
+  droppedBy: (threadId: string | undefined) => (() => string | null) | undefined,
+): Promise<LaunchAdmission> {
+  const {concurrency, queue, coordinationConfig, identity, logger} = deps
+  const channelId = request.channelId
+  const binding = request.binding
+  const repo = `${binding.owner}/${binding.repo}`
+  const coordLogger = toRuntimeLogger(logger)
+
+  // A message for a thread that already waits becomes part of that turn: no new record, no new place in the line.
+  const joinedRunId = joinWaiting(queue, channelId, request)
+  if (joinedRunId !== undefined) {
+    await request.replySink.send('source', {content: JOINED_REPLY})
+    return {accepted: true, runId: joinedRunId}
   }
 
   // ── Decide disposition FIRST (before admitting) ──────────────────────────────
@@ -2738,13 +2735,18 @@ export async function launchWork(request: LaunchWorkRequest, deps: RunMentionDep
   //   3. notifyObserver(PENDING) — SSE shows 'queued'
   // If anything after createRun throws, terminalize to FAILED before propagating.
 
+  // The thread before the record, so the record holds its id from the start and a waiting request has a place for
+  // notices. None for a request the full line is about to refuse.
+  const willBeRefused = slotResult !== 'ok' && queue.isFull(channelId)
+  const threadId = willBeRefused ? '' : await openThread(request, repo, logger)
+
   const runId = request.runId !== undefined && request.runId !== '' ? request.runId : crypto.randomUUID()
   const now = new Date().toISOString()
 
   const initialRunState = {
     run_id: runId,
     surface: request.surface,
-    thread_id: '', // thread not yet created at admission time; updated after threadFactory runs
+    thread_id: threadId ?? '',
     entity_ref: repo,
     phase: 'PENDING' as const,
     started_at: now,
@@ -2804,9 +2806,30 @@ export async function launchWork(request: LaunchWorkRequest, deps: RunMentionDep
     throw admissionError
   }
 
+  if (threadId === null) {
+    await failAdmittedRun(deps, repo, runId, adoptionEtag)
+    await request.replySink.send('source', {content: 'Could not start the task — please try again.'})
+    if (slotResult === 'ok') {
+      concurrency.release(channelId)
+      startQueuedIfIdle(deps, channelId)
+    }
+    return {accepted: true, runId}
+  }
+
   // ── Dispatch based on disposition ────────────────────────────────────────────
 
-  const task: RunTask = {request, deps, runId, adoptionEtag}
+  const task: RunTask = {request, deps, runId, adoptionEtag, threadId}
+
+  // Its thread was dropped while it was being admitted. Nothing is awaited between this look and the line.
+  const drop = willBeRefused ? undefined : droppedBy(request.threadId)
+  if (drop !== undefined) {
+    if (slotResult === 'ok') {
+      concurrency.release(channelId)
+      startQueuedIfIdle(deps, channelId)
+    }
+    await closeDropped(deps, [task], drop())
+    return {accepted: true, runId}
+  }
 
   if (slotResult === 'ok') {
     // Immediate path — slot already acquired. The in-flight set owns the promise; launchWork returns admission early.
@@ -2820,7 +2843,8 @@ export async function launchWork(request: LaunchWorkRequest, deps: RunMentionDep
 
   // Queued path (slotResult === 'busy' or hasPending was true).
   // The slot was NOT acquired (tryAcquire returned 'busy' or was skipped due to FIFO gate).
-  const enqueueResult = queue.enqueue(channelId, task)
+  // A refusal decided above stays one, also if a place came free meanwhile: such a request has no thread.
+  const enqueueResult = willBeRefused ? 'full' : queue.enqueue(channelId, {...task, waited: true})
 
   if (enqueueResult === 'full') {
     // Queue is full — the just-admitted PENDING run-state is now orphaned.
@@ -2842,12 +2866,47 @@ export async function launchWork(request: LaunchWorkRequest, deps: RunMentionDep
     // Another channel took the slot: take the task back rather than leave it where no run will come for it.
     queue.removeBy(channelId, queued => queued.runId === runId)
     await failAdmittedRun(deps, repo, runId, adoptionEtag)
-    await request.replySink.send('source', {content: AT_CAPACITY_REPLY})
+    await request.replySink.send(noticeTarget(request, threadId ?? ''), {content: AT_CAPACITY_REPLY})
     return {accepted: false, reason: 'cap'}
   }
 
-  await ackEnqueueResult(request, enqueueResult)
+  await request.replySink.send(noticeTarget(request, threadId), {
+    content: "Queued — I'll start this when the current task finishes.",
+  })
   return {accepted: true, runId}
+}
+
+/** A mention in the channel is told in the thread opened for it; a mention in a thread, as a reply to it. */
+function noticeTarget(request: LaunchWorkRequest, threadId: string): 'thread' | 'source' {
+  return request.threadId === undefined && threadId !== '' ? 'thread' : 'source'
+}
+
+/** Bounded: a hung `threadFactory` would hold the channel's admissions, and a slot, indefinitely. */
+const THREAD_FACTORY_TIMEOUT_MS = 10_000
+
+/** The request's thread: the one it was made in, or the one `threadFactory` creates. `null` when that failed. */
+async function openThread(request: LaunchWorkRequest, repo: string, logger: GatewayLogger): Promise<string | null> {
+  if (request.threadFactory === undefined) return request.threadId ?? ''
+  const {channelId} = request
+  try {
+    const result = await Promise.race([
+      request.threadFactory(),
+      new Promise<never>((_, reject) => {
+        setTimeout(() => {
+          reject(new Error(`threadFactory timed out after ${THREAD_FACTORY_TIMEOUT_MS}ms`))
+        }, THREAD_FACTORY_TIMEOUT_MS)
+      }),
+    ])
+    if (result.ok) return result.threadId
+    logger.error({channelId, repo, err: result.error}, 'run: threadFactory failed — aborting')
+  } catch (threadError) {
+    // A factory that resolves after the timeout is abandoned: an orphan thread, and a clean failure to retry.
+    logger.error(
+      {channelId, repo, err: toErrorMessage(threadError)},
+      'run: threadFactory threw or timed out — aborting',
+    )
+  }
+  return null
 }
 
 // ---------------------------------------------------------------------------
@@ -2926,23 +2985,12 @@ async function failAdmittedRun(
 // ackEnqueueResult — send the appropriate ephemeral ack for an enqueue result
 // ---------------------------------------------------------------------------
 
-/**
- * Send the appropriate ephemeral ack for an enqueue result.
- * Centralises the two reply strings so they live in exactly one place.
- */
-async function ackEnqueueResult(request: LaunchWorkRequest, result: 'queued' | 'full'): Promise<void> {
-  if (result === 'queued') {
-    await request.replySink.send('source', {content: "Queued — I'll start this when the current task finishes."})
-  } else {
-    await request.replySink.send('source', {
-      content: 'The queue is full for this channel — please wait for pending tasks to complete.',
-    })
-  }
-}
-
 // ---------------------------------------------------------------------------
 // runMention — thin Discord adapter
 // ---------------------------------------------------------------------------
+
+/** Discord's error code for a channel that does not exist. */
+const UNKNOWN_CHANNEL_CODE = 10_003
 
 /**
  * Thin Discord adapter for mention-triggered runs.
@@ -2963,12 +3011,11 @@ async function ackEnqueueResult(request: LaunchWorkRequest, result: 'queued' | '
  *    `sendMessage(message, ...)` before a thread exists.
  *
  * 3. **Thread factory:** provides a `threadFactory` on the `LaunchWorkRequest`
- *    that the engine calls after `readyz` passes (before lock).
+ *    that the engine calls at admission, before the run record is written.
  *    The factory creates the Discord thread, initializes the real
  *    `StatusSink`/`ReplySink` implementations (wrapping `createStatusController`
  *    and `createDiscordStreamSink`), and returns the thread ID.
- *    Thread creation is triggered by the engine at the correct pipeline stage
- *    but the Discord call is owned entirely by this adapter.
+ *    The engine decides when; the Discord call is owned entirely by this adapter.
  *
  * 4. **Deferred proxy sinks:** before the thread exists, the proxy sinks route
  *    `send('source', ...)` to the source message and no-op everything else.
@@ -2984,7 +3031,9 @@ async function ackEnqueueResult(request: LaunchWorkRequest, result: 'queued' | '
  */
 export async function runMention(message: Message, binding: RepoBinding, deps: RunMentionDeps): Promise<void> {
   const {logger, botUserId} = deps
-  const channelId = message.channel.id
+  // A mention in a thread continues that thread's session. It waits in its parent channel's line, under its binding.
+  const existingThread = message.channel.isThread() ? message.channel : null
+  const channelId = existingThread?.parentId ?? message.channel.id
 
   // ── Empty-prompt fail-fast ────────────────────────────────────────────────
   // Strip the bot mention from the message content. If the result is empty,
@@ -3004,6 +3053,7 @@ export async function runMention(message: Message, binding: RepoBinding, deps: R
   let realStatusSink: StatusSink | null = null
   let realReplySink: ReplySink | null = null
   let setThreadTitle: ((title: string) => void) | null = null
+  let openedThreadId: string | undefined
 
   const statusSink: StatusSink = {
     noteActivity: (summary: string) => {
@@ -3060,6 +3110,8 @@ export async function runMention(message: Message, binding: RepoBinding, deps: R
   // Creates the Discord thread, initializes real sinks, returns the thread ID.
   // The engine never imports Discord types — it only calls this opaque factory.
   const threadFactory: LaunchWorkRequest['threadFactory'] = async () => {
+    // The thread a mention was made in keeps its name.
+    if (existingThread !== null) return openSinks(existingThread)
     let rawThread: Awaited<ReturnType<Message['startThread']>>
     const createdName = `fro-bot: ${binding.repo}`
     try {
@@ -3068,8 +3120,17 @@ export async function runMention(message: Message, binding: RepoBinding, deps: R
       return {ok: false, error: String(threadError)}
     }
 
-    const thread: SinkThread = rawThread
     setThreadTitle = createThreadTitler({thread: rawThread, createdName, logger})
+    openedThreadId = rawThread.id
+    return openSinks(rawThread)
+  }
+
+  /** The sinks of the run's thread: the one the mention was made in, or the one just created for it. */
+  function openSinks(rawThread: AnyThreadChannel): {
+    readonly ok: true
+    readonly threadId: string
+  } {
+    const thread: SinkThread = rawThread
 
     // Initialize real StatusSink wrapping createStatusController
     const statusController = createStatusController({
@@ -3107,6 +3168,18 @@ export async function runMention(message: Message, binding: RepoBinding, deps: R
     return {ok: true, threadId: rawThread.id}
   }
 
+  // Whether the thread was deleted, or locked, while the request waited. Anything else is no reason to drop it.
+  const threadGone = async (): Promise<boolean> => {
+    const threadId = openedThreadId ?? existingThread?.id
+    if (threadId === undefined) return false
+    try {
+      const channel = await message.client.channels.fetch(threadId, {force: true})
+      return channel === null || (channel.isThread() && channel.locked === true)
+    } catch (error: unknown) {
+      return typeof error === 'object' && error !== null && 'code' in error && error.code === UNKNOWN_CHANNEL_CODE
+    }
+  }
+
   // ── Build the LaunchWorkRequest ───────────────────────────────────────────
   // promptText is the already-stripped prompt (mention removed, trimmed).
   // The engine does not re-strip or re-validate.
@@ -3120,7 +3193,11 @@ export async function runMention(message: Message, binding: RepoBinding, deps: R
     statusSink,
     replySink,
     threadFactory,
-    onSessionTitle: title => setThreadTitle?.(title),
+    threadGone,
+    sender: message.member?.displayName ?? message.author.displayName,
+    ...(existingThread === null
+      ? {onSessionTitle: (title: string) => setThreadTitle?.(title)}
+      : {threadId: existingThread.id}),
   }
 
   // ── Delegate to launchWork (the transport-agnostic front door) ────────────
