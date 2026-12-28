@@ -350,7 +350,7 @@ The gateway auto-discovers the installation ID at runtime — you do not need to
 - **In a bound channel**, mention `@fro-bot` with the task. The bot opens a thread and answers there.
 - **In that thread**, mention it again to continue: it remembers the earlier turns. A thread and its session are the same thing. Only a mention typed in the message counts in a thread, so replying to the bot, `@everyone`, `@here` and role pings start nothing.
 - **In a thread people were already using**, the first typed mention makes that thread a session, named after the thread. The bot reads the earlier messages as background, including the channel message the thread was opened on: up to the newest 100, and about 20,000 characters. Attachments are named, not read.
-- **If the bot no longer has a thread's session** (removed by retention or never saved), it says so and starts again from the thread's messages.
+- **If the bot no longer has a thread's session** (removed by retention or never saved), it says so and starts again from the thread's messages. A first task that ended before it ran loses nothing: the next mention reads the thread again.
 
 The parent channel's repository and permissions apply in every thread. Subagents and "always allow" approvals do not carry over to the next turn.
 

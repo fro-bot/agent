@@ -54,6 +54,8 @@ export interface V2SessionSummary {
   readonly outcome: V2SessionOutcome | null
   /** The session's title as stored: a generated one, a given one, the server's untitled placeholder, or `null`. */
   readonly title: string | null
+  /** When the most recent execution started (epoch ms), or `null` when none ever has. */
+  readonly busy: number | null
 }
 
 export interface V2ShellSummary {
@@ -540,6 +542,7 @@ export function createRemoteOpenCodeV2Client(options: RemoteOpenCodeV2ClientOpti
         directory: getStringProperty(getObjectProperty(info, 'location'), 'directory'),
         outcome: readOutcome(info),
         title: getStringProperty(info, 'title'),
+        busy: getNumberProperty(getObjectProperty(info, 'time'), 'busy'),
       })
     },
 

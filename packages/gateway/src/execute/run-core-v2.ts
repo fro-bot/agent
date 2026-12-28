@@ -158,8 +158,8 @@ export interface RunCoreV2Params {
    */
   readonly sessionId?: string
   /**
-   * Asked only when `sessionId` names no session yet: the new one's title, and what goes before the prompt. Does not
-   * throw.
+   * Asked only when `sessionId` names no session yet, or one that never ran: the session's title, and what goes before
+   * the prompt. Does not throw.
    */
   readonly newSession?: () => Promise<{readonly title: string; readonly context: string | null}>
   /** Called each time the root session's history has been compacted. */
@@ -256,7 +256,8 @@ function describeCallError(error: V2CallError): string {
 
 /**
  * The session `sessionId` names, or a new one under that id. Only a 404 means there is none: any other failure is
- * returned, so an unreadable session is never replaced by an empty one. `context` is what a new one starts from.
+ * returned, so an unreadable session is never replaced by an empty one. `context` is what a session that has not run yet
+ * starts from: it travels with the prompt, so one left empty by an earlier turn is given it again.
  */
 async function openSession(
   client: RemoteOpenCodeV2Client,
@@ -270,7 +271,11 @@ async function openSession(
   const {sessionId, newSession, directory, signal} = input
   if (sessionId !== undefined) {
     const found = await client.getSession({sessionId, signal})
-    if (found.success) return ok({id: found.data.id, resumed: true, context: null})
+    if (found.success) {
+      const neverRan = found.data.busy === null && found.data.outcome === null
+      const unsent = neverRan ? await newSession?.() : undefined
+      return ok({id: found.data.id, resumed: true, context: unsent?.context ?? null})
+    }
     if (found.error.kind !== 'http' || found.error.status !== 404) return found
   }
   const initial = sessionId === undefined ? undefined : await newSession?.()

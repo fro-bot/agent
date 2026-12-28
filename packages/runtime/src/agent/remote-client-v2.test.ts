@@ -261,7 +261,13 @@ describe('createRemoteOpenCodeV2Client', () => {
 
   it('reads the persisted outcome of a session', async () => {
     // #given
-    const info = {id: 'ses_1', parentID: 'ses_0', location: {directory: '/d'}, outcome: 'interrupted'}
+    const info = {
+      id: 'ses_1',
+      parentID: 'ses_0',
+      location: {directory: '/d'},
+      outcome: 'interrupted',
+      time: {created: 1, busy: 2},
+    }
     const client = createRemoteOpenCodeV2Client({
       baseUrl: 'http://w',
       fetch: makeFetch(() => json(200, {data: info})).fetch,
@@ -273,11 +279,11 @@ describe('createRemoteOpenCodeV2Client', () => {
     // #then
     expect(result).toEqual({
       success: true,
-      data: {id: 'ses_1', parentId: 'ses_0', directory: '/d', outcome: 'interrupted', title: null},
+      data: {id: 'ses_1', parentId: 'ses_0', directory: '/d', outcome: 'interrupted', title: null, busy: 2},
     })
   })
 
-  it('reads a session with no outcome as null', async () => {
+  it('reads a session that never ran as having neither an outcome nor a start', async () => {
     // #given
     const client = createRemoteOpenCodeV2Client({
       baseUrl: 'http://w',
@@ -290,7 +296,7 @@ describe('createRemoteOpenCodeV2Client', () => {
     // #then
     expect(result).toEqual({
       success: true,
-      data: {id: 'ses_1', parentId: null, directory: '/d', outcome: null, title: null},
+      data: {id: 'ses_1', parentId: null, directory: '/d', outcome: null, title: null, busy: null},
     })
   })
 

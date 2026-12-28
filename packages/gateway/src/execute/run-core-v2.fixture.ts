@@ -532,6 +532,8 @@ export function startRun(options: StartOptions = {}): Run {
               : null
             : options.outcome(interrupt.mock.calls.length),
         title: options.sessionTitle ?? null,
+        // A session the run finds has run before.
+        busy: 1,
       })
     }),
     prompt,

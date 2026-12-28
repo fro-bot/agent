@@ -496,8 +496,8 @@ export interface LaunchWorkRequest {
   readonly messageIds?: readonly string[]
 
   /**
-   * For a mention in a thread people were already using: what its session starts with when it has none. Called only
-   * then, and does not throw.
+   * For a mention in a thread people were already using: what its session starts with when it has none, or one that
+   * never ran. Called only then, and does not throw.
    */
   readonly newSession?: (
     requestMessageIds: readonly string[],

@@ -2,7 +2,7 @@
  * The session a run works in: its own, or the one a thread already has.
  */
 
-import {createOwnershipLedger, err} from '@fro-bot/runtime'
+import {createOwnershipLedger, err, ok} from '@fro-bot/runtime'
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest'
 
 import {CHILD, DIRECTORY, frames, ROOT, startRun, succeeded, type Run} from './run-core-v2.fixture.js'
@@ -100,6 +100,8 @@ describe('runOpenCodeCoreV2: the session of a thread', () => {
 })
 
 const missing = async () => err({kind: 'http', status: 404} as const)
+const found = (state: {readonly busy: number | null; readonly outcome: 'failed' | null}) => async () =>
+  ok({id: ROOT, parentId: null, directory: DIRECTORY, title: null, ...state})
 
 describe('runOpenCodeCoreV2: a thread that has no session yet', () => {
   it('names the new session after the thread and puts its earlier messages before the request', async () => {
@@ -129,10 +131,26 @@ describe('runOpenCodeCoreV2: a thread that has no session yet', () => {
     expect(run.prompt).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({text: 'Fix the bug please'}))
   })
 
-  it('asks for no history when the session exists', async () => {
+  it('gives the history to a session that exists and never ran, without creating it again', async () => {
+    // #given a first turn created the session and ended before its prompt was executed
+    const newSession = vi.fn(async () => ({title: 'a thread', context: 'EARLIER'}))
+    const run = startRun({sessionId: ROOT, findSessionResult: found({busy: null, outcome: null}), newSession})
+
+    // #when
+    await finish(run)
+
+    // #then
+    expect(run.client.createSession).not.toHaveBeenCalled()
+    expect(run.prompt).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({text: 'EARLIER\n\nFix the bug please'}))
+  })
+
+  it.each([
+    ['has run', {busy: 1, outcome: null}],
+    ['has an outcome', {busy: null, outcome: 'failed' as const}],
+  ])('asks for no history when the session %s', async (_label, state) => {
     // #given
     const newSession = vi.fn(async () => ({title: 'a thread', context: 'EARLIER'}))
-    const run = startRun({sessionId: ROOT, newSession})
+    const run = startRun({sessionId: ROOT, findSessionResult: found(state), newSession})
 
     // #when
     await finish(run)
