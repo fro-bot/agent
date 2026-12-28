@@ -1,7 +1,7 @@
 ---
 title: "Web operator launch surface: fire-and-return, server-owned resolution, denylist-before-authz on a write route"
 date: 2026-06-20
-last_updated: 2026-09-19
+last_updated: 2026-12-27
 category: best-practices
 module: gateway
 problem_type: best_practice
@@ -11,7 +11,7 @@ applies_when:
   - Adding a non-Discord write route that launches work through the transport-neutral launchWork engine
   - Returning a caller-owned runId from a fire-and-return route that must not hold the HTTP connection for the run
   - Resolving a client-named repo to a binding server-side, denylist-first, before any authorization call
-  - Choosing an approval transport for a surface that has no thread to post approvals into
+  - Deciding where a launched run's approvals are shown and who can answer them
   - Adding per-operator idempotency namespacing and operator-keyed rate limits to a write route
 tags:
   - gateway
@@ -28,47 +28,37 @@ tags:
 
 # Web operator launch surface: fire-and-return, server-owned resolution, denylist-before-authz on a write route
 
-> **Superseded in part.** The token-based authorization in this doc is replaced. Sessions no longer hold a GitHub OAuth token, so `checkRepoAuthz` and the per-repo GitHub authz fan-out no longer exist. Every route that names a repository, reads and writes alike, uses one bindings-only predicate, `resolveRepoAccess`: the repository is bound and not denylisted. A write route no longer tracks the operator's GitHub rights, and dispatch and launch act on GitHub as the Fro Bot GitHub App installation. See [Allowlist and repository access](../../wiki/Operator%20Web%20Control%20Surface.md#allowlist-and-repository-access-webauthallowlistts-weboperatorroute-helpersts). The fire-and-return, idempotency, no-oracle and enumeration-order guidance below still applies. The approval transport in section 3 no longer auto-denies: web launches answer approvals through the shared registry.
+> **Superseded in part.** The token-based authorization in this doc is replaced. Sessions no longer hold a GitHub OAuth token, so `checkRepoAuthz` and the per-repo GitHub authz fan-out no longer exist. Every route that names a repository, reads and writes alike, uses one bindings-only predicate, `resolveRepoAccess`: the repository is bound and not denylisted. A write route no longer tracks the operator's GitHub rights, and dispatch and launch act on GitHub as the Fro Bot GitHub App installation. See [Allowlist and repository access](../../wiki/Operator%20Web%20Control%20Surface.md#allowlist-and-repository-access-webauthallowlistts-weboperatorroute-helpersts). The fire-and-return, idempotency, no-oracle and enumeration-order guidance below still applies. A web launch is now a turn in a Discord thread of the bound channel, and uses the Discord approval transport: web launches no longer have a transport of their own.
 
 ## Context
 
-The gateway operator web surface gained the ability to **launch** work from the browser: `GET /operator/repos` lists the repos an operator may launch in, and `POST /operator/runs` starts a run in one — through the same transport-neutral `launchWork` engine the Discord mention loop uses (`packages/gateway/src/execute/run.ts`). The engine was already transport-neutral: `LaunchWorkRequest` (`packages/gateway/src/execute/launch-types.ts`) is a pure data structure the Discord adapter (`runMention`) populates. The launch surface added three additive, optional engine seams (`runId?`, `promptBuilder?`, `createApprovalOnPending?`) so a new HTTP transport could drive the engine without the engine learning about HTTP.
+The gateway operator web surface gained the ability to **launch** work from the browser: `GET /operator/repos` lists the repos an operator may launch in, and `POST /operator/runs` starts a run in one — through the same transport-neutral `launchWork` engine the Discord mention loop uses (`packages/gateway/src/execute/run.ts`). The engine was already transport-neutral: `LaunchWorkRequest` (`packages/gateway/src/execute/launch-types.ts`) is a pure data structure the Discord adapter (`runMention`) populates. The HTTP route drives the engine without the engine learning about HTTP: a launch is a turn in a thread, built by the same `createThreadRequest` as a mention, with the route's `runId` as the one optional input of its own.
 
 This is the **write** counterpart to [authenticated-sse-run-observation](authenticated-sse-run-observation-2026-06-20.md) (the read/observe transport) — same operator surface, same no-oracle and redaction-before-authz discipline, different shape (fire-and-return vs long-lived stream). It is the second transport built on the [gateway-control-surface-spine](gateway-control-surface-spine-2026-06-15.md) seam, which explicitly anticipated exactly these additive inputs.
 
-Several patterns below were load-bearing safety properties, not conveniences: without a surface-specific approval transport a web launch would fall through to Discord and hold its repo's lock until the approval deadline (at most 13 minutes); without the empty-string `runId` guard the additive seam would silently corrupt run ids. They are written down so the next transport gets them for free.
+Several patterns below were load-bearing safety properties, not conveniences: an approval that no one can answer holds the repo's lock until its deadline (at most 13 minutes); without the empty-string `runId` guard the additive seam would silently corrupt run ids. They are written down so the next transport gets them for free.
 
 ## Guidance
 
 ### 1. Fire-and-return: the route owns the runId and never awaits the run
 
-`launchWork` awaits the **entire run** on the immediate-slot path. An HTTP route that awaited it would hold the connection open for the whole run budget (minutes). Instead the route owns the `runId`, registers it, fires `launchWork` **without** `await`, logs the returned promise's rejection, and returns `202 {runId}` immediately. The operator then observes the run over the SSE stream.
+`launchWork` awaits the **entire run** on the immediate-slot path. An HTTP route that awaited it would hold the connection open for the whole run budget (minutes). Instead the route owns the `runId`, registers it, fires `launchWork` **without** `await`, logs the returned promise's rejection, and returns `202` as soon as the run is admitted. The operator then observes the run over the SSE stream.
 
 The snippet below is the fire-and-return tail only. In the real route the run id is generated and the run registered **after** the pre-launch gates, so the full order is: validate the body → check the prompt (at most 8,000 UTF-16 code units, else `400 {error: 'bad request', reason: 'prompt-too-long'}`; then non-empty, else `400 {error: 'prompt is required'}`) → resolve binding (server-owned) → denylist → authz → generate runId + register → fire. The prompt checks run before repo access because they read no server-owned state, so a bound, unbound and denylisted repo all get the same answer and the checks cannot probe which repos exist. Don't register before the repo is resolved and authorized.
 
 ```ts
-const request = {
-  promptText: promptField,
-  runId,
-  channelId: binding.channelId, // the same waiting line as the channel's mentions
-  surface: "web" as const,
-  binding,
-  requester: operatorIdentity,
-  statusSink: createWebStatusSink(),
-  replySink: createWebReplySink(),
-  createApprovalOnPending: createWebApprovalOnPending({observeApproval, logger: deps.logger}),
-  promptBuilder: buildWebPrompt,
-}
+const turn = await deps.webThreads.openTurn({binding, threadId, prompt: promptField, runId, operator})
+if (turn.kind !== "ready") return rejectResponse(turn.kind)
 // Admission is awaited (fast, bounded); the run itself is NOT awaited —
 // launchWork registers the immediate run in a gateway-owned in-flight set.
 idempotency.reserve(key, runId)
 let committed = false
 try {
-  const admission = await launchWork(request, deps.launchWorkDeps)
+  const admission = await launchWork(turn.request, deps.launchWorkDeps)
   if (admission.accepted === false) return rejectResponse(admission.reason)
   idempotency.commit(key)
   committed = true
-  return c.json({runId}, 202)
+  return c.json({runId: admission.runId, threadId: turn.threadId()}, 202)
 } finally {
   if (committed === false) idempotency.rollback(key) // no stuck reservation, no dead runId
 }
@@ -94,25 +84,22 @@ if (authzResult.authorized === false) return notFoundResponse(c)
 
 This is the same discipline as the SSE route, applied to a write surface. The distinction: a write route may return a differentiated `4xx/5xx` for failures that depend on nothing server-owned or that come _after_ acceptance (a bad body, an oversize or empty prompt, an over-cap rate limit), but the _pre-launch_ gates must collapse to a single generic rejection to avoid a pre-launch oracle.
 
-### 3. Surface-specific approval transport
+### 3. Approvals go where someone can answer them
 
-A web launch must not fall through to the engine's default Discord approval transport: that posts to a thread that does not exist for a web run and holds the per-repo lock until the approval deadline, blocking every other run in that repo, web and Discord. The web launch supplies `createWebApprovalOnPending` (`packages/gateway/src/web/operator/web-approval.ts`). Per request it registers the entry in the shared approval registry first, keyed to the run (`approvalScopeId: ctx.runId`, `runId: ctx.runId`), then announces it over SSE. The operator settles it through `POST /operator/runs/:runId/approvals/:requestId/decision` (`packages/gateway/src/web/operator/decision-route.ts`), which calls `registry.handleDecision` with the authenticated operator as actor. An unanswered request settles fail-closed at its deadline.
+A launched run that raises an approval no one sees holds the per-repo lock until the approval deadline, blocking every other run in that repo. A web launch is a turn in a thread, so it uses the engine's Discord approval transport: the request is registered once in the shared approval registry, posted in the thread, and announced on the run's SSE stream (`createWebApprovalOnRegistered`, `packages/gateway/src/web/operator/web-approval.ts`). The operator settles it from the thread or through `POST /operator/runs/:runId/approvals/:requestId/decision` (`packages/gateway/src/web/operator/decision-route.ts`), and the first answer wins. An unanswered request settles fail-closed at its deadline.
 
 Implication for callers: a web-launched run can wait on an approval, and that wait holds the repo lock like any pending approval. The wait is answerable and bounded by the approval deadline, which is at most 13 minutes.
 
 **This pattern does not generalize across surfaces (added 2026-09-19).** Auto-denying every request is correct only where no one can answer. The web launch has an operator who can answer, so it relays the decision. On a surface that _does_ have a human approver — the Discord gateway, where a person can answer in the bound thread — answering on their behalf both discards a real approval path and crosses the ownership boundary that keeps one run's approval out of another run's thread.
 
-The distinction is who can answer, not whether answering is convenient. Before reusing this transport, confirm the target surface has no approver and owns its own server. The Action satisfies both (its own loopback server, no interactive path in CI) and answers everything; the gateway satisfies neither and must not. See `docs/solutions/integration-issues/permission-ask-dropped-by-ownership-filter-2026-09-19.md`, where the opposite mistake — filtering asks on a surface that had to answer them — hung runs until their deadline.
+The distinction is who can answer, not whether answering is convenient. Before auto-answering on a surface, confirm the target surface has no approver and owns its own server. The Action satisfies both (its own loopback server, no interactive path in CI) and answers everything; the gateway satisfies neither and must not. See `docs/solutions/integration-issues/permission-ask-dropped-by-ownership-filter-2026-09-19.md`, where the opposite mistake — filtering asks on a surface that had to answer them — hung runs until their deadline.
 
 ### 4. Additive, optional engine seams keep the other transport byte-identical
 
-The three seams are `readonly runId?`, `readonly promptBuilder?`, `readonly createApprovalOnPending?` on `LaunchWorkRequest`. When absent, the engine takes its prior path — `crypto.randomUUID()`, `buildDiscordPrompt`, `createDiscordApprovalOnPending` — so the Discord adapter is unchanged and its regression tests are pinned. The `runId` seam carries an **empty-string guard**: a caller passing `''` falls back to a generated id rather than corrupting the run.
+The launch surface's own seam is `readonly runId?` on `LaunchWorkRequest`. When absent, the engine takes its prior path, `crypto.randomUUID()`, so the Discord adapter is unchanged and its regression tests are pinned. The seam carries an **empty-string guard**: a caller passing `''` falls back to a generated id rather than corrupting the run.
 
 ```ts
-const runId = request.runId !== undefined && request.runId !== '' ? request.runId : crypto.randomUUID()
-const promptText = request.promptBuilder === undefined ? buildDiscordPrompt({...}) : request.promptBuilder({...})
-const onPending = request.createApprovalOnPending === undefined
-  ? createDiscordApprovalOnPending({...}) : request.createApprovalOnPending(ctx)
+const runId = request.runId !== undefined && request.runId !== "" ? request.runId : crypto.randomUUID()
 ```
 
 The `?? default` (or `=== undefined ? default : ...`) selection is the single point where the other transport's behavior is preserved. Skipping the empty-string guard is exactly how an "additive" change silently regresses.
@@ -176,7 +163,7 @@ This applies the [centralize-s3-key-identity-construction](centralize-s3-key-ide
 
 ## Why This Matters
 
-The surface-specific approval transport (rule 3) and the fire-and-return runId ownership (rule 1) are the two properties that make a browser-driven launch surface safe and live: one prevents a repo-wide lock-deadlock, the other prevents an HTTP connection hanging for the whole run. The server-owned resolution + denylist-before-authz (rules 2, 5) close the pre-launch oracle on a write route, the additive seams (rule 4) keep the Discord transport byte-identical (a real regression risk on shared engine code), and the per-operator idempotency namespace (rule 6) stops cross-operator suppression. Several of these would have shipped wrong without the discipline — the empty-string `runId` and the Discord-fallthrough lock-deadlock were both caught because the patterns were applied deliberately.
+Answerable approvals (rule 3) and the fire-and-return runId ownership (rule 1) are the two properties that make a browser-driven launch surface safe and live: one prevents a repo-wide lock-deadlock, the other prevents an HTTP connection hanging for the whole run. The server-owned resolution + denylist-before-authz (rules 2, 5) close the pre-launch oracle on a write route, the additive seams (rule 4) keep the Discord transport byte-identical (a real regression risk on shared engine code), and the per-operator idempotency namespace (rule 6) stops cross-operator suppression. Several of these would have shipped wrong without the discipline — the empty-string `runId` and the unanswerable-approval lock-deadlock were both caught because the patterns were applied deliberately.
 
 ## When to Apply
 
@@ -205,7 +192,7 @@ if (body === null || typeof body !== "object" || Array.isArray(body)) return c.j
 
 ## Related
 
-- [gateway-control-surface-spine-2026-06-15.md](gateway-control-surface-spine-2026-06-15.md) — the transport-neutral execution/approval seam this launch surface is the **write** transport on. It implements the additive `runId` / `promptBuilder` / `createApprovalOnPending` inputs the spine carved; the spine's consolidation note anticipated this doc.
+- [gateway-control-surface-spine-2026-06-15.md](gateway-control-surface-spine-2026-06-15.md) — the transport-neutral execution/approval seam this launch surface is the **write** transport on. It implements the additive `runId` input the spine carved (the spine's other two, a prompt builder and an approval transport, went when web launches became turns in threads); the spine's consolidation note anticipated this doc.
 - [authenticated-sse-run-observation-2026-06-20.md](authenticated-sse-run-observation-2026-06-20.md) — the **read counterpart** on the same operator surface. Its rules (redaction-before-authz, server-owned resolution, closed-DTO, denylist-prime) apply unchanged here; the difference is fire-and-return vs long-lived stream and the allowance for differentiated post-acceptance errors.
 - [sse-output-streaming-terminal-drain-2026-06-21.md](sse-output-streaming-terminal-drain-2026-06-21.md) — the **observation counterpart's** output/completeness layer: how a launched run's ordered output reaches the operator completely (terminal-as-graceful-drain, ordering, replay cache, coalescing). PR #974.
 - [centralize-s3-key-identity-construction-2026-06-09.md](centralize-s3-key-identity-construction-2026-06-09.md) — `bindingToRepoKey` is a third key family under the same one-owner-one-builder discipline.
