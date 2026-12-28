@@ -9,7 +9,7 @@ import type {PermissionReply, PermissionRequest, SettlementReason} from '../appr
 
 import {ActionRowBuilder, ButtonBuilder, ButtonStyle, EmbedBuilder} from 'discord.js'
 
-import {isRequestDetailTruncated} from '../approvals/approval-detail.js'
+import {approvableBy, APPROVAL_CARD_ACTION_MAX_LENGTH} from '../approvals/approval-detail.js'
 import {webDeciderLabel} from './questions.js'
 
 // ---------------------------------------------------------------------------
@@ -22,24 +22,26 @@ export const DENY_PREFIX = 'fb-deny:'
 const CUSTOM_ID_MAX = 100
 
 /** Discord's cap on an embed field value; the builder throws past it, which would leave the card unposted. */
-const FIELD_VALUE_MAX = 1024
 
 function clampFieldValue(value: string): string {
-  return value.length <= FIELD_VALUE_MAX ? value : `${value.slice(0, FIELD_VALUE_MAX - 1)}…`
+  return value.length <= APPROVAL_CARD_ACTION_MAX_LENGTH
+    ? value
+    : `${value.slice(0, APPROVAL_CARD_ACTION_MAX_LENGTH - 1)}…`
 }
 
-/**
- * Shown on a card whose request the operator cannot see in full; the card then offers Deny only. The request is one
- * entry for both surfaces, so the dashboard can only reject it too.
- */
+/** Shown on a card whose request the operator cannot see in full; the card then offers Deny only. */
 const TOO_LONG_NOTE = 'Too long to show here, so it can only be rejected.'
+
+/** The same, when the dashboard can show all of it. */
+const tooLongHereNote = (operatorOrigin: string): string =>
+  `Too long to show here, so it can only be rejected here. It can be approved on the dashboard (<${operatorOrigin}>).`
 
 /**
  * `true` when the card cannot show the whole request: its Action would be clamped, or the command or path behind it
- * was cut by length. Such a card offers Deny only, so nothing can be approved that the operator never saw.
+ * was cut by length. Such a card offers Deny only, so nothing can be approved there that the operator never saw.
  */
 export function approvalCardRejectOnly(request: PermissionRequest): boolean {
-  return request.title.length > FIELD_VALUE_MAX || isRequestDetailTruncated(request)
+  return approvableBy(request) !== 'any'
 }
 
 // ---------------------------------------------------------------------------
@@ -95,9 +97,12 @@ export function parseApprovalCustomId(customId: string): {action: 'approve' | 'd
  * Redaction-safe: never renders raw patterns, tool inputs, or the requestID.
  * The requestID lives only in the button custom_ids.
  */
-export function buildApprovalEmbed(request: PermissionRequest): EmbedBuilder {
+export function buildApprovalEmbed(request: PermissionRequest, operatorOrigin?: string): EmbedBuilder {
   const embed = new EmbedBuilder().setTitle('🔐 Tool approval required')
-  if (approvalCardRejectOnly(request)) embed.setDescription(TOO_LONG_NOTE)
+  if (approvalCardRejectOnly(request)) {
+    const onDashboard = operatorOrigin !== undefined && approvableBy(request) === 'dashboard'
+    embed.setDescription(onDashboard ? tooLongHereNote(operatorOrigin) : TOO_LONG_NOTE)
+  }
   return embed
     .setColor(0xffa500) // amber — pending
     .addFields(

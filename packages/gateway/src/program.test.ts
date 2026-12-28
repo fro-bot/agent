@@ -1471,7 +1471,7 @@ describe('button interaction handler (approval flow)', () => {
     // #then
     expect(interaction.editReply).toHaveBeenCalledWith(
       expect.objectContaining({
-        content: 'This request is too long to show in full, so it can only be rejected.',
+        content: 'This request is too long to show in full here, so it can only be rejected here.',
         allowedMentions: {parse: []},
       }),
     )

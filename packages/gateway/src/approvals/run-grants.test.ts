@@ -88,6 +88,17 @@ describe('replyUpstream', () => {
 })
 
 describe('createRunGrants', () => {
+  it('does not cover an ask too long for the Discord card, wherever else it could be approved', () => {
+    // #given an operator Always on a short `rm`
+    const grants = createRunGrants({logger: makeLogger(), runId: 'run_1'})
+    grants.noteAsked(makeRequest())
+    grants.grant('per_1')
+    const command = `rm ${'x'.repeat(2_000)}`
+
+    // #when / #then
+    expect(grants.covers(makeRequest({patterns: [command], command, title: `bash: ${command}`}))).toBe(false)
+  })
+
   it('covers a later ask whose every resource matches a stored grant for the same action', () => {
     // #given an operator Always on `rm /tmp/a`, whose upstream save list is `rm *`
     const grants = createRunGrants({logger: makeLogger(), runId: 'run_1'})

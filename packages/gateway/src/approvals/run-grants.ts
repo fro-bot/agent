@@ -33,6 +33,7 @@ import type {PostReplyFactory} from '../execute/launch-types.js'
 import type {PermissionReply, PermissionRequest} from './coordinator.js'
 
 import process from 'node:process'
+import {approvableBy} from './approval-detail.js'
 
 /**
  * Source of truth: `Wildcard.match` in
@@ -177,7 +178,8 @@ export function createRunGrants(deps: {readonly logger: GatewayLogger; readonly 
   }
 
   function covers(request: PermissionRequest): boolean {
-    if (request.patterns.length === 0) return false
+    // A grant answers without showing anything, so never a request too long for the card to have shown.
+    if (request.patterns.length === 0 || approvableBy(request) !== 'any') return false
     return request.patterns.every(resource =>
       grants.some(
         stored =>

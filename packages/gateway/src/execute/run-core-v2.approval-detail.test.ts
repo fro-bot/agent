@@ -289,8 +289,8 @@ function shellAsk(resources: readonly string[]) {
 }
 
 describe('a V2 approval whose command the operator cannot see in full', () => {
-  it('offers Deny only and refuses an approve that reaches it, when a later command is past the clamp', async () => {
-    // #given — the review finding: the second command sits past the 1024-character Action clamp
+  it('offers Deny only on the card, and leaves the approval to the dashboard, when a command is past the clamp', async () => {
+    // #given — the second command sits past the 1024-character Action clamp, within what the frame carries
     const shown = await askAndDecide(shellAsk([`echo ${'x'.repeat(1100)}`, 'rm -rf important-directory']))
 
     // #then — the card posts, with no Approve button, and says why
@@ -298,15 +298,14 @@ describe('a V2 approval whose command the operator cannot see in full', () => {
     expect(shown.buttons).not.toContain('fb-approve:')
     expect(shown.card).toContain('Too long to show here, so it can only be rejected.')
 
-    // #when an approve reaches the registry anyway (a stale or forged button id), from either surface
+    // #when an approve arrives from Discord anyway (a stale or forged button id)
     // #then it is refused and nothing goes upstream
     expect(await shown.decide.discord('once')).toBe('reject-only')
-    expect(await shown.decide.web('always')).toBe('reject-only')
     expect(shown.reply).not.toHaveBeenCalled()
 
-    // #and a reject still settles it
-    expect(await shown.decide.discord('reject')).toBe('ok')
-    expect(shown.reply).toHaveBeenCalledExactlyOnceWith(expect.any(String), '/workspace/o/r', 'reject')
+    // #and the dashboard, which is shown all of it, may approve
+    expect(await shown.decide.web('once')).toBe('ok')
+    expect(shown.reply).toHaveBeenCalledExactlyOnceWith(expect.any(String), '/workspace/o/r', 'once')
   })
 
   it('refuses approve when the command is cut at 4 KB, and lets the web operator reject', async () => {

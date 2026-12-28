@@ -761,7 +761,7 @@ export function makeGatewayProgram(deps: GatewayProgramDeps, config: GatewayConf
                     : outcome === 'already-claimed'
                       ? 'Already decided.'
                       : outcome === 'reject-only'
-                        ? 'This request is too long to show in full, so it can only be rejected.'
+                        ? 'This request is too long to show in full here, so it can only be rejected here.'
                         : 'Failed to record decision, try again.'
 
             await editInteractionAsync(interaction, {content: ackContent}, buttonLog)
@@ -824,6 +824,7 @@ export function makeGatewayProgram(deps: GatewayProgramDeps, config: GatewayConf
       questionRegistry,
       requestGate,
       observeRunOutput: (runId, text, options) => runObservationManager.observeOutput(runId, text, options),
+      operatorOrigin: config.operatorWeb?.publicOrigin,
       // Every run's registered questions are announced on the run's SSE stream (open and settle
       // frames), whichever surface launched it: web operators may answer any run's question.
       createQuestionOnRegistered: ({runId, repo, replySink}) =>

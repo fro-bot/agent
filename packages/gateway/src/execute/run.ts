@@ -246,6 +246,8 @@ export interface RunMentionDeps {
    */
   readonly runObserver?: {readonly observe: (runState: RunState) => Promise<void>}
   /** Streams a turn's output to its web subscribers. Absent when the operator web surface is off. */
+  /** The operator web address, for notices that point there. Absent when the operator web surface is off. */
+  readonly operatorOrigin?: string
   readonly observeRunOutput?: (runId: string, text: string, options?: {readonly final?: boolean}) => void
   /**
    * Ensure the workspace checkout exists for the given owner/repo.
@@ -1829,6 +1831,7 @@ async function executeWorkOnHeldSlot(task: RunTask): Promise<void> {
           threadId,
           runId,
           onRegistered: deps.createApprovalOnRegistered?.({approvalRegistry, runId, repo}),
+          operatorOrigin: deps.operatorOrigin,
           directory: sessionDirectory,
           approvalDeadlineMs,
           onDeadlineSettled: async () => {
