@@ -15,7 +15,7 @@
     "@fro-bot/runtime": "workspace:*",
     "@hono/node-server": "2.1.13",
     "@octokit/core": "7.0.8",
-    "discord.js": "14.28.1",
+    "discord.js": "14.29.0",
     "effect": "3.22.6",
     "hono": "5.0.5",
     "web-push": "4.0.0",
