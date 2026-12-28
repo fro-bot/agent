@@ -27,6 +27,7 @@ import {execFileSync} from 'node:child_process'
 import {existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync} from 'node:fs'
 import {readFile} from 'node:fs/promises'
 import http from 'node:http'
+import {createRequire} from 'node:module'
 import os from 'node:os'
 import path from 'node:path'
 import process from 'node:process'
@@ -79,6 +80,8 @@ const HOLD_TEXT = 'HOLD-THE-TURN'
 /** A prompt containing this starts the provider's background shell job, then is held like `HOLD_TEXT`. */
 const SHELL_TEXT = 'RUN-A-BACKGROUND-JOB'
 const ANSWER = 'the service answered'
+/** A request holding this is refused as longer than the model's context. */
+const OVERFLOW_TEXT = 'TOO-LONG-FOR-THE-MODEL'
 
 const cleanups: (() => Promise<void> | void)[] = []
 
@@ -147,6 +150,13 @@ async function startProvider() {
       if ((body.tools?.length ?? 0) > 0) {
         requests += 1
         turns.push({model: body.model ?? '', messages: JSON.stringify(body.messages ?? [])})
+      }
+      if (asked.includes(OVERFLOW_TEXT)) {
+        const message =
+          "This model's maximum context length is 100000 tokens. Please reduce the length of the messages."
+        res.writeHead(400, {'content-type': 'application/json'})
+        res.end(JSON.stringify({error: {message, type: 'invalid_request_error', code: 'context_length_exceeded'}}))
+        return
       }
       res.writeHead(200, {'content-type': 'text/event-stream', 'cache-control': 'no-cache'})
       res.write(chunk({role: 'assistant', content: ''}))
@@ -418,6 +428,26 @@ function createStore() {
   return {config, write, locks, runRecords, objects: () => [...objects.keys()]}
 }
 
+/** The sessions in the channel's stored database. */
+async function storedSessions(store: ReturnType<typeof createStore>): Promise<{id: string; title: string}[]> {
+  const key = store.objects().find(name => name.endsWith('/sessions-v2/opencode.db'))
+  if (key === undefined) return []
+  const file = path.join(mkdtempSync(path.join(os.tmpdir(), 'e2e-db-')), 'opencode.db')
+  const fetched = await store.config.storeAdapter.download(key, file)
+  if (!fetched.success) throw fetched.error
+  const {DatabaseSync} = createRequire(import.meta.url)('node:sqlite') as typeof import('node:sqlite')
+  const database = new DatabaseSync(file)
+  try {
+    return database
+      .prepare('SELECT id, title FROM session_v2 WHERE parent_id IS NULL')
+      .all()
+      .map(row => ({id: String(row.id), title: String(row.title)}))
+  } finally {
+    database.close()
+    rmSync(path.dirname(file), {recursive: true, force: true})
+  }
+}
+
 function makeGateway(service: Service) {
   const store = createStore()
   const deps: RunMentionDeps = {
@@ -507,18 +537,44 @@ async function launch(deps: RunMentionDeps, repo: string, promptText: string) {
 }
 
 /** One user's mentions of the bot: in the bound channel, and in the thread the first of them opens. */
-function makeDiscordMentions(repo: string) {
+function makeDiscordMentions(repo: string, threadId = `thread-${repo}`) {
   const channelId = `channel-${repo}`
   const sends: string[] = []
   const send = async (options: {content?: string}) => {
     sends.push(options.content ?? '')
     return {edit: async () => {}, delete: async () => {}}
   }
-  const thread = {id: `thread-${repo}`, send, sendTyping: async () => {}, setName: async () => {}}
+  /** What people wrote in the thread, oldest first, and who opened it. */
+  const history: {id: string; text: string; from: string}[] = []
+  let nextId = 1_000
+  const asHistory = (entry: {id: string; text: string; from: string}) => ({
+    id: entry.id,
+    system: false,
+    author: {id: entry.from, bot: false, displayName: entry.from},
+    member: null,
+    cleanContent: entry.text,
+    attachments: new Map<string, never>(),
+    stickers: new Map<string, never>(),
+    components: [],
+  })
+  const thread = {
+    id: threadId,
+    name: 'the login keeps failing',
+    ownerId: 'user-1',
+    send,
+    sendTyping: async () => {},
+    setName: async () => {},
+    // The bot may read the thread's history.
+    guild: {members: {fetchMe: async () => ({})}},
+    permissionsFor: () => ({has: () => true}),
+    messages: {fetch: async () => new Map(history.map(entry => [entry.id, asHistory(entry)]))},
+    fetchStarterMessage: async () => null,
+  }
   const base = {author: {id: 'user-1', bot: false}, guild: null, reply: send, react: async () => {}}
   const message = (content: string, channel: object): Message =>
     ({
       ...base,
+      id: String((nextId += 1)),
       content,
       channel,
       startThread: async () => thread,
@@ -526,6 +582,8 @@ function makeDiscordMentions(repo: string) {
   return {
     threadId: thread.id,
     sends,
+    /** Something said in the thread without mentioning the bot. */
+    said: (from: string, text: string) => history.push({id: String((nextId += 1)), text, from}),
     binding: {owner: 'acme', repo, channelId, workspacePath: '/unused'} as RepoBinding,
     inChannel: (content: string) => message(content, {id: channelId, isThread: () => false}),
     inThread: (content: string) => message(content, {...thread, parentId: channelId, isThread: () => true}),
@@ -604,6 +662,69 @@ describe.skipIf(!hasBinary)('one server per run: the gateway against the real wo
     ])
     expect(discord.sends.join('\n')).not.toMatch(/wasn’t saved/)
   }, 90_000)
+
+  it('makes a thread people were using into a session named after it, from its earlier messages', async () => {
+    // #given people discussed a bug in a thread of the bound channel
+    const {deps, store} = makeGateway(service)
+    const discord = makeDiscordMentions('widget')
+    discord.said('Ana', 'login fails since the deploy')
+    discord.said('Bo', 'it is the clock skew again')
+
+    // #when
+    await runMention(discord.inThread('fix this'), discord.binding, deps)
+
+    // #then the model read the discussion, and the session has the thread's name
+    const turn = service.provider.lastTurn()
+    expect(turn.messages).toContain('@Ana: login fails since the deploy')
+    expect(turn.messages).toContain('@Bo: it is the clock skew again')
+    expect(turn.messages.indexOf('clock skew')).toBeLessThan(turn.messages.indexOf('fix this'))
+    expect(await storedSessions(store)).toEqual([
+      {id: `ses_discord_${discord.threadId}`, title: 'the login keeps failing'},
+    ])
+
+    // #when the next mention finds the session
+    discord.said('Ana', 'never shown to the model again')
+    await runMention(discord.inThread('and add a test'), discord.binding, deps)
+
+    // #then the history is not read a second time
+    expect(service.provider.lastTurn().messages).not.toContain('never shown to the model again')
+    expect(await storedSessions(store)).toHaveLength(1)
+  }, 90_000)
+
+  it('says a conversation is too long for the model, keeps its session, and a new thread can read it', async () => {
+    // #given a thread with a session
+    const {deps, store} = makeGateway(service)
+    const discord = makeDiscordMentions('widget')
+    await runMention(discord.inThread('remember the codeword PLUM'), discord.binding, deps)
+    const tooLong = (sends: readonly string[]) => sends.filter(content => content.includes('too long for the model'))
+
+    // #when the provider refuses the conversation as longer than its context, and the thread is mentioned again
+    await runMention(discord.inThread(OVERFLOW_TEXT), discord.binding, deps)
+    expect(tooLong(discord.sends)).toHaveLength(1)
+    await runMention(discord.inThread('what was it?'), discord.binding, deps)
+
+    // #then each turn fails with that message, and the session is still stored
+    expect(tooLong(discord.sends)).toHaveLength(2)
+    expect(store.runRecords().map(record => record.phase)).toEqual(['COMPLETED', 'FAILED', 'FAILED'])
+    const id = `ses_discord_${discord.threadId}`
+    expect((await storedSessions(store)).map(session => session.id)).toEqual([id])
+
+    // #when a new thread of the channel takes a turn
+    const next = makeDiscordMentions('widget', 'thread-next')
+    const requests = service.provider.requests()
+    const turn = runMention(next.inThread(HOLD_TEXT), next.binding, deps)
+    await until(() => service.provider.requests() > requests, 'the model request')
+    const running = store.runRecords().find(record => record.phase === 'EXECUTING')
+    const old = await fetch(`${service.proxyUrl}/api/session/${id}`, {
+      headers: {Authorization: `Bearer ${GATEWAY_BEARER}`, 'x-fro-bot-run-id': running?.run_id ?? ''},
+    })
+    service.provider.answerHeld()
+    await turn
+
+    // #then its server has the old session
+    expect(old.status).toBe(200)
+    expect((await storedSessions(store)).map(session => session.id).sort()).toEqual(['ses_discord_thread-next', id])
+  }, 120_000)
 
   it('takes the next mention in a thread normally after a cancelled turn and after a dead server', async () => {
     // #given

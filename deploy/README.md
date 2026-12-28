@@ -349,15 +349,22 @@ The gateway auto-discovers the installation ID at runtime — you do not need to
 
 - **In a bound channel**, mention `@fro-bot` with the task. The bot opens a thread and answers there.
 - **In that thread**, mention it again to continue: it remembers the earlier turns. A thread and its session are the same thing. Only a mention typed in the message counts in a thread, so replying to the bot, `@everyone`, `@here` and role pings start nothing.
-- **In another thread** of a bound channel, a typed mention starts a session for that thread. The bot does not yet read the messages already in it.
+- **In a thread people were already using**, the first typed mention makes that thread a session, named after the thread. The bot reads the earlier messages as background, including the channel message the thread was opened on: up to the newest 100, and about 20,000 characters. Attachments are named, not read.
+- **If the bot no longer has a thread's session** (removed by retention or never saved), it says so and starts again from the thread's messages. A first task that ended before it ran loses nothing: the next mention reads the thread again.
 
 The parent channel's repository and permissions apply in every thread. Subagents and "always allow" approvals do not carry over to the next turn.
+
+**Permissions and intents.** Reading a thread's earlier messages needs **View Channel** and **Read Message History** on the bound channel; without them the bot says it could not read the history, and answers anyway. If only the message the thread was opened on cannot be read, it says that and uses the rest. It also needs the **Message Content** intent (below): without it Discord sends other people's messages empty unless they mention the bot, and the bot says how many it could not read. Turn it on for the application in the Discord developer portal and add `MessageContent` to `deploy/secrets/discord-privileged-intents`.
+
+**Long conversations.** OpenCode summarizes the earlier part of a session that nears the model's limit, and the thread is told. If the provider still refuses it as longer than the model's context, the task fails and the thread is told. The session is kept, so mentioning the bot there again gets the same answer: mention it in the channel to start a new thread, whose agent can still look the old conversation up.
+
+**Copies of a repository.** The checkout is shared by every thread. The agent makes copies it wants to keep apart under `/home/opencode/scratch` in the workspace container, without asking; they are gone when the container is recreated.
 
 **Waiting.** A channel runs one task at a time, because its threads share one checkout; different channels run side by side, up to the limit. Tasks started from the dashboard wait in the same line.
 
 - A mention that has to wait gets its thread at once, and is told there.
 - More mentions in a waiting thread are added to its waiting task, and arrive together, each under its sender's name. A mention while that thread's task is running waits for the next turn.
-- `/fro-bot cancel` of a running task also drops what waits in its thread. So does a restart of the workspace. `/fro-bot clear-queue`, in the channel or any of its threads, drops the whole line. Each affected thread is told.
+- `/fro-bot cancel` of a running task also drops what waits in its thread. So does a restart of the workspace. A message sent in the same moment as the cancel can still run. `/fro-bot clear-queue`, in the channel or any of its threads, drops the whole line. Each affected thread is told.
 - A waiting task whose thread is deleted or locked is dropped.
 - After a restart of the gateway nothing that waited runs by itself: each waiting thread is told to send its message again.
 

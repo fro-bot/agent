@@ -318,10 +318,12 @@ RUN addgroup -g 10001 opencode \
 # even root's own reads via `docker exec` as a different user — can browse
 # into it). OpenCode's own writes here (auth.json, opencode.json, cache,
 # session state) happen as uid 10001 — see the entrypoint's provisioning step.
+# `scratch` is where the agent makes its own copies of a repository (WORKSPACE_SCRATCH_DIR).
 RUN mkdir -p /home/opencode/.local/share /home/opencode/.config /home/opencode/.cache /home/opencode/.local/state \
+        /home/opencode/scratch \
     && chown -R opencode:opencode /home/opencode \
     && chmod 0700 /home/opencode /home/opencode/.local /home/opencode/.local/share /home/opencode/.config \
-        /home/opencode/.cache /home/opencode/.local/state
+        /home/opencode/.cache /home/opencode/.local/state /home/opencode/scratch
 
 # The service's OWN home (root's HOME) is deliberately NOT /root and NOT
 # /home/opencode — a distinct, root-only path so nothing the service itself

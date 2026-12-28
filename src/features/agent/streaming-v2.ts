@@ -654,6 +654,7 @@ export async function processEventStreamV2(options: ProcessEventStreamV2Options)
         return true
       }
 
+      case 'compaction':
       case 'permission_replied':
       case 'form_resolved':
       case 'session_moved':
@@ -877,9 +878,9 @@ export interface EventStreamResult {
 
 /**
  * A recorded failure plus the Action's settlement decision. `terminal` failures settle on first observation (no
- * poll grace cycles, no retry): the shared rule's `stop`, plus `context-overflow`, which the Action treats as
- * terminal so `recoverFromContextOverflow` (gated on `llmError.type === 'context_overflow'`) still fires. A
- * label-only result (hint evidence, or no evidence) is not terminal and waits.
+ * poll grace cycles, no retry): the shared rule's `stop`, plus a structured `context-overflow`, which the Action treats
+ * as terminal so `recoverFromContextOverflow` (gated on `llmError.type === 'context_overflow'`) still fires. A
+ * label-only result (hint or message evidence, or no evidence) is not terminal and waits.
  */
 export interface ObservedActivityError {
   readonly error: ErrorInfo
@@ -888,7 +889,8 @@ export interface ObservedActivityError {
 
 /** The one place the Action turns a shared classification into a settlement decision. */
 export function observeClassification(classification: ProviderFailureClassification): ObservedActivityError {
-  return {error: classification.errorInfo, terminal: classification.stop || classification.kind === 'context-overflow'}
+  const overflow = classification.kind === 'context-overflow' && classification.evidence === 'structured'
+  return {error: classification.errorInfo, terminal: classification.stop || overflow}
 }
 
 /**

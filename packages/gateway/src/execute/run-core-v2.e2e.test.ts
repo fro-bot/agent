@@ -177,6 +177,8 @@ function createRepo(root: string): string {
     GIT_COMMITTER_NAME: 't',
     GIT_COMMITTER_EMAIL: 't@x',
   }
+  // A second server on the same root finds the repository already made.
+  if (existsSync(path.join(repo, '.git'))) return repo
   writeFileSync(path.join(repo, 'a.txt'), 'hello\n')
   for (const args of [
     ['init', '-q', '-b', 'main'],
@@ -215,6 +217,7 @@ afterAll(async () => {
 })
 
 interface StockServer {
+  readonly root: string
   readonly repo: string
   readonly provider: ScriptedProvider
   readonly client: ReturnType<typeof createRemoteOpenCodeV2Client>
@@ -235,9 +238,11 @@ async function startStockServer(
   ],
   /** Config the server starts from instead of the minimal one, `permissions` included. */
   base?: Readonly<Record<string, unknown>>,
+  /** The root of a server that was shut down, to start on what it saved. */
+  earlierRoot?: string,
 ): Promise<StockServer> {
-  const root = mkdtempSync(path.join(os.tmpdir(), 'run-core-v2-e2e-'))
-  cleanups.push(() => rmSync(root, {recursive: true, force: true}))
+  const root = earlierRoot ?? mkdtempSync(path.join(os.tmpdir(), 'run-core-v2-e2e-'))
+  if (earlierRoot === undefined) cleanups.push(() => rmSync(root, {recursive: true, force: true}))
   const repo = createRepo(root)
   const provider = await startScriptedProvider(script(repo))
   cleanups.push(provider.stop)
@@ -277,6 +282,7 @@ async function startStockServer(
     headers: {authorization: server.authorizationHeader()},
   })
   return {
+    root,
     repo,
     provider,
     client,
@@ -344,6 +350,67 @@ describe.skipIf(!hasBinary)('runOpenCodeCoreV2 against the real OpenCode v2.2.0 
     expect(onActivity).toHaveBeenCalledWith(expect.stringContaining('worktree'))
     expect(stock.provider.requests()).toBeGreaterThanOrEqual(2)
   }, 120_000)
+
+  it('gives a thread’s earlier messages to the session a failed first turn left empty, once', async () => {
+    // #given a thread's session, and a model that records what it is asked
+    const sessionId = 'ses_discord_1234567890'
+    const asked: string[] = []
+    const script = (): TurnRouter => request => {
+      asked.push(JSON.stringify(request.messages))
+      return {text: 'noted'}
+    }
+    const newSession = vi.fn(async () => ({title: 'login keeps failing', context: 'EARLIER-DISCUSSION'}))
+    const turn = async (stock: StockServer, client: StockServer['client'], promptText: string): Promise<void> =>
+      runOpenCodeCoreV2({
+        client,
+        directory: stock.repo,
+        promptText,
+        sessionId,
+        newSession,
+        sink: makeSink(),
+        signal: AbortSignal.timeout(60_000),
+        logger: makeLogger(),
+        coordinator: makeCoordinator(),
+        inactivityTimeoutMs: 30_000,
+        streamSilenceTimeoutMs: 30_000,
+      })
+    const restart = async (stock: StockServer): Promise<StockServer> => {
+      await stock.shutdown()
+      return startStockServer(script, [], undefined, stock.root)
+    }
+    const stateOf = async (stock: StockServer) => {
+      const read = await stock.client.getSession({sessionId})
+      return read.success ? {busy: read.data.busy, outcome: read.data.outcome} : read.error
+    }
+
+    // #when the stream cannot connect, after the session was created
+    const first = await startStockServer(script, [])
+    const unconnected: StockServer['client'] = {
+      ...first.client,
+      subscribeEvents: async () => ({success: false, error: {kind: 'network', message: 'refused'}}),
+    }
+    await expect(turn(first, unconnected, 'first mention')).rejects.toThrow(RunCoreError)
+
+    // #then the saved session has never run, and still has not after a restart on it
+    expect(await stateOf(first)).toEqual({busy: null, outcome: null})
+    const second = await restart(first)
+    expect(await stateOf(second)).toEqual({busy: null, outcome: null})
+
+    // #when the next mention runs
+    await turn(second, second.client, 'second mention')
+
+    // #then it was given the discussion, and the session says it has run, also after another restart
+    expect(asked.at(-1)?.split('EARLIER-DISCUSSION')).toHaveLength(2)
+    const ran = await stateOf(second)
+    expect(ran).toEqual({busy: expect.any(Number) as number, outcome: 'succeeded'})
+    const third = await restart(second)
+    expect(await stateOf(third)).toEqual(ran)
+
+    // #and the one after it is not given the discussion again: it is in the session once
+    await turn(third, third.client, 'third mention')
+    expect(asked.at(-1)?.split('EARLIER-DISCUSSION')).toHaveLength(2)
+    expect(newSession).toHaveBeenCalledTimes(2)
+  }, 180_000)
 
   it('passes on the title the server generates, from its real session.renamed event', async () => {
     // #given — the provider answers the toolless title request with `FINAL_TEXT`, and the session read carries no title,

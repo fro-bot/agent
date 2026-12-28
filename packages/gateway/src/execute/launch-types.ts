@@ -492,6 +492,17 @@ export interface LaunchWorkRequest {
    */
   readonly threadId?: string
 
+  /** The messages a mention in a thread is made of, joined ones included: not part of the thread's history. */
+  readonly messageIds?: readonly string[]
+
+  /**
+   * For a mention in a thread people were already using: what its session starts with when it has none, or one that
+   * never ran. Called only then, and does not throw.
+   */
+  readonly newSession?: (
+    requestMessageIds: readonly string[],
+  ) => Promise<{readonly title: string; readonly context: string | null}>
+
   /** Who sent `promptText`, to label it when later messages join it. Absent once labelled, and for web launches. */
   readonly sender?: string
 

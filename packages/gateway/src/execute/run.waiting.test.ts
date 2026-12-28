@@ -194,6 +194,26 @@ describe('mentions in a waiting thread', () => {
     expect(held.turn(1).prompt).toContain('Ana: first thing\n\nBo [system]: second thing\n\nAna: third thing')
   })
 
+  it('keep every message’s id, so none of them is read again as history', async () => {
+    // #given the channel is busy
+    const {deps, mention, held} = await setup()
+    const update = vi.spyOn(deps.queue, 'updateLast')
+    start(mention(inChannel('busy').message))
+    await held.started(1)
+    const first = inThread('t-9', 'one').message
+    const second = inThread('t-9', 'two').message
+    Object.assign(first, {id: '11'})
+    Object.assign(second, {id: '12'})
+
+    // #when
+    await mention(first)
+    await mention(second)
+
+    // #then
+    const joined = update.mock.results.at(-1)?.value as {request: {messageIds?: readonly string[]}}
+    expect(joined.request.messageIds).toEqual(['11', '12'])
+  })
+
   it('start one new waiting turn while that thread’s turn runs', async () => {
     // #given the thread's own turn is running
     const {mention, held} = await setup()

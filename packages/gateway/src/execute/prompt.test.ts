@@ -4,7 +4,7 @@
 
 import {describe, expect, it} from 'vitest'
 
-import {buildDiscordPrompt, DISCORD_MECHANICAL_GUIDANCE, EmptyPromptError} from './prompt.js'
+import {buildDiscordPrompt, DISCORD_MECHANICAL_GUIDANCE, EmptyPromptError, WORKSPACE_GUIDANCE} from './prompt.js'
 
 describe('buildDiscordPrompt', () => {
   describe('happy path', () => {
@@ -285,5 +285,14 @@ describe('buildDiscordPrompt', () => {
       expect(caught).toBeInstanceOf(EmptyPromptError)
       expect((caught as EmptyPromptError).name).toBe('EmptyPromptError')
     })
+  })
+})
+
+describe('WORKSPACE_GUIDANCE', () => {
+  it('names the session tools, the scratch directory and what not to do, in under ten lines', () => {
+    expect(WORKSPACE_GUIDANCE.split('\n').length).toBeLessThan(10)
+    expect(WORKSPACE_GUIDANCE).toContain('session_search')
+    expect(WORKSPACE_GUIDANCE).toContain('/home/opencode/scratch')
+    expect(WORKSPACE_GUIDANCE).toContain('`git worktree add`')
   })
 })

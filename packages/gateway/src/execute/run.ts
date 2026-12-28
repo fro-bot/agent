@@ -30,7 +30,6 @@ import type {RepoQuiescenceChecker} from './repo-quiescence.js'
 import type {RunCoreErrorKind} from './run-core-shared.js'
 import type {RunIndex} from './run-index.js'
 import type {RunServer, RunServerStartFailure, RunServerStop} from './run-server.js'
-
 import {
   acquireLock,
   createHeartbeatController,
@@ -45,6 +44,7 @@ import {
   toErrorMessage,
   transitionRun,
 } from '@fro-bot/runtime'
+
 import {createPermissionCoordinator} from '../approvals/coordinator.js'
 import {createDiscordApprovalOnPending} from '../approvals/discord-transport.js'
 import {createQuestionCoordinator} from '../approvals/question-coordinator.js'
@@ -54,6 +54,7 @@ import {setRunReaction} from '../discord/reactions.js'
 import {buildRecoverEntryButton} from '../discord/recover-checkout-button.js'
 import {createStatusController} from '../discord/status-message.js'
 import {createDiscordStreamSink} from '../discord/streaming.js'
+import {COMPACTED_NOTICE, SESSION_TOO_LONG_REPLY, startSessionFromThread} from '../discord/thread-history.js'
 import {createThreadTitler} from '../discord/thread-title.js'
 import {
   OPERATOR_LAUNCH_PROMPT_MAX_LENGTH,
@@ -82,7 +83,7 @@ import {
   RECOVER_SUFFIX,
   withRecoveryNote,
 } from './preparation-reply.js'
-import {buildDiscordPrompt, EmptyPromptError} from './prompt.js'
+import {buildDiscordPrompt, EmptyPromptError, WORKSPACE_GUIDANCE} from './prompt.js'
 import {
   formatProvenanceForPrompt,
   formatProvenanceLine,
@@ -105,6 +106,7 @@ import {
   inArrivalOrder,
   JOINED_REPLY,
   joinWaiting,
+  QUEUED_REPLY,
 } from './waiting-line.js'
 
 // ---------------------------------------------------------------------------
@@ -1733,7 +1735,8 @@ async function executeWorkOnHeldSlot(task: RunTask): Promise<void> {
       // ── Checkout provenance for the agent — engine-level insertion ─────────────────
       // Appended here, AFTER whichever prompt builder just ran (Discord's or a custom
       // one), so no builder can leave it out.
-      const promptTextWithProvenance = `${promptText}\n\n${formatProvenanceForPrompt(provenance)}`
+      // The workspace guidance goes in the same way, for the same reason.
+      const promptTextWithProvenance = `${promptText}\n\n${WORKSPACE_GUIDANCE}\n\n${formatProvenanceForPrompt(provenance)}`
 
       // ── Remaining budget — single origin for hard abort AND approval deadline ──
       //
@@ -1921,6 +1924,7 @@ async function executeWorkOnHeldSlot(task: RunTask): Promise<void> {
                 onRegistered: buildQuestionOnRegistered(),
               })
 
+        const fetchNewSession = request.newSession
         try {
           await runOpenCodeCoreV2({
             client,
@@ -1946,6 +1950,13 @@ async function executeWorkOnHeldSlot(task: RunTask): Promise<void> {
             // A thread and its session share an identity. Web runs have no thread and create their own session.
             sessionId: request.surface === 'discord' && threadId !== '' ? `ses_discord_${threadId}` : undefined,
             onSessionTitle: request.onSessionTitle,
+            newSession:
+              fetchNewSession === undefined ? undefined : async () => fetchNewSession(request.messageIds ?? []),
+            onCompacted: () => {
+              replySink.send('thread', {content: COMPACTED_NOTICE}).catch((error: unknown) => {
+                logger.warn({repo, runId, err: toErrorMessage(error)}, 'run: could not post the compaction notice')
+              })
+            },
             ownershipLedger,
             onOwnershipChange: persistOwnership,
           })
@@ -2382,13 +2393,15 @@ async function executeWorkOnHeldSlot(task: RunTask): Promise<void> {
             ? INTERRUPTED_BY_SHUTDOWN_REPLY
             : sessionsUnreadable
               ? SESSIONS_UNREADABLE_REPLY
-              : startFailure === undefined
-                ? serverStop.exited
-                  ? hasVisibleOutput === true
-                    ? SERVER_EXITED_AFTER_OUTPUT_REPLY
-                    : SERVER_EXITED_REPLY
-                  : undefined
-                : formatStartFailureReply(startFailure)
+              : execError instanceof RunCoreError && execError.conversationTooLong === true
+                ? SESSION_TOO_LONG_REPLY
+                : startFailure === undefined
+                  ? serverStop.exited
+                    ? hasVisibleOutput === true
+                      ? SERVER_EXITED_AFTER_OUTPUT_REPLY
+                      : SERVER_EXITED_REPLY
+                    : undefined
+                  : formatStartFailureReply(startFailure)
           const userMessage = withProvenanceLine(
             serverMessage ??
               (isTimeout === true
@@ -2871,7 +2884,7 @@ async function admit(
   }
 
   await request.replySink.send(noticeTarget(request, threadId), {
-    content: "Queued — I'll start this when the current task finishes.",
+    content: QUEUED_REPLY,
   })
   return {accepted: true, runId}
 }
@@ -3197,7 +3210,12 @@ export async function runMention(message: Message, binding: RepoBinding, deps: R
     sender: message.member?.displayName ?? message.author.displayName,
     ...(existingThread === null
       ? {onSessionTitle: (title: string) => setThreadTitle?.(title)}
-      : {threadId: existingThread.id}),
+      : {
+          threadId: existingThread.id,
+          messageIds: [message.id],
+          newSession: async (requestMessageIds: readonly string[]) =>
+            startSessionFromThread(existingThread, {botUserId: deps.botUserId, requestMessageIds, logger}),
+        }),
   }
 
   // ── Delegate to launchWork (the transport-agnostic front door) ────────────
