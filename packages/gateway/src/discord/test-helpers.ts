@@ -4,7 +4,7 @@
 
 import type {Client} from 'discord.js'
 
-import {ChannelType, SnowflakeUtil} from 'discord.js'
+import {ChannelType, PermissionFlagsBits, PermissionsBitField, SnowflakeUtil} from 'discord.js'
 import {vi} from 'vitest'
 
 /** A message id sent `minute` minutes into 2026. */
@@ -30,6 +30,8 @@ export interface FakeThreadInit {
   readonly archived?: boolean
   readonly private?: boolean
   readonly joined?: boolean
+  /** The bot lacks Read Message History: Discord then answers a read with an empty page. */
+  readonly unreadable?: boolean
   readonly lastMessageId?: string
   readonly starter?: FakeMessage
   readonly history?: readonly FakeMessage[]
@@ -74,6 +76,9 @@ export function makeFakeDiscord(channelId: string) {
       isThread: () => true as const,
       /** What was sent to it, oldest first. */
       sent,
+      guild: {members: {fetchMe: async () => ({id: BOT_ID})}},
+      permissionsFor: () =>
+        new PermissionsBitField(init.unreadable === true ? 0n : PermissionFlagsBits.ReadMessageHistory),
       sendTyping: async () => {},
       // What is sent is part of the thread's history from then on.
       send: async (options: {readonly content?: string}) => {
@@ -85,6 +90,7 @@ export function makeFakeDiscord(channelId: string) {
       messages: {
         // Newest first, as Discord returns them.
         fetch: async ({limit, before}: {limit: number; before?: string}) => {
+          if (init.unreadable === true) return new Map<string, never>()
           const older = before === undefined ? history : history.filter(m => BigInt(m.id) < BigInt(before))
           return new Map(
             older

@@ -245,9 +245,9 @@ export interface RunMentionDeps {
    * subscribe, shutdown, or abortSubscription on the manager.
    */
   readonly runObserver?: {readonly observe: (runState: RunState) => Promise<void>}
-  /** Streams a turn's output to its web subscribers. Absent when the operator web surface is off. */
   /** The operator web address, for notices that point there. Absent when the operator web surface is off. */
   readonly operatorOrigin?: string
+  /** Streams a turn's output to its web subscribers. Absent when the operator web surface is off. */
   readonly observeRunOutput?: (runId: string, text: string, options?: {readonly final?: boolean}) => void
   /**
    * Ensure the workspace checkout exists for the given owner/repo.

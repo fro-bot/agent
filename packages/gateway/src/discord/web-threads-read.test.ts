@@ -173,6 +173,15 @@ describe('createWebThreads: read', () => {
     expect(await read(threads, '42')).toEqual({kind: 'not-found'})
   })
 
+  it('says so when the bot may not read the history, not that the thread is empty', async () => {
+    // #given Discord would answer with an empty page
+    const threads = setup()
+    const thread = threadAt(threads.discord, 1, {unreadable: true, history: [{content: 'sure', bot: true}]})
+
+    // #when / #then
+    expect(await read(threads, thread.id)).toEqual({kind: 'unavailable'})
+  })
+
   it('says Discord is unavailable when the messages cannot be read, not that there are none', async () => {
     // #given
     const threads = setup()

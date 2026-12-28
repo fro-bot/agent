@@ -94,12 +94,14 @@ function toEntry(message: Message, botUserId: string): string | null | 'empty' {
   return `${name}: ${(web?.text ?? body).replaceAll('\n', '\n  ')}`
 }
 
-async function readEarlier(thread: AnyThreadChannel, options: ThreadSessionOptions) {
-  // Discord answers a read without this permission with an empty page, not an error.
+/** Asked before reading a thread: Discord answers a read without this permission with an empty page, not an error. */
+export async function canReadHistory(thread: AnyThreadChannel): Promise<boolean> {
   const me = await thread.guild.members.fetchMe()
-  if (thread.permissionsFor(me)?.has(PermissionFlagsBits.ReadMessageHistory) !== true) {
-    throw new Error('missing Read Message History')
-  }
+  return thread.permissionsFor(me)?.has(PermissionFlagsBits.ReadMessageHistory) === true
+}
+
+async function readEarlier(thread: AnyThreadChannel, options: ThreadSessionOptions) {
+  if (!(await canReadHistory(thread))) throw new Error('missing Read Message History')
   const newest = options.requestMessageIds
     .map(id => ({id}))
     .sort(byId)

@@ -21,8 +21,7 @@ export const DENY_PREFIX = 'fb-deny:'
 
 const CUSTOM_ID_MAX = 100
 
-/** Discord's cap on an embed field value; the builder throws past it, which would leave the card unposted. */
-
+/** Discord caps an embed field value, and the builder throws past it, which would leave the card unposted. */
 function clampFieldValue(value: string): string {
   return value.length <= APPROVAL_CARD_ACTION_MAX_LENGTH
     ? value

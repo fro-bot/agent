@@ -12,6 +12,7 @@ import {
   STARTER_UNREADABLE_NOTICE,
   startSessionFromThread,
 } from './thread-history.js'
+import {formatWebPrompt} from './web-prompt.js'
 
 const BOT = '999'
 const logger = {debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn()}
@@ -202,6 +203,22 @@ describe('startSessionFromThread', () => {
     // #then
     expect(lines(started.context).slice(2, -1)).toEqual(['@Ana: since the deploy'])
     expect(sent).toEqual([STARTER_UNREADABLE_NOTICE])
+  })
+
+  it('attributes a web prompt to its operator, not to the bot that posted it', async () => {
+    // #given a prompt the bot posted for a web launch, beside its own answer
+    const {channel} = thread({
+      messages: [
+        {id: 1, from: 'bot', text: formatWebPrompt('octocat', 'fix the login\nplease')[0] ?? ''},
+        {id: 2, from: 'bot', text: 'Done.'},
+      ],
+    })
+
+    // #when
+    const started = await read(channel)
+
+    // #then
+    expect(lines(started.context).slice(2, -1)).toEqual(['@octocat: fix the login', '  please', 'fro-bot (you): Done.'])
   })
 
   it('names attachments, and no message can pose as another line or as the end', async () => {

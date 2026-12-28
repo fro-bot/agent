@@ -303,8 +303,7 @@ export interface ApprovalPayload {
   readonly request: PermissionRequest
   readonly directory: string
   readonly effects: ApprovalSideEffects
-  /** Only `reject` is accepted: part of the request is hidden from the operator. Fixed at registration. */
-  /** See `approvableBy`: derived here from the request, never taken from the transport. */
+  /** Who may approve (see `approvableBy`): derived here from the request at registration, never from the transport. */
   readonly approvableBy: ReturnType<typeof approvableBy>
   /** Identity of the `register` call that created this entry. */
   readonly registration: RegistrationId

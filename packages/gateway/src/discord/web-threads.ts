@@ -16,6 +16,7 @@ import type {
 import {ChannelType, SnowflakeUtil} from 'discord.js'
 import {createThreadRequest} from '../execute/run.js'
 import {sendMessage} from './io.js'
+import {canReadHistory} from './thread-history.js'
 import {formatWebPrompt, parseWebPrompt} from './web-prompt.js'
 
 /** One page of the operator's thread list, and of one thread's messages. */
@@ -241,6 +242,10 @@ export function createWebThreads(client: Client, deps: RunMentionDeps): WebThrea
       if (channel === null) return {kind: 'unavailable'}
       const thread = await threadOf(client, channel.id, threadId)
       if (thread === null) return {kind: 'not-found'}
+      if (!(await canReadHistory(thread))) {
+        logger.warn({threadId}, 'web-threads: missing Read Message History')
+        return {kind: 'unavailable'}
+      }
       const fetched = [
         ...(await thread.messages.fetch({limit: PAGE, ...(before === undefined ? {} : {before})})).values(),
       ]

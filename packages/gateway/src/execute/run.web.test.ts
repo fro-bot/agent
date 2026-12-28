@@ -347,7 +347,7 @@ describe('the prompt in a thread that has no session yet', () => {
 
     // #then
     expect(turns[1]?.prompt).toContain('octocat: first thing\n\noctocat: and this')
-    expect(histories).toEqual([expect.stringContaining('Ana: the login fails') as unknown])
+    expect(histories).toEqual([expect.stringContaining('@Ana: the login fails') as unknown])
     expect(histories[0]).not.toContain('first thing')
     expect(histories[0]).not.toContain('and this')
   })
