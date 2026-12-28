@@ -564,6 +564,9 @@ function makeDiscordMentions(repo: string, threadId = `thread-${repo}`) {
     send,
     sendTyping: async () => {},
     setName: async () => {},
+    // The bot may read the thread's history.
+    guild: {members: {fetchMe: async () => ({})}},
+    permissionsFor: () => ({has: () => true}),
     messages: {fetch: async () => new Map(history.map(entry => [entry.id, asHistory(entry)]))},
     fetchStarterMessage: async () => null,
   }
@@ -672,8 +675,8 @@ describe.skipIf(!hasBinary)('one server per run: the gateway against the real wo
 
     // #then the model read the discussion, and the session has the thread's name
     const turn = service.provider.lastTurn()
-    expect(turn.messages).toContain('Ana: login fails since the deploy')
-    expect(turn.messages).toContain('Bo: it is the clock skew again')
+    expect(turn.messages).toContain('@Ana: login fails since the deploy')
+    expect(turn.messages).toContain('@Bo: it is the clock skew again')
     expect(turn.messages.indexOf('clock skew')).toBeLessThan(turn.messages.indexOf('fix this'))
     expect(await storedSessions(store)).toEqual([
       {id: `ses_discord_${discord.threadId}`, title: 'the login keeps failing'},
