@@ -9,6 +9,7 @@
 import type {AnyThreadChannel, Message} from 'discord.js'
 import type {GatewayLogger} from './client.js'
 
+import {DiscordAPIError, PermissionFlagsBits, RESTJSONErrorCodes} from 'discord.js'
 import {UNRUN_NOTE} from '../execute/recovery.js'
 import {SESSION_NOT_SAVED_REPLY} from '../execute/session-store.js'
 import {
@@ -31,6 +32,8 @@ const HISTORY_TIMEOUT_MS = 15_000
 export const NO_SAVED_SESSION_NOTICE = 'I have no saved session for this thread, so I’m starting from its messages.'
 export const HISTORY_UNREADABLE_NOTICE =
   'I have no saved session for this thread and couldn’t read its earlier messages, so I’m starting without them.'
+export const STARTER_UNREADABLE_NOTICE =
+  'I couldn’t read the message this thread was opened on, so I started without it.'
 export const COMPACTED_NOTICE = 'This conversation got long, so OpenCode summarized its earlier part.'
 export const SESSION_TOO_LONG_REPLY =
   'This conversation is too long for the model now. Mention me in the channel to start a new thread; I can still look this one up there.'
@@ -39,6 +42,7 @@ export const SESSION_TOO_LONG_REPLY =
 const NOTICES: ReadonlySet<string> = new Set([
   NO_SAVED_SESSION_NOTICE,
   HISTORY_UNREADABLE_NOTICE,
+  STARTER_UNREADABLE_NOTICE,
   COMPACTED_NOTICE,
   SESSION_TOO_LONG_REPLY,
   QUEUED_REPLY,
@@ -81,6 +85,11 @@ function toEntry(message: Message, botUserId: string): string | null | 'empty' {
 }
 
 async function readEarlier(thread: AnyThreadChannel, options: ThreadSessionOptions) {
+  // Discord answers a read without this permission with an empty page, not an error.
+  const me = await thread.guild.members.fetchMe()
+  if (thread.permissionsFor(me)?.has(PermissionFlagsBits.ReadMessageHistory) !== true) {
+    throw new Error('missing Read Message History')
+  }
   const newest = options.requestMessageIds
     .map(id => ({id}))
     .sort(byId)
@@ -92,7 +101,16 @@ async function readEarlier(thread: AnyThreadChannel, options: ThreadSessionOptio
   const found = [...page.values()]
   const full = found.length >= HISTORY_MESSAGE_LIMIT
   // The message a thread was opened on is stored outside it. With a full page it is older than what is kept.
-  const starter = full ? null : await thread.fetchStarterMessage().catch(() => null)
+  let starterUnreadable = false
+  const starter = full
+    ? null
+    : await thread.fetchStarterMessage().catch((error: unknown) => {
+        // Only this answer means the thread was not opened on a message.
+        if (error instanceof DiscordAPIError && error.code === RESTJSONErrorCodes.UnknownMessage) return null
+        options.logger.warn({threadId: thread.id}, 'thread-history: could not read the thread’s starter message')
+        starterUnreadable = true
+        return null
+      })
   if (starter !== null && !found.some(message => message.id === starter.id)) found.push(starter)
 
   const ownRequest = new Set(options.requestMessageIds)
@@ -115,7 +133,7 @@ async function readEarlier(thread: AnyThreadChannel, options: ThreadSessionOptio
     size += entry.length
     entries.unshift(entry)
   }
-  return {entries, omitted, empty}
+  return {entries, omitted, empty, starterUnreadable}
 }
 
 function formatContext(entries: readonly string[], omitted: boolean): string | null {
@@ -145,8 +163,9 @@ export async function startSessionFromThread(
     const timedOut = new Promise<never>((_, reject) => {
       timer = setTimeout(() => reject(new Error('timed out')), HISTORY_TIMEOUT_MS)
     })
-    const {entries, omitted, empty} = await Promise.race([readEarlier(thread, options), timedOut])
+    const {entries, omitted, empty, starterUnreadable} = await Promise.race([readEarlier(thread, options), timedOut])
     if (thread.ownerId === botUserId) say(NO_SAVED_SESSION_NOTICE)
+    if (starterUnreadable) say(STARTER_UNREADABLE_NOTICE)
     if (empty > 0) {
       const count = empty === 1 ? '1 earlier message' : `${empty} earlier messages`
       say(

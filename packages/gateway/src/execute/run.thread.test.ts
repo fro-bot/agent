@@ -203,6 +203,8 @@ describe('what the thread and the agent are told', () => {
       ownerId: deps.botUserId,
       messages: {fetch},
       fetchStarterMessage: vi.fn(async () => null),
+      guild: {members: {fetchMe: async () => ({})}},
+      permissionsFor: () => ({has: () => true}),
     })
     Object.assign(message, {id: '50'})
     let started: unknown

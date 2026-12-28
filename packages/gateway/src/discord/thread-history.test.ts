@@ -1,9 +1,16 @@
 import type {AnyThreadChannel} from 'discord.js'
 
+import {DiscordAPIError, PermissionFlagsBits, PermissionsBitField} from 'discord.js'
 import {describe, expect, it, vi} from 'vitest'
 
 import {JOINED_REPLY} from '../execute/waiting-line.js'
-import {HISTORY_CHAR_LIMIT, HISTORY_MESSAGE_LIMIT, startSessionFromThread} from './thread-history.js'
+import {
+  HISTORY_CHAR_LIMIT,
+  HISTORY_MESSAGE_LIMIT,
+  HISTORY_UNREADABLE_NOTICE,
+  STARTER_UNREADABLE_NOTICE,
+  startSessionFromThread,
+} from './thread-history.js'
 
 const BOT = '999'
 const logger = {debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn()}
@@ -33,25 +40,41 @@ function message({id, from = 'Ana', text = '', bot, system, files = [], stickers
   }
 }
 
+/** What discord.js throws when the API refuses a request. */
+function apiError(status: number, code: number): DiscordAPIError {
+  return new DiscordAPIError({message: 'refused', code}, code, status, 'GET', 'https://discord.test', {
+    body: undefined,
+    files: undefined,
+  })
+}
+
 function thread(options: {
   messages?: readonly FakeMessage[]
   starter?: FakeMessage | null
   owner?: string
   fetch?: () => Promise<never>
+  /** Whether the bot has Read Message History. */
+  permitted?: boolean
+  starterError?: Error
 }) {
   const sent: string[] = []
   const built = (options.messages ?? []).map(message)
   const fetch = vi.fn(options.fetch ?? (async () => new Map([...built].reverse().map(found => [found.id, found]))))
   const fetchStarterMessage = vi.fn(async () => {
-    if (options.starter === undefined || options.starter === null) throw new Error('Unknown Message')
+    if (options.starterError !== undefined) throw options.starterError
+    if (options.starter === undefined || options.starter === null) throw apiError(404, 10_008)
     return message(options.starter)
   })
+  const granted = [PermissionFlagsBits.ViewChannel]
+  if (options.permitted !== false) granted.push(PermissionFlagsBits.ReadMessageHistory)
   const channel = {
     id: 'thread-1',
     name: 'login keeps failing',
     ownerId: options.owner ?? 'user-Ana',
     messages: {fetch},
     fetchStarterMessage,
+    guild: {members: {fetchMe: async () => ({id: BOT})}},
+    permissionsFor: () => new PermissionsBitField(granted),
     send: vi.fn(async ({content}: {content: string}) => {
       sent.push(content)
     }),
@@ -128,6 +151,31 @@ describe('startSessionFromThread', () => {
 
     // #then
     expect(lines(started.context).slice(2, -1)).toEqual(['fro-bot (you): The cause is the clock.'])
+  })
+
+  it('says it could not read, not that there is nothing, without Read Message History', async () => {
+    // #given Discord answers such a read with an empty page
+    const {channel, sent, fetch} = thread({permitted: false})
+
+    // #when
+    const started = await read(channel)
+
+    // #then
+    expect(started.context).toBeNull()
+    expect(sent).toEqual([HISTORY_UNREADABLE_NOTICE])
+    expect(fetch).not.toHaveBeenCalled()
+  })
+
+  it('keeps what it could read when the message the thread was opened on cannot be read', async () => {
+    // #given
+    const {channel, sent} = thread({messages: [{id: 2, text: 'since the deploy'}], starterError: apiError(403, 50_001)})
+
+    // #when
+    const started = await read(channel)
+
+    // #then
+    expect(lines(started.context).slice(2, -1)).toEqual(['Ana: since the deploy'])
+    expect(sent).toEqual([STARTER_UNREADABLE_NOTICE])
   })
 
   it('names attachments, and no message can pose as another line or as the end', async () => {
