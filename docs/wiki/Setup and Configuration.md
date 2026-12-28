@@ -1,7 +1,7 @@
 ---
 type: subsystem
-last-updated: "2026-12-21"
-updated-by: "ses_d6a512d51ffezEWOB6iswf9Lcs"
+last-updated: "2026-12-27"
+updated-by: "ses_d462d3dfbffeFQ6vQWzC4R4BfV"
 sources:
   - src/harness/phases/sandbox-lifecycle.ts
   - src/services/setup/sandbox-preflight.ts
@@ -80,6 +80,7 @@ sources:
   - packages/opencode-plugin/src/tracing/record-observations.ts
   - packages/opencode-plugin/src/tracing/transport.ts
   - packages/opencode-plugin/src/plugin-order.ts
+  - packages/runtime/src/agent/provider-key-files-v2.ts
 summary: "Pinned V2 installation, credential and permission boundaries, hosted-runner isolation, and optional run tracing"
 ---
 
@@ -198,9 +199,11 @@ V2 workspace provisioning does not create `auth.json` and removes a stale one. C
 
 The runtime images separate tool needs as well. `deploy/gateway.Dockerfile` removes npm, Yarn, and Corepack because the daemon needs no package manager. `deploy/workspace.Dockerfile` supplies verified Bun and pins npm/npx through its `NPM_VERSION` build argument for agent tasks, replacing the base image's npm tree and removing Yarn and Corepack. This image provisioning is separate from Action setup, which installs no JavaScript runtime.
 
-`packages/runtime/src/agent/server-v2.ts` runs `serve --stdio` with held stdin, an explicit loopback port, a per-spawn Basic credential, and a scrubbed child environment. Readiness includes the agent endpoint and an active-plugin check, followed by the surface's permission and credential gates. Shutdown interrupts remaining sessions, closes stdin, and confirms process exit; [[Background Subagents and Ownership]] explains the directory-release check that precedes it.
+`packages/runtime/src/agent/server-v2.ts` runs `serve --stdio` with held stdin, a loopback port, a per-spawn Basic credential, and a scrubbed child environment. The server chooses its own free port and reports it on stdout. Picking one in advance left a gap in which another process could take it. The harness accepts only a `127.0.0.1` address, and fails the start if the server reports two different ones, because every later request carries the credential. Readiness includes the agent endpoint and an active-plugin check, followed by the surface's permission and credential gates. Shutdown interrupts remaining sessions, closes stdin, and confirms process exit; [[Background Subagents and Ownership]] explains the directory-release check that precedes it.
 
-A V2 workspace runs one OpenCode server per run and gives it a fresh database rather than restoring Action memory. For each start the workspace agent writes each API key to a private file, which the config references as `{file:...}`, then verifies the required provider before answering that the server is ready (`apps/workspace-agent/src/opencode-credentials-v2.ts`). The files are removed with their server. A fresh database skips the legacy auth import, so merely writing `auth.json` would leave it unauthenticated. No key is stored in the session database or put in argv, environment, or config content on this path.
+A V2 workspace runs one OpenCode server per run. The server gets its own database, either empty or the channel's stored copy, and never the Action's memory ([[Session Persistence]]). For each start the workspace agent writes each API key to a private file, which the config references as `{file:...}`, then verifies the required provider before answering that the server is ready (`apps/workspace-agent/src/opencode-credentials-v2.ts`). The files are removed with their server. A fresh database skips the legacy auth import, so merely writing `auth.json` would leave it unauthenticated. No key is stored in the session database or put in argv, environment, or config content on this path.
+
+Because a thread's session now outlives a deployment's model setting, `deploy/scripts/merge-config.mjs` also names the configured model on the default agent, unless the operator already named one there. Without that, OpenCode would keep an existing session on the model its last step used.
 
 The workspace proxy takes the run from `x-fro-bot-run-id`, translates the gateway bearer to that run's server credential and forwards only `V2_GATEWAY_ROUTES`, for that run's repository directory only; credential enumeration never reaches the gateway-facing surface. A request for a run with no ready server is refused. The image's baked `WORKSPACE_IMAGE_OPENCODE_VERSION` is reported on readiness and must pass the gateway's V2 admission check. Plugins are baked at image-build time, and the workspace agent preserves the unprivileged process identity described below.
 
