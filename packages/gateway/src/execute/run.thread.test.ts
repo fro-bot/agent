@@ -220,7 +220,7 @@ describe('what the thread and the agent are told', () => {
     expect(fetch).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({before: '50'}))
     expect(started).toEqual({
       title: 'login bug',
-      context: expect.stringContaining('Bo: the login is broken') as unknown,
+      context: expect.stringContaining('@Bo: the login is broken') as unknown,
     })
     expect(sentTo(channel)).toContain(NO_SAVED_SESSION_NOTICE)
   })
