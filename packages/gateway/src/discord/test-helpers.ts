@@ -47,6 +47,8 @@ function asMessage(message: FakeMessage, id: string) {
     cleanContent: message.content,
     createdAt: new Date(SnowflakeUtil.timestampFrom(id)),
     attachments: new Map((message.attachments ?? []).map((name, index) => [String(index), {name}])),
+    stickers: new Map<string, never>(),
+    components: [],
   }
 }
 
@@ -73,9 +75,12 @@ export function makeFakeDiscord(channelId: string) {
       /** What was sent to it, oldest first. */
       sent,
       sendTyping: async () => {},
+      // What is sent is part of the thread's history from then on.
       send: async (options: {readonly content?: string}) => {
         sent.push(options.content ?? '')
-        return {id: `message-${++nextId}`, react: async () => {}, edit: async () => {}}
+        const id = snowflakeAt(history.length + 1)
+        history.push(asMessage({content: options.content ?? '', bot: true}, id))
+        return {id, react: async () => {}, edit: async () => {}}
       },
       messages: {
         // Newest first, as Discord returns them.

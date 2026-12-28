@@ -11,7 +11,7 @@ import type {
   OperatorThreadMessage,
   OperatorThreadMessagesResponse,
   OperatorThreadSummary,
-} from '../operator-contract/threads.js'
+} from '../operator-contract/index.js'
 
 import {ChannelType, SnowflakeUtil} from 'discord.js'
 import {createThreadRequest} from '../execute/run.js'
@@ -136,17 +136,17 @@ export function createWebThreads(client: Client, deps: RunMentionDeps): WebThrea
   async function openTurn(input: WebTurnInput): Promise<WebTurn> {
     const {binding, operator, prompt} = input
     if (!client.isReady()) return {kind: 'unavailable'}
-    let posted: readonly Message[] = []
+    let source: Message | undefined
+    const messageIds: string[] = []
     let created: AnyThreadChannel | undefined
     /** The prompt in the thread. `sendMessage` pings nobody. */
     const post = async (thread: AnyThreadChannel): Promise<void> => {
-      const sent: Message[] = []
       for (const content of formatWebPrompt(operator.login, prompt)) {
         const result = await sendMessage<Message>(thread, {content}, logger)
         if (!result.success) throw result.error
-        sent.push(result.data)
+        source ??= result.data
+        messageIds.push(result.data.id)
       }
-      posted = sent
     }
     try {
       const channel = await boundChannel(client, binding)
@@ -156,7 +156,6 @@ export function createWebThreads(client: Client, deps: RunMentionDeps): WebThrea
         existing = await threadOf(client, channel.id, input.threadId)
         if (existing === null) return {kind: 'not-found'}
         if (existing.locked === true) return {kind: 'closed'}
-        await post(existing)
       }
       const request = createThreadRequest(
         {
@@ -176,11 +175,11 @@ export function createWebThreads(client: Client, deps: RunMentionDeps): WebThrea
               channel.type === ChannelType.GuildText
                 ? await channel.threads.create({name, type: ChannelType.PublicThread})
                 : await channel.threads.create({name})
-            await post(created)
             return created
           },
-          source: () => posted[0],
-          messageIds: posted.map(message => message.id),
+          postRequest: post,
+          source: () => source,
+          messageIds,
           client: () => client,
         },
         deps,

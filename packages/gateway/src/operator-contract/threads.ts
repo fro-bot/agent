@@ -21,7 +21,8 @@ export interface OperatorLaunchRequest {
 /**
  * The 202 of `POST /operator/runs`. Besides the statuses it had, the route answers 404 for a `threadId` that is not a
  * thread of the repository's channel, 409 `{reason: 'thread-closed'}` for a locked one, and 503
- * `{reason: 'discord-unavailable'}` while Discord is not connected (retry later; no run was recorded).
+ * `{reason: 'discord-unavailable'}` while Discord is not connected or too slow (retry later; no run was recorded, and a
+ * thread that opened too late says so).
  */
 export interface OperatorLaunchResponse {
   /**

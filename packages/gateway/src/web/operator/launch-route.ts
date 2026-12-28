@@ -57,11 +57,11 @@ import {createHash, randomUUID} from 'node:crypto'
 import {parseRepoSlug} from '@fro-bot/runtime'
 import {launchWork} from '../../execute/run.js'
 import {createRateLimiter} from '../../http/rate-limit.js'
+import {OPERATOR_DISCORD_UNAVAILABLE, OPERATOR_THREAD_CLOSED} from '../../operator-contract/index.js'
 import {
   OPERATOR_LAUNCH_PROMPT_MAX_LENGTH,
   OPERATOR_LAUNCH_PROMPT_TOO_LONG,
 } from '../../operator-contract/launch-prompt.js'
-import {OPERATOR_DISCORD_UNAVAILABLE, OPERATOR_THREAD_CLOSED} from '../../operator-contract/threads.js'
 import {getOperatorAuthContext, registerOperatorRoute} from '../operator-route.js'
 import {notFoundResponse, rateLimitedResponse} from '../safe-response.js'
 import {IDEMPOTENCY_KEY_MAX_LENGTH, IDEMPOTENCY_MAX_ENTRIES, IDEMPOTENCY_TTL_MS} from './idempotency.js'
@@ -71,10 +71,10 @@ import {resolveRepoAccess} from './route-helpers.js'
 // Constants
 // ---------------------------------------------------------------------------
 
-/** Per-operator launch rate limit: 3 requests per minute. */
 /** A Discord snowflake. */
 const THREAD_ID_PATTERN = /^\d{1,20}$/
 
+/** Per-operator launch rate limit: 3 requests per minute. */
 const LAUNCH_RATE_LIMIT_PER_MIN = 3
 const LAUNCH_RATE_WINDOW_MIN_MS = 60_000
 
@@ -196,6 +196,10 @@ export function buildLaunchRoute(app: Hono, deps: LaunchRouteDeps): void {
   const launchFingerprints = new Map<string, LaunchFingerprint>()
 
   registerOperatorRoute(app, 'POST', '/operator/runs', async c => {
+    // The one 404 body, whether it is answered at once or repeated to an overlapping request.
+    const respond = (answer: LaunchAnswer): Response =>
+      answer.status === 404 ? notFoundResponse(c) : c.json(answer.body, answer.status)
+
     // ── Gate 1: Read authenticated context set by the guard ──────────────────
     // In production the guard always sets this; undefined is unreachable.
     // Return not-found as a safe fallback (no oracle — same shape as all denials).
@@ -326,8 +330,7 @@ export function buildLaunchRoute(app: Hono, deps: LaunchRouteDeps): void {
         // fingerprint for (evicted, or written by something else) keeps the echo.
         deps.logger.info({githubUserId, gate: 'idempotent'}, 'launch: idempotent — echoing prior runId')
         if (prior === undefined) return c.json({runId: priorRunId}, 202)
-        const answer = await prior.answer
-        return c.json(answer.body, answer.status)
+        return respond(await prior.answer)
       }
     }
 
@@ -355,7 +358,7 @@ export function buildLaunchRoute(app: Hono, deps: LaunchRouteDeps): void {
         })
         if (turn.kind !== 'ready') {
           deps.logger.warn({...logged, gate: `thread-${turn.kind}`}, 'launch: rejected — thread')
-          if (turn.kind === 'not-found') return {status: 404, body: {error: 'not found'}}
+          if (turn.kind === 'not-found') return {status: 404, body: {error: 'not-found'}}
           if (turn.kind === 'closed') return {status: 409, body: {error: 'conflict', reason: OPERATOR_THREAD_CLOSED}}
           return {status: 503, body: {error: 'unavailable', reason: OPERATOR_DISCORD_UNAVAILABLE}}
         }
@@ -405,7 +408,6 @@ export function buildLaunchRoute(app: Hono, deps: LaunchRouteDeps): void {
         launchFingerprints.set(fingerprintKey, {fingerprint, expiresAt: deps.now() + IDEMPOTENCY_TTL_MS, answer})
       }
     }
-    if (outcome.status === 404) return notFoundResponse(c)
-    return c.json(outcome.body, outcome.status)
+    return respond(outcome)
   })
 }

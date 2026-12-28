@@ -4,6 +4,7 @@ import {DiscordAPIError, PermissionFlagsBits, PermissionsBitField} from 'discord
 import {describe, expect, it, vi} from 'vitest'
 
 import {JOINED_REPLY} from '../execute/waiting-line.js'
+import {sendMessage} from './io.js'
 import {
   HISTORY_CHAR_LIMIT,
   HISTORY_MESSAGE_LIMIT,
@@ -83,7 +84,12 @@ function thread(options: {
 }
 
 const read = async (channel: AnyThreadChannel, requestMessageIds: readonly string[] = ['1000']) =>
-  startSessionFromThread(channel, {botUserId: BOT, requestMessageIds, logger})
+  startSessionFromThread(channel, {
+    botUserId: BOT,
+    requestMessageIds,
+    logger,
+    say: async content => sendMessage(channel, {content}, logger),
+  })
 
 const lines = (context: string | null): string[] => (context ?? '').split('\n')
 

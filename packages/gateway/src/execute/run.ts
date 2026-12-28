@@ -53,7 +53,12 @@ import {setRunReaction} from '../discord/reactions.js'
 import {buildRecoverEntryButton} from '../discord/recover-checkout-button.js'
 import {createStatusController} from '../discord/status-message.js'
 import {createDiscordStreamSink} from '../discord/streaming.js'
-import {COMPACTED_NOTICE, SESSION_TOO_LONG_REPLY, startSessionFromThread} from '../discord/thread-history.js'
+import {
+  COMPACTED_NOTICE,
+  NOT_STARTED_REPLY,
+  SESSION_TOO_LONG_REPLY,
+  startSessionFromThread,
+} from '../discord/thread-history.js'
 import {createThreadTitler} from '../discord/thread-title.js'
 import {
   OPERATOR_LAUNCH_PROMPT_MAX_LENGTH,
@@ -100,6 +105,7 @@ import {SESSION_NOT_SAVED_REPLY, SESSIONS_UNREADABLE_REPLY, type SessionStore} f
 import {TERMINAL_WRITE_RETRY, transitionRetryingStaleEtag} from './stale-etag-transition.js'
 import {isRunOwnedByThisProcess} from './stranded-run-sweep.js'
 import {
+  canJoinWaiting,
   closeDropped,
   DROPPED_BY_CLOSED_THREAD_NOTICE,
   dropThreadAfterRestart,
@@ -2712,10 +2718,15 @@ async function admit(
   }
 
   // A message for a thread that already waits becomes part of that turn: no new record, no new place in the line.
-  const joinedRunId = joinWaiting(queue, channelId, request)
-  if (joinedRunId !== undefined) {
-    await request.replySink.send('source', {content: JOINED_REPLY})
-    return {accepted: true, runId: joinedRunId}
+  if (canJoinWaiting(queue, channelId, request)) {
+    // A request that has something to post does so first. Nothing is joined or recorded when that fails.
+    if ((await openThread(request, repo, logger)) === null) return {accepted: false, reason: 'thread-unavailable'}
+    // The turn may have started meanwhile: then this is a turn of its own, admitted below.
+    const joinedRunId = joinWaiting(queue, channelId, request)
+    if (joinedRunId !== undefined) {
+      await request.replySink.send('source', {content: JOINED_REPLY})
+      return {accepted: true, runId: joinedRunId}
+    }
   }
 
   // ── Decide disposition FIRST (before admitting) ──────────────────────────────
@@ -2912,9 +2923,11 @@ const THREAD_FACTORY_TIMEOUT_MS = 10_000
 async function openThread(request: LaunchWorkRequest, repo: string, logger: GatewayLogger): Promise<string | null> {
   if (request.threadFactory === undefined) return request.threadId ?? ''
   const {channelId} = request
+  let opening: ReturnType<NonNullable<LaunchWorkRequest['threadFactory']>> | undefined
   try {
+    opening = request.threadFactory()
     const result = await Promise.race([
-      request.threadFactory(),
+      opening,
       new Promise<never>((_, reject) => {
         setTimeout(() => {
           reject(new Error(`threadFactory timed out after ${THREAD_FACTORY_TIMEOUT_MS}ms`))
@@ -2924,11 +2937,18 @@ async function openThread(request: LaunchWorkRequest, repo: string, logger: Gate
     if (result.ok) return result.threadId
     logger.error({channelId, repo, err: result.error}, 'run: threadFactory failed — aborting')
   } catch (threadError) {
-    // A factory that resolves after the timeout is abandoned: an orphan thread, and a clean failure to retry.
     logger.error(
       {channelId, repo, err: toErrorMessage(threadError)},
       'run: threadFactory threw or timed out — aborting',
     )
+    // The request is refused now, but the factory goes on: say in the thread, once it is there, that nothing started.
+    opening
+      ?.then(async late => {
+        if (late.ok) await request.replySink.send('thread', {content: NOT_STARTED_REPLY})
+      })
+      .catch((error: unknown) => {
+        logger.warn({channelId, repo, err: toErrorMessage(error)}, 'run: could not say a late thread was not used')
+      })
   }
   return null
 }
@@ -3032,9 +3052,14 @@ export interface ThreadTurn {
   readonly existingThread: AnyThreadChannel | null
   /** Creates the turn's thread under `name`. Called only when there is no `existingThread`. */
   readonly openThread: (name: string) => Promise<AnyThreadChannel>
+  /**
+   * Posts the request in its thread, at admission: after the checks that can refuse it. Absent for a mention, which
+   * is there already. Throws when it could not.
+   */
+  readonly postRequest?: (thread: AnyThreadChannel) => Promise<void>
   /** The message the turn is about, which reactions and replies go to. A web launch's new thread has none until opened. */
   readonly source: () => Message | undefined
-  /** The request's own messages in an existing thread: not part of its history. */
+  /** The request's own messages in an existing thread: not part of its history. `postRequest` may add to it. */
   readonly messageIds: readonly string[]
   readonly client: () => Message['client']
 }
@@ -3117,21 +3142,26 @@ export function createThreadRequest(turn: ThreadTurn, deps: RunMentionDeps): Lau
   }
 
   // Called by the engine at admission, before the run record. The engine never imports Discord types.
-  const threadFactory: LaunchWorkRequest['threadFactory'] = async () => {
-    // A thread the turn was asked for in keeps its name.
-    if (existingThread !== null) return openSinks(existingThread)
-    let rawThread: AnyThreadChannel
-    const createdName = `fro-bot: ${binding.repo}`
+  const enterThread = async (): Promise<{ok: true; threadId: string} | {ok: false; error: string}> => {
     try {
-      rawThread = await turn.openThread(createdName)
+      // A thread the turn was asked for in keeps its name.
+      if (existingThread !== null) {
+        await turn.postRequest?.(existingThread)
+        return openSinks(existingThread)
+      }
+      const createdName = `fro-bot: ${binding.repo}`
+      const rawThread = await turn.openThread(createdName)
+      await turn.postRequest?.(rawThread)
+      setThreadTitle = createThreadTitler({thread: rawThread, createdName, logger})
+      openedThreadId = rawThread.id
+      return openSinks(rawThread)
     } catch (threadError) {
       return {ok: false, error: String(threadError)}
     }
-
-    setThreadTitle = createThreadTitler({thread: rawThread, createdName, logger})
-    openedThreadId = rawThread.id
-    return openSinks(rawThread)
   }
+  // Once: a request that could not join a waiting turn after all is admitted on its own, with the same thread.
+  let entering: ReturnType<typeof enterThread> | undefined
+  const threadFactory: LaunchWorkRequest['threadFactory'] = async () => (entering ??= enterThread())
 
   /** The sinks of the run's thread: the one the mention was made in, or the one just created for it. */
   function openSinks(rawThread: AnyThreadChannel): {
@@ -3203,7 +3233,12 @@ export function createThreadRequest(turn: ThreadTurn, deps: RunMentionDeps): Lau
           threadId: existingThread.id,
           messageIds: turn.messageIds,
           newSession: async (requestMessageIds: readonly string[]) =>
-            startSessionFromThread(existingThread, {botUserId: deps.botUserId, requestMessageIds, logger}),
+            startSessionFromThread(existingThread, {
+              botUserId: deps.botUserId,
+              requestMessageIds,
+              logger,
+              say: async content => replySink.send('thread', {content}),
+            }),
         }),
   }
 }

@@ -1960,6 +1960,9 @@ describe('threadFactory timeout path', () => {
     // #and the thread that arrives afterwards starts nothing
     late.resolve({ok: true, threadId: 'late-thread'})
     await vi.advanceTimersByTimeAsync(100)
+    expect(first._replySink._sends.at(-1)).toMatchObject({
+      content: expect.stringContaining('didn’t start this request') as unknown,
+    })
     expect(mockRunOpenCodeCoreV2).toHaveBeenCalledOnce()
     expect(mockRuntime.createRun).toHaveBeenCalledTimes(2)
   })

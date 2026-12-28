@@ -164,18 +164,44 @@ describe('formatWebPrompt', () => {
     expect(parseWebPrompt(message ?? '')).toEqual({login: 'octocat', text: 'fix it'})
   })
 
-  it('splits a long prompt into messages Discord takes, losing nothing but the breaks', () => {
+  /** The room one message leaves for the prompt under the operator's line. */
+  const room = 2000 - (formatWebPrompt('octocat', '')[0]?.length ?? 0)
+  const parts = (prompt: string): string[] =>
+    formatWebPrompt('octocat', prompt).map(part => {
+      expect(part.length).toBeLessThanOrEqual(2000)
+      return parseWebPrompt(part)?.text ?? ''
+    })
+
+  it('splits a long prompt at a line break, keeping the next line’s indentation', () => {
+    // #given an indented line that does not fit after the first
+    const first = `def f():\n    ${'x'.repeat(room - 100)}`
+    const second = `        return_${'y'.repeat(200)}`
+
+    // #when / #then
+    expect(parts(`${first}\n${second}`)).toEqual([first, second])
+  })
+
+  it('splits a line too long for one message between words, or anywhere when it has none', () => {
     // #given
-    const prompt = `${'word '.repeat(700)}\n${'x'.repeat(4000)}`
+    const words = `${'word '.repeat(500)}end`
 
     // #when
-    const parts = formatWebPrompt('octocat', prompt)
+    const spaced = parts(words)
 
-    // #then
-    expect(parts.length).toBeGreaterThan(1)
-    for (const part of parts) expect(part.length).toBeLessThanOrEqual(2000)
-    const text = parts.map(part => parseWebPrompt(part)?.text ?? '').join('')
-    expect(text.replaceAll(/\s/g, '')).toBe(prompt.replaceAll(/\s/g, ''))
+    // #then only the space at each break is gone
+    expect(spaced.join(' ')).toBe(words)
+    expect(parts('x'.repeat(room + 5))).toEqual(['x'.repeat(room), 'x'.repeat(5)])
+  })
+
+  it('keeps blank lines and indentation around a split with no line break to use', () => {
+    // #given a long run with indentation just before the limit
+    const prompt = `${'x'.repeat(100)}\n\n        ${'y'.repeat(room)}`
+
+    // #when
+    const split = parts(prompt)
+
+    // #then nothing of it is lost
+    expect(split.join('')).toBe(prompt)
   })
 
   it('takes no other message for a web prompt', () => {

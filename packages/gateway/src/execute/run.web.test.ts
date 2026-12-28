@@ -10,6 +10,7 @@ import {cancelRun, createInFlightCancels} from './cancel.js'
 import {createConcurrencyRegistry} from './concurrency.js'
 import * as promptModule from './prompt.js'
 import {makeFakeDiscord} from '../discord/test-helpers.js'
+import {NO_SAVED_SESSION_NOTICE, NOT_STARTED_REPLY} from '../discord/thread-history.js'
 import {createWebThreads} from '../discord/web-threads.js'
 import {createChannelQueue} from './queue.js'
 import {abortRegistry} from './abort-registry.js'
@@ -44,27 +45,32 @@ async function setup() {
   }
 
   const turns: {prompt: string; finish: () => void}[] = []
-  mockRunOpenCodeCoreV2.mockImplementation(
-    async params =>
-      new Promise<void>((resolve, reject) => {
-        params.signal.addEventListener('abort', () => reject(new Error('aborted')), {once: true})
-        turns.push({
-          prompt: params.promptText,
-          finish: () => {
-            params.sink.append(`answer ${turns.length}`)
-            resolve()
-          },
-        })
-      }),
-  )
+  /** What each turn that started a session from its thread was given to start with. */
+  const histories: (string | null)[] = []
+  mockRunOpenCodeCoreV2.mockImplementation(async params => {
+    if (params.newSession !== undefined) histories.push((await params.newSession()).context)
+    return new Promise<void>((resolve, reject) => {
+      params.signal.addEventListener('abort', () => reject(new Error('aborted')), {once: true})
+      turns.push({
+        prompt: params.promptText,
+        finish: () => {
+          params.sink.append(`answer ${turns.length}`)
+          resolve()
+        },
+      })
+    })
+  })
 
   const store = makeStoredRuns()
   const deps = makeDeps({
     coordinationConfig: store.config,
     concurrency: createConcurrencyRegistry(2),
     queue: createChannelQueue(),
+    // The fake Discord's bot.
+    botUserId: 'bot',
     observeRunOutput,
     runObserver,
+    runIndex: {register: vi.fn(), lookup: async () => undefined} as unknown as RunMentionDeps['runIndex'],
   })
   const discord = makeFakeDiscord(CHANNEL_ID)
   const webThreads = createWebThreads(discord.client, deps)
@@ -95,7 +101,7 @@ async function setup() {
       {timeout: 5_000, interval: 10},
     )
   drain = finishAll
-  return {deps, store, discord, launch, turns, started, finishAll, seen, finals}
+  return {deps, store, discord, launch, turns, histories, started, finishAll, seen, finals}
 }
 
 async function cancel(deps: RunMentionDeps, runId: string): Promise<void> {
@@ -194,5 +200,173 @@ describe('a turn asked for on the web', () => {
     await vi.waitFor(() => expect(seen).toContain(`CANCELLED ${waiting.runId}`))
     expect(finals.get(waiting.runId)).toMatch(/not run/i)
     expect(seen.indexOf(`output ${waiting.runId}`)).toBeLessThan(seen.indexOf(`CANCELLED ${waiting.runId}`))
+  })
+})
+
+/** A send the test lets through when it likes. */
+function holdSend(thread: {send: (options: {content?: string}) => Promise<unknown>}) {
+  const real = thread.send
+  const gate = Promise.withResolvers<void>()
+  const send = vi.fn(async (options: {content?: string}) => {
+    await gate.promise
+    return real(options)
+  })
+  Object.assign(thread, {send})
+  return {release: () => gate.resolve(), asked: async () => vi.waitFor(() => expect(send).toHaveBeenCalled())}
+}
+
+const NO_ROOM = {accepted: false, reason: 'cap'}
+const UNAVAILABLE = {accepted: false, reason: 'thread-unavailable'}
+
+describe('a launch that is refused', () => {
+  it('leaves nothing in its thread when there is no room', async () => {
+    // #given every slot is taken
+    const {deps, discord, store, launch} = await setup()
+    const thread = discord.addThread()
+    deps.concurrency.tryAcquire('channel-a')
+    deps.concurrency.tryAcquire('channel-b')
+
+    // #when
+    const refused = await launch('do it', thread.id)
+
+    // #then
+    expect(refused.admission).toEqual(NO_ROOM)
+    expect(thread.sent).toEqual([])
+    expect(store.records()).toEqual([])
+    deps.concurrency.release('channel-a')
+    deps.concurrency.release('channel-b')
+  })
+
+  it('leaves nothing in its thread when the line is full', async () => {
+    // #given a turn works and the line takes no more
+    const {deps, discord, launch, started} = await setup()
+    await launch('busy')
+    await started(1)
+    vi.spyOn(deps.queue, 'isFull').mockReturnValue(true)
+    vi.spyOn(deps.queue, 'enqueue').mockReturnValue('full')
+    const thread = discord.addThread()
+
+    // #when
+    const refused = await launch('do it', thread.id)
+
+    // #then
+    expect(refused.admission).toEqual({accepted: false, reason: 'queue-full'})
+    expect(thread.sent).toEqual([])
+  })
+
+  it('records nothing when its prompt cannot be posted', async () => {
+    // #given
+    const {deps, discord, store, launch} = await setup()
+    const thread = discord.addThread()
+    Object.assign(thread, {send: async () => Promise.reject(new Error('Missing Permissions'))})
+
+    // #when
+    const refused = await launch('do it', thread.id)
+
+    // #then
+    expect(refused.admission).toEqual(UNAVAILABLE)
+    expect(store.records()).toEqual([])
+    expect(deps.concurrency.activeCount()).toBe(0)
+  })
+
+  it('does not join the waiting turn when its prompt cannot be posted', async () => {
+    // #given a turn waits in a thread
+    const {discord, store, launch, turns, started, finishAll} = await setup()
+    await launch('busy')
+    await started(1)
+    const waiting = await launch('first thing')
+    const thread = discord.threads.get(waiting.threadId)
+    Object.assign(thread ?? {}, {send: async () => Promise.reject(new Error('Missing Permissions'))})
+
+    // #when
+    const refused = await launch('and this', waiting.threadId)
+
+    // #then
+    expect(refused.admission).toEqual(UNAVAILABLE)
+    expect(store.records()).toHaveLength(2)
+    await finishAll()
+    expect(turns[1]?.prompt).not.toContain('and this')
+  })
+
+  it('says so in a thread that opens too late', async () => {
+    // #given a thread Discord is slow to create
+    const {discord, store, launch} = await setup()
+    const late = Promise.withResolvers<ReturnType<typeof discord.addThread>>()
+    discord.create.mockReturnValueOnce(late.promise)
+    vi.useFakeTimers()
+
+    // #when
+    const launching = launch('do it')
+    await vi.advanceTimersByTimeAsync(10_100)
+    const refused = await launching
+    const thread = discord.addThread()
+    late.resolve(thread)
+    await vi.advanceTimersByTimeAsync(100)
+    vi.useRealTimers()
+
+    // #then
+    expect(refused.admission).toEqual(UNAVAILABLE)
+    expect(thread.sent.at(-1)).toBe(NOT_STARTED_REPLY)
+    expect(store.records()).toEqual([])
+  })
+})
+
+describe('the prompt in a thread that has no session yet', () => {
+  it('is not read back as history, joined ones included', async () => {
+    // #given a turn waits in a thread people used
+    const {discord, launch, turns, histories, started, finishAll} = await setup()
+    const thread = discord.addThread({history: [{content: 'the login fails', from: 'Ana'}]})
+    await launch('busy')
+    await started(1)
+    await launch('first thing', thread.id)
+    await launch('and this', thread.id)
+
+    // #when
+    await finishAll()
+
+    // #then
+    expect(turns[1]?.prompt).toContain('octocat: first thing\n\noctocat: and this')
+    expect(histories).toEqual([expect.stringContaining('Ana: the login fails') as unknown])
+    expect(histories[0]).not.toContain('first thing')
+    expect(histories[0]).not.toContain('and this')
+  })
+
+  it('is posted once when the turn it meant to join starts meanwhile', async () => {
+    // #given a turn waits in a thread, and the next prompt is slow to post
+    const {discord, launch, turns, started, finishAll} = await setup()
+    const thread = discord.addThread()
+    await launch('busy')
+    await started(1)
+    await launch('first thing', thread.id)
+    const held = holdSend(thread)
+
+    // #when the waiting turn starts before the post has landed
+    const joining = launch('and this', thread.id)
+    await held.asked()
+    turns[0]?.finish()
+    await started(2)
+    held.release()
+    const joined = await joining
+
+    // #then it is a turn of its own
+    expect(joined.admission).toMatchObject({accepted: true, runId: joined.runId})
+    await finishAll()
+    expect(turns).toHaveLength(3)
+    expect(thread.sent.filter(content => content.endsWith('and this'))).toHaveLength(1)
+  })
+
+  it('shows the web what the thread is told about its history', async () => {
+    // #given a thread the bot opened, whose session is gone
+    const {discord, launch, started, finishAll, finals} = await setup()
+    const thread = discord.addThread()
+
+    // #when
+    const {runId} = await launch('do it', thread.id)
+    await started(1)
+    await finishAll()
+
+    // #then
+    expect(thread.sent).toContain(NO_SAVED_SESSION_NOTICE)
+    await vi.waitFor(() => expect(finals.get(runId)).toContain(NO_SAVED_SESSION_NOTICE))
   })
 })

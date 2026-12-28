@@ -1725,4 +1725,26 @@ describe('POST /operator/runs — the thread', () => {
     expect(res.status).toBe(400)
     expect(mockLaunchWork).toHaveBeenCalledOnce()
   })
+
+  it('gives two overlapping requests for a missing thread the same answer', async () => {
+    // #given the first is still looking for the thread
+    const gate = Promise.withResolvers<void>()
+    const openTurn = vi.fn(async (): Promise<WebTurn> => {
+      await gate.promise
+      return {kind: 'not-found'}
+    })
+    const app = buildApp(makeDeps({webThreads: {openTurn}}))
+    const body = {repo: 'acme/widget', prompt: 'do it', idempotencyKey: 'k', threadId: '42'}
+
+    // #when
+    const both = Promise.all([postRuns(app, body), postRuns(app, body)])
+    await new Promise(resolve => setTimeout(resolve, 10))
+    gate.resolve()
+    const [first, second] = await both
+
+    // #then
+    expect(openTurn).toHaveBeenCalledOnce()
+    expect([first.status, await first.json()]).toEqual([404, {error: 'not-found'}])
+    expect([second.status, await second.json()]).toEqual([404, {error: 'not-found'}])
+  })
 })

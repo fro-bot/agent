@@ -15,11 +15,14 @@ export function formatWebPrompt(login: string, prompt: string): readonly string[
   const parts: string[] = []
   let rest = prompt
   while (rest.length > limit) {
-    // At the last line or word break that leaves a useful part, else mid-word.
-    const breakAt = Math.max(rest.lastIndexOf('\n', limit), rest.lastIndexOf(' ', limit))
-    const end = breakAt > limit / 2 ? breakAt : limit
+    // At the last line break that leaves a useful part, else the last space, else mid-word. A line break first, so
+    // that no line's indentation is split off. Only the break itself is dropped.
+    const useful = (at: number): boolean => at > limit / 2
+    const newline = rest.lastIndexOf('\n', limit)
+    const breakAt = useful(newline) ? newline : rest.lastIndexOf(' ', limit)
+    const end = useful(breakAt) ? breakAt : limit
     parts.push(rest.slice(0, end))
-    rest = rest.slice(end).replace(/^\s/, '')
+    rest = rest.slice(useful(breakAt) ? end + 1 : end)
   }
   parts.push(rest)
   return parts.map(part => head + part)

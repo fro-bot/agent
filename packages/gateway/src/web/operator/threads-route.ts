@@ -15,7 +15,7 @@ import type {BindingsLookup} from '../../redaction/surface-gate.js'
 import type {OperatorLogger} from '../server.js'
 
 import {createRateLimiter} from '../../http/rate-limit.js'
-import {OPERATOR_DISCORD_UNAVAILABLE} from '../../operator-contract/threads.js'
+import {OPERATOR_DISCORD_UNAVAILABLE} from '../../operator-contract/index.js'
 import {getOperatorAuthContext, registerOperatorRoute} from '../operator-route.js'
 import {notFoundResponse, rateLimitedResponse} from '../safe-response.js'
 import {resolveRepoAccess} from './route-helpers.js'
