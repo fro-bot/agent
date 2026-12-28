@@ -288,6 +288,27 @@ describe('a launch that is refused', () => {
     expect(turns[1]?.prompt).not.toContain('and this')
   })
 
+  it('records nothing, indexes nothing and frees the slot when the thread cannot be created', async () => {
+    // #given
+    const {deps, discord, store, launch, turns, started} = await setup()
+    discord.create.mockRejectedValueOnce(new Error('Missing Permissions'))
+
+    // #when
+    const refused = await launch('do it')
+
+    // #then
+    expect(refused.admission).toEqual(UNAVAILABLE)
+    expect(store.records()).toEqual([])
+    expect(deps.runIndex?.register).not.toHaveBeenCalled()
+    expect(turns).toEqual([])
+
+    // #when
+    await launch('again')
+
+    // #then
+    await started(1)
+  })
+
   it('says so in a thread that opens too late', async () => {
     // #given a thread Discord is slow to create
     const {discord, store, launch} = await setup()
