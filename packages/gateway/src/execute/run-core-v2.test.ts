@@ -440,6 +440,34 @@ describe('runOpenCodeCoreV2: tool lines', () => {
     expect(run.sink.text()).toContain('Stopping here.')
   })
 
+  it.each([
+    ['edit', {path: '/workspace/repos/acme/widget/src/app.ts', oldString: 'a', newString: 'b\nc'}, '*app.ts* (+2-1)'],
+    ['write', {path: 'docs/notes.md', content: 'one\ntwo'}, '*notes.md* (2 lines)'],
+    [
+      'patch',
+      {patchText: '*** Begin Patch\n*** Update File: src/app.ts\n@@\n-a\n+b\n*** End Patch'},
+      '*app.ts* (+1-1)',
+    ],
+    ['skill', {id: 'ce:review'}, '_ce:review_'],
+  ])('shows what a %s call did, from the input OpenCode sends', async (tool, input, line) => {
+    // #given
+    const onActivity = vi.fn()
+    const run = startRun({onActivity})
+    await vi.advanceTimersByTimeAsync(10)
+
+    // #when
+    run.emit(
+      frames.toolStarted(tool, 'call_f'),
+      frames.toolCalled('call_f', input),
+      frames.toolSuccess('call_f'),
+      frames.succeeded(),
+    )
+    await vi.advanceTimersByTimeAsync(10)
+
+    // #then
+    expect(onActivity).toHaveBeenCalledExactlyOnceWith(line)
+  })
+
   it('names an MCP or unknown tool without its arguments or a title among them', async () => {
     // #given
     const onActivity = vi.fn()

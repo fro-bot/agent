@@ -22,11 +22,11 @@
  * The extracted tool shape that run-core-v2.ts pulls from a completed tool part.
  *
  * Fields consumed per tool:
- *   edit        → state.input.filePath, state.input.newString, state.input.oldString
- *   write       → state.input.filePath, state.input.content
+ *   edit        → state.input.path, state.input.newString, state.input.oldString
+ *   write       → state.input.path, state.input.content
  *   apply_patch → state.input.patchText
  *   bash        → state.input.command (or state.input.cmd), state.input.description
- *   skill       → state.input.name
+ *   skill       → state.input.id
  *   task        → state.input.description
  *   MCP/unknown → none: the tool name alone
  */
@@ -140,9 +140,7 @@ function isReadOnlyBashCommand(command: string): boolean {
 /**
  * Count added and removed lines in a patch text.
  *
- * Supports two formats:
- * 1. Unified diff (`+++ b/file` headers) — standard git/diff output
- * 2. OpenCode `*** Begin Patch` / `*** Update File:` envelope — OpenCode's apply_patch format
+ * The format of OpenCode's `patch` tool: a `*** Begin Patch` envelope with one `*** <verb> File:` line per file.
  *
  * Falls back to { additions: 0, deletions: 0 } if unparseable.
  */
@@ -157,7 +155,6 @@ function parsePatchCounts(patchText: string): {
   let deletions = 0
 
   for (const line of patchText.split('\n')) {
-    // OpenCode envelope: *** Update File: / *** Add File: / *** Delete File: path/to/file
     if (
       line.startsWith('*** Update File:') ||
       line.startsWith('*** Add File:') ||
@@ -169,17 +166,9 @@ function parsePatchCounts(patchText: string): {
       currentFile = line.replace(/^\*\*\* (?:Update|Add|Delete) File:\s*/, '').trim()
       additions = 0
       deletions = 0
-    } else if (line.startsWith('+++ b/') || line.startsWith('+++ ')) {
-      // Unified diff header
-      if (currentFile !== '') {
-        results.push({fileName: basename(currentFile), additions, deletions})
-      }
-      currentFile = line.replace(/^\+\+\+ (?:b\/)?/, '')
-      additions = 0
-      deletions = 0
-    } else if (line.startsWith('+') && !line.startsWith('+++') && !line.startsWith('*** ')) {
+    } else if (line.startsWith('+')) {
       additions++
-    } else if (line.startsWith('-') && !line.startsWith('---') && !line.startsWith('*** ')) {
+    } else if (line.startsWith('-')) {
       deletions++
     }
   }
@@ -235,7 +224,7 @@ export function summarizeTool(part: ExtractedToolPart): string | null {
     if (isError) {
       if (HISTORY_TOOLS.has(tool)) return `${ERROR_GLYPH} ${quoted(tool)}`
       // Terse error line: ⨯ <tool>: <target> (no raw content)
-      const target = str(input, 'filePath') || str(input, 'pattern') || str(input, 'path') || str(input, 'query')
+      const target = str(input, 'pattern') || str(input, 'path') || str(input, 'query')
       return target.length > 0 ? `${ERROR_GLYPH} ${tool}: ${target}` : `${ERROR_GLYPH} ${tool}`
     }
     return null
@@ -268,8 +257,7 @@ export function summarizeTool(part: ExtractedToolPart): string | null {
 function computeSummary(tool: string, input: Record<string, unknown> | undefined): string {
   // --- edit ---
   if (tool === 'edit') {
-    const filePath = str(input, 'filePath')
-    const fileName = basename(filePath)
+    const fileName = basename(str(input, 'path'))
     if (fileName.length === 0) return tool
     const newString = str(input, 'newString')
     const oldString = str(input, 'oldString')
@@ -280,8 +268,7 @@ function computeSummary(tool: string, input: Record<string, unknown> | undefined
 
   // --- write ---
   if (tool === 'write') {
-    const filePath = str(input, 'filePath')
-    const fileName = basename(filePath)
+    const fileName = basename(str(input, 'path'))
     if (fileName.length === 0) return tool
     const content = str(input, 'content')
     const lines = content.length > 0 ? content.split('\n').length : 0
@@ -321,8 +308,8 @@ function computeSummary(tool: string, input: Record<string, unknown> | undefined
 
   // --- skill ---
   if (tool === 'skill') {
-    const name = str(input, 'name')
-    return name.length > 0 ? `_${escapeInlineMarkdown(name)}_` : tool
+    const id = str(input, 'id')
+    return id.length > 0 ? `_${escapeInlineMarkdown(id)}_` : tool
   }
 
   // --- task (subagent) ---

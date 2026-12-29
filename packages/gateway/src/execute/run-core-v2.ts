@@ -186,10 +186,11 @@ export interface RunCoreV2Params {
 // Pure helpers
 // ---------------------------------------------------------------------------
 
-/** The names the Discord tool renderer knows: V2 `shell` is V1 `bash`, V2 `subagent` is V1 `task`. */
+/** The names the Discord tool renderer knows: `shell` is its `bash`, `subagent` its `task`, `patch` its `apply_patch`. */
 function rendererToolName(name: string): string {
   if (name === 'shell') return 'bash'
   if (name === 'subagent') return 'task'
+  if (name === 'patch') return 'apply_patch'
   return name
 }
 

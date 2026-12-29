@@ -39,10 +39,10 @@ function errorTool(
 
 describe('summarizeTool', () => {
   describe('edit tool', () => {
-    it('renders *filename* (+added-removed) from filePath + newString + oldString', () => {
+    it('renders *filename* (+added-removed) from path + newString + oldString', () => {
       // #given — edit with 12 new lines and 3 old lines
       const part = completedTool('edit', {
-        filePath: 'src/foo.ts',
+        path: 'src/foo.ts',
         newString: 'a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk\nl', // 12 lines
         oldString: 'x\ny\nz', // 3 lines
       })
@@ -50,14 +50,14 @@ describe('summarizeTool', () => {
       // #when
       const result = summarizeTool(part)
 
-      // #then — fields consumed: state.input.filePath, state.input.newString, state.input.oldString
+      // #then — fields consumed: state.input.path, state.input.newString, state.input.oldString
       expect(result).toBe('*foo.ts* (+12-3)')
     })
 
-    it('uses only the basename of filePath', () => {
+    it('uses only the basename of path', () => {
       // #given
       const part = completedTool('edit', {
-        filePath: 'packages/gateway/src/execute/run-core.ts',
+        path: 'packages/gateway/src/execute/run-core.ts',
         newString: 'line1\nline2',
         oldString: 'old',
       })
@@ -66,18 +66,18 @@ describe('summarizeTool', () => {
       expect(summarizeTool(part)).toBe('*run-core.ts* (+2-1)')
     })
 
-    it('falls back to tool name when filePath is absent', () => {
+    it('falls back to tool name when path is absent', () => {
       // #given
       const part = completedTool('edit', {newString: 'a', oldString: 'b'})
 
-      // #when / #then — No filePath → no filename → fallback to tool name
+      // #when / #then — No path → no filename → fallback to tool name
       expect(summarizeTool(part)).toBe('edit')
     })
 
     it('escapes markdown special chars in filename', () => {
       // #given
       const part = completedTool('edit', {
-        filePath: 'src/foo_bar.ts',
+        path: 'src/foo_bar.ts',
         newString: 'a',
         oldString: 'b',
       })
@@ -88,27 +88,27 @@ describe('summarizeTool', () => {
   })
 
   describe('write tool', () => {
-    it('renders *filename* (N lines) from filePath + content', () => {
+    it('renders *filename* (N lines) from path + content', () => {
       // #given — write with 40 lines
       const part = completedTool('write', {
-        filePath: 'src/output.ts',
+        path: 'src/output.ts',
         content: Array.from({length: 40}, (_, i) => `line${i}`).join('\n'),
       })
 
       // #when
       const result = summarizeTool(part)
 
-      // #then — fields consumed: state.input.filePath, state.input.content
+      // #then — fields consumed: state.input.path, state.input.content
       expect(result).toBe('*output.ts* (40 lines)')
     })
 
     it('uses singular "line" for 1-line content', () => {
       // #given / #when / #then
-      const part = completedTool('write', {filePath: 'src/x.ts', content: 'single'})
+      const part = completedTool('write', {path: 'src/x.ts', content: 'single'})
       expect(summarizeTool(part)).toBe('*x.ts* (1 line)')
     })
 
-    it('falls back to tool name when filePath is absent', () => {
+    it('falls back to tool name when path is absent', () => {
       // #given / #when / #then
       const part = completedTool('write', {content: 'hello'})
       expect(summarizeTool(part)).toBe('write')
@@ -116,26 +116,22 @@ describe('summarizeTool', () => {
   })
 
   describe('apply_patch tool', () => {
-    it('renders *filename* (+added-removed) from unified diff patchText', () => {
-      // #given — a minimal unified diff with 3 additions and 1 deletion
+    it('lists every file of a patch by its file name, and no added line passes for a file', () => {
+      // #given — two files, a move, and an added line that looks like a diff header
       const patchText = [
-        '--- a/src/app.ts',
-        '+++ b/src/app.ts',
-        '@@ -1,3 +1,5 @@',
-        ' context',
+        '*** Begin Patch',
+        '*** Update File: /workspace/repos/acme/widget/src/app.ts',
+        '*** Move to: /workspace/repos/acme/widget/src/main.ts',
+        '@@',
         '-removed',
-        '+added1',
-        '+added2',
-        '+added3',
-        ' context2',
+        '+++ not a file name',
+        '*** Add File: docs/notes.md',
+        '+hello',
+        '*** End Patch',
       ].join('\n')
-      const part = completedTool('apply_patch', {patchText})
 
-      // #when
-      const result = summarizeTool(part)
-
-      // #then — fields consumed: state.input.patchText
-      expect(result).toBe('*app.ts* (+3-1)')
+      // #when / #then
+      expect(summarizeTool(completedTool('apply_patch', {patchText}))).toBe('*app.ts* (+1-1), *notes.md* (+1-0)')
     })
 
     it('renders *filename* (+added-removed) from OpenCode *** Begin Patch envelope', () => {
@@ -375,15 +371,15 @@ describe('summarizeTool', () => {
   })
 
   describe('skill tool', () => {
-    it('renders _name_ from input.name', () => {
-      // #given — fields consumed: state.input.name
-      const part = completedTool('skill', {name: 'ce:review'})
+    it('renders the skill named by input.id', () => {
+      // #given — fields consumed: state.input.id
+      const part = completedTool('skill', {id: 'ce:review'})
 
       // #when / #then
       expect(summarizeTool(part)).toBe('_ce:review_')
     })
 
-    it('falls back to tool name when name is absent', () => {
+    it('falls back to tool name when id is absent', () => {
       // #given / #when / #then
       const part = completedTool('skill', {})
       expect(summarizeTool(part)).toBe('skill')
@@ -443,7 +439,7 @@ describe('summarizeTool', () => {
   describe('read tool (hidden)', () => {
     it('returns null — read is a hidden (non-essential) tool when successful', () => {
       // #given / #when / #then
-      const part = completedTool('read', {filePath: 'src/foo.ts'})
+      const part = completedTool('read', {path: 'src/foo.ts'})
       expect(summarizeTool(part)).toBeNull()
     })
   })
@@ -479,7 +475,7 @@ describe('summarizeTool', () => {
   describe('error-status tools', () => {
     it('prefixes with error glyph and still summarizes (not dumped)', () => {
       // #given — edit tool that errored
-      const part = errorTool('edit', {filePath: 'src/broken.ts', newString: 'a', oldString: 'b'})
+      const part = errorTool('edit', {path: 'src/broken.ts', newString: 'a', oldString: 'b'})
 
       // #when
       const result = summarizeTool(part)
@@ -492,7 +488,7 @@ describe('summarizeTool', () => {
 
     it('error-status read tool renders terse error line (P2.5 — aids debugging)', () => {
       // #given — hidden tool with error status
-      const part = errorTool('read', {filePath: 'src/foo.ts'})
+      const part = errorTool('read', {path: 'src/foo.ts'})
 
       // #when
       const result = summarizeTool(part)
@@ -547,7 +543,7 @@ describe('summarizeTool', () => {
 
     it('successful read tool still returns null (P2.5 — only errored hidden tools show)', () => {
       // #given / #when / #then
-      const part = completedTool('read', {filePath: 'src/foo.ts'})
+      const part = completedTool('read', {path: 'src/foo.ts'})
       expect(summarizeTool(part)).toBeNull()
     })
 
@@ -723,7 +719,7 @@ describe('formatToolPart', () => {
   it('returns the summary string for an essential tool', () => {
     // #given
     const part = completedTool('edit', {
-      filePath: 'src/app.ts',
+      path: 'src/app.ts',
       newString: 'a\nb',
       oldString: 'c',
     })
@@ -735,7 +731,7 @@ describe('formatToolPart', () => {
 
   it('returns null for a non-essential (hidden) successful tool', () => {
     // #given / #when / #then
-    const part = completedTool('read', {filePath: 'src/app.ts'})
+    const part = completedTool('read', {path: 'src/app.ts'})
     expect(formatToolPart(part)).toBeNull()
   })
 
@@ -759,7 +755,7 @@ describe('formatToolPart', () => {
 
   it('returns terse error line for errored hidden tool (P2.5)', () => {
     // #given
-    const part = errorTool('read', {filePath: 'src/foo.ts'})
+    const part = errorTool('read', {path: 'src/foo.ts'})
 
     // #when
     const result = formatToolPart(part)
@@ -772,7 +768,7 @@ describe('formatToolPart', () => {
 
   it('returns an error-prefixed summary for an essential error-status tool', () => {
     // #given
-    const part = errorTool('edit', {filePath: 'src/app.ts', newString: 'a', oldString: 'b'})
+    const part = errorTool('edit', {path: 'src/app.ts', newString: 'a', oldString: 'b'})
 
     // #when
     const result = formatToolPart(part)
