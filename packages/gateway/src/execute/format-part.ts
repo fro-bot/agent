@@ -28,13 +28,12 @@
  *   bash        → state.input.command (or state.input.cmd), state.input.description
  *   skill       → state.input.name
  *   task        → state.input.description
- *   MCP/unknown → all state.input fields (truncated)
+ *   MCP/unknown → none: the tool name alone
  */
 export interface ExtractedToolPart {
   readonly tool: string
   readonly state: {
     readonly input?: Record<string, unknown>
-    readonly title?: string
     readonly status: 'completed' | 'error'
   }
 }
@@ -45,15 +44,17 @@ export interface ExtractedToolPart {
 
 const MAX_BASH_COMMAND_INLINE_LENGTH = 100
 const MAX_TASK_DESCRIPTION_LENGTH = 120
-const MAX_MCP_ARG_LENGTH = 50
 const ERROR_GLYPH = '⨯'
+
+/** The agent reading its own history. What it searched for is never shown, on an error either. */
+const HISTORY_TOOLS = new Set(['session_list', 'session_read', 'session_search', 'session_info'])
 
 /**
  * Tools that are always hidden (non-essential / read-only) when successful.
  * Everything NOT in this set is treated as essential (shown).
  * Errored hidden tools still render a terse error line for debugging.
  */
-const HIDDEN_TOOLS = new Set(['read', 'grep', 'glob', 'list'])
+const HIDDEN_TOOLS = new Set(['read', 'grep', 'glob', 'list', ...HISTORY_TOOLS])
 
 /**
  * Tools that never get a line, whatever their status. The `question` tool has its own card that shows the question and
@@ -96,11 +97,9 @@ function escapeInlineMarkdown(text: string): string {
   return text.replaceAll(/([*_~|`\\])/g, String.raw`\$1`)
 }
 
-/**
- * Normalize whitespace: convert newlines to spaces and collapse consecutive spaces.
- */
-function normalizeWhitespace(text: string): string {
-  return text.replaceAll(/[\r\n]+/g, ' ').replaceAll(/\s+/g, ' ')
+/** A tool name as code, so Discord does not read its underscores as formatting. */
+function quoted(tool: string): string {
+  return `\`${tool}\``
 }
 
 /**
@@ -200,7 +199,8 @@ function parsePatchCounts(patchText: string): {
 /**
  * Returns true if the tool should be shown in the Discord output.
  *
- * Hidden tools: read, grep, glob, list. Silent tools (question) are hidden even when they errored.
+ * Hidden tools: read, grep, glob, list and the session history tools. Silent tools (question) are hidden even when they
+ * errored.
  * Read-only bash commands are also hidden (see isReadOnlyBashCommand).
  * Everything else (edit, write, apply_patch, side-effecting bash, skill, task, MCP, unknown) → shown.
  */
@@ -224,15 +224,16 @@ export function isEssentialTool(tool: string): boolean {
  */
 export function summarizeTool(part: ExtractedToolPart): string | null {
   const {tool, state} = part
-  const {input, title, status} = state
+  const {input, status} = state
 
   const isError = status === 'error'
 
   if (SILENT_TOOLS.has(tool)) return null
 
-  // Hidden tools (read, grep, glob, list): successful → null; errored → terse error line
+  // Hidden tools: successful → null; errored → terse error line
   if (!isEssentialTool(tool)) {
     if (isError) {
+      if (HISTORY_TOOLS.has(tool)) return `${ERROR_GLYPH} ${quoted(tool)}`
       // Terse error line: ⨯ <tool>: <target> (no raw content)
       const target = str(input, 'filePath') || str(input, 'pattern') || str(input, 'path') || str(input, 'query')
       return target.length > 0 ? `${ERROR_GLYPH} ${tool}: ${target}` : `${ERROR_GLYPH} ${tool}`
@@ -250,7 +251,7 @@ export function summarizeTool(part: ExtractedToolPart): string | null {
   }
 
   // Compute the core summary text (without error prefix)
-  const summary = computeSummary(tool, input, title)
+  const summary = computeSummary(tool, input)
 
   if (isError) {
     // Error: prefix with glyph, still summarized
@@ -264,7 +265,7 @@ export function summarizeTool(part: ExtractedToolPart): string | null {
  * Compute the core summary string for a tool (no error prefix).
  * Falls back to the tool name if no meaningful summary can be produced.
  */
-function computeSummary(tool: string, input: Record<string, unknown> | undefined, title: string | undefined): string {
+function computeSummary(tool: string, input: Record<string, unknown> | undefined): string {
   // --- edit ---
   if (tool === 'edit') {
     const filePath = str(input, 'filePath')
@@ -313,9 +314,9 @@ function computeSummary(tool: string, input: Record<string, unknown> | undefined
       if (isSingleLine && command.length <= MAX_BASH_COMMAND_INLINE_LENGTH) {
         return `\`${command}\``
       }
-      return description.length > 0 ? description : (title ?? tool)
+      return description.length > 0 ? description : tool
     }
-    return description.length > 0 ? description : (title ?? tool)
+    return description.length > 0 ? description : tool
   }
 
   // --- skill ---
@@ -334,33 +335,11 @@ function computeSummary(tool: string, input: Record<string, unknown> | undefined
           : description
       return `task: ${truncated}`
     }
-    return title !== undefined && title.length > 0 ? title : tool
+    return tool
   }
 
-  // --- unknown / MCP fallback ---
-  // Minimal truncated summary — never a raw dump
-  if (title !== undefined && title.length > 0) {
-    return title.length > MAX_MCP_ARG_LENGTH ? `${title.slice(0, MAX_MCP_ARG_LENGTH)}…` : title
-  }
-
-  if (input !== undefined && Object.keys(input).length > 0) {
-    const fields = Object.entries(input)
-      .map(([key, value]) => {
-        if (value === null || value === undefined) return null
-        const stringValue = typeof value === 'string' ? value : JSON.stringify(value)
-        const normalized = normalizeWhitespace(stringValue)
-        const truncated =
-          normalized.length > MAX_MCP_ARG_LENGTH ? `${normalized.slice(0, MAX_MCP_ARG_LENGTH)}…` : normalized
-        return `${key}: ${truncated}`
-      })
-      .filter((f): f is string => f !== null)
-
-    if (fields.length > 0) {
-      return `(${fields.join(', ')})`
-    }
-  }
-
-  return tool
+  // Any other tool: its arguments can hold anything, so only its name is shown.
+  return quoted(tool)
 }
 
 // ---------------------------------------------------------------------------

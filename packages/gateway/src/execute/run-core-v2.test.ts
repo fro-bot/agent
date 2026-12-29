@@ -440,7 +440,7 @@ describe('runOpenCodeCoreV2: tool lines', () => {
     expect(run.sink.text()).toContain('Stopping here.')
   })
 
-  it('still renders the fallback line for an MCP or unknown tool', async () => {
+  it('names an MCP or unknown tool without its arguments or a title among them', async () => {
     // #given
     const onActivity = vi.fn()
     const run = startRun({onActivity})
@@ -449,15 +449,16 @@ describe('runOpenCodeCoreV2: tool lines', () => {
     // #when
     run.emit(
       frames.toolStarted('somemcp_lookup', 'call_m'),
-      frames.toolCalled('call_m', {query: 'release notes'}),
+      frames.toolCalled('call_m', {query: 'release notes', title: 'private user text'}),
       frames.toolSuccess('call_m'),
       frames.succeeded(),
     )
     await vi.advanceTimersByTimeAsync(10)
 
     // #then
-    expect(run.sink.text()).toContain('(query: release notes)')
-    expect(onActivity).toHaveBeenCalledTimes(1)
+    expect(run.sink.text()).toContain('\n`somemcp_lookup`\n')
+    expect(run.sink.text()).not.toMatch(/release notes|private user text/)
+    expect(onActivity).toHaveBeenCalledExactlyOnceWith('`somemcp_lookup`')
   })
 
   it('summarizes the calls inside an execute call, each once, and not the wrapper', async () => {
@@ -490,9 +491,7 @@ describe('runOpenCodeCoreV2: tool lines', () => {
     // #then — two inner calls, two lines; the execute wrapper itself gets none
     expect(onActivity).toHaveBeenCalledTimes(2)
     const lines = onActivity.mock.calls.map(([summary]) => String(summary))
-    expect(lines.some(line => line.includes('worktree_list'))).toBe(true)
-    expect(lines.some(line => line.includes('models'))).toBe(true)
-    expect(lines.some(line => line.includes('execute'))).toBe(false)
+    expect(lines).toEqual(['`opencode.worktree_list`', '`opencode.models`'])
   })
 
   it('names an execute inner call that carries input, so the line says which tool ran', async () => {

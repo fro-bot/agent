@@ -168,6 +168,22 @@ describe('createStatusController', () => {
       expect(sendArg.content).toMatch(/ran 1 time/)
     })
 
+    it('counts a quoted tool name as it is, and closes the quote around a command’s first word', async () => {
+      // #given
+      const thread = makeThread()
+      const ctrl = createStatusController({thread, mode: 'live-status', logger: makeLogger()})
+
+      // #when
+      ctrl.noteActivity('`npm test`')
+      ctrl.noteActivity('`mcp__server__tool`')
+      ctrl.noteActivity('`mcp__server__tool`')
+      await flushDebounce()
+
+      // #then
+      const [sendArg] = thread._send.mock.calls[0] as [{content: string}]
+      expect(sendArg.content).toBe('⏳ Working… `npm` 1 time · `mcp__server__tool` 2 times')
+    })
+
     it('status content with no activities is just the working prefix', async () => {
       // #given — noteActivity called but with empty-ish content that still triggers a post
       const thread = makeThread()

@@ -562,37 +562,39 @@ describe('summarizeTool', () => {
     })
   })
 
-  describe('unknown / MCP tools', () => {
-    it('renders a minimal truncated fallback — never a raw dump', () => {
-      // #given — unknown tool with some input
-      const part = completedTool('some_mcp_tool', {
-        longArg: 'a'.repeat(200),
-        anotherArg: 'value',
-      })
+  describe('a tool without a format of its own', () => {
+    const secret = 'ghp_0123456789abcdefSECRET'
 
-      // #when
-      const result = summarizeTool(part)
-
-      // #then — must not be null (MCP tools are essential), must be truncated
-      expect(result).not.toBeNull()
-      // Must not contain the full 200-char arg
-      expect(typeof result === 'string' && result.length).toBeLessThan(150)
+    it.each([
+      ['mcp__server__tool', {url: `https://example.com/?token=${secret}`}],
+      ['somemcp_fetch', {longArg: 'a'.repeat(200), authorization: secret}],
+      ['webfetch', {url: 'https://example.com/', format: 'markdown'}],
+      ['patch', {patchText: `*** Begin Patch\n+${secret}\n*** End Patch`}],
+      ['unknown_tool', {}],
+    ])('shows only the name of %s, quoted, on success and on error', (tool, input) => {
+      expect(summarizeTool(completedTool(tool, input))).toBe(`\`${tool}\``)
+      expect(summarizeTool(errorTool(tool, input))).toBe(`⨯ \`${tool}\``)
     })
 
-    it('truncates MCP tool args to ~50 chars', () => {
-      // #given / #when
-      const part = completedTool('mcp_tool', {query: 'a'.repeat(100)})
-      const result = summarizeTool(part)
+    it('does not print a title, which is taken from the arguments', () => {
+      // #given
+      const input = {title: 'private user text'}
 
-      // #then — The truncated arg should be ≤50 chars + ellipsis
-      expect(result).not.toBeNull()
-      expect(result).toContain('…')
+      // #when / #then
+      expect(summarizeTool(completedTool('somemcp_create', input, input.title))).toBe('`somemcp_create`')
+    })
+  })
+
+  describe.each(['session_list', 'session_read', 'session_search', 'session_info'])('%s (history)', tool => {
+    const input = {session_id: 'ses_abc', query: 'ghp_SECRET', include_transcript: true, limit: 20}
+
+    it('adds no line when it succeeds', () => {
+      expect(summarizeTool(completedTool(tool, input))).toBeNull()
+      expect(isEssentialTool(tool)).toBe(false)
     })
 
-    it('renders tool name as fallback when input is empty', () => {
-      // #given / #when / #then
-      const part = completedTool('unknown_tool', {})
-      expect(summarizeTool(part)).toBe('unknown_tool')
+    it('shows only its name when it fails', () => {
+      expect(summarizeTool(errorTool(tool, input))).toBe(`⨯ \`${tool}\``)
     })
   })
 
@@ -625,18 +627,6 @@ describe('summarizeTool', () => {
       // #given / #when / #then
       const part = completedTool('edit', {})
       expect(summarizeTool(part)).toBe('edit')
-    })
-
-    it('uses state.title as a fallback label when available', () => {
-      // #given — For tools without specific field handling, title is used
-      const part = completedTool('some_tool', {}, 'My title')
-
-      // #when
-      const result = summarizeTool(part)
-
-      // #then
-      expect(result).not.toBeNull()
-      expect(result).toContain('My title')
     })
   })
 })

@@ -193,12 +193,6 @@ function rendererToolName(name: string): string {
   return name
 }
 
-function titleFromInput(input: Readonly<Record<string, unknown>> | null): string | undefined {
-  const title = input?.title
-  if (typeof title === 'string' && title.length > 0) return title
-  return undefined
-}
-
 /**
  * Fail-soft tool-render helper: catches any exception (malformed input), logs `{tool, status}` only, and appends
  * nothing on error. A throwing renderer must never abort the event stream.
@@ -893,8 +887,6 @@ export async function runOpenCodeCoreV2(params: RunCoreV2Params): Promise<void> 
           tool: inner.tool,
           state: {
             ...(inner.input === null ? {} : {input: {...inner.input}}),
-            // The generic renderer prints a call's input alone; the title is what says which tool ran.
-            title: inner.tool,
             status: inner.status === 'error' ? 'error' : 'completed',
           },
         },
@@ -1022,13 +1014,11 @@ export async function runOpenCodeCoreV2(params: RunCoreV2Params): Promise<void> 
                 ledger.release(shellLedgerKey(callShellId))
               }
             }
-            const title = titleFromInput(info?.input ?? null)
             appendToolSummary(
               {
                 tool: rendererToolName(name),
                 state: {
                   ...(info?.input === null || info?.input === undefined ? {} : {input: {...info.input}}),
-                  ...(title === undefined ? {} : {title}),
                   status: event.outcome === 'failed' ? 'error' : 'completed',
                 },
               },
