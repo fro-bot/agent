@@ -35,6 +35,8 @@ import os from 'node:os'
 import path from 'node:path'
 import process from 'node:process'
 import {
+  buildConfigContentV2,
+  buildPermissionRulesV2,
   buildWorkspaceConfigV2,
   createOwnershipLedger,
   createRemoteOpenCodeV2Client,
@@ -616,6 +618,81 @@ describe.skipIf(!hasBinary)('runOpenCodeCoreV2 with a Code Mode `agent()` child'
     expect(sink.text()).not.toContain('CHILD ONLY TEXT')
     expect(ledger.snapshot().map(entry => [entry.label, entry.state])).toEqual([['code mode agent', 'settled']])
   }, 120_000)
+})
+
+/** The content each surface starts its server with, as far as the permission rules go. */
+const SURFACE_CONFIGS = [
+  [
+    'the Action’s',
+    () => {
+      const rules = buildPermissionRulesV2({
+        outsideEffect: 'deny',
+        allowedExternalDirectories: [],
+        editDenyResources: [],
+        denyQuestion: true,
+        denyWebsearch: true,
+      })
+      if (!rules.success) throw new Error(rules.error)
+      return buildConfigContentV2({plugins: [], rules: rules.data})
+    },
+  ],
+  [
+    'the gateway’s',
+    () => {
+      const workspace = buildWorkspaceConfigV2({plugins: []}, toRuntimeLogger(makeLogger()))
+      if (!workspace.success) throw new Error(workspace.error)
+      return workspace.data.content
+    },
+  ],
+] as const
+
+describe.skipIf(!hasBinary)('a Code Mode script that calls the server’s own API', () => {
+  it.each(SURFACE_CONFIGS)(
+    'is refused under %s rules: no session is made and no ask is left waiting',
+    async (_surface, config) => {
+      // #given a script that lists the sessions, then makes one (OpenCode 2.6.7 knows no such URL and refuses it too)
+      const code =
+        "const call = init => fetch('opencode:///api/session', init)" +
+        ".then(response => 'answered ' + response.status, () => 'refused'); " +
+        "return [await call(), await call({method: 'POST', body: '{}'})]"
+      let result = ''
+      const stock = await startStockServer(
+        () => request => {
+          const answers = request.messages.filter(message => message.role === 'tool')
+          if (answers.length === 0) return {tool: {name: 'execute', args: {code}}}
+          result = JSON.stringify(answers)
+          return {text: FINAL_TEXT}
+        },
+        [],
+        config(),
+      )
+      const {coordinator, asked} = answeringCoordinator(stock)
+
+      // #when
+      await runOpenCodeCoreV2({
+        client: stock.client,
+        directory: stock.repo,
+        promptText: 'call the API',
+        sink: makeSink(),
+        signal: AbortSignal.timeout(90_000),
+        logger: makeLogger(),
+        coordinator,
+        inactivityTimeoutMs: 30_000,
+        streamSilenceTimeoutMs: 45_000,
+      })
+
+      // #then both calls were refused without asking, and the run's own session is the only one
+      expect(result.match(/refused/g)).toHaveLength(2)
+      expect(asked).toEqual([])
+      const read = async (route: string): Promise<unknown> => {
+        const response = await fetch(`${stock.baseUrl}${route}`, {headers: {authorization: stock.authorization}})
+        return response.json()
+      }
+      expect(await read('/api/session')).toMatchObject({data: {length: 1}})
+      expect(await read('/api/permission/request')).toMatchObject({data: {length: 0}})
+    },
+    120_000,
+  )
 })
 
 const RM_PERMISSIONS = [{action: 'shell', resource: '*', effect: 'ask'}] as const
