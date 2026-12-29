@@ -146,7 +146,11 @@ export function createWebThreads(client: Client, deps: RunMentionDeps): WebThrea
       for (const content of formatWebPrompt(operator.login, prompt)) {
         // The one place the flag is set: it is what makes this a web prompt (`web-prompt.ts`).
         const result = await sendMessage<Message>(thread, {content, flags: WEB_PROMPT_FLAG}, logger)
-        if (!result.success) throw result.error
+        if (!result.success) {
+          // Part of a prompt is not a request: take it back, as far as Discord lets us.
+          await Promise.allSettled(sent.map(async message => message.delete()))
+          throw result.error
+        }
         sent.push(result.data)
       }
       source ??= sent[0]

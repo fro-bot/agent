@@ -88,7 +88,11 @@ export function makeFakeDiscord(channelId: string) {
         sent.push(options.content ?? '')
         const id = snowflakeAt(++posted)
         history.push(asMessage({content: options.content ?? '', bot: true, flags: options.flags}, id))
-        return {id, react: async () => {}, edit: async () => {}}
+        const remove = async () => {
+          const at = history.findIndex(message => message.id === id)
+          if (at !== -1) history.splice(at, 1)
+        }
+        return {id, react: async () => {}, edit: async () => {}, delete: remove}
       },
       messages: {
         // Newest first, as Discord returns them.

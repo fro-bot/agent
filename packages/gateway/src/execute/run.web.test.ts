@@ -435,3 +435,35 @@ describe('a launch queued as the run ahead of it ends, with the slot taken', () 
     await vi.waitFor(() => expect(finals.get(queued.runId)).toContain('answer'))
   })
 })
+
+describe('a long prompt that fails halfway', () => {
+  it('leaves none of it behind, and a retry posts all of it', async () => {
+    // #given the second message of a two-part prompt cannot be sent, once
+    const {discord, store, launch, started} = await setup()
+    const thread = discord.addThread()
+    const real = thread.send
+    let sends = 0
+    Object.assign(thread, {
+      send: async (options: {content?: string}) =>
+        ++sends === 2 ? Promise.reject(new Error('Discord 500')) : real(options),
+    })
+    const posted = async () => [...(await thread.messages.fetch({limit: 100})).values()].map(m => m.cleanContent)
+    const prompt = 'x'.repeat(3_000)
+
+    // #when
+    const refused = await launch(prompt, thread.id)
+
+    // #then
+    expect(refused.admission).toEqual({accepted: false, reason: 'thread-unavailable'})
+    expect(await posted()).toEqual([])
+    expect(store.records()).toEqual([])
+
+    // #when
+    await launch(prompt, thread.id)
+    await started(1)
+
+    // #then both parts are there, once
+    const parts = (await posted()).filter(content => content.startsWith('**octocat**'))
+    expect(parts).toHaveLength(2)
+  })
+})
