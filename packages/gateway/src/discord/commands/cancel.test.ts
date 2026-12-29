@@ -56,6 +56,7 @@ function makeDeps(runs: readonly RunState[] = [makeRun()], overrides: Partial<Fr
     enqueue: vi.fn(),
     pendingCount: vi.fn().mockReturnValue(2),
     takeNext: vi.fn(),
+    waitingChannels: vi.fn().mockReturnValue([]),
     clear: vi.fn(),
     removeBy: vi.fn(),
     isFull: vi.fn(() => false),

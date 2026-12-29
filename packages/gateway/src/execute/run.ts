@@ -731,6 +731,36 @@ export function getInFlightRuns(): ReadonlySet<Promise<void>> {
   return inFlightRuns
 }
 
+/**
+ * Start waiting tasks while there is a slot, the longest-waiting first, of channels that have no run: a channel never
+ * has two runs, and only its oldest task is taken. Nothing starts during shutdown. Synchronous, so no request can take
+ * a slot between its release and this. Returns the runs started, by run id.
+ */
+function startWaiting(deps: RunMentionDeps): ReadonlyMap<string, Promise<void>> {
+  const {concurrency, queue} = deps
+  const started = new Map<string, Promise<void>>()
+  if (deps.isShuttingDown?.() === true) return started
+  for (const channelId of queue.waitingChannels()) {
+    const slot = concurrency.tryAcquire(channelId)
+    if (slot === 'cap') break
+    if (slot === 'busy') continue
+    const next = queue.takeNext(channelId)
+    if (next === undefined) concurrency.release(channelId)
+    else started.set(next.runId, startRunOnHeldSlot(next, 'run: queued startRun failed'))
+  }
+  return started
+}
+
+/** Give the channel's slot back, and start whatever was waiting for one. */
+function releaseSlot(deps: RunMentionDeps, channelId: string): void {
+  try {
+    deps.concurrency.release(channelId)
+  } catch (releaseError: unknown) {
+    deps.logger.warn({channelId, err: toErrorMessage(releaseError)}, 'run: concurrency.release threw — slot may leak')
+  }
+  startWaiting(deps)
+}
+
 /** Run `task` on a slot it already holds, in the in-flight set until it settles. The promise never rejects. */
 async function startRunOnHeldSlot(task: RunTask, failureMessage: string): Promise<void> {
   // A turn shown on the web ends its stream with what the thread was told, so its terminal status waits for that.
@@ -819,7 +849,6 @@ interface ScheduleQuarantineReleaseOpts {
   readonly runId: string
   readonly channelId: string
   readonly queue: ChannelQueue<RunTask>
-  readonly concurrency: ConcurrencyRegistry
   readonly deps: RunMentionDeps
   readonly logger: GatewayLogger
 }
@@ -842,7 +871,7 @@ interface ScheduleQuarantineReleaseOpts {
  * first.
  */
 function scheduleQuarantineRelease(opts: ScheduleQuarantineReleaseOpts): void {
-  const {heartbeat, server, repo, runId, channelId, queue, concurrency, deps, logger} = opts
+  const {heartbeat, server, repo, runId, channelId, queue, deps, logger} = opts
   let ended = false
   let retryTimer: ReturnType<typeof setTimeout> | undefined
   let windowTimer: ReturnType<typeof setTimeout> | undefined
@@ -885,14 +914,7 @@ function scheduleQuarantineRelease(opts: ScheduleQuarantineReleaseOpts): void {
 
     const nextTask = deps.isShuttingDown?.() === true ? undefined : queue.takeNext(channelId)
     if (nextTask === undefined) {
-      try {
-        concurrency.release(channelId)
-      } catch (releaseError: unknown) {
-        logger.warn(
-          {channelId, err: toErrorMessage(releaseError)},
-          'run: concurrency.release threw at the end of the hold — slot may leak',
-        )
-      }
+      releaseSlot(deps, channelId)
     } else {
       // eslint-disable-next-line no-void
       void startRunOnHeldSlot(nextTask, 'run: quarantine hand-off startRun failed')
@@ -936,7 +958,7 @@ function scheduleQuarantineRelease(opts: ScheduleQuarantineReleaseOpts): void {
  * On completion (success or failure), performs an **atomic handoff**:
  * - Calls `queue.takeNext(channelId)` while the slot is still held.
  * - If a next task exists → starts it on the held slot (no release/re-acquire gap).
- * - If the queue is empty → calls `concurrency.release(channelId)` (only then is the slot freed).
+ * - If the queue is empty → `releaseSlot` frees the slot, and gives it to a task waiting for one.
  *
  * The handoff `executeWorkOnHeldSlot` is fire-and-forget from the completing run's perspective.
  * Its own outer finally runs the same handoff/release logic, so the chain continues
@@ -945,7 +967,6 @@ function scheduleQuarantineRelease(opts: ScheduleQuarantineReleaseOpts): void {
 async function executeWorkOnHeldSlot(task: RunTask): Promise<void> {
   const {request, deps} = task
   const {
-    concurrency,
     queue,
     coordinationConfig,
     identity,
@@ -1406,7 +1427,6 @@ async function executeWorkOnHeldSlot(task: RunTask): Promise<void> {
         runId,
         channelId,
         queue,
-        concurrency,
         deps,
         logger,
       })
@@ -2534,22 +2554,16 @@ async function executeWorkOnHeldSlot(task: RunTask): Promise<void> {
 
     // ── Atomic handoff — replaces bare concurrency.release ──────────────────
     //
-    // While the channel slot is still held, attempt to drain the next queued task.
-    // If a task is waiting → start it on the held slot (no release/re-acquire gap).
-    // If the queue is empty → release the slot now.
-    //
-    // This closes the free-slot window: there is NO moment where tryAcquire could
-    // return 'ok' for a channel that still has pending/handing-off work.
-    //
-    // Shutdown gate: if shutdown has been requested, skip the handoff and release
-    // the slot immediately. The in-memory queue is lossy by design (documented in
-    // AGENTS.md); dropping pending tasks on graceful shutdown matches that contract.
-    // This is consistent with the messageCreate guard in program.ts that refuses
-    // new mentions once isShuttingDown() returns true.
+    // While the channel slot is still held, the channel's next queued task takes it over, with no release between. With
+    // none, or once shutdown has begun, the slot is released, and `releaseSlot` gives it to a task that was waiting for
+    // one. So no slot is ever free while a task that could run waits.
     //
     // The handed-off executeWorkOnHeldSlot is fire-and-forget from this run's perspective so
     // cleanup completes, but its own outer finally runs the same handoff/release
     // logic — so the chain continues and a thrown handoff still releases.
+    //
+    // Shutdown: the queue is lossy by design (AGENTS.md). Its tasks' PENDING records are left for the next boot's
+    // recovery sweep to terminalize once they are stale.
     //
     // Quarantine gate: a quarantined run's background work could not be confirmed
     // stopped — the resource claim (lock, held via the still-running heartbeat, and
@@ -2561,36 +2575,10 @@ async function executeWorkOnHeldSlot(task: RunTask): Promise<void> {
         {channelId, repo, runId},
         'run: quarantined — concurrency slot retained, no hand-off to the next queued task',
       )
-    } else if (deps.isShuttingDown?.() === true) {
-      // Shutdown in progress — drop pending queued tasks; release the slot.
-      //
-      // Queued tasks that are dropped here each have an admitted PENDING run-state
-      // (created in launchWork). These PENDING records are NOT terminalized here
-      // because the queue has no drain loop on shutdown — tasks are abandoned
-      // in-memory and the ChannelQueue is not iterated. The recovery sweep
-      // (recoverStaleRuns / findStaleRuns) will terminalize these orphan PENDING
-      // records on next boot, once they age past the staleness threshold. This is
-      // the correct backstop: adding a per-task drain here would require iterating
-      // all channels and all queued tasks across the queue, which is complex and
-      // fragile. The freshness window in findStaleRuns ensures a just-admitted
-      // PENDING is not killed prematurely.
-      try {
-        concurrency.release(channelId)
-      } catch (releaseError: unknown) {
-        logger.warn(
-          {channelId, err: toErrorMessage(releaseError)},
-          'run: concurrency.release threw during shutdown — slot may leak',
-        )
-      }
     } else {
-      const nextTask = queue.takeNext(channelId)
+      const nextTask = deps.isShuttingDown?.() === true ? undefined : queue.takeNext(channelId)
       if (nextTask === undefined) {
-        // Queue is empty — release the slot now.
-        try {
-          concurrency.release(channelId)
-        } catch (releaseError: unknown) {
-          logger.warn({channelId, err: toErrorMessage(releaseError)}, 'run: concurrency.release threw — slot may leak')
-        }
+        releaseSlot(deps, channelId)
       } else {
         // Slot ownership transfers to the next run — do NOT call concurrency.release.
         // eslint-disable-next-line no-void
@@ -2601,31 +2589,6 @@ async function executeWorkOnHeldSlot(task: RunTask): Promise<void> {
 }
 
 const AT_CAPACITY_REPLY = 'fro-bot is at capacity right now — please try again shortly.'
-
-/**
- * Start the oldest queued task of a channel that has no run. A run that ends hands over to its queue itself; this covers
- * what it cannot see: admission writes the run record between finding the channel busy and queueing the task, and the
- * run ahead can end, or fail to be admitted, in that gap.
- *
- * `cap`: the channel has no run and no slot is free, so nothing will ever drain its queue.
- */
-function startQueuedIfIdle(
-  deps: RunMentionDeps,
-  channelId: string,
-):
-  | {readonly kind: 'started'; readonly runId: string; readonly runPromise: Promise<void>}
-  | {readonly kind: 'none' | 'cap'} {
-  const {concurrency, queue} = deps
-  if (deps.isShuttingDown?.() === true || queue.pendingCount(channelId) === 0) return {kind: 'none'}
-  const slot = concurrency.tryAcquire(channelId)
-  if (slot !== 'ok') return {kind: slot === 'cap' ? 'cap' : 'none'}
-  const next = queue.takeNext(channelId)
-  if (next === undefined) {
-    concurrency.release(channelId)
-    return {kind: 'none'}
-  }
-  return {kind: 'started', runId: next.runId, runPromise: startRunOnHeldSlot(next, 'run: queued startRun failed')}
-}
 
 // ---------------------------------------------------------------------------
 // launchWork — the public, queue-and-cap-preserving front door
@@ -2645,8 +2608,10 @@ function startQueuedIfIdle(
  * Decides whether to run immediately or enqueue, in this order:
  * 1. Empty-prompt guard — returns `{accepted:false,'empty-prompt'}` before any admission.
  * 2. Decide disposition FIRST (without admitting):
- *    - `'cap'` (no slot AND queue full) → capacity reply, return `{accepted:false,'cap'}`, NO createRun. The one
- *      exception is a queued task whose run ahead ended during admission with no slot left (`startQueuedIfIdle`).
+ *    - `'cap'` (no slot, no run and nothing waiting for the channel) → capacity reply, return
+ *      `{accepted:false,'cap'}`, NO createRun. A request that got past this is never refused for capacity later: when
+ *      its channel's run ends during admission and another channel takes the slot, it waits in its line for the next
+ *      one (`startWaiting`).
  * 3. For accepted dispositions (queued or immediate), run the fail-closed admission block:
  *    `createRun(PENDING)` → `runIndex.register` → `notifyObserver(PENDING)`.
  *    If anything after `createRun` throws, terminalize to FAILED before propagating.
@@ -2738,7 +2703,7 @@ async function admit(
 
   // ── FIFO gate: if pending work exists, enqueue without consulting tryAcquire ──
   // A new request must never leapfrog older queued work, even if a slot is free.
-  // Only the handoff paths, and `startQueuedIfIdle` when a channel has no run, may start the next task.
+  // Only the handoff paths, and `startWaiting` when a channel has no run, may start the next task.
   const hasPending = queue.pendingCount(channelId) > 0
 
   // ── Concurrency cap + per-channel in-flight guard ──────────────────────────
@@ -2765,8 +2730,7 @@ async function admit(
   // A web launch that cannot have its thread is refused, and leaves no record.
   if (threadId === null && request.surface === 'web') {
     if (slotResult === 'ok') {
-      concurrency.release(channelId)
-      startQueuedIfIdle(deps, channelId)
+      releaseSlot(deps, channelId)
     }
     return {accepted: false, reason: 'thread-unavailable'}
   }
@@ -2800,8 +2764,7 @@ async function admit(
     await request.replySink.send('source', {content: 'Could not start the task — please try again.'})
     // Capacity was acquired (slotResult === 'ok') — release it since we're not proceeding.
     if (slotResult === 'ok') {
-      concurrency.release(channelId)
-      startQueuedIfIdle(deps, channelId)
+      releaseSlot(deps, channelId)
     }
     // createRun failed — no run-state to terminalize; just reject admission.
     // The adapter message can quote the record being written (it carries the operator's prompt), so the thrown
@@ -2831,8 +2794,7 @@ async function admit(
     await failAdmittedRun(deps, repo, runId, adoptionEtag)
     // Release the slot if we acquired it.
     if (slotResult === 'ok') {
-      concurrency.release(channelId)
-      startQueuedIfIdle(deps, channelId)
+      releaseSlot(deps, channelId)
     }
     throw admissionError
   }
@@ -2841,8 +2803,7 @@ async function admit(
     await failAdmittedRun(deps, repo, runId, adoptionEtag)
     await request.replySink.send('source', {content: 'Could not start the task — please try again.'})
     if (slotResult === 'ok') {
-      concurrency.release(channelId)
-      startQueuedIfIdle(deps, channelId)
+      releaseSlot(deps, channelId)
     }
     return {accepted: true, runId}
   }
@@ -2855,8 +2816,7 @@ async function admit(
   const drop = willBeRefused ? undefined : droppedBy(request.threadId)
   if (drop !== undefined) {
     if (slotResult === 'ok') {
-      concurrency.release(channelId)
-      startQueuedIfIdle(deps, channelId)
+      releaseSlot(deps, channelId)
     }
     await closeDropped(deps, [task], drop())
     return {accepted: true, runId}
@@ -2895,18 +2855,10 @@ async function admit(
     return {accepted: false, reason: 'queue-full'}
   }
 
-  // The run this was queued behind may be gone. Checked before any await, so nothing changes in between.
-  const drained = startQueuedIfIdle(deps, channelId)
-  if (drained.kind === 'started' && drained.runId === runId) {
-    return {accepted: true, runId, runPromise: drained.runPromise}
-  }
-  if (drained.kind === 'cap') {
-    // Another channel took the slot: take the task back rather than leave it where no run will come for it.
-    queue.removeBy(channelId, queued => queued.runId === runId)
-    await failAdmittedRun(deps, repo, runId, adoptionEtag)
-    await request.replySink.send(noticeTarget(request, threadId ?? ''), {content: AT_CAPACITY_REPLY})
-    return {accepted: false, reason: 'cap'}
-  }
+  // The run this was queued behind may be gone, with a slot free for it. Checked before any await, so nothing changes
+  // in between. With no slot free it waits, and the next one released is offered to it.
+  const runPromise = startWaiting(deps).get(runId)
+  if (runPromise !== undefined) return {accepted: true, runId, runPromise}
 
   await request.replySink.send(noticeTarget(request, threadId), {
     content: QUEUED_REPLY,

@@ -23,7 +23,7 @@ import {makeStoredRuns} from './stored-runs.fixture.js'
 
 let drain: () => Promise<unknown> = async () => {}
 
-async function setup() {
+async function setup(options: {cap?: number} = {}) {
   const actual = await vi.importActual<typeof import('@fro-bot/runtime')>('@fro-bot/runtime')
   setupHappyPath()
   vi.mocked(promptModule.buildDiscordPrompt).mockImplementation(({messageText}) => messageText)
@@ -64,7 +64,7 @@ async function setup() {
   const store = makeStoredRuns()
   const deps = makeDeps({
     coordinationConfig: store.config,
-    concurrency: createConcurrencyRegistry(2),
+    concurrency: createConcurrencyRegistry(options.cap ?? 2),
     queue: createChannelQueue(),
     // The fake Discord's bot.
     botUserId: 'bot',
@@ -77,10 +77,10 @@ async function setup() {
   const {launchWork} = await import('./run.js')
 
   let launches = 0
-  const launch = async (prompt: string, threadId?: string) => {
+  const launch = async (prompt: string, threadId?: string, on = {threads: webThreads, binding: makeBinding()}) => {
     const runId = `web-run-${++launches}`
-    const turn = await webThreads.openTurn({
-      binding: makeBinding(),
+    const turn = await on.threads.openTurn({
+      binding: on.binding,
       threadId,
       prompt,
       runId,
@@ -101,7 +101,12 @@ async function setup() {
       {timeout: 5_000, interval: 10},
     )
   drain = finishAll
-  return {deps, store, discord, launch, turns, histories, started, finishAll, seen, finals}
+  /** Another bound channel on the same gateway. */
+  const otherChannel = () => {
+    const other = makeFakeDiscord('channel-2')
+    return {threads: createWebThreads(other.client, deps), binding: {...makeBinding(), channelId: 'channel-2'}}
+  }
+  return {deps, store, discord, otherChannel, launch, turns, histories, started, finishAll, seen, finals}
 }
 
 async function cancel(deps: RunMentionDeps, runId: string): Promise<void> {
@@ -389,5 +394,44 @@ describe('the prompt in a thread that has no session yet', () => {
     // #then
     expect(thread.sent).toContain(NO_SAVED_SESSION_NOTICE)
     await vi.waitFor(() => expect(finals.get(runId)).toContain(NO_SAVED_SESSION_NOTICE))
+  })
+})
+
+describe('a launch queued as the run ahead of it ends, with the slot taken', () => {
+  it('is accepted, waits, and starts when the other channel’s run ends', async () => {
+    // #given one slot, and a second launch stopped at its record write behind the first
+    const {deps, discord, launch, turns, started, finishAll, finals, otherChannel} = await setup({cap: 1})
+    const actual = await vi.importActual<typeof import('@fro-bot/runtime')>('@fro-bot/runtime')
+    await launch('first')
+    await started(1)
+    const written = Promise.withResolvers<void>()
+    mockRuntime.createRun.mockImplementationOnce(async (...args: Parameters<typeof actual.createRun>) => {
+      await written.promise
+      return actual.createRun(...args)
+    })
+    const calls = mockRuntime.createRun.mock.calls.length
+    const second = launch('second')
+    await vi.waitFor(() => expect(mockRuntime.createRun).toHaveBeenCalledTimes(calls + 1))
+    turns[0]?.finish()
+    await vi.waitFor(() => expect(deps.concurrency.activeCount()).toBe(0))
+    await launch('elsewhere', undefined, otherChannel())
+    await started(2)
+
+    // #when
+    written.resolve()
+    const queued = await second
+
+    // #then its thread and prompt stand for a run that was accepted
+    expect(queued.admission).toEqual({accepted: true, runId: queued.runId})
+    expect(discord.threads.get(queued.threadId)?.sent).toEqual([
+      expect.stringContaining('second') as unknown,
+      expect.stringMatching(/^Queued/) as unknown,
+    ])
+
+    // #and the other channel's run ending starts it
+    turns[1]?.finish()
+    await started(3)
+    await finishAll()
+    await vi.waitFor(() => expect(finals.get(queued.runId)).toContain('answer'))
   })
 })

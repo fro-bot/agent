@@ -1,9 +1,9 @@
 /**
  * In-memory per-channel FIFO task queue for the gateway mention loop.
  *
- * Holds pending tasks keyed by Discord channel ID. When a channel already has
- * an in-flight run, arriving tasks are enqueued here and drained serially as
- * each run completes (atomic handoff — see run.ts).
+ * Holds pending tasks keyed by Discord channel ID. Tasks wait here behind their
+ * channel's run, which hands over to the next as it completes (see run.ts), or,
+ * when that run is gone and no slot is free, for any run's slot.
  *
  * In-memory state is intentional — gateway restart resets it.
  * Each operation is synchronous and atomic under Node's single-threaded event loop.
@@ -47,6 +47,8 @@ export interface ChannelQueue<T> {
    * Does not affect the in-flight run (which holds the concurrency slot, not the queue).
    */
   readonly clear: (channelId: string) => readonly T[]
+  /** The channels with pending tasks, the one whose oldest task has waited longest first. */
+  readonly waitingChannels: () => readonly string[]
   /** Whether `enqueue` would refuse a task for the channel now. */
   readonly isFull: (channelId: string) => boolean
   /**
@@ -84,6 +86,16 @@ export interface ChannelQueue<T> {
  */
 export function createChannelQueue<T>(maxDepth: number = DEFAULT_MAX_QUEUE_DEPTH): ChannelQueue<T> {
   const queues = new Map<string, T[]>()
+  /** The order tasks arrived in, across channels. */
+  const arrived = new Map<T, number>()
+  let arrivals = 0
+  const age = (channelId: string): number => {
+    const head = queues.get(channelId)?.[0]
+    return head === undefined ? 0 : (arrived.get(head) ?? 0)
+  }
+  const forget = (tasks: readonly T[]): void => {
+    for (const task of tasks) arrived.delete(task)
+  }
 
   return {
     enqueue: (channelId: string, task: T): 'queued' | 'full' => {
@@ -95,6 +107,7 @@ export function createChannelQueue<T>(maxDepth: number = DEFAULT_MAX_QUEUE_DEPTH
         if (existing.length >= maxDepth) return 'full'
         existing.push(task)
       }
+      arrived.set(task, ++arrivals)
       return 'queued'
     },
 
@@ -106,6 +119,7 @@ export function createChannelQueue<T>(maxDepth: number = DEFAULT_MAX_QUEUE_DEPTH
       const existing = queues.get(channelId)
       if (existing === undefined || existing.length === 0) return undefined
       const task = existing.shift()
+      if (task !== undefined) forget([task])
       // Clean up the entry when the array is drained so pendingCount stays accurate
       // and we don't accumulate stale empty arrays.
       if (existing.length === 0) {
@@ -117,8 +131,11 @@ export function createChannelQueue<T>(maxDepth: number = DEFAULT_MAX_QUEUE_DEPTH
     clear: (channelId: string): readonly T[] => {
       const existing = queues.get(channelId) ?? []
       queues.delete(channelId)
+      forget(existing)
       return existing
     },
+
+    waitingChannels: () => [...queues.keys()].sort((a, b) => age(a) - age(b)),
 
     isFull: (channelId: string): boolean => (queues.get(channelId)?.length ?? 0) >= maxDepth,
 
@@ -127,7 +144,12 @@ export function createChannelQueue<T>(maxDepth: number = DEFAULT_MAX_QUEUE_DEPTH
       const index = existing.findLastIndex(predicate)
       const found = existing[index]
       const updated = found === undefined ? undefined : update(found)
-      if (updated !== undefined) existing[index] = updated
+      if (found !== undefined && updated !== undefined) {
+        existing[index] = updated
+        // The updated task keeps the place, and the age, of the one it replaces.
+        arrived.set(updated, arrived.get(found) ?? ++arrivals)
+        if (updated !== found) arrived.delete(found)
+      }
       return updated
     },
 
@@ -137,6 +159,7 @@ export function createChannelQueue<T>(maxDepth: number = DEFAULT_MAX_QUEUE_DEPTH
       const index = existing.findIndex(predicate)
       if (index === -1) return undefined
       const [removed] = existing.splice(index, 1)
+      if (removed !== undefined) forget([removed])
       // Clean up the entry when the array is drained so pendingCount stays accurate
       // and we don't accumulate stale empty arrays — mirrors takeNext's cleanup.
       if (existing.length === 0) {

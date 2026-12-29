@@ -2246,7 +2246,7 @@ describe('a mention queued as the run ahead of it ends', () => {
     await vi.waitFor(() => expect(harness.concurrency.activeCount()).toBe(0))
   })
 
-  it('is refused as at capacity when another channel has taken the slot', async () => {
+  it('waits in its line when another channel has taken the slot, and starts when that run ends', async () => {
     // #given the first run ends in the gap and another channel takes the only slot
     const harness = heldAdmission({cap: 1})
     const {request, second, record, endFirst, launchWork} = await firstRunningSecondAdmitting(harness)
@@ -2258,16 +2258,85 @@ describe('a mention queued as the run ahead of it ends', () => {
     record.finish()
     const admission = await second
 
-    // #then nothing is left waiting on a queue no one drains
-    expect(admission).toEqual({accepted: false, reason: 'cap'})
-    expect(harness.sends(request)).toMatch(/at capacity/)
-    expect(harness.queue.pendingCount(request.channelId)).toBe(0)
-    expect(mockRuntime.transitionRun.mock.calls.some(call => call[4] === 'FAILED')).toBe(true)
+    // #then it is accepted and told it waits
+    expect(admission).toMatchObject({accepted: true})
+    expect(harness.sends(request)).toMatch(/Queued/)
+    expect(harness.sends(request)).not.toMatch(/at capacity/)
+    expect(harness.queue.pendingCount(request.channelId)).toBe(1)
 
-    // #and it never runs
+    // #and the other channel's run ending starts it
+    harness.turns[1]?.()
+    await vi.waitFor(() => expect(harness.turns).toHaveLength(3))
+    expect(harness.queue.pendingCount(request.channelId)).toBe(0)
+    harness.turns[2]?.()
+    await vi.waitFor(() => expect(harness.concurrency.activeCount()).toBe(0))
+  })
+
+  it('gives a free slot to the channel that has waited longest', async () => {
+    // #given two channels each with a mention left waiting and no run, and two others holding both slots
+    const harness = heldAdmission({cap: 2})
+    const {launchWork} = await import('./run.js')
+    const ask = async (channelId: string) => launchWork(makeInMemoryRequest({channelId}), harness.deps)
+    const admit = async (channelId: string) => {
+      const record = harness.holdNextRecord()
+      const calls = mockRuntime.createRun.mock.calls.length
+      const admission = ask(channelId)
+      await vi.waitFor(() => expect(mockRuntime.createRun).toHaveBeenCalledTimes(calls + 1))
+      return async () => {
+        record.finish()
+        await admission
+      }
+    }
+    await ask('b')
+    await ask('c')
+    await vi.waitFor(() => expect(harness.turns).toHaveLength(2))
+    const queueB = await admit('b')
+    const queueC = await admit('c')
+    harness.turns[0]?.()
     harness.turns[1]?.()
     await vi.waitFor(() => expect(harness.concurrency.activeCount()).toBe(0))
+    await ask('d')
+    await ask('e')
+    await vi.waitFor(() => expect(harness.turns).toHaveLength(4))
+    await queueB()
+    await queueC()
+
+    // #when one slot is free
+    harness.turns[2]?.()
+
+    // #then the older of the two starts
+    await vi.waitFor(() => expect(harness.turns).toHaveLength(5))
+    expect([harness.queue.pendingCount('b'), harness.queue.pendingCount('c')]).toEqual([0, 1])
+
+    // #and the next free slot takes the other
+    harness.turns[3]?.()
+    await vi.waitFor(() => expect(harness.turns).toHaveLength(6))
+    expect(harness.queue.pendingCount('c')).toBe(0)
+    harness.turns[4]?.()
+    harness.turns[5]?.()
+    await vi.waitFor(() => expect(harness.concurrency.activeCount()).toBe(0))
+  })
+
+  it('starts nothing that waits for a slot once shutdown has begun', async () => {
+    // #given a mention left waiting behind another channel's run
+    let shuttingDown = false
+    const harness = heldAdmission({cap: 1, isShuttingDown: () => shuttingDown})
+    const {request, second, record, endFirst, launchWork} = await firstRunningSecondAdmitting(harness)
+    await endFirst()
+    await launchWork(makeInMemoryRequest({channelId: 'another-channel'}), harness.deps)
+    await vi.waitFor(() => expect(harness.turns).toHaveLength(2))
+    record.finish()
+    await second
+
+    // #when
+    shuttingDown = true
+    harness.turns[1]?.()
+    await vi.waitFor(() => expect(harness.concurrency.activeCount()).toBe(0))
+    await new Promise(resolve => setTimeout(resolve, 10))
+
+    // #then
     expect(harness.turns).toHaveLength(2)
+    expect(harness.queue.pendingCount(request.channelId)).toBe(1)
   })
 
   it('starts nothing once shutdown has begun', async () => {

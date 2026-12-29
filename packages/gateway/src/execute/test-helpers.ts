@@ -234,6 +234,7 @@ export function makeDefaultQueue(): ChannelQueue<RunTask> {
     enqueue: vi.fn().mockReturnValue('queued'),
     pendingCount: vi.fn().mockReturnValue(0),
     takeNext: vi.fn().mockReturnValue(undefined),
+    waitingChannels: vi.fn().mockReturnValue([]),
     clear: vi.fn().mockReturnValue([]),
     isFull: vi.fn().mockReturnValue(false),
     updateLast: vi.fn().mockReturnValue(undefined),

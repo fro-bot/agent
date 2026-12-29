@@ -281,6 +281,7 @@ function makeBrowserGuardStubDeps(): OperatorServerDeps {
       queue: {
         enqueue: vi.fn(() => 'queued' as const),
         takeNext: vi.fn(() => undefined),
+        waitingChannels: vi.fn(() => []),
         pendingCount: vi.fn(() => 0),
         clear: vi.fn(() => []),
         removeBy: vi.fn(() => undefined),

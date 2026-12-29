@@ -13,6 +13,7 @@ Gateway operator surfaces honor the `metadata/repos.yaml` denylist from `fro-bot
 GitHub models repository ids as int64, so a numeric id is only usable as a deny key when it is a positive integer JavaScript can represent exactly. `isUsableRepositoryId` (`src/shared/repository-id.ts`) is the single definition of that, and both sides of the match consult it: `getRepoIdentity` yields `null` rather than a lossy id that could collide with another repo's key, leaving the binding to carry `nodeId` alone, and a redacted `repos.yaml` entry whose only key is unrepresentable fails the load closed. A binding deny key is therefore best-effort per key and fail-closed in aggregate. Keep the two sides on one predicate — when they disagreed, an oversized id matched itself only by both sides being lossy in the same way.
 
 **Fail-closed posture:**
+
 - Cold start (never successfully loaded) → deny all. No last-known-good to fall back to.
 - Refresh failure after a prior good load → serve last-known-good for a bounded grace window while emitting hard alarms (`logger.error`). After the grace window expires without a successful refresh → deny all.
 - Missing deny key (binding has no `databaseId` or `nodeId`, or binding not found) → denied. Never resolved via a surface-time query.
@@ -62,11 +63,11 @@ node dist/main.mjs backfill-deny-keys --help
 
 **Exit codes:**
 
-| Code | Meaning |
-| --- | --- |
-| `0` | Clean run — all bindings updated or already-keyed (skipped) |
-| `1` | Config or setup failure — cannot proceed (check logs for the missing var or adapter error) |
-| `2` | Partial failure — some bindings failed to resolve or write; inspect logs, re-run to retry |
+| Code | Meaning                                                                                    |
+| ---- | ------------------------------------------------------------------------------------------ |
+| `0`  | Clean run — all bindings updated or already-keyed (skipped)                                |
+| `1`  | Config or setup failure — cannot proceed (check logs for the missing var or adapter error) |
+| `2`  | Partial failure — some bindings failed to resolve or write; inspect logs, re-run to retry  |
 
 The command is idempotent: a binding is skipped once it carries a usable deny key — a numeric `databaseId`, or a `nodeId` when the repository's id is not exactly representable and no numeric key is obtainable.
 
@@ -115,13 +116,7 @@ Each wrapper takes the same shape:
 
 ```ts
 Effect.tryPromise(() => runtimeFn(args)) // catches promise rejections
-  .pipe(
-    Effect.flatMap(result =>
-      result.success === true
-        ? Effect.succeed(result.data)
-        : Effect.fail(result.error),
-    ),
-  )
+  .pipe(Effect.flatMap(result => (result.success === true ? Effect.succeed(result.data) : Effect.fail(result.error))))
 ```
 
 Not all of the gateway is in Effect: the run code in `src/execute/` calls `@fro-bot/runtime` directly and handles its `Result`s. Code that is in Effect takes a runtime call through a wrapper in `runtime-effect.ts`.
@@ -132,9 +127,11 @@ Not all of the gateway is in Effect: the run code in `src/execute/` calls `@fro-
 - **Schema** (`Schema.Struct`, `Schema.Union`, `Schema.Literal`, `Schema.NullOr`, `Schema.decodeUnknownEither`, `ParseResult.ArrayFormatter`) — announce webhook payload validation in `src/http/announce-schema.ts`. Decode errors are mapped to content-free reason strings via the typed formatter (no internal-shape casts).
 
 Not yet wired:
+
 - **Schedule** (`Schedule.exponential`, `Schedule.recurs`) — retry policies; not yet used
 
 Not used at this scope:
+
 - Effect runtime / Layer / Context (overkill for v1; revisit when DI complexity warrants)
 - STM (no shared mutable state at this scope)
 - Streams (Discord.js handles its own event stream)
@@ -178,10 +175,7 @@ Not used at this scope:
 
 ### `DISCORD_PRIVILEGED_INTENTS`
 
-Opts the gateway into Discord's privileged intents. Default is non-privileged
-only (`Guilds` + `GuildMessages`); set this env var (or the matching
-`DISCORD_PRIVILEGED_INTENTS_FILE` secret) to add `MessageContent`,
-`GuildMembers`, or both.
+Opts the gateway into Discord's privileged intents. Default is non-privileged only (`Guilds` + `GuildMessages`); set this env var (or the matching `DISCORD_PRIVILEGED_INTENTS_FILE` secret) to add `MessageContent`, `GuildMembers`, or both.
 
 - **Allowed values:** `MessageContent`, `GuildMembers` (case-sensitive)
 - **Format:** comma-separated; whitespace tolerated (`MessageContent, GuildMembers ` works)
@@ -189,9 +183,7 @@ only (`Guilds` + `GuildMessages`); set this env var (or the matching
 - **Typo or unknown value:** fail-fast at startup with an error naming the offending token
 - **File fallback:** `DISCORD_PRIVILEGED_INTENTS_FILE` mirrors the `${NAME}_FILE` convention from `readOptionalSecret`
 
-Existing deployments that need the privileged set must set this on the next
-deploy. The allowlist is intentionally narrow — operators cannot enable
-arbitrary Discord intents via this knob.
+Existing deployments that need the privileged set must set this on the next deploy. The allowlist is intentionally narrow — operators cannot enable arbitrary Discord intents via this knob.
 
 ### `GATEWAY_STATUS_MODE`
 
@@ -245,9 +237,9 @@ The gateway connects to OpenCode running inside the workspace container via the 
 
 The workspace container runs two listening ports:
 
-| Port | Service | Access |
-| ---- | ------- | ------ |
-| 9100 | Workspace agent (clone/setup API) | Internal sandbox network only |
+| Port | Service                                       | Access                        |
+| ---- | --------------------------------------------- | ----------------------------- |
+| 9100 | Workspace agent (clone/setup API)             | Internal sandbox network only |
 | 9200 | OpenCode reverse proxy (bearer-authenticated) | Internal sandbox network only |
 
 Both ports are loopback-bound inside the sandbox network. The egress proxy (`mitmproxy`) only permits outbound traffic to the allowlisted hosts; inbound connections from outside the sandbox are not possible by network topology. The gateway reaches these ports via the Docker Compose service DNS name `workspace`.
@@ -260,12 +252,13 @@ Each channel runs tasks serially via a per-channel FIFO queue, shared by its thr
 - **busy** — this channel already has an active run → the new task is enqueued (up to the per-channel queue depth). The "Queued" ack goes into the mention's thread, and the task starts automatically when the current run finishes.
 - **joined** — a mention in a thread that already has a request waiting is added to it (`joinWaiting`, `execute/waiting-line.ts`): one turn, the messages in order, each under its sender's name, up to 16,000 characters before another waiting request is started. Only a request still in the queue can be joined; the check and the change are synchronous.
 - **pending work present** — even if a slot appears free, a new mention is enqueued rather than starting immediately, so older queued work is never leapfrogged.
-- **the run ahead ended during admission** — admission writes the run record between **busy** and the enqueue. So after queueing (and after releasing a slot for a run that was never admitted) `startQueuedIfIdle` starts the oldest queued task of a channel with no run. If another channel has taken the slot, the task is taken back, recorded `FAILED` and answered "at capacity". Nothing starts once shutdown has begun.
+- **waiting for a slot** — admission writes the run record between **busy** and the enqueue, so the run ahead can end, and another channel take its slot, before the request is in the line. It stays there, accepted and told it is queued. `releaseSlot` (used wherever a slot is given up: a hand-off with an empty queue, the end of a quarantine hold, a run that was never admitted) offers every freed slot to the longest-waiting task of a channel with no run (`startWaiting`), so a channel never has two runs or overtakes its own older work, and no slot is free while something could run. A channel that keeps its queue full keeps its slot. Nothing starts once shutdown has begun. A request is refused for capacity only on arrival, before any thread or prompt.
 - **order of arrival** — `inArrivalOrder` admits one request per channel at a time, so a slow thread creation cannot let a later mention overtake, and a mention can join a request that is still being admitted.
 
 Admission opens the request's thread before it writes the run record, so the record holds the thread id from the start (none for a refused request). A thread that cannot be opened fails the run. A request that waited has its thread looked at again before it starts: deleted or locked, it is recorded `CANCELLED` and the next one runs.
 
 What waits in a thread is dropped, recorded `CANCELLED` and the thread told once, when its running turn is cancelled (`cancelRun`) or the workspace restarts under it; `clear-queue` does the same for the whole line.
+
 - **waiting** — the repo lock is held by another run → "another task in progress for this repo, try again when it completes".
 
 On completion, the finishing run atomically hands the channel slot to the next queued task (if any) without releasing and re-acquiring it. This closes the window where a concurrent mention could slip in ahead of queued work. The queue is in-memory only: what a restart leaves of it is closed at startup by `closeUnrunRequests` (`execute/recovery.ts`), which records every `PENDING` run admitted before this process started as `FAILED` and tells each waiting thread once. Nothing runs by itself.
@@ -274,7 +267,7 @@ On graceful shutdown (SIGTERM), pending queued tasks are dropped: the handoff is
 
 The `/fro-bot clear-queue` subcommand drops all pending queued tasks for the invoking channel. It is authorization-gated with the same authority check as the mention path and approvals (`userIsAuthorized`: the trigger role when one is configured, otherwise guild-level ManageChannels; the role does not widen to ManageChannels). The in-flight run (if any) is unaffected.
 
-The `/fro-bot cancel` subcommand (`discord/commands/cancel.ts`) requests cancellation of the executing run through the shared `cancelRun` engine, with the same `userIsAuthorized` gate. The run is resolved server-side by `discord/commands/cancel-target.ts`, never from user input. Candidates come from the in-process live set (`execute/live-run-registry.ts`, `listLiveRuns`), not a run-index scan, because `listRunsForRepo` is capped at the newest 200 and turns a listing failure into `[]`. Each live run of the bound repo is read individually and an unreadable one is `lookup-failed`, never skipped. Inside a run thread it is the live run whose `thread_id` matches (binding looked up by the thread's PARENT channel); in a bound channel it is the single `ACKNOWLEDGED`/`EXECUTING` run admitted from that channel. The capped scan only picks the refusal copy in a thread when nothing live matches (a scan that returns `[]` on failure is indistinguishable from an empty repo, so that case reads "not a run thread"). Queued (`PENDING`) runs are never targeted (that is `clear-queue`), and dashboard-launched runs (`surface: 'web'`, `channelId: 'web:owner/repo'`) are unreachable. An unbound channel, a thread that is not a run thread, a run from another channel, and "nothing executing" each get a clear ephemeral reply. The reply says cancellation was *requested*, because settlement is asynchronous; the public notice in the run thread comes from the engine's notice sink (`discord/cancel-notice.ts`) and names the actor. `cancelRunDeps` is built once in `program.ts` and shared with the operator cancel route, so the command works with the operator web endpoint disabled. Attribution is a discriminated union (`CancelActorContext` / `CancelledByMetadata`): `discord-user` carries only the Discord user id and settles approvals as the matching `discord-user` approval actor; `web-operator` keeps the GitHub id and login. `details.cancelledBy` lives in run-state only; the operator contract never carries it. `cancelRun` is serialized per run by one process-wide `inFlightCancels` map (`createInFlightCancels` in `execute/cancel.ts`, created once in `program.ts` inside `cancelRunDeps`): the slot is reserved synchronously, concurrent callers from either transport join the first caller's operation, and it clears when the operation settles or throws, so there is one settlement, one abort and one notice, attributed to the first actor. A later repeat cancel of a still-registered run keeps the first actor and posts no second notice, but re-runs the idempotent approval settlement as the attributed actor, since a failed rejection reopens the approval.
+The `/fro-bot cancel` subcommand (`discord/commands/cancel.ts`) requests cancellation of the executing run through the shared `cancelRun` engine, with the same `userIsAuthorized` gate. The run is resolved server-side by `discord/commands/cancel-target.ts`, never from user input. Candidates come from the in-process live set (`execute/live-run-registry.ts`, `listLiveRuns`), not a run-index scan, because `listRunsForRepo` is capped at the newest 200 and turns a listing failure into `[]`. Each live run of the bound repo is read individually and an unreadable one is `lookup-failed`, never skipped. Inside a run thread it is the live run whose `thread_id` matches (binding looked up by the thread's PARENT channel); in a bound channel it is the single `ACKNOWLEDGED`/`EXECUTING` run admitted from that channel. The capped scan only picks the refusal copy in a thread when nothing live matches (a scan that returns `[]` on failure is indistinguishable from an empty repo, so that case reads "not a run thread"). Queued (`PENDING`) runs are never targeted (that is `clear-queue`), and dashboard-launched runs (`surface: 'web'`, `channelId: 'web:owner/repo'`) are unreachable. An unbound channel, a thread that is not a run thread, a run from another channel, and "nothing executing" each get a clear ephemeral reply. The reply says cancellation was _requested_, because settlement is asynchronous; the public notice in the run thread comes from the engine's notice sink (`discord/cancel-notice.ts`) and names the actor. `cancelRunDeps` is built once in `program.ts` and shared with the operator cancel route, so the command works with the operator web endpoint disabled. Attribution is a discriminated union (`CancelActorContext` / `CancelledByMetadata`): `discord-user` carries only the Discord user id and settles approvals as the matching `discord-user` approval actor; `web-operator` keeps the GitHub id and login. `details.cancelledBy` lives in run-state only; the operator contract never carries it. `cancelRun` is serialized per run by one process-wide `inFlightCancels` map (`createInFlightCancels` in `execute/cancel.ts`, created once in `program.ts` inside `cancelRunDeps`): the slot is reserved synchronously, concurrent callers from either transport join the first caller's operation, and it clears when the operation settles or throws, so there is one settlement, one abort and one notice, attributed to the first actor. A later repeat cancel of a still-registered run keeps the first actor and posts no second notice, but re-runs the idempotent approval settlement as the attributed actor, since a failed rejection reopens the approval.
 
 The `/fro-bot force-release-lock` subcommand lets a ManageChannels operator clear a stuck per-repo coordination lock. It is corroborated: the lock is only deleted when the lease is expired AND the server of the run named in the lock record is confirmed stopped (`execute/repo-quiescence.ts`, `POST /opencode/stop`). A run this process still owns is never stopped and reads as `busy` (`workspace-busy`: cancel it or wait); an unreachable workspace or `exit-unconfirmed` reads as `unknown` (`workspace-unknown`: restart the workspace container, then retry once it is reachable; a stopped container never reads as clear). The run-state heartbeat is diagnostic only. An `IfMatch` conditional delete on the ETag observed before the check ensures a re-acquired lock is never deleted. Requires guild-level ManageChannels (trigger-role-only users are denied). Operator-facing; not a substitute for normal lock release.
 
@@ -292,14 +285,14 @@ Releasing is always done in a `finally` block so crashes leave the system in a r
 
 Startup recovery never deletes the coordination lock; a leftover lease lapses by TTL and the next acquisition stops that run's server again before taking over.
 
-A periodic stranded-run sweep (`execute/stranded-run-sweep.ts`, started in `program.ts` after startup recovery) repairs the same stale records while the gateway runs, so a run whose terminal write failed does not stay `EXECUTING` until the next boot. It is an unref'd 60 s interval whose first tick is one interval after startup; a pass never starts while the previous one is running, and each pass starts one binding further along than the last (wrapping), so a repo that keeps a pass from finishing cannot starve the ones after it, and each pass is bounded to 4 minutes: its signal aborts the pass between repos, between run records and in each read, and a pass still running at the bound is abandoned so the next tick starts a new one (a late write from an abandoned pass is ETag-conditional, so it lands the same repair or loses). The interval is cleared at shutdown, and a `stop()` that lands before `start()` (shutdown during startup recovery) prevents the start. It calls `recoverStaleRuns` with options: `EXECUTING` and `ACKNOWLEDGED` records only (the latter on the 30-minute pending threshold; `PENDING` is untouched), the same server stop as startup recovery before the write (a server that cannot be confirmed stopped leaves the record for a later pass), and the neutral note `This run's status was reconciled: it is no longer running.` It skips every run this process owns, checked again right before the write: a run in the live-run set (`execute/live-run-registry.ts`: `run.ts` adds the run just before it issues its `ACKNOWLEDGED` write, so a late ACK response never leaves a window, and removes it after its last terminal write, or, for a quarantined run, after the hold window's deferred heartbeat stop), a run in the abort registry, or an in-flight maintenance run (`isMaintenanceRunInFlight`, a set `maintenance-run.ts` fills at acquisition and empties when the release finishes, because maintenance runs heartbeat but are not in the abort registry). It never touches a lock. The write is conditioned on a fresh read's ETag, so a heartbeat that lands after the read makes it lose and the run is skipped, and a swept run is reported to the run observation manager so its subscribers close. A pass lists each bound repo's run prefix and reads only records modified in the last hour (`STRANDED_RUN_READ_WINDOW_MS`, using `listWithMetadata` when the adapter has it, else every record); a record untouched for longer is startup recovery's, which scans everything. The adapter's listing stops at its iteration cap in key order, which is unrelated to recency, so a prefix that large is truncated whatever the window. If a `COMPLETED` write fails after the answer was delivered, the sweep later reconciles the record to `FAILED` and posts its neutral note.
-Per-run errors are logged and the sweep continues — one corrupted record does not block recovery for the rest.
+A periodic stranded-run sweep (`execute/stranded-run-sweep.ts`, started in `program.ts` after startup recovery) repairs the same stale records while the gateway runs, so a run whose terminal write failed does not stay `EXECUTING` until the next boot. It is an unref'd 60 s interval whose first tick is one interval after startup; a pass never starts while the previous one is running, and each pass starts one binding further along than the last (wrapping), so a repo that keeps a pass from finishing cannot starve the ones after it, and each pass is bounded to 4 minutes: its signal aborts the pass between repos, between run records and in each read, and a pass still running at the bound is abandoned so the next tick starts a new one (a late write from an abandoned pass is ETag-conditional, so it lands the same repair or loses). The interval is cleared at shutdown, and a `stop()` that lands before `start()` (shutdown during startup recovery) prevents the start. It calls `recoverStaleRuns` with options: `EXECUTING` and `ACKNOWLEDGED` records only (the latter on the 30-minute pending threshold; `PENDING` is untouched), the same server stop as startup recovery before the write (a server that cannot be confirmed stopped leaves the record for a later pass), and the neutral note `This run's status was reconciled: it is no longer running.` It skips every run this process owns, checked again right before the write: a run in the live-run set (`execute/live-run-registry.ts`: `run.ts` adds the run just before it issues its `ACKNOWLEDGED` write, so a late ACK response never leaves a window, and removes it after its last terminal write, or, for a quarantined run, after the hold window's deferred heartbeat stop), a run in the abort registry, or an in-flight maintenance run (`isMaintenanceRunInFlight`, a set `maintenance-run.ts` fills at acquisition and empties when the release finishes, because maintenance runs heartbeat but are not in the abort registry). It never touches a lock. The write is conditioned on a fresh read's ETag, so a heartbeat that lands after the read makes it lose and the run is skipped, and a swept run is reported to the run observation manager so its subscribers close. A pass lists each bound repo's run prefix and reads only records modified in the last hour (`STRANDED_RUN_READ_WINDOW_MS`, using `listWithMetadata` when the adapter has it, else every record); a record untouched for longer is startup recovery's, which scans everything. The adapter's listing stops at its iteration cap in key order, which is unrelated to recency, so a prefix that large is truncated whatever the window. If a `COMPLETED` write fails after the answer was delivered, the sweep later reconciles the record to `FAILED` and posts its neutral note. Per-run errors are logged and the sweep continues — one corrupted record does not block recovery for the rest.
 
 ### Tool approval
 
 When the workspace OpenCode config sets any tool to `ask` (rather than the default `allow`), OpenCode will pause execution and emit a `permission.asked` event before running that tool. The gateway intercepts these events and presents an interactive Discord approval prompt.
 
 **Approvals steer a cooperating model; they are not a security boundary.** The security boundary is the workspace container, uid 10001 and the egress allowlist. On OpenCode V2 (2.2.5, probed in #1970):
+
 - `external_directory` on `shell` covers only the working directory and literal `cd`/`pushd` targets, so `cat /outside/path` runs with no ask. Upstream documents the scan as best effort.
 - A tool process runs as the same uid as the server. It can read the server's password and reply to its own ask, or write a saved permission into the spawn's `opencode.db`, which upstream reads on every ask.
 
@@ -372,20 +365,9 @@ A run on OpenCode V2 (`execute/run-core-v2.ts`) has two separate questions. **Is
 
 ## Known limitations
 
-- **`add-project` is Discord-only.** The orchestration runs inside the slash
-  command handler and requires a `ChatInputCommandInteraction`; there is no
-  programmatic surface (HTTP endpoint, CLI, or agent tool) that triggers the same
-  outcome. An autonomous agent cannot bind a repo without going through Discord.
-  Recovery is via idempotent retry — re-running the command resumes a partial
-  setup — rather than agent-callable recovery primitives. Extracting a
-  Discord-independent `addProject(request, deps)` primitive is deferred until a
-  non-Discord caller exists.
+- **`add-project` is Discord-only.** The orchestration runs inside the slash command handler and requires a `ChatInputCommandInteraction`; there is no programmatic surface (HTTP endpoint, CLI, or agent tool) that triggers the same outcome. An autonomous agent cannot bind a repo without going through Discord. Recovery is via idempotent retry — re-running the command resumes a partial setup — rather than agent-callable recovery primitives. Extracting a Discord-independent `addProject(request, deps)` primitive is deferred until a non-Discord caller exists.
 
-- **Mention-triggered execution is Discord-only.** A run starts only from an
-  authorized `@fro-bot` mention in a bound channel; there is no HTTP endpoint,
-  CLI, agent tool, or slash-command equivalent for starting a run. Extracting a
-  Discord-independent execution primitive and caller surface is deferred until a
-  non-Discord caller exists.
+- **Mention-triggered execution is Discord-only.** A run starts only from an authorized `@fro-bot` mention in a bound channel; there is no HTTP endpoint, CLI, agent tool, or slash-command equivalent for starting a run. Extracting a Discord-independent execution primitive and caller surface is deferred until a non-Discord caller exists.
 
 - **In-memory queue only.** The per-channel FIFO queue is in-memory and does not survive a gateway restart. A waiting request is not run after one; its thread is told to send it again. The global concurrency cap (`cap` path) is still terminal — no queue entry is created when the cap is reached.
 
