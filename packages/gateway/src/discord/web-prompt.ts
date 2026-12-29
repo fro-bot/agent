@@ -1,7 +1,17 @@
 /**
  * The message a web launch posts in its thread, and how to read it back: the bot sends it, and the words are the
- * operator's.
+ * operator's. The header alone proves nothing, since an answer can say the same; the message's flag does.
  */
+
+import type {Message} from 'discord.js'
+
+import {MessageFlags} from 'discord.js'
+
+/**
+ * Marks a web prompt. Discord stores it on the message and takes it only when the message is sent, and nothing else
+ * the gateway sends sets it, so nothing the model writes can carry it. It also keeps the prompt from pinging.
+ */
+export const WEB_PROMPT_FLAG = MessageFlags.SuppressNotifications
 
 const DISCORD_MESSAGE_LIMIT = 2_000
 
@@ -28,8 +38,15 @@ export function formatWebPrompt(login: string, prompt: string): readonly string[
   return parts.map(part => head + part)
 }
 
-/** The operator and their words, when `content` is a web prompt. Only the bot's own messages are read this way. */
-export function parseWebPrompt(content: string): {readonly login: string; readonly text: string} | null {
+/**
+ * The operator and their words, when `message`, read as `content`, is a web prompt. Only the bot's own messages are
+ * read this way.
+ */
+export function parseWebPrompt(
+  message: Pick<Message, 'flags'>,
+  content: string,
+): {readonly login: string; readonly text: string} | null {
+  if (!message.flags.has(WEB_PROMPT_FLAG)) return null
   const match = HEADER_PATTERN.exec(content)
   const login = match?.[1]
   return match === null || login === undefined ? null : {login, text: content.slice(match[0].length)}

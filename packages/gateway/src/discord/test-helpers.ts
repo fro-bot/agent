@@ -4,7 +4,7 @@
 
 import type {Client} from 'discord.js'
 
-import {ChannelType, PermissionFlagsBits, PermissionsBitField, SnowflakeUtil} from 'discord.js'
+import {ChannelType, MessageFlagsBitField, PermissionFlagsBits, PermissionsBitField, SnowflakeUtil} from 'discord.js'
 import {vi} from 'vitest'
 
 /** A message id sent `minute` minutes into 2026. */
@@ -19,6 +19,7 @@ export interface FakeMessage {
   readonly bot?: boolean
   readonly system?: boolean
   readonly attachments?: readonly string[]
+  readonly flags?: number
 }
 
 export interface FakeThreadInit {
@@ -51,6 +52,7 @@ function asMessage(message: FakeMessage, id: string) {
     attachments: new Map((message.attachments ?? []).map((name, index) => [String(index), {name}])),
     stickers: new Map<string, never>(),
     components: [],
+    flags: new MessageFlagsBitField(message.flags ?? 0),
   }
 }
 
@@ -63,6 +65,7 @@ export function makeFakeDiscord(channelId: string) {
     const sent: string[] = []
     const id = init.id ?? String(1_000_000_000_000_000_000n + BigInt(++nextId))
     const history = (init.history ?? []).map((message, index) => asMessage(message, snowflakeAt(index + 1)))
+    let posted = history.length
     const thread = {
       id,
       name: init.name ?? 'a thread',
@@ -81,10 +84,10 @@ export function makeFakeDiscord(channelId: string) {
         new PermissionsBitField(init.unreadable === true ? 0n : PermissionFlagsBits.ReadMessageHistory),
       sendTyping: async () => {},
       // What is sent is part of the thread's history from then on.
-      send: async (options: {readonly content?: string}) => {
+      send: async (options: {readonly content?: string; readonly flags?: number}) => {
         sent.push(options.content ?? '')
-        const id = snowflakeAt(history.length + 1)
-        history.push(asMessage({content: options.content ?? '', bot: true}, id))
+        const id = snowflakeAt(++posted)
+        history.push(asMessage({content: options.content ?? '', bot: true, flags: options.flags}, id))
         return {id, react: async () => {}, edit: async () => {}}
       },
       messages: {

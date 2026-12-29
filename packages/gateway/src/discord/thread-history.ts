@@ -86,7 +86,7 @@ function toEntry(message: Message, botUserId: string): string | null | 'empty' {
   const body = [text, ...files].filter(part => part !== '').join(' ')
   if (body === '') return message.author.bot || message.stickers.size > 0 ? null : 'empty'
   // A web launch's prompt is posted by the bot, in the operator's words.
-  const web = own ? parseWebPrompt(body) : null
+  const web = own ? parseWebPrompt(message, body) : null
   const sender = web?.login ?? senderName(message.member?.displayName ?? message.author.displayName)
   // The `@` keeps a member who is named like the bot apart from it.
   const name = own && web === null ? 'fro-bot (you)' : `@${sender}`

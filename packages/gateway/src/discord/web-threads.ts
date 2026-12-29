@@ -17,7 +17,7 @@ import {ChannelType, SnowflakeUtil} from 'discord.js'
 import {createThreadRequest} from '../execute/run.js'
 import {sendMessage} from './io.js'
 import {canReadHistory} from './thread-history.js'
-import {formatWebPrompt, parseWebPrompt} from './web-prompt.js'
+import {formatWebPrompt, parseWebPrompt, WEB_PROMPT_FLAG} from './web-prompt.js'
 
 /** One page of the operator's thread list, and of one thread's messages. */
 const PAGE = 50
@@ -104,7 +104,7 @@ const newestFirst = (a: {at: number; id: string}, b: {at: number; id: string}): 
 function toMessage(message: Message, botUserId: string): OperatorThreadMessage | null {
   if (message.system) return null
   const bot = message.author.id === botUserId
-  const web = bot ? parseWebPrompt(message.cleanContent) : null
+  const web = bot ? parseWebPrompt(message, message.cleanContent) : null
   const text = web?.text ?? message.cleanContent
   const attachments = [...message.attachments.values()].map(attachment => attachment.name)
   // The bot's cards and status lines are only embeds and buttons.
@@ -142,12 +142,15 @@ export function createWebThreads(client: Client, deps: RunMentionDeps): WebThrea
     let created: AnyThreadChannel | undefined
     /** The prompt in the thread. `sendMessage` pings nobody. */
     const post = async (thread: AnyThreadChannel): Promise<void> => {
+      const sent: Message[] = []
       for (const content of formatWebPrompt(operator.login, prompt)) {
-        const result = await sendMessage<Message>(thread, {content}, logger)
+        // The one place the flag is set: it is what makes this a web prompt (`web-prompt.ts`).
+        const result = await sendMessage<Message>(thread, {content, flags: WEB_PROMPT_FLAG}, logger)
         if (!result.success) throw result.error
-        source ??= result.data
-        messageIds.push(result.data.id)
+        sent.push(result.data)
       }
+      source ??= sent[0]
+      messageIds.push(...sent.map(message => message.id))
     }
     try {
       const channel = await boundChannel(client, binding)

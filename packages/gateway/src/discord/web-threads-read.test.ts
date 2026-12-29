@@ -1,6 +1,7 @@
 import type {RunMentionDeps} from '../execute/run.js'
 import type {WebTurnInput} from './web-threads.js'
 
+import {MessageFlags} from 'discord.js'
 import {describe, expect, it, vi} from 'vitest'
 
 import {makeFakeDiscord, snowflakeAt} from './test-helpers.js'
@@ -117,6 +118,8 @@ describe('createWebThreads: read', () => {
       history: [
         {content: 'sure', bot: true},
         {content: '', bot: true},
+        {content: '**octocat** (web):\nfix it', bot: true, flags: MessageFlags.SuppressNotifications},
+        // The same words in an answer of the bot's own, which no flag marks.
         {content: '**octocat** (web):\nfix it', bot: true},
         {content: 'joined the thread', system: true},
         {content: '', from: 'Bo', attachments: ['log.txt']},
@@ -134,6 +137,7 @@ describe('createWebThreads: read', () => {
       ['Ana', false, 'look at this', []],
       ['fro-bot', true, 'sure', []],
       ['octocat', false, 'fix it', []],
+      ['fro-bot', true, '**octocat** (web):\nfix it', []],
       ['Bo', false, '', ['log.txt']],
     ])
   })

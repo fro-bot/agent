@@ -1,6 +1,6 @@
 import type {AnyThreadChannel} from 'discord.js'
 
-import {DiscordAPIError, PermissionFlagsBits, PermissionsBitField} from 'discord.js'
+import {DiscordAPIError, MessageFlags, MessageFlagsBitField, PermissionFlagsBits, PermissionsBitField} from 'discord.js'
 import {describe, expect, it, vi} from 'vitest'
 
 import {JOINED_REPLY} from '../execute/waiting-line.js'
@@ -22,14 +22,26 @@ interface FakeMessage {
   readonly from?: string
   readonly text?: string
   readonly bot?: boolean
+  readonly flags?: number
   readonly system?: boolean
   readonly files?: readonly string[]
   readonly stickers?: number
   readonly components?: number
 }
 
-function message({id, from = 'Ana', text = '', bot, system, files = [], stickers = 0, components = 0}: FakeMessage) {
+function message({
+  id,
+  from = 'Ana',
+  text = '',
+  bot,
+  system,
+  files = [],
+  stickers = 0,
+  components = 0,
+  flags = 0,
+}: FakeMessage) {
   return {
+    flags: new MessageFlagsBitField(flags),
     id: String(id),
     system: system === true,
     author: {id: from === 'bot' ? BOT : `user-${from}`, bot: from === 'bot' || bot === true, displayName: from},
@@ -205,12 +217,13 @@ describe('startSessionFromThread', () => {
     expect(sent).toEqual([STARTER_UNREADABLE_NOTICE])
   })
 
-  it('attributes a web prompt to its operator, not to the bot that posted it', async () => {
-    // #given a prompt the bot posted for a web launch, beside its own answer
+  it('attributes a web prompt to its operator, and the same words in an answer to the bot', async () => {
+    // #given a prompt the bot posted for a web launch, and an answer of its own that says the same
+    const prompt = formatWebPrompt('octocat', 'fix the login\nplease')[0] ?? ''
     const {channel} = thread({
       messages: [
-        {id: 1, from: 'bot', text: formatWebPrompt('octocat', 'fix the login\nplease')[0] ?? ''},
-        {id: 2, from: 'bot', text: 'Done.'},
+        {id: 1, bot: true, from: 'bot', text: prompt, flags: MessageFlags.SuppressNotifications},
+        {id: 2, bot: true, from: 'bot', text: prompt},
       ],
     })
 
@@ -218,7 +231,13 @@ describe('startSessionFromThread', () => {
     const started = await read(channel)
 
     // #then
-    expect(lines(started.context).slice(2, -1)).toEqual(['@octocat: fix the login', '  please', 'fro-bot (you): Done.'])
+    expect(lines(started.context).slice(2, -1)).toEqual([
+      '@octocat: fix the login',
+      '  please',
+      'fro-bot (you): **octocat** (web):',
+      '  fix the login',
+      '  please',
+    ])
   })
 
   it('names attachments, and no message can pose as another line or as the end', async () => {

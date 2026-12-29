@@ -1,11 +1,11 @@
 import type {RunMentionDeps} from '../execute/run.js'
 import type {WebTurnInput} from './web-threads.js'
 
-import {ChannelType} from 'discord.js'
+import {ChannelType, MessageFlagsBitField} from 'discord.js'
 import {describe, expect, it, vi} from 'vitest'
 
 import {makeFakeDiscord} from './test-helpers.js'
-import {formatWebPrompt, parseWebPrompt} from './web-prompt.js'
+import {formatWebPrompt, parseWebPrompt, WEB_PROMPT_FLAG} from './web-prompt.js'
 import {createWebThreads} from './web-threads.js'
 
 const CHANNEL = 'channel-1'
@@ -39,6 +39,8 @@ async function admitted(turn: Awaited<ReturnType<ReturnType<typeof setup>['open'
   const opened = await turn.request.threadFactory?.()
   return {...turn, opened}
 }
+
+const MARKED = {flags: new MessageFlagsBitField(WEB_PROMPT_FLAG)}
 
 describe('createWebThreads: openTurn', () => {
   it('opens a public thread and posts the prompt under the operator’s login, when the engine asks for it', async () => {
@@ -161,7 +163,7 @@ describe('createWebThreads: openTurn', () => {
 describe('formatWebPrompt', () => {
   it('reads back what it wrote', () => {
     const [message] = formatWebPrompt('octocat', 'fix it')
-    expect(parseWebPrompt(message ?? '')).toEqual({login: 'octocat', text: 'fix it'})
+    expect(parseWebPrompt(MARKED, message ?? '')).toEqual({login: 'octocat', text: 'fix it'})
   })
 
   /** The room one message leaves for the prompt under the operator's line. */
@@ -169,7 +171,7 @@ describe('formatWebPrompt', () => {
   const parts = (prompt: string): string[] =>
     formatWebPrompt('octocat', prompt).map(part => {
       expect(part.length).toBeLessThanOrEqual(2000)
-      return parseWebPrompt(part)?.text ?? ''
+      return parseWebPrompt(MARKED, part)?.text ?? ''
     })
 
   it('splits a long prompt at a line break, keeping the next line’s indentation', () => {
@@ -205,6 +207,10 @@ describe('formatWebPrompt', () => {
   })
 
   it('takes no other message for a web prompt', () => {
-    expect(parseWebPrompt('**Ana**: hello')).toBeNull()
+    expect(parseWebPrompt(MARKED, '**Ana**: hello')).toBeNull()
+    // Without the flag the same words are only an answer.
+    expect(
+      parseWebPrompt({flags: new MessageFlagsBitField()}, formatWebPrompt('octocat', 'fix it')[0] ?? ''),
+    ).toBeNull()
   })
 })
