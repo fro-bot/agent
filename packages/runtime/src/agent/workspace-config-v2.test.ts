@@ -189,6 +189,7 @@ describe('buildWorkspaceConfigV2', () => {
     expect(evaluatePermissionV2('opencode_worktree_create', '*', rules)).toBe('deny')
     expect(evaluatePermissionV2('opencode_session_create', '*', rules)).toBe('deny')
     expect(evaluatePermissionV2('opencode_session_prompt', '*', rules)).toBe('deny')
+    expect(evaluatePermissionV2('opencode_api', 'POST /api/session', rules)).toBe('deny')
   })
 
   it('leaves websearch to the operator: no deny rule and no gate expectation (Action-only deny)', () => {
