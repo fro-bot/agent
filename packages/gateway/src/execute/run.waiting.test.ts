@@ -312,7 +312,7 @@ describe('the thread of a waiting mention', () => {
     // #then
     expect(waiting.message.startThread).toHaveBeenCalledOnce()
     expect(store.records().map(record => [record.phase, record.thread_id])).toContainEqual(['PENDING', waiting.id])
-    expect(said(waiting.thread.send)).toEqual(["Queued — I'll start this when the current task finishes."])
+    expect(said(waiting.thread.send)).toEqual(["Queued — I'll start this when it's its turn."])
     expect(waiting.message.reply).not.toHaveBeenCalled()
   })
 

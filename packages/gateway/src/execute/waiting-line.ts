@@ -13,7 +13,7 @@ import {toErrorMessage, transitionRun} from '@fro-bot/runtime'
 
 import {toRuntimeLogger} from './runtime-logger.js'
 
-export const QUEUED_REPLY = "Queued — I'll start this when the current task finishes."
+export const QUEUED_REPLY = "Queued — I'll start this when it's its turn."
 export const JOINED_REPLY = 'Added to the request already waiting in this thread.'
 export const DROPPED_BY_CANCEL_NOTICE =
   'The running task was cancelled, so your waiting message was not run. Send it again to run it.'

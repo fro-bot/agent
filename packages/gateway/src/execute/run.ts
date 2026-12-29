@@ -2562,8 +2562,8 @@ async function executeWorkOnHeldSlot(task: RunTask): Promise<void> {
     // cleanup completes, but its own outer finally runs the same handoff/release
     // logic — so the chain continues and a thrown handoff still releases.
     //
-    // Shutdown: the queue is lossy by design (AGENTS.md). Its tasks' PENDING records are left for the next boot's
-    // recovery sweep to terminalize once they are stale.
+    // Shutdown: the queue is lossy by design (AGENTS.md). Its tasks' PENDING records are left for the next start, which
+    // closes them and asks their threads to send the message again (`closeUnrunRequests`).
     //
     // Quarantine gate: a quarantined run's background work could not be confirmed
     // stopped — the resource claim (lock, held via the still-running heartbeat, and
