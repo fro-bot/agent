@@ -22,6 +22,7 @@ import {createConcurrencyRegistry} from './concurrency.js'
 import * as promptModule from './prompt.js'
 import {LOOKUP_TIMEOUT_MS} from '../discord/mentions.js'
 import {createChannelQueue} from './queue.js'
+import {UNRUN_NOTE} from './recovery.js'
 import {abortRegistry} from './abort-registry.js'
 import {makeStoredRuns} from './stored-runs.fixture.js'
 /* eslint-enable perfectionist/sort-imports */
@@ -650,5 +651,89 @@ describe('mentions whose lookups answer out of order', () => {
     await slow.answer()
     start(first)
     await held.finishAll()
+  })
+})
+
+/** Hold the next record write until the returned function is called. */
+function holdRecord(): () => void {
+  const written = Promise.withResolvers<undefined>()
+  const create = mockRuntime.createRun.getMockImplementation() as NonNullable<
+    ReturnType<typeof mockRuntime.createRun.getMockImplementation>
+  >
+  mockRuntime.createRun.mockImplementationOnce(async (...args) => {
+    await written.promise
+    return create(...args)
+  })
+  return () => written.resolve(undefined)
+}
+
+/** What the shutdown drain waits for, taken now, as it takes it. */
+async function drainOfNow() {
+  const {getInFlightRuns} = await import('./run.js')
+  const state = {done: false}
+  const drained = Promise.all([...getInFlightRuns()]).then(() => {
+    state.done = true
+  })
+  await new Promise(resolve => setTimeout(resolve, 10))
+  return {state, drained}
+}
+
+describe('a request still being admitted when shutdown begins', () => {
+  it('starts no run for a mention, tells its thread, and the drain waits for that', async () => {
+    // #given a mention whose record is being written
+    let shuttingDown = false
+    const {deps, store, mention, held} = await setup({isShuttingDown: () => shuttingDown})
+    const release = holdRecord()
+    const asked = inThread('t-9', 'too late')
+    start(mention(asked.message))
+    await vi.waitFor(() => expect(mockRuntime.createRun).toHaveBeenCalledOnce())
+
+    // #when
+    shuttingDown = true
+    const {state, drained} = await drainOfNow()
+    expect(state.done).toBe(false)
+    release()
+    await drained
+
+    // #then
+    expect(phases(store)).toEqual(['CANCELLED'])
+    expect(said(asked.send)).toEqual([UNRUN_NOTE])
+    expect(held.turns).toHaveLength(0)
+    expect(deps.concurrency.activeCount()).toBe(0)
+  })
+
+  it('starts no run for a web launch, answers that it is shutting down, and the drain waits', async () => {
+    // #given a web launch whose record is being written
+    let shuttingDown = false
+    const {deps, store, launchWork, held} = await setup({isShuttingDown: () => shuttingDown})
+    const release = holdRecord()
+    const launching = launchWork({...makeInMemoryRequest(), surface: 'web' as const}, deps)
+    await vi.waitFor(() => expect(mockRuntime.createRun).toHaveBeenCalledOnce())
+
+    // #when
+    shuttingDown = true
+    const {state, drained} = await drainOfNow()
+    expect(state.done).toBe(false)
+    release()
+    await drained
+
+    // #then
+    await expect(launching).resolves.toEqual({accepted: false, reason: 'shutting-down'})
+    expect(phases(store)).toEqual(['CANCELLED'])
+    expect(held.turns).toHaveLength(0)
+    expect(deps.concurrency.activeCount()).toBe(0)
+  })
+
+  it('takes up nothing that arrives afterwards, so there is nothing to wait for', async () => {
+    // #given
+    const {store, mention} = await setup({isShuttingDown: () => true})
+    const asked = inThread('t-9', 'too late')
+
+    // #when
+    await mention(asked.message)
+
+    // #then no record, and the sender is told
+    expect(store.records()).toEqual([])
+    expect(said(asked.reply)).toEqual([UNRUN_NOTE])
   })
 })

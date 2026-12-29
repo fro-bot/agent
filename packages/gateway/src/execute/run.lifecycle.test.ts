@@ -1716,7 +1716,7 @@ describe('launchWork — in-memory sink tests', () => {
 
     const releaseFn = vi.fn()
     const queue = makeDefaultQueue()
-    const isShuttingDown = vi.fn().mockReturnValue(true)
+    const isShuttingDown = vi.fn(() => mockRunOpenCodeCoreV2.mock.calls.length > 0)
 
     const request = makeInMemoryRequest()
     const deps = makeDeps({

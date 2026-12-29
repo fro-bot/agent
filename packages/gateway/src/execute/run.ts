@@ -44,7 +44,6 @@ import {
   toErrorMessage,
   transitionRun,
 } from '@fro-bot/runtime'
-
 import {createPermissionCoordinator} from '../approvals/coordinator.js'
 import {createDiscordApprovalOnPending} from '../approvals/discord-transport.js'
 import {createQuestionCoordinator} from '../approvals/question-coordinator.js'
@@ -92,6 +91,7 @@ import {
   toRemoteFreshnessFromUpdateReady,
 } from './provenance.js'
 import {createFormDirectoryV2, createQuestionEffectsV2} from './question-client-v2.js'
+import {UNRUN_NOTE} from './recovery.js'
 import {RunCoreError} from './run-core-shared.js'
 import {runOpenCodeCoreV2} from './run-core-v2.js'
 import {createRunServer, formatStartFailureReply, needsOperator} from './run-server.js'
@@ -710,13 +710,13 @@ const INTERRUPTED_UNCONFIRMED_REPLY =
 // ---------------------------------------------------------------------------
 
 /**
- * Promises of the runs started on a slot: the immediate path, the hand-off to a queued task, and the hand-off when a
- * quarantine hold ends. Graceful shutdown waits for them, so each can stop its OpenCode server. Module-scoped so it
- * survives across `launchWork` calls within the same process.
+ * What graceful shutdown waits for: the runs started on a slot (the immediate path, the hand-off to a queued task, and
+ * the hand-off when a quarantine hold ends), so each can stop its OpenCode server, and the admissions under way, so none
+ * is cut off with its record half made. Module-scoped so it survives across `launchWork` calls within the same process.
  */
 const inFlightRuns = new Set<Promise<void>>()
 
-/** The runs in flight now, for the graceful-shutdown drain and test inspection. */
+/** The runs and admissions in flight now, for the graceful-shutdown drain and test inspection. */
 export function getInFlightRuns(): ReadonlySet<Promise<void>> {
   return inFlightRuns
 }
@@ -2700,7 +2700,17 @@ export async function launchWork(request: LaunchWorkRequest, deps: RunMentionDep
     return {accepted: false, reason: OPERATOR_LAUNCH_PROMPT_TOO_LONG}
   }
 
-  return inArrivalOrder(deps.queue, request.channelId, async droppedBy => admit(request, deps, droppedBy))
+  const admission = inArrivalOrder(deps.queue, request.channelId, async droppedBy => admit(request, deps, droppedBy))
+  const settled: Promise<void> = admission.then(
+    () => {},
+    () => {},
+  )
+  inFlightRuns.add(settled)
+  // eslint-disable-next-line no-void
+  void settled.finally(() => {
+    inFlightRuns.delete(settled)
+  })
+  return admission
 }
 
 /** Admit a request: join it to a waiting one, start it, or queue it. */
@@ -2714,6 +2724,12 @@ async function admit(
   const binding = request.binding
   const repo = `${binding.owner}/${binding.repo}`
   const coordLogger = toRuntimeLogger(logger)
+
+  // Once shutdown has begun nothing new is taken up, so the drain's one look at what is in flight misses nothing.
+  if (deps.isShuttingDown?.() === true) {
+    await request.replySink.send('source', {content: UNRUN_NOTE})
+    return {accepted: false, reason: 'shutting-down'}
+  }
 
   // A message for a thread that already waits becomes part of that turn: no new record, no new place in the line.
   const joinedRunId = joinWaiting(queue, channelId, request)
@@ -2842,6 +2858,13 @@ async function admit(
     }
     await closeDropped(deps, [task], drop())
     return {accepted: true, runId}
+  }
+
+  // Shutdown began while it was being admitted: its run is not started. Nothing is awaited between this look and it.
+  if (willBeRefused === false && deps.isShuttingDown?.() === true) {
+    if (slotResult === 'ok') concurrency.release(channelId)
+    await closeDropped(deps, [task], UNRUN_NOTE)
+    return {accepted: false, reason: 'shutting-down'}
   }
 
   if (slotResult === 'ok') {

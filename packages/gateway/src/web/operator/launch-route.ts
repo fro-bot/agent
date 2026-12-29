@@ -431,10 +431,10 @@ export function buildLaunchRoute(app: Hono, deps: LaunchRouteDeps): void {
 
       // Admission rejected — map reason to a coarse HTTP error.
       // rollback happens in finally.
-      if (admission.reason === 'cap' || admission.reason === 'queue-full') {
+      if (admission.reason === 'cap' || admission.reason === 'queue-full' || admission.reason === 'shutting-down') {
         deps.logger.warn(
           {githubUserId, owner: boundOwner, repo: boundRepo, gate: admission.reason},
-          'launch: rejected — at capacity',
+          'launch: rejected — unavailable',
         )
         return c.json({error: 'unavailable'}, 503)
       }
