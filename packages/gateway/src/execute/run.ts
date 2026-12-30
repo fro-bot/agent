@@ -1362,8 +1362,6 @@ async function executeWorkOnHeldSlot(task: RunTask): Promise<void> {
       // The button is attached whenever the reply ends with RECOVER_SUFFIX (every refusal except
       // maintenance-hold, plus an apply-failed reply whose mutation may have started) - never for
       // a client timeout or maintenance-hold, which point nowhere useful for the operator to click.
-      // Only the Discord transport gets it - a web launch has no button surface and persists
-      // `checkoutPreparation` alone (see `buildRecoverEntryButton`'s own doc comment).
       const components = replyText.endsWith(RECOVER_SUFFIX) ? [buildRecoverEntryButton({channelId})] : undefined
       await request.replySink
         .send('thread', components === undefined ? {content: replyText} : {content: replyText, components})
