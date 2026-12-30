@@ -328,6 +328,8 @@ export async function runExecute(
   // The `execution` phase's span. An execution deadline adds what the root was doing to it; the no-op span of an untraced
   // run, or no span at all, makes that nothing.
   traceSpan?: LifecycleSpan,
+  // Runs once, just before the agent first starts. It must not throw.
+  beforeAgent?: (outputMode: OutputModeMigrationState) => Promise<void>,
 ): Promise<ExecutePhaseResult> {
   const backend = createExecutionBackendV2(cacheRestore, traceSpan)
   const outputModeMigration = resolveOutputModeMigration(
@@ -365,6 +367,8 @@ export async function runExecute(
   }
 
   const skipExecution = process.env.SKIP_AGENT_EXECUTION === 'true'
+  // Ahead of the clock, so what it takes does not come out of the execution deadline.
+  if (!skipExecution) await beforeAgent?.(outputModeMigration)
   const executionStartTime = Date.now()
 
   let result: ExecutePhaseResult

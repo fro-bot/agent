@@ -30,6 +30,7 @@ import {applyTerminalReaction} from '../features/agent/index.js'
 import {createMetricsCollector, writeInvocationOutcomeSummary} from '../features/observability/index.js'
 import {resolveReviewedHeadSha} from '../features/reviews/reviewed-head.js'
 import {createReviewDeliveryReceiptOperations} from '../services/github/review-delivery-receipt.js'
+import {createExecAdapter} from '../services/setup/adapters.js'
 import {
   buildActionTracingHost,
   buildTraceSessionId,
@@ -61,6 +62,7 @@ import {runCleanup} from './phases/cleanup.js'
 import {runBlockedLabelClear} from './phases/coordination-clear.js'
 import {runCoordinationDecline} from './phases/coordination-decline.js'
 import {runDedup, saveDedupMarker} from './phases/dedup.js'
+import {createDiscardedEditsCheck, type DiscardedEditsCheck} from './phases/discarded-edits.js'
 import {
   computeDrainDeadlineMs,
   resolveRequestedOutputModeState,
@@ -329,6 +331,8 @@ async function runWithTrace(trace: RunTrace, startTime: number, bootstrapLogger:
   // Hoisted like the ledger so the release in the `finally` block can still stop the observation if a phase
   // between execution and the release threw. It comes from `runExecute`'s result.
   let liveObservation: ExecutePhaseResult['liveObservation']
+  // Holds what the checkout already had uncommitted before the agent started; reported from the `finally` block.
+  let discardedEdits: DiscardedEditsCheck | null = null
   let requestedOutputModeState: OutputModeRequestState = 'omitted'
   let finalizationStarted = false
   // Hoisted for cleanup, which runs from the `finally` block; stays false until bootstrap resolves inputs.
@@ -708,6 +712,14 @@ async function runWithTrace(trace: RunTrace, startTime: number, bootstrapLogger:
     // pushes its changes; finalize keeps its own, deliberately wider, decision so a failure to push stays loud.
     const brokeredPushPlan = resolveBrokeredPushPlan(bootstrap, routing)
 
+    const editsCheck = createDiscardedEditsCheck({
+      execAdapter: createExecAdapter(),
+      workspace: process.env.GITHUB_WORKSPACE ?? process.cwd(),
+      isolated: bootstrap.inputs.isolateAgent === true,
+      logger: createLogger({phase: 'discarded-edits'}),
+    })
+    discardedEdits = editsCheck
+
     let execution = await phase(
       'execution',
       async span => {
@@ -720,6 +732,7 @@ async function runWithTrace(trace: RunTrace, startTime: number, bootstrapLogger:
           metrics,
           brokeredPushPlan,
           span,
+          editsCheck.takeBaseline,
         )
         // The agent's own failure text, as the error where it happened: scrubbed and capped at export, never the prompt or output.
         if (!executed.success && executed.error != null) span.recordException(new Error(executed.error))
@@ -1189,6 +1202,10 @@ async function runWithTrace(trace: RunTrace, startTime: number, bootstrapLogger:
           bootstrapLogger,
           skipDetail ?? undefined,
         )
+
+        // After cleanup, so it never delays saving state. After an unsafe take-back the checkout's `.git` is not to be
+        // trusted, so git is not run in it.
+        if (!sandboxRestoreUnsafe) await discardedEdits?.report()
 
         // A succeeded run clears the `agent: blocked` label a PRIOR run's coordination decline left on this item.
         // Last, after every output/summary is written: best-effort, deadline-bounded, never throws. The phase itself

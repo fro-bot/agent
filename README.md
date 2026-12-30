@@ -188,7 +188,7 @@ A few inputs most workflows touch:
 | `trusted-head-sha` | No | — | Trusted same-repository PR head SHA anchor used for brokered pushes; empty when unavailable |
 | `prompt` | No | — | Custom prompt for the agent |
 | `system-prompt-append` | No | — | Trusted, static guidance appended to the root agent's system prompt (not subagents'). Never build it from event payloads or PR content, and never put secrets in it. See [System Policy](docs/wiki/Prompt%20Architecture.md#system-policy) |
-| `output-mode` | No | `auto` | Requested delivery mode for `schedule`/`workflow_dispatch` runs (`auto`, `working-dir`, `branch-pr`) |
+| `output-mode` | No | `auto` | Requested delivery mode for `schedule`/`workflow_dispatch` runs (`auto`, `working-dir`, `branch-pr`). Unset or `auto` means `working-dir`, and the run warns if it leaves uncommitted edits: set `branch-pr` for a pull request, or `working-dir` if a later step collects them |
 | `session-retention` | No | `50` | Number of sessions to retain before pruning |
 | `s3-backup` | No | `false` | Enable S3 write-through backup. Also enables Action coordination: a lock acquisition error fails the run (`invocation-outcome=failed`) instead of running unlocked |
 | `s3-bucket` | No | — | S3 bucket for backup (required if `s3-backup` is true) |
