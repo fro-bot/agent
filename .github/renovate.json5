@@ -230,6 +230,10 @@
       automerge: true,
       platformAutomerge: true,
       prPriority: 10,
+      // 0 means no limit: the PR opens even when other Renovate PRs fill the queue.
+      prConcurrentLimit: 0,
+      branchConcurrentLimit: 0,
+      prHourlyLimit: 0,
     },
     {
       // The @aws-sdk changelog fetch walks the whole aws-sdk-js-v3 repo tree (~165s per run).
