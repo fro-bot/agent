@@ -283,11 +283,9 @@ jobs:
         ### Risk assessment (LOW/MED/HIGH): likelihood of regression, security exposure, or blast radius
         If a section has no items, write "None" under the heading. Do not omit any heading.
 
-        Submit the review with the event matching your verdict: PASS must use
-        `gh pr review --approve`; CONDITIONAL or REJECT must use
-        `gh pr review --request-changes`. A reached verdict requires the matching
-        review event even on a re-review; a comment-only review never satisfies
-        review-required and leaves the PR blocked.
+        Do not submit the review yourself. Write it to the response file, with the
+        `verdict:` frontmatter key that matches your verdict, also on a re-review.
+        Without that key the whole review is thrown away.
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
