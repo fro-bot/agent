@@ -97,6 +97,9 @@ async function drainSnapshot() {
   return {drained, settled: () => settled, size: getInFlightRuns().size}
 }
 
+/** Shutdown that begins while the run is under way: from the start, nothing would be admitted. */
+const onceTheRunIsUnderWay = (): boolean => mockRunOpenCodeCoreV2.mock.calls.length > 0
+
 describe('a shutdown sees every run', () => {
   beforeEach(() => {
     vi.clearAllMocks()
@@ -477,7 +480,7 @@ describe('the run’s OpenCode server', () => {
     })
 
     // #when
-    const {request} = await launch({isShuttingDown: () => true})
+    const {request} = await launch({isShuttingDown: onceTheRunIsUnderWay})
 
     // #then
     expect(phases()).toContain('CANCELLED')
@@ -517,7 +520,7 @@ describe('the run’s OpenCode server', () => {
       })
 
       // #when
-      const held = await launchHeld({isShuttingDown: () => true})
+      const held = await launchHeld({isShuttingDown: onceTheRunIsUnderWay})
 
       // #then the hold is unchanged
       expect(patchFor(phase)).toMatchObject({quarantined: true})
@@ -533,7 +536,7 @@ describe('the run’s OpenCode server', () => {
       mockRunOpenCodeCoreV2.mockRejectedValue(new RunCoreError('session-error', 'boom'))
 
       // #when
-      await launchHeld({isShuttingDown: () => true})
+      await launchHeld({isShuttingDown: onceTheRunIsUnderWay})
 
       // #then
       expect(patchFor('FAILED')).toMatchObject({quarantined: true})
