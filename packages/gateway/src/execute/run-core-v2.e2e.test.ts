@@ -29,7 +29,7 @@ import type {GatewayLogger} from '../discord/client.js'
 
 import {Buffer} from 'node:buffer'
 import {execFileSync} from 'node:child_process'
-import {existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync} from 'node:fs'
+import {existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync} from 'node:fs'
 import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
@@ -243,7 +243,8 @@ async function startStockServer(
   /** The root of a server that was shut down, to start on what it saved. */
   earlierRoot?: string,
 ): Promise<StockServer> {
-  const root = earlierRoot ?? mkdtempSync(path.join(os.tmpdir(), 'run-core-v2-e2e-'))
+  // The real path, as both surfaces give the server: a rule about the directory is matched against it.
+  const root = earlierRoot ?? realpathSync(mkdtempSync(path.join(os.tmpdir(), 'run-core-v2-e2e-')))
   if (earlierRoot === undefined) cleanups.push(() => rmSync(root, {recursive: true, force: true}))
   const repo = createRepo(root)
   const provider = await startScriptedProvider(script(repo))
@@ -345,10 +346,14 @@ describe.skipIf(!hasBinary)('runOpenCodeCoreV2 against the real OpenCode v2.2.0 
       streamSilenceTimeoutMs: 45_000,
     })
 
-    // #then — completed with one reply that carries the model's text, the approval was raised once and answered ok
+    // #then — completed with one reply that carries the model's text; the removal was asked about once, and every ask
+    // was answered ok (from OpenCode 2.7.0 `worktree_create` asks too)
     expect(sink.text()).toContain(FINAL_TEXT)
-    expect(asked).toHaveLength(1)
-    expect(replies).toEqual(['ok'])
+    const removals = vi
+      .mocked(coordinator.onPermissionAsked)
+      .mock.calls.filter(([request]) => request.patterns.some(pattern => pattern.endsWith('/e2e-wt')))
+    expect(removals).toHaveLength(1)
+    expect(replies).toEqual(asked.map(() => 'ok'))
     expect(onActivity).toHaveBeenCalledWith(expect.stringContaining('worktree'))
     expect(stock.provider.requests()).toBeGreaterThanOrEqual(2)
   }, 120_000)
@@ -646,15 +651,19 @@ const SURFACE_CONFIGS = [
   ],
 ] as const
 
-describe.skipIf(!hasBinary)('a Code Mode script that calls the server’s own API', () => {
+describe.skipIf(!hasBinary)('a Code Mode script that reaches past its run', () => {
   it.each(SURFACE_CONFIGS)(
-    'is refused under %s rules: no session is made and no ask is left waiting',
+    'is refused under %s rules: no session or worktree is made and no ask is left waiting',
     async (_surface, config) => {
-      // #given a script that lists the sessions, then makes one (OpenCode 2.6.7 knows no such URL and refuses it too)
+      // #given a script that lists and makes sessions through the server's API, then asks its tools for a session and a
+      // worktree (OpenCode 2.6.7 has neither the URL nor those tools, and refuses them too)
       const code =
-        "const call = init => fetch('opencode:///api/session', init)" +
-        ".then(response => 'answered ' + response.status, () => 'refused'); " +
-        "return [await call(), await call({method: 'POST', body: '{}'})]"
+        "const run = async call => { try { await call(); return 'ran' } catch { return 'refused' } }; " +
+        "const api = init => fetch('opencode:///api/session', init); " +
+        'return [await run(() => api()), ' +
+        "await run(() => api({method: 'POST', body: '{}'})), " +
+        "await run(() => tools.opencode.session.create({prompt: 'x'})), " +
+        "await run(() => tools.opencode.worktree_create({name: 'script-wt'}))]"
       let result = ''
       const stock = await startStockServer(
         () => request => {
@@ -681,9 +690,12 @@ describe.skipIf(!hasBinary)('a Code Mode script that calls the server’s own AP
         streamSilenceTimeoutMs: 45_000,
       })
 
-      // #then both calls were refused without asking, and the run's own session is the only one
-      expect(result.match(/refused/g)).toHaveLength(2)
+      // #then every call was refused without asking, and the run's own session and checkout are the only ones
+      expect(result.match(/refused/g)).toHaveLength(4)
       expect(asked).toEqual([])
+      expect(
+        execFileSync('git', ['worktree', 'list'], {cwd: stock.repo, encoding: 'utf8'}).trim().split('\n'),
+      ).toHaveLength(1)
       const read = async (route: string): Promise<unknown> => {
         const response = await fetch(`${stock.baseUrl}${route}`, {headers: {authorization: stock.authorization}})
         return response.json()

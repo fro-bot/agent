@@ -179,6 +179,8 @@ describe('buildCIConfigV2', () => {
       // #then
       expect(evaluatePermissionV2('opencode_session_move', '*', rules)).toBe('deny')
       expect(evaluatePermissionV2('opencode_worktree_create', '*', rules)).toBe('deny')
+      expect(evaluatePermissionV2('edit', '.', rules)).toBe('deny')
+      expect(evaluatePermissionV2('edit', 'src/index.ts', rules)).not.toBe('deny')
       expect(evaluatePermissionV2('opencode_session_create', '*', rules)).toBe('deny')
       expect(evaluatePermissionV2('opencode_session_prompt', '*', rules)).toBe('deny')
       expect(evaluatePermissionV2('opencode_api', 'POST /api/session', rules)).toBe('deny')

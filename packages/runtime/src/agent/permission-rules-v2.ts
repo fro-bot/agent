@@ -139,6 +139,9 @@ export function buildPermissionRulesV2(input: PermissionRulesInput): Result<read
   for (const action of FORBIDDEN_TOOL_ACTIONS_V2) {
     rules.push({action, resource: '*', effect: 'deny'})
   }
+  // From OpenCode 2.7.0 `worktree_create` is offered and asked as `edit`, so its name above no longer matches. It asks
+  // about the project directory itself, which is `.` when the server's directory is a real path; no file edit is `.`.
+  rules.push({action: 'edit', resource: '.', effect: 'deny'})
 
   return ok(rules)
 }

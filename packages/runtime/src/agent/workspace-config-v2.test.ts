@@ -187,6 +187,9 @@ describe('buildWorkspaceConfigV2', () => {
     expect(evaluatePermissionV2('edit', '.env', rules)).toBe('deny')
     expect(evaluatePermissionV2('opencode_session_move', '*', rules)).toBe('deny')
     expect(evaluatePermissionV2('opencode_worktree_create', '*', rules)).toBe('deny')
+    // #and what `worktree_create` asks about from OpenCode 2.7.0, leaving file edits alone
+    expect(evaluatePermissionV2('edit', '.', rules)).toBe('deny')
+    expect(evaluatePermissionV2('edit', 'src/index.ts', rules)).not.toBe('deny')
     expect(evaluatePermissionV2('opencode_session_create', '*', rules)).toBe('deny')
     expect(evaluatePermissionV2('opencode_session_prompt', '*', rules)).toBe('deny')
     expect(evaluatePermissionV2('opencode_api', 'POST /api/session', rules)).toBe('deny')
