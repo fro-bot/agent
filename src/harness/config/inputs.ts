@@ -30,34 +30,51 @@ import {resolveAgentStateHome} from './agent-state-home.js'
 import {parseTraceInputs, takeTraceInputs} from './trace-inputs.js'
 
 /**
- * Parse model input string in "provider/model" format.
+ * Parse model input string in "provider/model" or "provider/model#variant" format. Splits at the first "/", then at
+ * the first "#" after it.
  *
- * @param input - Model string in format "provider/model" (e.g., "anthropic/claude-sonnet-4-20250514")
- * @returns Parsed ModelConfig with providerID and modelID
+ * @param input - Model string (e.g., "anthropic/claude-sonnet-4-20250514" or "anthropic/claude-opus-5-6#xhigh")
+ * @returns Parsed ModelConfig with providerID, modelID and, when given, variant
  * @throws Error if format is invalid
  */
 export function parseModelInput(input: string): ModelConfig {
   const trimmed = input.trim()
   const slashIndex = trimmed.indexOf('/')
+  const invalid = `Invalid model format in input "model": "${input}".`
 
   if (slashIndex === -1) {
     throw new Error(
-      `Invalid model format: "${input}". Expected "provider/model" (e.g., "anthropic/claude-sonnet-4-20250514")`,
+      `${invalid} Expected "provider/model" or "provider/model#variant" (e.g., "anthropic/claude-sonnet-4-20250514")`,
     )
   }
 
   const providerID = trimmed.slice(0, slashIndex).trim()
-  const modelID = trimmed.slice(slashIndex + 1).trim()
+  const [modelID = '', variant, ...extra] = trimmed
+    .slice(slashIndex + 1)
+    .split('#')
+    .map(part => part.trim())
 
   if (providerID.length === 0) {
-    throw new Error(`Invalid model format: "${input}". Provider cannot be empty.`)
+    throw new Error(`${invalid} Provider cannot be empty.`)
+  }
+
+  if (providerID.includes('#')) {
+    throw new Error(`${invalid} Provider cannot contain "#".`)
   }
 
   if (modelID.length === 0) {
-    throw new Error(`Invalid model format: "${input}". Model ID cannot be empty.`)
+    throw new Error(`${invalid} Model ID cannot be empty.`)
   }
 
-  return {providerID, modelID}
+  if (extra.length > 0) {
+    throw new Error(`${invalid} Only one "#" is allowed.`)
+  }
+
+  if (variant === '') {
+    throw new Error(`${invalid} Variant cannot be empty.`)
+  }
+
+  return {providerID, modelID, ...(variant === undefined ? {} : {variant})}
 }
 
 function parseTimeoutMs(value: string, inputName = 'timeout'): number {

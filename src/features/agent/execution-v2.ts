@@ -280,8 +280,7 @@ export async function executeOpenCodeV2(
   try {
     // A run cancelled while the phase before this one was still reading starts no turn: no session is created and no prompt sent.
     assertRunNotCancelled('the OpenCode session request')
-    const model = config?.model ?? DEFAULT_MODEL
-    const modelRef = {providerID: model.providerID, modelID: model.modelID}
+    const modelRef = config?.model ?? DEFAULT_MODEL
 
     if (config?.continueSessionId == null) {
       const created = await deadline.run(

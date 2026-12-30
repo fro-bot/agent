@@ -18,25 +18,25 @@ export function mergeConfig(baseObj, overlayRaw, modelRaw) {
   // Model validation — mirrors src/harness/config/inputs.ts parseModelInput semantics.
   let normalizedModel = ''
   if (model !== '') {
+    const formError = {
+      ok: false,
+      error:
+        'WORKSPACE_OPENCODE_MODEL must be in provider/model form, optionally with #variant (e.g. anthropic/claude-sonnet-4-6)',
+    }
     const slashIdx = model.indexOf('/')
-    if (slashIdx === -1) {
-      return {
-        ok: false,
-        error: 'WORKSPACE_OPENCODE_MODEL must be in provider/model form (e.g. anthropic/claude-sonnet-4-6)',
-      }
-    }
+    if (slashIdx === -1) return formError
     const providerID = model.slice(0, slashIdx).trim()
-    const modelID = model.slice(slashIdx + 1).trim()
-    if (providerID === '' || modelID === '') {
-      return {
-        ok: false,
-        error: 'WORKSPACE_OPENCODE_MODEL must be in provider/model form (e.g. anthropic/claude-sonnet-4-6)',
-      }
+    const [modelID, variant, ...extra] = model
+      .slice(slashIdx + 1)
+      .split('#')
+      .map(part => part.trim())
+    if (providerID === '' || providerID.includes('#') || modelID === '' || variant === '' || extra.length > 0) {
+      return formError
     }
-    if (/\p{Cc}/u.test(providerID) || /\p{Cc}/u.test(modelID)) {
+    if ([providerID, modelID, variant ?? ''].some(part => /\p{Cc}/u.test(part))) {
       return {ok: false, error: 'WORKSPACE_OPENCODE_MODEL must not contain control characters'}
     }
-    normalizedModel = `${providerID}/${modelID}`
+    normalizedModel = `${providerID}/${modelID}${variant === undefined ? '' : `#${variant}`}`
   }
 
   let overlay = {}

@@ -63,6 +63,18 @@ describe('createActionOpenCodeV2Client', () => {
     ])
   })
 
+  it('sends the model variant when it switches the model', async () => {
+    // #given
+    const {fetch, requests} = makeFetch(() => new Response(null, {status: 204}))
+    const client = createActionOpenCodeV2Client({baseUrl: 'http://w', fetch})
+
+    // #when
+    await client.switchModel({sessionId: 'ses_1', model: {providerID: 'anthropic', modelID: 'm', variant: 'xhigh'}})
+
+    // #then
+    expect(requests[0]?.body).toEqual({model: {id: 'm', providerID: 'anthropic', variant: 'xhigh'}})
+  })
+
   it('waits on the experimental wait route and reads 204 as idle', async () => {
     // #given
     const {fetch, requests} = makeFetch(() => new Response(null, {status: 204}))

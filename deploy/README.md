@@ -609,7 +609,7 @@ Outbound TLS from the workspace flows through `mitmproxy`. The container entrypo
 
 The mention-loop agent needs a model and a provider to talk to. These mirror the GitHub Action's `model` + `opencode-config` inputs and are supplied at deploy time via two environment variables on the `workspace` service (set them in `deploy/.env`):
 
-- `WORKSPACE_OPENCODE_MODEL` — the `provider/model` string (e.g. `anthropic/claude-sonnet-4-6`, `openai/gpt-5.4-mini`). It is also named on the default agent, unless the overlay already names a model there, so that a thread's session uses the model configured now rather than the one its last turn ran on.
+- `WORKSPACE_OPENCODE_MODEL` — the `provider/model` or `provider/model#variant` string (e.g. `anthropic/claude-sonnet-4-6`, `openai/gpt-5.4-mini`). A variant must be one that the model has, or runs fail. The value is also named on the default agent, unless the overlay already names a model there, so that a thread's session uses the model configured now rather than the one its last turn ran on.
 - `WORKSPACE_OPENCODE_CONFIG` — a JSON object shallow-merged over the baked base config; supply the `provider` block that points OpenCode at your endpoint.
 - `WORKSPACE_OPENCODE_READY_TIMEOUT_MS` — how long (in milliseconds) the workspace agent waits for a run's OpenCode server to become ready before that run fails. Default: `60000` (60 s — sized for a cold boot behind the egress proxy). Absent or empty → default applies (fail-soft). Set to a non-numeric value, zero, or a negative number → startup fails immediately with an explicit error (fail-fast).
 
