@@ -1,11 +1,13 @@
 import type {
   AgentContext,
   ParsedResponse,
+  ResponseFileErrorReason,
   ResponseFilePathCandidates,
   ResponseSurface,
   TriggerContext,
 } from '@fro-bot/runtime'
 import type {Logger} from '../../shared/logger.js'
+import * as path from 'node:path'
 import process from 'node:process'
 import {
   parseResponseFile,
@@ -55,7 +57,23 @@ function isMissingFileError(error: unknown): boolean {
   return error instanceof Error && 'code' in error && error.code === 'ENOENT'
 }
 
-type ResponseRejection = Extract<ReturnType<typeof parseResponseFile>, {readonly success: false}>['error']
+/** A response file's name carries the run's nonce, so logs name only its directory. */
+export function responsePathForLog(filePath: string): string {
+  return path.join(path.dirname(filePath), '<filename-redacted>')
+}
+
+export function readErrorDetail(error: unknown, responseFilePaths: readonly string[]): string {
+  return responseFilePaths.reduce(
+    (detail, candidate) => detail.replaceAll(candidate, responsePathForLog(candidate)),
+    toErrorMessage(error),
+  )
+}
+
+/** Why a file that was read is no answer to post: the parser's reasons, and a review without its verdict. */
+interface ResponseRejection {
+  readonly reason: ResponseFileErrorReason | 'missing-verdict'
+  readonly message: string
+}
 
 export type ResponseFileRead =
   | {
@@ -63,7 +81,7 @@ export type ResponseFileRead =
       readonly path: string
       readonly parsed: ParsedResponse
       /** Set when the text is kept without its verdict; `stray` is a well-formed one where the surface takes none. */
-      readonly droppedVerdict?: {readonly reason: ResponseRejection['reason']; readonly stray: boolean}
+      readonly droppedVerdict?: {readonly reason: ResponseFileErrorReason; readonly stray: boolean}
     }
   | {readonly kind: 'rejected'; readonly path: string; readonly error: ResponseRejection}
   | {readonly kind: 'missing'; readonly error: unknown}
@@ -120,7 +138,14 @@ export async function readResponseFile(
   if (raw === undefined) return {kind: 'missing', error: missing}
 
   const parsed = parseResponseFile(raw, {surface})
-  if (parsed.success) return {kind: 'accepted', path, parsed: parsed.data}
+  if (parsed.success) {
+    // Posting it as a comment would quietly turn a required review into one.
+    if (parsed.data.verdict == null && RESPONSE_SURFACE_POLICIES[surface].verdictRequired) {
+      const message = 'pull_request responses must carry a verdict frontmatter'
+      return {kind: 'rejected', path, error: {reason: 'missing-verdict', message}}
+    }
+    return {kind: 'accepted', path, parsed: parsed.data}
+  }
 
   const {reason} = parsed.error
   // Keep parseResponseFile strict for its other callers, but recover the already-validated prose rather than discarding
@@ -156,14 +181,14 @@ export async function inspectResponseFile(
   // Not knowing whether there is an answer is no reason to replay the run.
   if (read.kind === 'unreadable') {
     logger.warning('Response-file status is unknown; declining recovery', {
-      responseFilePath: read.path,
-      error: toErrorMessage(read.error),
+      responseFilePath: responsePathForLog(read.path),
+      error: readErrorDetail(read.error, [responseFilePath, ...(candidates?.fallbackPaths ?? [])]),
     })
     return 'unknown'
   }
 
   logger.warning('Response file is not a valid deliverable; allowing recovery', {
-    responseFilePath: read.path,
+    responseFilePath: responsePathForLog(read.path),
     reason: read.error.reason,
   })
   return 'absent'

@@ -83,9 +83,12 @@ The gate and delivery now call one function, `readResponseFile` in `response-fil
 | Accepted, from any path, verdict kept or not  | `present` | posts              |
 | Every path missing                            | `absent`  | `file-read-failed` |
 | Read, but not deliverable                     | `absent`  | `parse-failed`     |
+| No verdict where the surface requires one     | `absent`  | `missing-verdict`  |
 | A path unreadable while those before it miss  | `unknown` | `file-read-failed` |
 
-One table of inputs runs through both in `response-file.test.ts`, so a rule added to one side only fails a test.
+The `missing-verdict` row came later still: delivery refused a review without a verdict after the shared read had accepted it, so the gate said `present` and the one retry was lost. A rule about what is in the file belongs in the read, wherever delivery would otherwise apply it.
+
+One table of inputs runs through the gate and through `runResponsePost` in `response-file.test.ts`, so a rule added to one side only fails a test.
 
 ## Why This Works
 

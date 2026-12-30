@@ -26,7 +26,7 @@ import {readThread} from '../comments/reader.js'
 import {buildRunMarker, postComment, withBotMarker} from '../comments/writer.js'
 import {checkForkOrSelfGuard, submitReviewWithHeadGuard} from '../reviews/review-guards.js'
 import {resolveReviewedHeadSha} from '../reviews/reviewed-head.js'
-import {readResponseFile, resolveResponseSurface} from './response-file.js'
+import {readErrorDetail, readResponseFile, resolveResponseSurface, responsePathForLog} from './response-file.js'
 
 /**
  * Bounded retry count for transient (5xx/network) writer failures. A small
@@ -129,18 +129,6 @@ function errorCode(error: unknown): string | undefined {
   return undefined
 }
 
-function responsePathForLog(filePath: string): string {
-  return path.join(path.dirname(filePath), '<filename-redacted>')
-}
-
-function readErrorDetail(error: unknown, responseFilePathCandidates: readonly string[]): string {
-  const detail = toErrorMessage(error)
-  return responseFilePathCandidates.reduce(
-    (sanitized, candidate) => sanitized.replaceAll(candidate, responsePathForLog(candidate)),
-    detail,
-  )
-}
-
 async function inspectDirectory(
   directoryPath: string,
   redactedEntryNames: ReadonlySet<string>,
@@ -229,7 +217,7 @@ export async function readAndParseResponseFile(
     return failure('file-read-failed', detail)
   }
 
-  if (read.kind === 'rejected') {
+  if (read.kind === 'rejected' && read.error.reason !== 'missing-verdict') {
     logger.error('Response-post: response file failed validation', {
       responseFileDirectory: path.dirname(read.path),
       reason: read.error.reason,
@@ -237,12 +225,12 @@ export async function readAndParseResponseFile(
     return failure('parse-failed', read.error.message)
   }
 
-  const {parsed, droppedVerdict, path: actualResponseFilePath} = read
+  const actualResponseFilePath = read.path
   const recoveredFromFallback = actualResponseFilePath !== responseFilePath
-  if (droppedVerdict?.stray === false) {
+  if (read.kind === 'accepted' && read.droppedVerdict?.stray === false) {
     logger.warning('Response-post: invalid verdict on permitted surface; posting response body as a comment', {
       surface,
-      reason: droppedVerdict.reason,
+      reason: read.droppedVerdict.reason,
     })
   }
   if (recoveredFromFallback) {
@@ -254,6 +242,14 @@ export async function readAndParseResponseFile(
     })
   }
 
+  if (read.kind === 'rejected') {
+    logger.error('Response-post: pr-review surface has no verdict frontmatter', {
+      responseFileDirectory: path.dirname(responseFilePath),
+    })
+    return failure('missing-verdict', read.error.message)
+  }
+
+  const {parsed, droppedVerdict} = read
   return {
     success: true,
     data: {
@@ -441,19 +437,9 @@ export async function runResponsePost(params: RunResponsePostParams, logger: Log
   const body = withBotMarker(appendDeliveryFooter(parsed.body, deliveryFooter))
 
   if (parsed.verdict == null) {
-    // A pull_request trigger's surface is always 'pr-review' and requires a
-    // structured verdict — falling through to a plain comment here would
-    // silently downgrade a required review into a comment and still report
-    // delivered:true. Fail closed instead; nothing is posted.
-    if (RESPONSE_SURFACE_POLICIES[surface].verdictRequired) {
-      logger.error('Response-post: pr-review surface has no verdict frontmatter', {
-        responseFileDirectory: path.dirname(responseFilePath),
-      })
-      return failure('missing-verdict', 'pull_request responses must carry a verdict frontmatter')
-    }
-
     // A mention on a PR is review-permitted, not review-required. Its no-verdict
     // response intentionally falls through to the normal comment delivery path.
+    // Where a verdict is required, the read has already refused a response without one.
     const commentBody = withBotMarker(appendDeliveryFooter(parsed.body, deliveryFooter))
     const posted = await postCommentWithRetry(octokit, target, withRunMarker(commentBody), botLogin, logger)
     if (posted === false) {

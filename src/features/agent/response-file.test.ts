@@ -1,4 +1,5 @@
 import type {AgentContext, ResponseSurface, TriggerContext} from '@fro-bot/runtime'
+import type {Octokit} from '../../services/github/types.js'
 import type {TriggerResultProcess} from '../triggers/types.js'
 import {mkdir, mkdtemp, rm, symlink, writeFile} from 'node:fs/promises'
 import os from 'node:os'
@@ -6,7 +7,18 @@ import path from 'node:path'
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest'
 import {createMockLogger} from '../../shared/test-helpers.js'
 import {inspectResponseFile, resolveResponseSurface} from './response-file.js'
-import {readAndParseResponseFile} from './response-post.js'
+import {runResponsePost} from './response-post.js'
+
+// GitHub, the head and the guard all say yes, so what delivery refuses here it refuses for what is in the file.
+vi.mock('../comments/writer.js', async importOriginal => ({
+  ...(await importOriginal<typeof import('../comments/writer.js')>()),
+  postComment: vi.fn(async () => ({commentId: 1, created: true, updated: false, url: ''})),
+}))
+vi.mock('../reviews/review-guards.js', () => ({
+  checkForkOrSelfGuard: vi.fn(async () => ({allowed: true, selfAuthored: false})),
+  submitReviewWithHeadGuard: vi.fn(async () => ({submitted: true})),
+}))
+vi.mock('../reviews/reviewed-head.js', () => ({resolveReviewedHeadSha: vi.fn(() => 'head-sha')}))
 
 function makeAgentContext(issueType: AgentContext['issueType']): Pick<AgentContext, 'issueType'> {
   return {issueType}
@@ -186,6 +198,8 @@ const answer = (verdict: string): string => `---\nverdict: ${verdict}\n---\nLook
 /** What is on disk when the attempt ends: file contents, or a link that no-follow reads refuse. */
 type OnDisk = string | {readonly linkTo: 'valid' | 'outsideDirectory'} | undefined
 
+const NONCE = 'run-nonce-1f0c'
+
 describe('the overflow gate and delivery judge a response file the same way', () => {
   let root: string
   let primary: string
@@ -194,11 +208,11 @@ describe('the overflow gate and delivery judge a response file the same way', ()
   beforeEach(async () => {
     root = await mkdtemp(path.join(os.tmpdir(), 'response-gate-'))
     workspace = path.join(root, 'workspace')
-    primary = path.join(root, 'runner', 'response.md')
+    primary = path.join(root, 'runner', `${NONCE}.md`)
     await mkdir(path.join(root, 'runner'), {recursive: true})
     await mkdir(path.join(root, 'outside'), {recursive: true})
     await mkdir(path.join(workspace, 'fallback'), {recursive: true})
-    await writeFile(path.join(root, 'outside', 'response.md'), 'Planted.\n')
+    await writeFile(path.join(root, 'outside', `${NONCE}.md`), 'Planted.\n')
     vi.stubEnv('GITHUB_WORKSPACE', workspace)
   })
 
@@ -212,7 +226,7 @@ describe('the overflow gate and delivery judge a response file the same way', ()
     if (typeof content === 'string') {
       await writeFile(file, content)
     } else if (content.linkTo === 'valid') {
-      await symlink(path.join(root, 'outside', 'response.md'), file)
+      await symlink(path.join(root, 'outside', `${NONCE}.md`), file)
     } else {
       // The directory holding the file is a link that leads out of the workspace.
       await rm(path.dirname(file), {recursive: true, force: true})
@@ -226,8 +240,36 @@ describe('the overflow gate and delivery judge a response file the same way', ()
     readonly primary?: OnDisk
     readonly fallback?: OnDisk
     readonly gate: 'present' | 'absent' | 'unknown'
-    readonly delivery: 'posts' | 'file-read-failed' | 'parse-failed'
+    readonly delivery: 'posts' | 'file-read-failed' | 'parse-failed' | 'missing-verdict'
   }>([
+    {
+      name: 'a review with its verdict',
+      surface: 'pr-review',
+      primary: answer('approve'),
+      gate: 'present',
+      delivery: 'posts',
+    },
+    {
+      name: 'prose alone where a verdict is optional',
+      surface: 'pr-review-permitted',
+      primary: 'Looks good.\n',
+      gate: 'present',
+      delivery: 'posts',
+    },
+    {
+      name: 'prose alone where a verdict is required',
+      surface: 'pr-review',
+      primary: 'Looks good.\n',
+      gate: 'absent',
+      delivery: 'missing-verdict',
+    },
+    {
+      name: 'prose alone at a fallback path, verdict required',
+      surface: 'pr-review',
+      fallback: 'Looks good.\n',
+      gate: 'absent',
+      delivery: 'missing-verdict',
+    },
     {
       name: 'a verdict on a comment surface',
       surface: 'pr-comment',
@@ -289,7 +331,7 @@ describe('the overflow gate and delivery judge a response file the same way', ()
     },
   ])('$name', async row => {
     // #given
-    const fallbackPath = path.join(workspace, 'fallback', 'response.md')
+    const fallbackPath = path.join(workspace, 'fallback', `${NONCE}.md`)
     await place(primary, row.primary)
     await place(fallbackPath, row.fallback)
     const candidates = {expectedPath: primary, fallbackPaths: [fallbackPath]}
@@ -299,19 +341,23 @@ describe('the overflow gate and delivery judge a response file the same way', ()
     expect(surface).toBe(row.surface)
 
     // #when
-    const gate = await inspectResponseFile(primary, surface, createMockLogger(), candidates)
-    const delivery = await readAndParseResponseFile(
+    const gateLogger = createMockLogger()
+    const gate = await inspectResponseFile(primary, surface, gateLogger, candidates)
+    const delivery = await runResponsePost(
       {
-        agentContext,
+        octokit: {} as Octokit,
+        agentContext: {...agentContext, repo: 'owner/repo', issueNumber: 7},
         triggerResult: {shouldProcess: true, context} as TriggerResultProcess,
+        botLogin: 'fro-bot',
         responseFilePath: primary,
         responseFilePathCandidates: candidates,
       },
       createMockLogger(),
     )
 
-    // #then
-    expect({gate, delivery: 'success' in delivery ? 'posts' : delivery.reason}).toEqual({
+    // #then, with no warning of the gate's naming the run's file
+    expect(JSON.stringify(vi.mocked(gateLogger.warning).mock.calls)).not.toContain(NONCE)
+    expect({gate, delivery: delivery.delivered ? 'posts' : delivery.reason}).toEqual({
       gate: row.gate,
       delivery: row.delivery,
     })
