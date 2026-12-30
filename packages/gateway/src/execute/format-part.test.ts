@@ -87,6 +87,16 @@ describe('summarizeTool', () => {
     })
   })
 
+  describe('edit tool line counts', () => {
+    it.each([
+      ['a\nb\n', 'a', '(+2-1)'],
+      ['a', 'a\nb\n', '(+1-2)'],
+    ])('does not count what follows a last line break: new %j, old %j', (newString, oldString, counts) => {
+      // #given / #when / #then
+      expect(summarizeTool(completedTool('edit', {path: 'src/x.ts', newString, oldString}))).toBe(`*x.ts* ${counts}`)
+    })
+  })
+
   describe('write tool', () => {
     it('renders *filename* (N lines) from path + content', () => {
       // #given — write with 40 lines
@@ -106,6 +116,17 @@ describe('summarizeTool', () => {
       // #given / #when / #then
       const part = completedTool('write', {path: 'src/x.ts', content: 'single'})
       expect(summarizeTool(part)).toBe('*x.ts* (1 line)')
+    })
+
+    it.each([
+      ['hello\n', '1 line'],
+      ['a\nb\n', '2 lines'],
+      ['a\n\n', '2 lines'],
+      ['\n', '1 line'],
+      ['', '0 lines'],
+    ])('does not count what follows the last line break of %j', (content, lines) => {
+      // #given / #when / #then
+      expect(summarizeTool(completedTool('write', {path: 'src/x.ts', content}))).toBe(`*x.ts* (${lines})`)
     })
 
     it('falls back to tool name when path is absent', () => {
@@ -131,7 +152,25 @@ describe('summarizeTool', () => {
       ].join('\n')
 
       // #when / #then
-      expect(summarizeTool(completedTool('apply_patch', {patchText}))).toBe('*app.ts* (+1-1), *notes.md* (+1-0)')
+      expect(summarizeTool(completedTool('apply_patch', {patchText}))).toBe(
+        '*app.ts → main.ts* (+1-1), *notes.md* (+1-0)',
+      )
+    })
+
+    it('shows one name for a file moved to another directory', () => {
+      // #given
+      const patchText = [
+        '*** Begin Patch',
+        '*** Update File: src/app.ts',
+        '*** Move to: lib/app.ts',
+        '@@',
+        '-old',
+        '+new',
+        '*** End Patch',
+      ].join('\n')
+
+      // #when / #then
+      expect(summarizeTool(completedTool('apply_patch', {patchText}))).toBe('*app.ts* (+1-1)')
     })
 
     it('renders *filename* (+added-removed) from OpenCode *** Begin Patch envelope', () => {

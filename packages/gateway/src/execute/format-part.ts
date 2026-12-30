@@ -109,6 +109,12 @@ function basename(filePath: string): string {
   return filePath.split('/').pop() ?? ''
 }
 
+/** Lines in a text. A line break at the end closes the last line and starts no new one. */
+function countLines(text: string): number {
+  if (text === '') return 0
+  return text.split('\n').length - (text.endsWith('\n') ? 1 : 0)
+}
+
 /**
  * Safely read a string property from an unknown input object.
  */
@@ -151,6 +157,7 @@ function parsePatchCounts(patchText: string): {
 }[] {
   const results: {fileName: string; additions: number; deletions: number}[] = []
   let currentFile = ''
+  let movedTo = ''
   let additions = 0
   let deletions = 0
 
@@ -161,11 +168,14 @@ function parsePatchCounts(patchText: string): {
       line.startsWith('*** Delete File:')
     ) {
       if (currentFile !== '') {
-        results.push({fileName: basename(currentFile), additions, deletions})
+        results.push({fileName: patchedName(currentFile, movedTo), additions, deletions})
       }
+      movedTo = ''
       currentFile = line.replace(/^\*\*\* (?:Update|Add|Delete) File:\s*/, '').trim()
       additions = 0
       deletions = 0
+    } else if (line.startsWith('*** Move to:')) {
+      movedTo = line.slice('*** Move to:'.length).trim()
     } else if (line.startsWith('+')) {
       additions++
     } else if (line.startsWith('-')) {
@@ -175,10 +185,16 @@ function parsePatchCounts(patchText: string): {
 
   // Flush last file
   if (currentFile !== '') {
-    results.push({fileName: basename(currentFile), additions, deletions})
+    results.push({fileName: patchedName(currentFile, movedTo), additions, deletions})
   }
 
   return results
+}
+
+/** A patched file's name, with its new one when the patch renames it. */
+function patchedName(file: string, movedTo: string): string {
+  const [name, newName] = [basename(file), basename(movedTo)]
+  return newName === '' || newName === name ? name : `${name} → ${newName}`
 }
 
 // ---------------------------------------------------------------------------
@@ -259,10 +275,8 @@ function computeSummary(tool: string, input: Record<string, unknown> | undefined
   if (tool === 'edit') {
     const fileName = basename(str(input, 'path'))
     if (fileName.length === 0) return tool
-    const newString = str(input, 'newString')
-    const oldString = str(input, 'oldString')
-    const added = newString.length > 0 ? newString.split('\n').length : 0
-    const removed = oldString.length > 0 ? oldString.split('\n').length : 0
+    const added = countLines(str(input, 'newString'))
+    const removed = countLines(str(input, 'oldString'))
     return `*${escapeInlineMarkdown(fileName)}* (+${added}-${removed})`
   }
 
@@ -270,8 +284,7 @@ function computeSummary(tool: string, input: Record<string, unknown> | undefined
   if (tool === 'write') {
     const fileName = basename(str(input, 'path'))
     if (fileName.length === 0) return tool
-    const content = str(input, 'content')
-    const lines = content.length > 0 ? content.split('\n').length : 0
+    const lines = countLines(str(input, 'content'))
     return `*${escapeInlineMarkdown(fileName)}* (${lines} ${lines === 1 ? 'line' : 'lines'})`
   }
 
