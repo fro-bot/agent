@@ -54,7 +54,7 @@ describe('runner-side response reads refuse what the sandbox could plant', () =>
     fs.writeFileSync(file, SECRET)
 
     // #when read through the status inspector
-    const status = await inspectResponseFile(file, 'comment' as never, createMockLogger())
+    const status = await inspectResponseFile(file, 'issue-comment', createMockLogger())
 
     // #then it is read and accepted as a deliverable
     expect(status).toBe('present')
@@ -80,7 +80,7 @@ describe('runner-side response reads refuse what the sandbox could plant', () =>
     fs.symlinkSync(sentinel, file)
 
     // #when inspected
-    const status = await inspectResponseFile(file, 'comment' as never, createMockLogger())
+    const status = await inspectResponseFile(file, 'issue-comment', createMockLogger())
 
     // #then it is unknown (recovery declined), not absent and not present
     expect(status).toBe('unknown')
