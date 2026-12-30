@@ -198,9 +198,9 @@ function toolCall(res: http.ServerResponse, id: string, name: string, args: Reco
 }
 
 /**
- * An OpenAI-compatible stub that scripts a five-step turn: load the `ce-review` skill, read `readPath` (one of that
+ * An OpenAI-compatible stub that scripts a six-step turn: load the `ce-review` skill, read `readPath` (one of that
  * skill's reference files), try to write `writePath` (a new file beside it), run `command` through the shell tool (one
- * of that skill's scripts), then stop. The skill's own output is too long for the model to see its base directory (the
+ * of that skill's scripts), fetch a web page from a script, then stop. The skill's own output is too long for the model to see its base directory (the
  * server truncates it to a file), so the paths come from the test, which knows where the plugin was installed. It keeps
  * what each tool returned, so a test can tell a call that worked from one the permission rules refused.
  */
@@ -252,6 +252,12 @@ async function startSkillReadProvider(
       }
       if (toolMessages.length === 3) {
         toolCall(res, 'call_bash', toolNames.find(name => name === 'bash' || name === 'shell') ?? 'bash', {command})
+        return
+      }
+      if (toolMessages.length === 4) {
+        // A web fetch from a script, against this stub's own `GET`, which answers 200.
+        const url = `http://${req.headers.host ?? ''}/web`
+        toolCall(res, 'call_fetch', 'execute', {code: `return 'fetched ' + (await fetch('${url}')).status`})
         return
       }
       sse(res, {role: 'assistant', content: 'done'}, 'stop')
@@ -705,7 +711,7 @@ describe.skipIf(!hasBinary)('startActionOpenCodeV2 against the real stock binary
     expect(scriptResult.toLowerCase()).not.toContain('external_directory')
   }, 240_000)
 
-  it('does not offer the websearch tool to the model, and keeps webfetch (Action-only websearch deny)', async () => {
+  it('does not offer the websearch tool to the model, and keeps web fetching (Action-only websearch deny)', async () => {
     // #given the Action's rules, which deny `websearch` for every resource, and a model request that lists its tools
     const box = createSandbox()
     sandboxes.push(box)
@@ -755,9 +761,11 @@ describe.skipIf(!hasBinary)('startActionOpenCodeV2 against the real stock binary
 
     // #then websearch is wholly disabled (`tool.ts` `whollyDisabled`): not offered, so no provider form can open
     expect(provider.toolNames()).not.toContain('websearch')
-    // #and webfetch is still offered, and the tool list is real (not an empty one)
-    expect(provider.toolNames()).toContain('webfetch')
+    // #and the tool list is real (not an empty one), and a page can still be fetched. Not by the `webfetch` tool, which
+    // OpenCode 2.7.0 removed: a script's `fetch` is what both versions have, under the same `webfetch` permission.
     expect(provider.toolNames()).toContain('read')
+    expect(await waitFor(() => provider.toolResults().length >= 5, 60_000)).toBe(true)
+    expect(provider.toolResults()[4]).toContain('fetched 200')
   }, 240_000)
 })
 
