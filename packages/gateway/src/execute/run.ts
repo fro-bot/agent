@@ -2609,9 +2609,9 @@ const AT_CAPACITY_REPLY = 'fro-bot is at capacity right now — please try again
  * 1. Empty-prompt guard — returns `{accepted:false,'empty-prompt'}` before any admission.
  * 2. Decide disposition FIRST (without admitting):
  *    - `'cap'` (no slot, no run and nothing waiting for the channel) → capacity reply, return
- *      `{accepted:false,'cap'}`, NO createRun. A request that got past this is never refused for capacity later: when
- *      its channel's run ends during admission and another channel takes the slot, it waits in its line for the next
- *      one (`startWaiting`).
+ *      `{accepted:false,'cap'}`, NO createRun. A request that got past this, or whose prompt is already posted (one
+ *      that tried to join a waiting turn), is never refused for capacity: with no slot it waits in its line for the
+ *      next one (`startWaiting`).
  * 3. For accepted dispositions (queued or immediate), run the fail-closed admission block:
  *    `createRun(PENDING)` → `runIndex.register` → `notifyObserver(PENDING)`.
  *    If anything after `createRun` throws, terminalize to FAILED before propagating.
@@ -2686,10 +2686,14 @@ async function admit(
   }
 
   // A message for a thread that already waits becomes part of that turn: no new record, no new place in the line.
+  let posted = false
   if (canJoinWaiting(queue, channelId, request)) {
     // A request that has something to post does so first. Nothing is joined or recorded when that fails.
     if ((await openThread(request, repo, logger)) === null) return {accepted: false, reason: 'thread-unavailable'}
-    // The turn may have started meanwhile: then this is a turn of its own, admitted below.
+    // The turn may have started meanwhile: then this is a turn of its own, admitted below. With its prompt in the
+    // thread it is no longer refused for room. The line has some: admissions are one at a time per channel, so the
+    // line has only shrunk since the turn was seen in it.
+    posted = true
     const joinedRunId = joinWaiting(queue, channelId, request)
     if (joinedRunId !== undefined) {
       await request.replySink.send('source', {content: JOINED_REPLY})
@@ -2710,7 +2714,8 @@ async function admit(
   // Only consult tryAcquire when there is no pending work (FIFO gate takes priority).
   const slotResult = hasPending === false ? concurrency.tryAcquire(channelId) : 'busy'
 
-  if (slotResult === 'cap') {
+  // With no slot, a posted request waits in its line, where the next freed slot finds it.
+  if (slotResult === 'cap' && !posted) {
     // Hard capacity reject — non-admitted, no createRun.
     await request.replySink.send('source', {content: AT_CAPACITY_REPLY})
     return {accepted: false, reason: 'cap'}

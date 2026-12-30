@@ -220,6 +220,27 @@ function holdSend(thread: {send: (options: {content?: string}) => Promise<unknow
   return {release: () => gate.resolve(), asked: async () => vi.waitFor(() => expect(send).toHaveBeenCalled())}
 }
 
+/** One slot: a turn waits in `thread`, and a second prompt for it is held in its send. */
+async function holdingAJoin(queued: (launch: Awaited<ReturnType<typeof setup>>['launch']) => Promise<unknown>[]) {
+  const gateway = await setup({cap: 1})
+  const {discord, launch, turns, started} = gateway
+  const thread = discord.addThread()
+  await launch('busy')
+  await started(1)
+  await launch('first thing', thread.id)
+  for (const request of queued(launch)) await request
+  const held = holdSend(thread)
+  const joining = launch('and this', thread.id)
+  await held.asked()
+  /** The waiting turn starts, so the held prompt has nothing left to join. */
+  const startTheTarget = async () => {
+    turns[0]?.finish()
+    await started(2)
+  }
+  const posted = () => thread.sent.filter(content => content.endsWith('and this')).length
+  return {...gateway, thread, held, joining, startTheTarget, posted}
+}
+
 const NO_ROOM = {accepted: false, reason: 'cap'}
 const UNAVAILABLE = {accepted: false, reason: 'thread-unavailable'}
 
@@ -379,6 +400,71 @@ describe('the prompt in a thread that has no session yet', () => {
     await finishAll()
     expect(turns).toHaveLength(3)
     expect(thread.sent.filter(content => content.endsWith('and this'))).toHaveLength(1)
+  })
+
+  it('waits for a slot when the turn it meant to join ran and another channel took it', async () => {
+    // #given
+    const {deps, launch, turns, started, finishAll, otherChannel, held, joining, startTheTarget, posted} =
+      await holdingAJoin(() => [])
+    await startTheTarget()
+    turns[1]?.finish()
+    await vi.waitFor(() => expect(deps.concurrency.activeCount()).toBe(0))
+    await launch('elsewhere', undefined, otherChannel())
+    await started(3)
+
+    // #when
+    held.release()
+    const joined = await joining
+
+    // #then accepted, its prompt posted once
+    expect(joined.admission).toEqual({accepted: true, runId: joined.runId})
+    expect(posted()).toBe(1)
+
+    // #and it runs when the slot frees up
+    turns[2]?.finish()
+    await started(4)
+    expect(turns[3]?.prompt).toContain('and this')
+    await finishAll()
+  })
+
+  it('is accepted behind a full line when the turn it meant to join starts', async () => {
+    // #given the line holds its five, the thread's turn first
+    const {turns, finishAll, held, joining, startTheTarget, posted} = await holdingAJoin(launch =>
+      ['2', '3', '4', '5'].map(async prompt => launch(prompt)),
+    )
+    await startTheTarget()
+
+    // #when
+    held.release()
+    const joined = await joining
+
+    // #then the place the target left is its own
+    expect(joined.admission).toEqual({accepted: true, runId: joined.runId})
+    expect(posted()).toBe(1)
+    await finishAll()
+    expect(turns).toHaveLength(7)
+  })
+
+  it('is still dropped by a cancel made while its prompt was being sent', async () => {
+    // #given the slot is gone too
+    const {deps, store, launch, turns, started, finishAll, otherChannel, held, joining, startTheTarget, posted} =
+      await holdingAJoin(() => [])
+    await startTheTarget()
+    await cancel(deps, store.records()[1]?.run_id ?? '')
+    await vi.waitFor(() => expect(deps.concurrency.activeCount()).toBe(0))
+    await launch('elsewhere', undefined, otherChannel())
+    await started(3)
+
+    // #when
+    held.release()
+    const joined = await joining
+
+    // #then its record is closed and it never runs
+    expect(joined.admission).toEqual({accepted: true, runId: joined.runId})
+    expect(store.records().find(record => record.run_id === joined.runId)?.phase).toBe('CANCELLED')
+    expect(posted()).toBe(1)
+    await finishAll()
+    expect(turns).toHaveLength(3)
   })
 
   it('shows the web what the thread is told about its history', async () => {
