@@ -16,7 +16,7 @@ jobs:
     permissions:
       contents: read
       issues: write
-    uses: marcusrbrown/systematic/.github/workflows/connect.yaml@fb1032a35b02db2aff6f6c1862e92bd2cb0a5fdb # v3.46.1
+    uses: marcusrbrown/systematic/.github/workflows/connect.yaml@875c54b60a4e52c7727b2f209c8e251033ea7fb8 # v3.47.0
     with:
       projects: ${{ vars.FRO_BOT_CONNECT_PROJECTS }}
       parent-model: ${{ vars.FRO_BOT_MODEL }}
