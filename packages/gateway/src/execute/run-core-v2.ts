@@ -186,17 +186,12 @@ export interface RunCoreV2Params {
 // Pure helpers
 // ---------------------------------------------------------------------------
 
-/** The names the Discord tool renderer knows: V2 `shell` is V1 `bash`, V2 `subagent` is V1 `task`. */
+/** The names the Discord tool renderer knows: `shell` is its `bash`, `subagent` its `task`, `patch` its `apply_patch`. */
 function rendererToolName(name: string): string {
   if (name === 'shell') return 'bash'
   if (name === 'subagent') return 'task'
+  if (name === 'patch') return 'apply_patch'
   return name
-}
-
-function titleFromInput(input: Readonly<Record<string, unknown>> | null): string | undefined {
-  const title = input?.title
-  if (typeof title === 'string' && title.length > 0) return title
-  return undefined
 }
 
 /**
@@ -893,8 +888,6 @@ export async function runOpenCodeCoreV2(params: RunCoreV2Params): Promise<void> 
           tool: inner.tool,
           state: {
             ...(inner.input === null ? {} : {input: {...inner.input}}),
-            // The generic renderer prints a call's input alone; the title is what says which tool ran.
-            title: inner.tool,
             status: inner.status === 'error' ? 'error' : 'completed',
           },
         },
@@ -1022,13 +1015,11 @@ export async function runOpenCodeCoreV2(params: RunCoreV2Params): Promise<void> 
                 ledger.release(shellLedgerKey(callShellId))
               }
             }
-            const title = titleFromInput(info?.input ?? null)
             appendToolSummary(
               {
                 tool: rendererToolName(name),
                 state: {
                   ...(info?.input === null || info?.input === undefined ? {} : {input: {...info.input}}),
-                  ...(title === undefined ? {} : {title}),
                   status: event.outcome === 'failed' ? 'error' : 'completed',
                 },
               },
