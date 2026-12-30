@@ -2665,6 +2665,12 @@ export async function launchWork(request: LaunchWorkRequest, deps: RunMentionDep
   return admission
 }
 
+/** Not taken up because the gateway is stopping: the sender is told, in the thread once the request has one. */
+async function refuseForShutdown(request: LaunchWorkRequest): Promise<LaunchAdmission> {
+  await request.replySink.send('source', {content: UNRUN_NOTE})
+  return {accepted: false, reason: 'shutting-down'}
+}
+
 /** Admit a request: join it to a waiting one, start it, or queue it. */
 async function admit(
   request: LaunchWorkRequest,
@@ -2678,10 +2684,7 @@ async function admit(
   const coordLogger = toRuntimeLogger(logger)
 
   // Once shutdown has begun nothing new is taken up, so the drain's one look at what is in flight misses nothing.
-  if (deps.isShuttingDown?.() === true) {
-    await request.replySink.send('source', {content: UNRUN_NOTE})
-    return {accepted: false, reason: 'shutting-down'}
-  }
+  if (deps.isShuttingDown?.() === true) return refuseForShutdown(request)
 
   // A message for a thread that already waits becomes part of that turn: no new record, no new place in the line.
   let posted = false
@@ -2692,6 +2695,8 @@ async function admit(
     // thread it is no longer refused for room. The line has some: admissions are one at a time per channel, so the
     // line has only shrunk since the turn was seen in it.
     posted = true
+    // Shutdown may have begun while it was posting: a turn joined now would never run.
+    if (deps.isShuttingDown?.() === true) return refuseForShutdown(request)
     const joinedRunId = joinWaiting(queue, channelId, request)
     if (joinedRunId !== undefined) {
       await request.replySink.send('source', {content: JOINED_REPLY})
@@ -2827,7 +2832,7 @@ async function admit(
 
   // Shutdown began while it was being admitted: its run is not started. Nothing is awaited between this look and it.
   if (willBeRefused === false && deps.isShuttingDown?.() === true) {
-    if (slotResult === 'ok') concurrency.release(channelId)
+    if (slotResult === 'ok') releaseSlot(deps, channelId)
     await closeDropped(deps, [task], UNRUN_NOTE)
     return {accepted: false, reason: 'shutting-down'}
   }

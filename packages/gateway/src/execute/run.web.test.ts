@@ -13,6 +13,7 @@ import {makeFakeDiscord} from '../discord/test-helpers.js'
 import {NO_SAVED_SESSION_NOTICE, NOT_STARTED_REPLY} from '../discord/thread-history.js'
 import {createWebThreads} from '../discord/web-threads.js'
 import {createChannelQueue} from './queue.js'
+import {UNRUN_NOTE} from './recovery.js'
 import {abortRegistry} from './abort-registry.js'
 import {makeStoredRuns} from './stored-runs.fixture.js'
 /* eslint-enable perfectionist/sort-imports */
@@ -23,7 +24,7 @@ import {makeStoredRuns} from './stored-runs.fixture.js'
 
 let drain: () => Promise<unknown> = async () => {}
 
-async function setup(options: {cap?: number} = {}) {
+async function setup(options: {cap?: number; isShuttingDown?: () => boolean} = {}) {
   const actual = await vi.importActual<typeof import('@fro-bot/runtime')>('@fro-bot/runtime')
   setupHappyPath()
   vi.mocked(promptModule.buildDiscordPrompt).mockImplementation(({messageText}) => messageText)
@@ -65,6 +66,7 @@ async function setup(options: {cap?: number} = {}) {
   const deps = makeDeps({
     coordinationConfig: store.config,
     concurrency: createConcurrencyRegistry(options.cap ?? 2),
+    ...(options.isShuttingDown === undefined ? {} : {isShuttingDown: options.isShuttingDown}),
     queue: createChannelQueue(),
     // The fake Discord's bot.
     botUserId: 'bot',
@@ -222,7 +224,8 @@ function holdSend(thread: {send: (options: {content?: string}) => Promise<unknow
 
 /** One slot: a turn waits in `thread`, and a second prompt for it is held in its send. */
 async function holdingAJoin(queued: (launch: Awaited<ReturnType<typeof setup>>['launch']) => Promise<unknown>[]) {
-  const gateway = await setup({cap: 1})
+  const shutdown = {begun: false}
+  const gateway = await setup({cap: 1, isShuttingDown: () => shutdown.begun})
   const {discord, launch, turns, started} = gateway
   const thread = discord.addThread()
   await launch('busy')
@@ -238,7 +241,7 @@ async function holdingAJoin(queued: (launch: Awaited<ReturnType<typeof setup>>['
     await started(2)
   }
   const posted = () => thread.sent.filter(content => content.endsWith('and this')).length
-  return {...gateway, thread, held, joining, startTheTarget, posted}
+  return {...gateway, shutdown, thread, held, joining, startTheTarget, posted}
 }
 
 const NO_ROOM = {accepted: false, reason: 'cap'}
@@ -551,5 +554,72 @@ describe('a long prompt that fails halfway', () => {
     // #then both parts are there, once
     const parts = (await posted()).filter(content => content.startsWith('**octocat**'))
     expect(parts).toHaveLength(2)
+  })
+})
+
+/** The admissions that begin in `act`, which the shutdown drain waits for. */
+async function admissionsBegunBy(act: () => unknown) {
+  const {getInFlightRuns} = await import('./run.js')
+  const before = new Set(getInFlightRuns())
+  await act()
+  const begun = [...getInFlightRuns()].filter(entry => !before.has(entry))
+  const state = {done: false}
+  const drained = Promise.all(begun).then(() => {
+    state.done = true
+  })
+  await new Promise(resolve => setTimeout(resolve, 10))
+  return {begun: begun.length, state, drained}
+}
+
+describe('shutdown begins after a web prompt is posted', () => {
+  it('closes the record, says so in the thread and starts nothing, and the drain waits from the thread on', async () => {
+    // #given a launch whose thread and prompt are posted, its record still being written
+    let shuttingDown = false
+    const {deps, store, discord, launch, turns} = await setup({isShuttingDown: () => shuttingDown})
+    const actual = await vi.importActual<typeof import('@fro-bot/runtime')>('@fro-bot/runtime')
+    const written = Promise.withResolvers<void>()
+    mockRuntime.createRun.mockImplementationOnce(async (...args: Parameters<typeof actual.createRun>) => {
+      await written.promise
+      return actual.createRun(...args)
+    })
+    let launching: ReturnType<typeof launch> | undefined
+    const drain = await admissionsBegunBy(async () => {
+      launching = launch('fix it')
+      await vi.waitFor(() => expect(mockRuntime.createRun).toHaveBeenCalled())
+    })
+
+    // #when
+    shuttingDown = true
+    expect(drain).toMatchObject({begun: 1, state: {done: false}})
+    written.resolve()
+    await drain.drained
+    const launched = await launching
+
+    // #then
+    expect(launched?.admission).toEqual({accepted: false, reason: 'shutting-down'})
+    expect(discord.threads.get(launched?.threadId ?? '')?.sent).toEqual([
+      expect.stringContaining('fix it') as unknown,
+      UNRUN_NOTE,
+    ])
+    expect(store.records().map(record => record.phase)).toEqual(['CANCELLED'])
+    expect(turns).toHaveLength(0)
+    expect(deps.concurrency.activeCount()).toBe(0)
+  })
+
+  it('joins nothing with a prompt posted to join a waiting turn, and says so in the thread', async () => {
+    // #given the prompt is still being sent
+    const {store, shutdown, thread, held, joining, posted} = await holdingAJoin(() => [])
+    const records = store.records().length
+
+    // #when
+    shutdown.begun = true
+    held.release()
+    const joined = await joining
+
+    // #then
+    expect(joined.admission).toEqual({accepted: false, reason: 'shutting-down'})
+    expect(posted()).toBe(1)
+    expect(thread.sent.at(-1)).toBe(UNRUN_NOTE)
+    expect(store.records()).toHaveLength(records)
   })
 })

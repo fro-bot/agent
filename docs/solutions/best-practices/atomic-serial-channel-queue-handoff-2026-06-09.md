@@ -53,6 +53,10 @@ queued task and start it on the same slot. Only `release()` when the queue is em
 There is never a moment where `tryAcquire` could return `ok` for a channel that still has
 handing-off work.
 
+A freed slot is also offered to the longest-waiting task of a channel with no run (`releaseSlot` in
+`execute/run.ts`): a channel can have work waiting and nothing running, when its run ended while the next request
+was still being admitted and another channel took the slot. Every place that gives a slot up goes through it.
+
 ```typescript
 // startRun outer finally
 } finally {
@@ -82,7 +86,7 @@ if (queue.pendingCount(channelId) > 0) {
   await ackEnqueueResult(message, queue.enqueue(channelId, task))
   return
 }
-// ... only now consult tryAcquire(): 'ok' runs, 'busy' enqueues, 'cap' is terminal
+// ... only now consult tryAcquire(): 'ok' runs, 'busy' enqueues, 'cap' refuses a request that has posted nothing
 ```
 
 ### Rule 3 — Honest graceful shutdown for an in-memory queue (the load-bearing rule)

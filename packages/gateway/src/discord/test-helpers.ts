@@ -66,6 +66,18 @@ export function makeFakeDiscord(channelId: string) {
     const id = init.id ?? String(1_000_000_000_000_000_000n + BigInt(++nextId))
     const history = (init.history ?? []).map((message, index) => asMessage(message, snowflakeAt(index + 1)))
     let posted = history.length
+    // What is posted is part of the thread's history from then on.
+    const post = async (options: {readonly content?: string; readonly flags?: number}) => {
+      sent.push(options.content ?? '')
+      const id = snowflakeAt(++posted)
+      history.push(asMessage({content: options.content ?? '', bot: true, flags: options.flags}, id))
+      const remove = async () => {
+        const at = history.findIndex(message => message.id === id)
+        if (at !== -1) history.splice(at, 1)
+      }
+      // A reply to a message lands in its channel.
+      return {id, react: async () => {}, edit: async () => {}, delete: remove, reply: post}
+    }
     const thread = {
       id,
       name: init.name ?? 'a thread',
@@ -83,17 +95,7 @@ export function makeFakeDiscord(channelId: string) {
       permissionsFor: () =>
         new PermissionsBitField(init.unreadable === true ? 0n : PermissionFlagsBits.ReadMessageHistory),
       sendTyping: async () => {},
-      // What is sent is part of the thread's history from then on.
-      send: async (options: {readonly content?: string; readonly flags?: number}) => {
-        sent.push(options.content ?? '')
-        const id = snowflakeAt(++posted)
-        history.push(asMessage({content: options.content ?? '', bot: true, flags: options.flags}, id))
-        const remove = async () => {
-          const at = history.findIndex(message => message.id === id)
-          if (at !== -1) history.splice(at, 1)
-        }
-        return {id, react: async () => {}, edit: async () => {}, delete: remove}
-      },
+      send: post,
       messages: {
         // Newest first, as Discord returns them.
         fetch: async ({limit, before}: {limit: number; before?: string}) => {
