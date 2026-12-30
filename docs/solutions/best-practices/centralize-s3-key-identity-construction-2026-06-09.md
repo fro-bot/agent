@@ -1,6 +1,7 @@
 ---
 title: Centralize resource-key/identity construction to prevent silent cross-signal drift
 date: 2026-06-09
+last_updated: 2026-12-29
 category: best-practices
 module: runtime
 problem_type: best_practice
@@ -74,10 +75,8 @@ The run-state builder **requires** the identity as a parameter, so a caller cann
 fall back to the lock identity. Locks and run-state can never share the wrong segment.
 
 ```typescript
-async function readRunStateByRunId(config, repo, identity, runId) {
-  const key = getRunKey(config, identity, repo, runId) // identity threaded, not hardcoded
-  // …
-}
+// lock-audit.ts, inside collectHolderEvidence: the identity is the old holder's, read from the lock record
+const key = getRunKey(config, holder.holder_id, repo, holder.run_id)
 ```
 
 ### 3. Pin the exact key in a regression test — assert the string, not mock call order
@@ -85,8 +84,9 @@ async function readRunStateByRunId(config, repo, identity, runId) {
 The bug slipped because the test mocked `getObject` positionally and never inspected the key.
 
 ```typescript
-it('run-state key uses the gateway identity segment, NOT the coordination identity', async () => {
-  await forceReleaseStaleLock(config, 'owner/repo', 'discord-gateway', logger)
+it('run-state key uses the holder identity segment, NOT the coordination identity', async () => {
+  // the lock fixture has holder_id: 'discord-gateway' and run_id: 'run-42'
+  await forceReleaseStaleLock(config, 'owner/repo', logger, {confirmExpiredHolder: clearConfirmation})
   const runStateKey = getObject.mock.calls[1][0] as string
   expect(runStateKey).toContain('/discord-gateway/')   // correct identity
   expect(runStateKey).toContain('/runs/run-42.json')   // correct path
@@ -110,9 +110,9 @@ testability does not require bypassing that boundary — inject the *wrapped* ef
 
 ```typescript
 // runtime-effect.ts — the single import boundary
-export const forceReleaseStaleLockEffect = (config, repo, identity, logger) =>
+export const forceReleaseStaleLockEffect = (config, repo, logger, confirmExpiredHolder) =>
   Effect.tryPromise({
-    try: async () => forceReleaseStaleLock(config, repo, identity, logger),
+    try: async () => forceReleaseStaleLock(config, repo, logger, {confirmExpiredHolder}),
     catch: error => (error instanceof Error ? error : new Error(String(error))),
   }).pipe(Effect.flatMap(r => (r.success === true ? Effect.succeed(r.data) : Effect.fail(r.error))))
 ```
