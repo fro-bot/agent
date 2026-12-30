@@ -1835,6 +1835,40 @@ describe('parseModelInput', () => {
     })
   })
 
+  it('splits the variant off at the first "#" after the first "/"', () => {
+    // #given a model id that contains "/" followed by a variant
+    const input = ' openai/gpt-4/turbo#xhigh '
+
+    // #when
+    const result = parseModelInput(input)
+
+    // #then
+    expect(result).toStrictEqual({providerID: 'openai', modelID: 'gpt-4/turbo', variant: 'xhigh'})
+  })
+
+  it('omits the variant key for a plain value', () => {
+    // #given / #when
+    const result = parseModelInput('anthropic/m')
+
+    // #then
+    expect(result).toStrictEqual({providerID: 'anthropic', modelID: 'm'})
+  })
+
+  it.each([
+    ['anthropic/m#', 'Variant cannot be empty'],
+    ['anthropic/m#a#b', 'Only one "#"'],
+    ['anthropic/m##', 'Only one "#"'],
+    ['anthropic/#v', 'Model ID cannot be empty'],
+    ['anthro#pic/m', 'Provider cannot contain "#"'],
+  ])('rejects %s and names the input', (input, reason) => {
+    // #given / #when
+    const parse = () => parseModelInput(input)
+
+    // #then
+    expect(parse).toThrow('Invalid model format in input "model"')
+    expect(parse).toThrow(reason)
+  })
+
   it('throws error for input without slash', () => {
     expect(() => parseModelInput('no-slash')).toThrow('Invalid model format')
     expect(() => parseModelInput('no-slash')).toThrow('provider/model')

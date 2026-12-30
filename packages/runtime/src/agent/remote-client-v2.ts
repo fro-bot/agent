@@ -203,10 +203,11 @@ function readInboxItemMeta(item: unknown): V2InboxItemMeta | null {
   }
 }
 
-/** A model as the Action config names it. V2 takes `{id, providerID}` on the wire. */
+/** A model as the Action config names it. V2 takes `{id, providerID, variant?}` on the wire. */
 export interface V2ModelRef {
   readonly providerID: string
   readonly modelID: string
+  readonly variant?: string
 }
 
 /** A file input of a prompt (`PromptInput.FileAttachment`): the server reads the `file:` URI itself. */
@@ -215,8 +216,12 @@ export interface V2PromptFile {
   readonly name?: string
 }
 
-function toWireModel(model: V2ModelRef): {readonly id: string; readonly providerID: string} {
-  return {id: model.modelID, providerID: model.providerID}
+function toWireModel(model: V2ModelRef): {readonly id: string; readonly providerID: string; readonly variant?: string} {
+  return {
+    id: model.modelID,
+    providerID: model.providerID,
+    ...(model.variant === undefined ? {} : {variant: model.variant}),
+  }
 }
 
 export interface RemoteOpenCodeV2Client {

@@ -138,6 +138,34 @@ test('model rejected when modelID contains control character', () => {
   assert.ok(result.error.includes('control characters'), `got: ${result.error}`)
 })
 
+// The same table as parseModelInput in src/harness/config/inputs.test.ts.
+for (const [input, written] of [
+  ['anthropic/m', 'anthropic/m'],
+  ['anthropic/m#xhigh', 'anthropic/m#xhigh'],
+  [' openai / gpt-4/turbo # xhigh ', 'openai/gpt-4/turbo#xhigh'],
+]) {
+  test(`model ${JSON.stringify(input)} is written to the top level and the default agent`, () => {
+    const result = mergeConfig(BASE, '', input)
+    assert.ok(result.ok, result.error)
+    assert.equal(result.config.model, written)
+    assert.equal(result.config.agents.build.model, written)
+  })
+}
+
+for (const input of ['anthropic/m#', 'anthropic/m#a#b', 'anthropic/m##', 'anthropic/#v', 'anthro#pic/m']) {
+  test(`model ${JSON.stringify(input)} is rejected`, () => {
+    const result = mergeConfig(BASE, '', input)
+    assert.equal(result.ok, false)
+    assert.ok(result.error.includes('WORKSPACE_OPENCODE_MODEL'), `got: ${result.error}`)
+  })
+}
+
+test('model rejected when the variant contains a control character', () => {
+  const result = mergeConfig(BASE, '', 'anthropic/m#x\u0001y')
+  assert.equal(result.ok, false)
+  assert.ok(result.error.includes('control characters'), `got: ${result.error}`)
+})
+
 test('non-array plugin overlay (string) cannot replace plugin array', () => {
   const overlay = JSON.stringify({plugin: 'evil-plugin'})
   const result = mergeConfig(BASE, overlay, '')

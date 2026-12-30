@@ -1094,6 +1094,24 @@ describe('createRemoteOpenCodeV2Client', () => {
       })
     })
 
+    it('sends the model variant in the model reference of a new session', async () => {
+      // #given
+      const {fetch, requests} = makeFetch(() => json(200, {data: {id: 'ses_1'}}))
+      const client = createRemoteOpenCodeV2Client({baseUrl: 'http://w', fetch})
+
+      // #when
+      await client.createSession({
+        directory: '/d',
+        model: {providerID: 'anthropic', modelID: 'claude-x', variant: 'xhigh'},
+      })
+
+      // #then
+      expect(requests[0]?.body).toEqual({
+        location: {directory: '/d'},
+        model: {id: 'claude-x', providerID: 'anthropic', variant: 'xhigh'},
+      })
+    })
+
     it('sends prompt files as uri and name', async () => {
       // #given
       const {fetch, requests} = makeFetch(() => json(200, {data: {}}))
