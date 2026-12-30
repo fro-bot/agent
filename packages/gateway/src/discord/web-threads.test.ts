@@ -195,6 +195,14 @@ describe('formatWebPrompt', () => {
     expect(parts('x'.repeat(room + 5))).toEqual(['x'.repeat(room), 'x'.repeat(5)])
   })
 
+  it('never splits an emoji between two messages', () => {
+    // #given an emoji whose halves are on either side of the limit
+    const prompt = `${'x'.repeat(room - 1)}😀${'y'.repeat(5)}`
+
+    // #when / #then
+    expect(parts(prompt)).toEqual(['x'.repeat(room - 1), `😀${'y'.repeat(5)}`])
+  })
+
   it('keeps blank lines and indentation around a split with no line break to use', () => {
     // #given a long run with indentation just before the limit
     const prompt = `${'x'.repeat(100)}\n\n        ${'y'.repeat(room)}`

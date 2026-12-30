@@ -30,7 +30,9 @@ export function formatWebPrompt(login: string, prompt: string): readonly string[
     const useful = (at: number): boolean => at > limit / 2
     const newline = rest.lastIndexOf('\n', limit)
     const breakAt = useful(newline) ? newline : rest.lastIndexOf(' ', limit)
-    const end = useful(breakAt) ? breakAt : limit
+    // Mid-word, but never between the halves of a surrogate pair.
+    const hardEnd = /[\uD800-\uDBFF]/.test(rest.charAt(limit - 1)) ? limit - 1 : limit
+    const end = useful(breakAt) ? breakAt : hardEnd
     parts.push(rest.slice(0, end))
     rest = rest.slice(useful(breakAt) ? end + 1 : end)
   }
