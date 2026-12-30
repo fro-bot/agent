@@ -241,7 +241,8 @@ ARG SYSTEMATIC_VERSION=3.47.0
 
 # System packages come from the base image's Alpine 3.24 branch and are not
 # pinned: the branch index drops older versions, so exact pins would break the
-# build. The base image stays digest-pinned.
+# build. The base image stays digest-pinned, so its own BusyBox and OpenSSL are
+# upgraded here to the branch's current builds: agent commands run in them.
 #   git            — clone.ts runs `git clone` via execFile
 #   ca-certificates — entrypoint runs update-ca-certificates to trust the mitmproxy CA
 #   libgcc/libstdc++/ripgrep — required by the opencode musl binary (matches OpenCode's own image)
@@ -265,6 +266,7 @@ RUN apk add --no-cache \
       curl \
       setpriv \
       tini \
+    && apk upgrade --no-cache busybox busybox-binsh ssl_client libcrypto3 libssl3 \
     && /sbin/tini --version
 
 # Package managers for agent tasks: Bun (the binary `build-deps` verified) and npm 12. The base's bundled npm 11,
