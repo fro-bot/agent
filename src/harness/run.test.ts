@@ -2,7 +2,13 @@ import type {OpenCodeV2ServerHandle, OwnershipLedger} from '@fro-bot/runtime'
 import type {LeaseController} from './phases/acquire-lock.js'
 import type {BootstrapPhaseResult} from './phases/bootstrap.js'
 import type {RoutingPhaseResult} from './phases/routing.js'
-import {beforeEach, describe, expect, it, vi} from 'vitest'
+import type {SandboxLifecycle, SandboxReleaseResult} from './phases/sandbox-lifecycle.js'
+import {Buffer} from 'node:buffer'
+import * as fs from 'node:fs/promises'
+import * as os from 'node:os'
+import * as path from 'node:path'
+import * as core from '@actions/core'
+import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest'
 import {createLogger} from '../shared/logger.js'
 import {setActionOutputs, setUsageOutputs} from './config/outputs.js'
 import {run} from './run.js'
@@ -11,6 +17,7 @@ vi.mock('@actions/core', () => ({
   getInput: vi.fn(() => ''),
   saveState: vi.fn(),
   setFailed: vi.fn(),
+  warning: vi.fn(),
 }))
 
 vi.mock('../features/agent/index.js', () => ({
@@ -95,6 +102,13 @@ vi.mock('./phases/execute.js', () => ({
   computeDrainDeadlineMs: vi.fn(() => 60_000),
   runExecute: vi.fn(),
   resolveRequestedOutputModeState: vi.fn(() => 'omitted'),
+}))
+
+// The discarded-edits check runs for real against this adapter, so a test decides what git says.
+const gitMock = vi.hoisted(() => ({execWithTimeout: vi.fn()}))
+
+vi.mock('../services/setup/adapters.js', () => ({
+  createExecAdapter: vi.fn(() => ({exec: vi.fn(), getExecOutput: vi.fn(), execWithTimeout: gitMock.execWithTimeout})),
 }))
 
 vi.mock('./phases/finalize.js', () => ({
@@ -1463,5 +1477,153 @@ describe('object-store read outcome reaches cleanup', () => {
 
     // #then the save's upload is `ifNoneMatch: '*'`
     expect(options?.objectStoreBase).toEqual({kind: 'empty'})
+  })
+})
+
+/** The mocked execution calls the hook the real one calls just before the agent starts. */
+async function arrangeAgentHook(overrides?: Parameters<typeof mockHappyPathThrough>[0]) {
+  const mocked = await mockHappyPathThrough(overrides)
+  const {runExecute} = await import('./phases/execute.js')
+  const resolved = await vi.mocked(runExecute)(...([] as unknown as Parameters<typeof runExecute>))
+  vi.mocked(runExecute).mockClear()
+  vi.mocked(runExecute).mockImplementation(async (...args) => {
+    await args[7]?.({requested: 'omitted', resolved: 'working-dir'})
+    return resolved
+  })
+  return mocked
+}
+
+describe('discarded edits warning (src/harness/run.ts)', () => {
+  let workspace: string
+
+  beforeEach(async () => {
+    vi.clearAllMocks()
+    gitMock.execWithTimeout.mockReset()
+    workspace = await fs.mkdtemp(path.join(os.tmpdir(), 'run-discarded-edits-'))
+    await fs.mkdir(path.join(workspace, '.git'))
+    vi.stubEnv('GITHUB_WORKSPACE', workspace)
+  })
+
+  afterEach(async () => {
+    vi.unstubAllEnvs()
+    await fs.rm(workspace, {recursive: true, force: true})
+  })
+
+  /** Answers the next git calls in order: a `status` listing, an exit code with no output, or a timeout. */
+  function gitAnswers(...answers: (string | number)[]): void {
+    for (const answer of answers) {
+      gitMock.execWithTimeout.mockImplementationOnce(
+        async (_command: string, _args: string[], _timeout: number, options: GitOptions) => {
+          if (answer === 'timed-out') return answer
+          if (typeof answer === 'number') return answer
+          options.listeners.stdout(Buffer.from(answer))
+          return 0
+        },
+      )
+    }
+  }
+
+  interface GitOptions {
+    readonly listeners: {readonly stdout: (data: Buffer) => void}
+  }
+
+  it('warns once, after cleanup, and leaves the result alone', async () => {
+    // #given a clean baseline and one new file after the agent
+    const {setInvocationOutcomeOutput} = await arrangeAgentHook()
+    const {runCleanup} = await import('./phases/cleanup.js')
+    gitAnswers('', '?? new.txt\0')
+
+    // #when
+    const exitCode = await run()
+
+    // #then
+    expect(exitCode).toBe(0)
+    expect(vi.mocked(setInvocationOutcomeOutput)).toHaveBeenCalledWith('succeeded')
+    expect(vi.mocked(core.warning)).toHaveBeenCalledTimes(1)
+    expect(vi.mocked(core.warning).mock.calls[0]?.[0]).toContain('1 file: "new.txt"')
+    expect(gitMock.execWithTimeout.mock.invocationCallOrder[1]).toBeGreaterThan(
+      vi.mocked(runCleanup).mock.invocationCallOrder[0] ?? Number.POSITIVE_INFINITY,
+    )
+  })
+
+  it('still warns when the run failed, and the run stays failed', async () => {
+    const {setInvocationOutcomeOutput} = await arrangeAgentHook({executionSuccess: false})
+    gitAnswers('', '?? new.txt\0')
+
+    const exitCode = await run()
+
+    expect(exitCode).toBe(1)
+    expect(vi.mocked(setInvocationOutcomeOutput)).toHaveBeenCalledWith('failed')
+    expect(vi.mocked(core.warning)).toHaveBeenCalledTimes(1)
+  })
+
+  it.each([
+    ['fails on the first read', [128]],
+    ['fails on the second read', ['', 128]],
+    ['times out on the first read', ['timed-out']],
+    ['times out on the second read', ['', 'timed-out']],
+  ])('does not change the run result when git %s', async (_name, answers) => {
+    const {setInvocationOutcomeOutput} = await arrangeAgentHook()
+    gitAnswers(...answers)
+
+    const exitCode = await run()
+
+    expect(exitCode).toBe(0)
+    expect(vi.mocked(setInvocationOutcomeOutput)).toHaveBeenCalledWith('succeeded')
+    expect(vi.mocked(core.setFailed)).not.toHaveBeenCalled()
+    expect(gitMock.execWithTimeout).toHaveBeenCalledTimes(answers.length)
+  })
+
+  /** An isolated run whose sandbox take-back ends as `outcome`, with a clean baseline and one new file after the agent. */
+  async function arrangeIsolated(outcome: SandboxReleaseResult) {
+    const mocked = await arrangeAgentHook()
+    const {runBootstrap} = await import('./phases/bootstrap.js')
+    const {runCacheRestore} = await import('./phases/cache-restore.js')
+    const bootstrap = createBootstrap()
+    vi.mocked(runBootstrap).mockResolvedValue({...bootstrap, inputs: {...bootstrap.inputs, isolateAgent: true}})
+    const release = vi.fn(async () => outcome)
+    const cacheRestore = await vi.mocked(runCacheRestore)(...([] as unknown as Parameters<typeof runCacheRestore>))
+    if (cacheRestore === null) throw new Error('the happy path restores a server')
+    vi.mocked(runCacheRestore).mockResolvedValue({
+      ...cacheRestore,
+      sandbox: {prepare: vi.fn(), launch: vi.fn(), release} as unknown as SandboxLifecycle,
+    })
+    // No log snapshot: a CI runner sets RUNNER_TEMP, and this run has no sandbox logs to copy.
+    vi.stubEnv('RUNNER_TEMP', '')
+    gitAnswers('', '?? new.txt\0')
+    return {...mocked, release}
+  }
+
+  it('runs no git and stays quiet after an unsafe sandbox take-back', async () => {
+    // #given edits the warning would name, and a take-back that leaves the checkout untrusted
+    const {release} = await arrangeIsolated({stop: 'stopped', restore: 'unsafe', reason: 'ancestor /x is a symlink'})
+
+    // #when
+    const exitCode = await run()
+
+    // #then the only git call is the baseline, from before the take-back
+    expect(exitCode).toBe(1)
+    expect(vi.mocked(core.setFailed)).toHaveBeenCalledWith(expect.stringContaining('ancestor /x is a symlink'))
+    expect(release).toHaveBeenCalledTimes(1)
+    expect(gitMock.execWithTimeout).toHaveBeenCalledTimes(1)
+    expect(gitMock.execWithTimeout.mock.invocationCallOrder[0]).toBeLessThan(release.mock.invocationCallOrder[0] ?? 0)
+    expect(vi.mocked(core.warning)).not.toHaveBeenCalled()
+  })
+
+  it('warns on an isolated run whose take-back restored the checkout', async () => {
+    // #given the same edits, and a clean take-back
+    const {release} = await arrangeIsolated({stop: 'stopped', restore: 'restored'})
+
+    // #when
+    const exitCode = await run()
+
+    // #then the second read happens after the take-back
+    expect(exitCode).toBe(0)
+    expect(gitMock.execWithTimeout).toHaveBeenCalledTimes(2)
+    expect(gitMock.execWithTimeout.mock.invocationCallOrder[1]).toBeGreaterThan(
+      release.mock.invocationCallOrder[0] ?? Number.POSITIVE_INFINITY,
+    )
+    expect(vi.mocked(core.warning)).toHaveBeenCalledTimes(1)
+    expect(vi.mocked(core.warning).mock.calls[0]?.[0]).toContain('1 file: "new.txt"')
   })
 })

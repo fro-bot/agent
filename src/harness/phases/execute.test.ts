@@ -246,6 +246,19 @@ async function restart(first: AgentResultV2, second: AgentResultV2) {
   return runExecute(createBootstrap(0), createRouting(), createCacheRestore(), createSessionPrep(), createMetrics())
 }
 
+async function runWithHook(beforeAgent: () => Promise<void>): Promise<void> {
+  await runExecute(
+    createBootstrap(1_000),
+    createRouting(),
+    createCacheRestore(),
+    createSessionPrep(),
+    createMetrics(),
+    undefined,
+    undefined,
+    beforeAgent,
+  )
+}
+
 describe('runExecute overflow recovery', () => {
   beforeEach(() => {
     vi.clearAllMocks()
@@ -331,6 +344,43 @@ describe('runExecute overflow recovery', () => {
   afterEach(() => {
     vi.unstubAllEnvs()
     vi.restoreAllMocks()
+  })
+
+  describe('the hook that runs just before the agent starts', () => {
+    it('gets the output-mode state once, before the first execution and not again for a restart', async () => {
+      // #given an overflowing first execution, so the phase starts the agent twice
+      mocks.getInput.mockReturnValue('')
+      mocks.resolveOutputMode.mockReturnValue('working-dir')
+      const order: string[] = []
+      mocks.executeOpenCodeV2
+        .mockImplementationOnce(async () => {
+          order.push('agent')
+          return createAgentResult()
+        })
+        .mockImplementationOnce(async () => {
+          order.push('agent')
+          return createAgentResult({success: true, exitCode: 0, sessionId: 'recovery-session', llmError: null})
+        })
+      const beforeAgent = vi.fn(async () => {
+        order.push('hook')
+      })
+
+      // #when
+      await runWithHook(beforeAgent)
+
+      // #then
+      expect(order).toEqual(['hook', 'agent', 'agent'])
+      expect(beforeAgent).toHaveBeenCalledExactlyOnceWith({requested: 'omitted', resolved: 'working-dir'})
+    })
+
+    it('is not called when no agent runs', async () => {
+      vi.stubEnv('SKIP_AGENT_EXECUTION', 'true')
+      const beforeAgent = vi.fn(async () => {})
+
+      await runWithHook(beforeAgent)
+
+      expect(beforeAgent).not.toHaveBeenCalled()
+    })
   })
 
   it('hands the execution span to every execution it starts, the overflow restart included', async () => {
