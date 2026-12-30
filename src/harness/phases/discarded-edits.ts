@@ -1,7 +1,6 @@
 import type {OutputModeMigrationState} from '@fro-bot/runtime'
 import type {ExecAdapter} from '../../services/setup/types.js'
 import type {Logger} from '../../shared/logger.js'
-import {createHash} from 'node:crypto'
 import * as fs from 'node:fs/promises'
 import * as path from 'node:path'
 import * as core from '@actions/core'
@@ -14,18 +13,17 @@ import {htmlCodeSpans, htmlParagraph, htmlText} from '../../shared/summary-html.
  * Warns when a run that never chose an `output-mode` leaves uncommitted edits behind: `auto` resolves to `working-dir`,
  * which expects a later step to collect them, and without one they vanish with the runner.
  *
- * Each read is one `git status` plus a content hash of every path it lists, so a file that was already dirty and is edited
- * again is seen. It costs a stat walk of the checkout and reading the dirty files, not the whole repository.
+ * Each read is one `git status` and one `lstat` of every path it lists. No file is opened and no link is followed: the
+ * paths belong to the agent. It costs git's walk of the checkout plus that one `lstat` per uncommitted path, whatever the
+ * files' sizes. A file that was already uncommitted before the run and is rewritten with identical content is reported.
  *
  * Nothing here changes the run: every failure is logged and the check is skipped.
  */
 
-/** Time one read of the checkout may take. */
-const READ_BUDGET_MS = 30_000
+/** Time `git status` may take. */
+const GIT_TIMEOUT_MS = 30_000
 /** The same once the run is cancelled: the runner is about to kill the process. */
-const CANCELLED_READ_BUDGET_MS = 2_000
-/** A larger file is compared by size and modification time instead of content. */
-const MAX_HASHED_BYTES = 16 * 1024 * 1024
+const CANCELLED_GIT_TIMEOUT_MS = 2_000
 const MAX_LISTED_PATHS = 10
 const MAX_PATH_CHARS = 200
 
@@ -68,8 +66,6 @@ export function createDiscardedEditsCheck(options: DiscardedEditsCheckOptions): 
         return null
       }
 
-      const budgetMs = isRunCancelled() ? CANCELLED_READ_BUDGET_MS : READ_BUDGET_MS
-      const deadline = Date.now() + budgetMs
       const status = await runTrustedGit(
         execAdapter,
         [
@@ -84,7 +80,7 @@ export function createDiscardedEditsCheck(options: DiscardedEditsCheckOptions): 
           isolated ? '--ignore-submodules=dirty' : '--ignore-submodules=none',
         ],
         workspace,
-        {timeoutMs: budgetMs, requireTimeout: true},
+        {timeoutMs: isRunCancelled() ? CANCELLED_GIT_TIMEOUT_MS : GIT_TIMEOUT_MS, requireTimeout: true},
       )
       if (status.kind !== 'completed') return skip(`git status ${status.kind}`)
       if (status.exitCode !== 0) return skip(`git status exited ${status.exitCode}: ${status.stderr.trim()}`)
@@ -93,9 +89,12 @@ export function createDiscardedEditsCheck(options: DiscardedEditsCheckOptions): 
       // Each record is `XY <path>`; without renames there is never a second path.
       for (const record of status.stdout.split('\0')) {
         if (record.length === 0) continue
-        if (Date.now() > deadline) return skip('reading the changed files took too long')
+        const [index, worktree] = record
         const file = record.slice(3)
-        snapshot.set(file, await fingerprint(path.join(workspace, file)))
+        // A deleted path is not looked at: where its directory became a link, it would lead out of the checkout.
+        const deleted = worktree === 'D' || (index === 'D' && worktree === ' ')
+        // `resolve` drops the slash git puts after a nested repository, which would make `lstat` follow a link.
+        snapshot.set(file, deleted ? 'deleted' : await fingerprint(path.resolve(workspace, file)))
       }
       return snapshot
     } catch (error) {
@@ -121,18 +120,20 @@ export function createDiscardedEditsCheck(options: DiscardedEditsCheckOptions): 
   }
 }
 
+/** What is at a path, from its own metadata. Not ctime or ownership, which the `isolate-agent` hand-over changes. */
 async function fingerprint(file: string): Promise<string> {
   try {
-    const stats = await fs.lstat(file)
-    if (stats.isSymbolicLink()) return `link:${await fs.readlink(file)}`
-    // A submodule or a nested repository. Anything else that is not a regular file is never opened.
-    if (!stats.isFile()) return stats.isDirectory() ? 'directory' : 'other'
-    const executable = (stats.mode & 0o100) !== 0
-    if (stats.size > MAX_HASHED_BYTES) return `large:${executable}:${stats.size}:${stats.mtimeMs}`
-    const content = await fs.readFile(file)
-    return `file:${executable}:${createHash('sha256').update(content).digest('hex')}`
+    const stats = await fs.lstat(file, {bigint: true})
+    const type = stats.isFile()
+      ? 'file'
+      : stats.isSymbolicLink()
+        ? 'symlink'
+        : stats.isDirectory()
+          ? 'directory'
+          : 'other'
+    const executable = (stats.mode & 0o100n) !== 0n
+    return `${type}:${executable}:${stats.size}:${stats.mtimeNs}`
   } catch (error) {
-    // A deleted file lands here with ENOENT.
     return `unreadable:${(error as NodeJS.ErrnoException).code ?? 'unknown'}`
   }
 }

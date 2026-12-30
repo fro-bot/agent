@@ -13,6 +13,28 @@ import {markRunCancelled, resetRunCancellation} from '../../shared/cancellation.
 import {createMockLogger} from '../../shared/test-helpers.js'
 import {createDiscardedEditsCheck} from './discarded-edits.js'
 
+// Every path the check hands to a filesystem call that looks at or through it.
+const touched = vi.hoisted((): string[] => [])
+
+vi.mock('node:fs/promises', async importOriginal => {
+  const original: typeof import('node:fs/promises') = await importOriginal()
+  const watch =
+    <A extends unknown[], R>(call: (file: string, ...args: A) => R) =>
+    (file: string, ...args: A): R => {
+      touched.push(file)
+      return call(file, ...args)
+    }
+  return {
+    ...original,
+    lstat: watch(original.lstat),
+    stat: watch(original.stat),
+    open: watch(original.open),
+    readFile: watch(original.readFile),
+    readlink: watch(original.readlink),
+    realpath: watch(original.realpath),
+  }
+})
+
 const OMITTED: OutputModeMigrationState = {requested: 'omitted', resolved: 'working-dir'}
 const AUTO: OutputModeMigrationState = {requested: 'auto', resolved: 'working-dir'}
 
@@ -89,6 +111,30 @@ async function runCheck(
   await check.report()
 }
 
+/** Whether the report comes back. A read stuck on a FIFO is released afterwards, so a failure does not hang the worker. */
+async function reportReturns(report: () => Promise<void>, fifo: string): Promise<'returned' | 'hung'> {
+  const reported = report()
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const outcome = await Promise.race([
+    reported.then(() => 'returned' as const),
+    new Promise<'hung'>(resolve => {
+      timer = setTimeout(resolve, 3_000, 'hung')
+    }),
+  ])
+  clearTimeout(timer)
+  if (outcome === 'hung') {
+    // A writer that opens and closes gives the stuck reader its end of file.
+    await (await fs.open(fifo, fs.constants.O_WRONLY | fs.constants.O_NONBLOCK)).close()
+    await reported
+  }
+  return outcome
+}
+
+async function replaceWithFifo(file: string): Promise<void> {
+  await fs.rm(file)
+  execFileSync('mkfifo', [file])
+}
+
 function warnings(): string[] {
   return written.filter(chunk => chunk.startsWith('::warning'))
 }
@@ -148,10 +194,10 @@ describe('discarded edits warning', () => {
     await write('staged.txt', 'setup\n')
     git('add', 'staged.txt')
 
-    // #when the agent only stages what was there, and rewrites one file with the same bytes
+    // #when the agent only stages what was there, and permissions change as a sandbox hand-over changes them
     await runCheck(async () => {
-      git('add', 'untracked.txt')
-      await write('tracked.txt', 'setup\n')
+      git('add', 'untracked.txt', 'other.txt')
+      await fs.chmod(path.join(workspace, 'tracked.txt'), 0o660)
     })
 
     // #then
@@ -159,17 +205,35 @@ describe('discarded edits warning', () => {
     expect(await fs.readFile(summaryFile, 'utf8')).toBe('')
   })
 
-  it('warns about a file that was already dirty and is edited further', async () => {
+  it('warns about a file that was already dirty and is edited further, at the same size', async () => {
+    // #given dirty files last written an hour ago
     await initRepo()
-    await write('tracked.txt', 'setup\n')
-    await write('untracked.txt', 'setup\n')
+    const anHourAgo = new Date(Date.now() - 3_600_000)
+    for (const file of ['tracked.txt', 'untracked.txt']) {
+      await write(file, 'setup\n')
+      await fs.utimes(path.join(workspace, file), anHourAgo, anHourAgo)
+    }
 
+    // #when
     await runCheck(async () => {
       await write('tracked.txt', 'agent\n')
       await write('untracked.txt', 'agent\n')
     })
 
+    // #then
     expect(message()).toBe(expected('2 files', '"tracked.txt", "untracked.txt"'))
+  })
+
+  it('reports an already dirty file that is rewritten with the same content', async () => {
+    // #given only metadata is compared, so a rewrite counts as an edit
+    await initRepo()
+    await write('tracked.txt', 'setup\n')
+    const anHourAgo = new Date(Date.now() - 3_600_000)
+    await fs.utimes(path.join(workspace, 'tracked.txt'), anHourAgo, anHourAgo)
+
+    await runCheck(async () => write('tracked.txt', 'setup\n'))
+
+    expect(message()).toBe(expected('1 file', '"tracked.txt"'))
   })
 
   it('warns when the only new change is the executable bit', async () => {
@@ -178,6 +242,76 @@ describe('discarded edits warning', () => {
     await runCheck(async () => fs.chmod(path.join(workspace, 'tracked.txt'), 0o755))
 
     expect(message()).toBe(expected('1 file', '"tracked.txt"'))
+  })
+
+  it('warns about a symlink the agent adds or points elsewhere', async () => {
+    // #given an untracked link from before the run
+    await initRepo()
+    await fs.symlink('tracked.txt', path.join(workspace, 'moved'))
+
+    // #when the agent retargets it and adds another
+    await runCheck(async () => {
+      await fs.rm(path.join(workspace, 'moved'))
+      await fs.symlink('other.txt', path.join(workspace, 'moved'))
+      await fs.symlink('tracked.txt', path.join(workspace, 'added'))
+    })
+
+    // #then
+    expect(message()).toBe(expected('2 files', '"added", "moved"'))
+  })
+
+  it('never reads what a symlink points at', async () => {
+    // #given links to a file outside the checkout: one untracked, one in place of a tracked file
+    await initRepo()
+    const outside = path.join(summaryDir, 'outside.txt')
+    await fs.writeFile(outside, 'before\n')
+    await fs.symlink(outside, path.join(workspace, 'link'))
+    await fs.rm(path.join(workspace, 'tracked.txt'))
+    await fs.symlink(outside, path.join(workspace, 'tracked.txt'))
+
+    // #when only the outside file changes
+    await runCheck(async () => fs.writeFile(outside, 'after\n'))
+
+    // #then
+    expect(warnings()).toEqual([])
+  })
+
+  it('reports a tracked file replaced with a FIFO without waiting for a writer', async () => {
+    await initRepo()
+    const file = path.join(workspace, 'tracked.txt')
+    const check = createDiscardedEditsCheck({execAdapter: createExecAdapter(), workspace, isolated: false, logger})
+    await check.takeBaseline(OMITTED)
+    await replaceWithFifo(file)
+
+    await expect(reportReturns(check.report, file)).resolves.toBe('returned')
+
+    expect(message()).toBe(expected('1 file', '"tracked.txt"'))
+  })
+
+  it('reports a directory replaced by a link as deletions, and never looks through the link', async () => {
+    // #given a tracked directory, and a directory outside the checkout with a child of the same name
+    await initRepo()
+    await write('dir/child.txt', 'inside\n')
+    git('add', '-A')
+    git('commit', '--quiet', '-m', 'dir')
+    const outside = path.join(summaryDir, 'outside-dir')
+    await fs.mkdir(outside, {recursive: true})
+    await fs.writeFile(path.join(outside, 'child.txt'), 'outside\n')
+    const check = createDiscardedEditsCheck({execAdapter: createExecAdapter(), workspace, isolated: false, logger})
+    await check.takeBaseline(OMITTED)
+
+    // #when the agent replaces the directory with a link to the outside one
+    await fs.rm(path.join(workspace, 'dir'), {recursive: true})
+    await fs.symlink(outside, path.join(workspace, 'dir'))
+    expect(git('status', '--porcelain')).toContain(' D dir/child.txt')
+    touched.length = 0
+    await check.report()
+
+    // #then the link itself is looked at, and nothing through it
+    expect(message()).toBe(expected('2 files', '"dir/child.txt", "dir"'))
+    expect(touched).toContain(path.join(workspace, 'dir'))
+    const through = `${path.join(workspace, 'dir')}${path.sep}`
+    expect(touched.filter(file => file.startsWith(through) || file.startsWith(outside))).toEqual([])
   })
 
   it('never counts ignored files', async () => {
