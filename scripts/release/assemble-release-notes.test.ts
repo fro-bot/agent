@@ -187,6 +187,33 @@ describe('validateCandidate', () => {
     expect((result as {reason: string}).reason).toBe('contains-details')
   })
 
+  it.each([
+    ['a four-space-indented backtick fence', 'Look:\n\n    ```\n<details>\n    ```\n'],
+    ['a four-space-indented tilde fence', 'Look:\n\n    ~~~\n<details>\n    ~~~\n'],
+    ['a tab-indented fence', 'Look:\n\n\t```\n<details>\n\t```\n'],
+    ['an escaped backtick pair', String.raw`\`<details>\``],
+    ['an escaped opening backtick before a real closing one', `${String.raw`\`<details>`}\``],
+  ])('rejects a details tag that stays live: %s', (_label, candidate) => {
+    // #given — GitHub renders each of these <details> tags as HTML, so none is code
+    // #when
+    const result = validateCandidate(candidate, 'anything')
+
+    // #then
+    expect(result).toEqual({ok: false, reason: 'contains-details'})
+  })
+
+  it.each([
+    ['a three-space-indented fence', 'Look:\n\n   ```\n<details>\n   ```\n'],
+    ['a four-space-indented line that does not close a fence', '```\n    ```\n<details>\n```\n'],
+    ['a span after an escaped backslash', `${String.raw`\\`}\`<details>\``],
+  ])('accepts a details tag that is code: %s', (_label, candidate) => {
+    // #given / #when
+    const result = validateCandidate(candidate, 'anything')
+
+    // #then
+    expect(result).toEqual({ok: true})
+  })
+
   it('rejects a candidate that restates a conventional-commit bullet dump (real semantic-release shape)', () => {
     // #given
     const candidate = [
