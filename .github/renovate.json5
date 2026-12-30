@@ -230,8 +230,6 @@
       automerge: true,
       platformAutomerge: true,
       prPriority: 10,
-      // Two npm pins and the workflow pin: wait until all three have the new version.
-      minimumGroupSize: 3,
     },
     {
       // The @aws-sdk changelog fetch walks the whole aws-sdk-js-v3 repo tree (~165s per run).
