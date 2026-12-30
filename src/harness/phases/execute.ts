@@ -429,6 +429,7 @@ export async function runExecute(
       bootstrap.responseFilePath,
       promptOptions.responseSurface,
       execLogger,
+      bootstrap.responseFilePathCandidates,
     )
     // Provisioned credentials can hide completed external writes; only a non-provisioned run without a valid response may be replayed.
     // An uncertain send (the prompt POST failed after it may have reached the server) may already have run: replaying it

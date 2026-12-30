@@ -62,29 +62,6 @@ Return three states, and make the affirmative answer require actually parsing th
 
 ```ts
 export type ResponseFileStatus = 'present' | 'absent' | 'unknown'
-
-export async function inspectResponseFile(
-  responseFilePath: string | null | undefined,
-  surface: ResponseSurface,
-  logger: Logger,
-): Promise<ResponseFileStatus> {
-  if (responseFilePath == null) return 'absent'
-
-  let raw: string
-  try {
-    raw = await fs.readFile(responseFilePath, 'utf8')
-  } catch (error) {
-    if (isMissingFileError(error)) return 'absent'
-    logger.warning('Response-file status is unknown; declining recovery', {responseFilePath, error: …})
-    return 'unknown'
-  }
-
-  const parsed = parseResponseFile(raw, {surface})
-  if (parsed.success === true) return 'present'
-
-  logger.warning('Response file is not a valid deliverable; allowing recovery', {responseFilePath, reason: parsed.error.reason})
-  return 'absent'
-}
 ```
 
 Callers proceed only on `absent`:
@@ -93,9 +70,22 @@ Callers proceed only on `absent`:
 if (responseFileStatus !== "absent") break
 ```
 
-`present` requires the same parse that delivery will later perform, so the gate and the consumer agree on what counts. `unknown` declines, because an unreadable file is not evidence of absence.
+`unknown` declines, because an unreadable file is not evidence of absence.
 
-Reusing `parseResponseFile` rather than hand-rolling a validity check is load-bearing: a second implementation would drift, and the gate would resume disagreeing with delivery.
+## Sharing the parser was not enough
+
+The first version of this fix read the primary file, ran `parseResponseFile` on it, and called the gate and delivery agreed. They were not ([#2795](https://github.com/fro-bot/agent/issues/2795)). Delivery did more around the parser than the gate did: it read fallback paths when the primary was missing, and it posted the text of a response whose verdict it had to drop. In both cases the gate said `absent` over an answer that delivery would post, so the run could be replayed, and the replay deleted the primary file first.
+
+The gate and delivery now call one function, `readResponseFile` in `response-file.ts`, which covers everything that decides the question: which paths are read, the workspace boundary on the fallbacks, the parse and both verdict recoveries. It logs nothing and returns what it found; each caller maps that:
+
+| Read                                          | Gate      | Delivery           |
+| --------------------------------------------- | --------- | ------------------ |
+| Accepted, from any path, verdict kept or not  | `present` | posts              |
+| Every path missing                            | `absent`  | `file-read-failed` |
+| Read, but not deliverable                     | `absent`  | `parse-failed`     |
+| A path unreadable while those before it miss  | `unknown` | `file-read-failed` |
+
+One table of inputs runs through both in `response-file.test.ts`, so a rule added to one side only fails a test.
 
 ## Why This Works
 
@@ -104,7 +94,7 @@ The gate now measures the property it is gating on rather than a proxy that usua
 ## Prevention
 
 - **Ask whether the cheap predicate and the gated property can ever diverge.** If they can, the divergence will happen exactly in the failure case the gate exists for, because that is when partial states occur.
-- **Gate on the same check the consumer performs.** If delivery parses the artifact, the gate must parse it too, or the two will disagree.
+- **Gate on the consumer's whole decision, not one step of it.** Sharing the validator is not sharing the answer: which inputs are tried, and what is recovered after a rejection, decide it too. Put all of that in the function both call.
 - **A boolean cannot express "unknown".** When a check can fail for reasons other than the answer being no, use three states and decide the uncertain case deliberately.
 - **On a safety gate, unknown takes the cautious branch.** Fail-soft is right for observability; fail-closed is right for anything preventing duplicate or destructive work.
 - **Test the partial-artifact case.** An empty or truncated file is the state that distinguishes existence from validity, and a test that only covers present-and-valid versus absent will pass against the broken gate.

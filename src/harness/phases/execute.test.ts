@@ -668,6 +668,40 @@ describe('runExecute overflow recovery', () => {
     })
   })
 
+  it.each([
+    ['the primary file carries a verdict the surface does not take', {primary: true}],
+    ['the response is only at a fallback path', {primary: false}],
+  ])('does not restart when delivery would post what is there: %s', async (_label, {primary}) => {
+    // #given an overflowed attempt that left an answer, on a comment surface
+    const responseFilePath = '/fixture/fro-bot-response.md'
+    const fallbackPath = '/fixture/workspace/fro-bot-response.md'
+    const {parseResponseFile} = await vi.importActual<typeof import('@fro-bot/runtime')>('@fro-bot/runtime')
+    mocks.parseResponseFile.mockImplementation(parseResponseFile)
+    mocks.readResponseFile.mockImplementation(async (file: string) => {
+      if (primary && file === responseFilePath) return '---\nverdict: approve\n---\nLooks good.\n'
+      if (!primary && file === fallbackPath) return 'Looks good.\n'
+      throw Object.assign(new Error('missing'), {code: 'ENOENT'})
+    })
+    mocks.executeOpenCodeV2.mockResolvedValueOnce(createAgentResult())
+    const bootstrap = createBootstrap(1_000, {delivery: 'file-convention', responseFilePath})
+    const routing = createRouting()
+    const comment = {...routing.triggerResult.context, eventType: 'issue_comment' as const}
+
+    // #when
+    const result = await runExecute(
+      {...bootstrap, responseFilePathCandidates: {expectedPath: responseFilePath, fallbackPaths: [fallbackPath]}},
+      {...routing, triggerResult: {...routing.triggerResult, context: comment}},
+      createCacheRestore(),
+      createSessionPrep(),
+      createMetrics(),
+    )
+
+    // #then the answer is left in place and nothing is replayed
+    expect(mocks.executeOpenCodeV2).toHaveBeenCalledOnce()
+    expect(mocks.removeResponseFile).not.toHaveBeenCalled()
+    expect(result.overflowRecovery).toBeUndefined()
+  })
+
   it('deletes a stale file-convention response before the fresh attempt', async () => {
     // #given the first attempt overflows after writing a response artifact
     const responseFilePath = '/fixture/fro-bot-response.md'
