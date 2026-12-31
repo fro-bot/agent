@@ -60,7 +60,7 @@ import type {PermissionReply, PermissionReplyEvent, PermissionRequest, Settlemen
 import type {ApprovalGateEntry, GateActor, RequestGate, ScopePolicy, TerminalOutcome} from './request-gate.js'
 import type {EchoWait} from './run-grants.js'
 
-import {approvableBy, boundApprovalDetail} from './approval-detail.js'
+import {approvableBy, approvalDetail} from './approval-detail.js'
 import {createRequestGate} from './request-gate.js'
 import {startEchoWait} from './run-grants.js'
 
@@ -77,7 +77,7 @@ import {startEchoWait} from './run-grants.js'
  * level by aliasing `ApprovalRequestDetail` so a new field added there
  * automatically appears here without a separate change.
  *
- * `command` and `filepath` are already bounded (length-capped + control-char-stripped)
+ * `command`, `filepath` and `target` are already bounded (length-capped + control-char-stripped)
  * by `boundApprovalDetail` before being placed here — safe for direct JSON serialisation.
  */
 export type PendingApprovalDTO = ApprovalRequestDetail
@@ -241,7 +241,7 @@ export interface ApprovalRegistry {
    *
    * Returns an empty array when no open entries exist for the scope.
    * The returned DTOs carry bounded (length-capped + control-char-stripped)
-   * `command` and `filepath` values — safe for direct JSON serialisation.
+   * `command`, `filepath` and `target` values — safe for direct JSON serialisation.
    *
    * Does NOT expose entry contents to unauthorised callers — the route layer
    * is responsible for authorisation before calling this method.
@@ -497,14 +497,10 @@ export function createApprovalRegistry(deps: {
       if (entry.state !== 'open') continue
 
       const {request} = entry.payload
-      const command = boundApprovalDetail(request.command)
-      const filepath = boundApprovalDetail(request.filepath)
-
       const dto: PendingApprovalDTO = {
         requestID: entry.requestID,
         permission: request.permission,
-        ...(command !== undefined && command.length > 0 ? {command} : {}),
-        ...(filepath !== undefined && filepath.length > 0 ? {filepath} : {}),
+        ...approvalDetail(request),
       }
       result.push(dto)
     }

@@ -7,7 +7,9 @@
 //            `POST /operator/runs` accepts `threadId` to resume a thread and answers `{runId, threadId}`
 //            (`OperatorLaunchRequest`, `OperatorLaunchResponse`), with a 404 for a thread that is not the
 //            channel's, 409 `thread-closed` and 503 `discord-unavailable`. `RunSummary` gains an optional
-//            `threadId`. The gateway and the dashboard deploy as a pair (the pin must be 1.17.0).
+//            `threadId`. Approval frames and the pending-approvals list (`ApprovalRequestDetail`) gain an optional
+//            `target`: what a request that is neither a command nor a file names, such as a URL.
+//            The gateway and the dashboard deploy as a pair (the pin must be 1.17.0).
 //   1.16.0 — `POST /operator/dispatch` joins the contract (additive; the route has been served since gateway
 //            v0.106.0, so this names its wire shapes and changes no behavior): `OperatorDispatchRequest`
 //            (`{repo, task, idempotencyKey?}`), `OperatorDispatchResponse` (`{outcome}`, with the closed

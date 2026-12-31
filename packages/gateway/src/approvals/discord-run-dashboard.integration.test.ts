@@ -756,6 +756,7 @@ describe('a request too long for the Discord card', () => {
   it.each([
     ['a command', shell(command)],
     ['a path', read],
+    ['a web address', fetch],
   ])('with %s can be approved on the dashboard, and not in Discord', async (_label, request) => {
     // #given
     const harness = setup('posted', undefined, ORIGIN)
@@ -779,13 +780,10 @@ describe('a request too long for the Discord card', () => {
     expect(harness.postReply).toHaveBeenCalledOnce()
   })
 
-  it.each([
-    ['known only by its pattern', fetch],
-    ['cut in the dashboard’s view too', shell(`echo ${'x'.repeat(5_000)}`)],
-  ])('%s can only be rejected, on both sides', async (_label, request) => {
+  it('cut in the dashboard’s view too can only be rejected, on both sides', async () => {
     // #given
     const harness = setup('posted', undefined, ORIGIN)
-    harness.onPending(request)
+    harness.onPending(shell(`echo ${'x'.repeat(5_000)}`))
 
     // #when / #then
     expect(await decide(harness, DISCORD_USER, 'once')).toBe('reject-only')
