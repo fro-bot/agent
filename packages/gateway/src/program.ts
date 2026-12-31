@@ -65,6 +65,7 @@ import {getWaitReason, onWaitReasonChange} from './execute/wait-reason-registry.
 import {createWorkspaceCalls} from './execute/workspace-calls.js'
 import {createAppClient} from './github/app-client.js'
 import {createWorkflowDispatcher} from './github/dispatch.js'
+import {createGithubAccess} from './github/login.js'
 import {createRateLimiter} from './http/rate-limit.js'
 import {createDenylistCache} from './redaction/denylist.js'
 import {createAppClientMetadataReader} from './redaction/reader-app-client.js'
@@ -852,6 +853,8 @@ export function makeGatewayProgram(deps: GatewayProgramDeps, config: GatewayConf
         })({approvalRegistry: registry, runId, repo}),
       approvalMode: config.approvalMode,
       statusMode: config.statusMode,
+      // `gh` and `git` in a run log in with `FRO_BOT_PAT`, for Discord and web runs alike.
+      ...(config.githubToken === null ? {} : {githubAccess: createGithubAccess({token: config.githubToken, logger})}),
       // Workspace readiness gate — uses the same :9100 base as the clone endpoint.
       // Placed inside run so it is called after the concurrency gate, not before.
       readyz: async () => workspaceClient.readyz(),

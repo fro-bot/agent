@@ -27,6 +27,8 @@ services:
       DISCORD_GUILD_ID_FILE: /run/secrets/discord_guild_id
       # Optional — opt into Discord privileged intents (MessageContent, GuildMembers)
       DISCORD_PRIVILEGED_INTENTS_FILE: /run/secrets/discord_privileged_intents
+      # Optional — fro-bot's GitHub token, the one an Action dispatch uses. Runs log `gh` and `git` in with it.
+      FRO_BOT_PAT_FILE: /run/secrets/fro_bot_pat
       # GitHub App credentials (required for repository access)
       GITHUB_APP_ID_FILE: /run/secrets/github_app_id
       GITHUB_APP_PRIVATE_KEY_FILE: /run/secrets/github_app_private_key
@@ -146,6 +148,14 @@ services:
       - type: bind
         source: ./secrets/discord-privileged-intents
         target: /run/secrets/discord_privileged_intents
+        read_only: true
+        bind:
+          create_host_path: false
+      # Optional — fro-bot's GitHub token (see FRO_BOT_PAT_FILE above). Touch the file
+      # empty to leave runs without a GitHub credential.
+      - type: bind
+        source: ./secrets/fro-bot-pat
+        target: /run/secrets/fro_bot_pat
         read_only: true
         bind:
           create_host_path: false

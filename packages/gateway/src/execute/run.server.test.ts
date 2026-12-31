@@ -881,3 +881,57 @@ describe('the channel’s session', () => {
     expect(lockReleases()).toBe(1)
   })
 })
+
+describe('the GitHub login of a run', () => {
+  const login = {token: 'ghp_runFIXTUREnotARealToken', login: 'fro-bot', id: 4242}
+  const promptSent = (): string => String(mockRunOpenCodeCoreV2.mock.calls[0]?.[0].promptText)
+
+  beforeEach(() => {
+    vi.clearAllMocks()
+    setupHappyPath()
+  })
+
+  it('goes to the workspace with the start, and the agent is told it is logged in', async () => {
+    // #given
+    const startOpencode = makeStartOpencodeFn()
+
+    // #when
+    const {request, runId} = await launch({startOpencode, githubAccess: async () => ({kind: 'ready', login})})
+
+    // #then
+    expect(startOpencode).toHaveBeenCalledWith({owner: 'acme', repo: 'widget', runId, github: login})
+    expect(promptSent()).toContain('github guidance')
+    expect(promptSent()).not.toContain(login.token)
+    expect(replies(request)).not.toContain('GitHub access is off')
+  })
+
+  it('is absent, and not claimed, when no token is configured', async () => {
+    // #given
+    const startOpencode = makeStartOpencodeFn()
+
+    // #when
+    const {runId} = await launch({startOpencode})
+
+    // #then
+    expect(startOpencode).toHaveBeenCalledWith({owner: 'acme', repo: 'widget', runId})
+    expect(promptSent()).not.toContain('github guidance')
+  })
+
+  it.each(['rejected', 'unreachable'] as const)(
+    'runs the task without it, and says why in the thread, when the token is %s',
+    async kind => {
+      // #given
+      const startOpencode = makeStartOpencodeFn()
+
+      // #when
+      const {request, runId} = await launch({startOpencode, githubAccess: async () => ({kind})})
+
+      // #then
+      expect(startOpencode).toHaveBeenCalledWith({owner: 'acme', repo: 'widget', runId})
+      expect(mockRunOpenCodeCoreV2).toHaveBeenCalledTimes(1)
+      expect(promptSent()).not.toContain('github guidance')
+      expect(replies(request)).toContain('GitHub access is off for this task')
+      expect(replies(request)).toContain('`FRO_BOT_PAT`')
+    },
+  )
+})

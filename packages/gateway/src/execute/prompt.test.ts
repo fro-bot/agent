@@ -4,7 +4,13 @@
 
 import {describe, expect, it} from 'vitest'
 
-import {buildDiscordPrompt, DISCORD_MECHANICAL_GUIDANCE, EmptyPromptError, WORKSPACE_GUIDANCE} from './prompt.js'
+import {
+  buildDiscordPrompt,
+  DISCORD_MECHANICAL_GUIDANCE,
+  EmptyPromptError,
+  GITHUB_GUIDANCE,
+  WORKSPACE_GUIDANCE,
+} from './prompt.js'
 
 describe('buildDiscordPrompt', () => {
   describe('happy path', () => {
@@ -294,5 +300,21 @@ describe('WORKSPACE_GUIDANCE', () => {
     expect(WORKSPACE_GUIDANCE).toContain('session_search')
     expect(WORKSPACE_GUIDANCE).toContain('/home/opencode/scratch')
     expect(WORKSPACE_GUIDANCE).toContain('`git worktree add`')
+  })
+
+  it('keeps commits out of the shared checkout and claims no GitHub login', () => {
+    expect(WORKSPACE_GUIDANCE).toContain('never commit in it')
+    expect(WORKSPACE_GUIDANCE).not.toContain('logged in')
+    expect(WORKSPACE_GUIDANCE).not.toContain('pull request')
+  })
+})
+
+describe('GITHUB_GUIDANCE', () => {
+  it('says how to deliver a change and what to say when the login is refused', () => {
+    expect(GITHUB_GUIDANCE).toContain('are logged in')
+    expect(GITHUB_GUIDANCE).toContain('pull request')
+    expect(GITHUB_GUIDANCE).toContain('Never push to the default branch')
+    expect(GITHUB_GUIDANCE).toContain('--body-file -` and a quoted heredoc')
+    expect(GITHUB_GUIDANCE).toContain('`FRO_BOT_PAT`')
   })
 })

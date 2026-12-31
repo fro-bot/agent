@@ -354,6 +354,7 @@ function makeFakeConfig(overrides: Partial<GatewayConfig> = {}): GatewayConfig {
       region: 'us-east-1',
       prefix: 'test-prefix',
     },
+    githubToken: null,
     githubAppId: 'test-app-id',
     githubAppPrivateKey: '-----BEGIN RSA PRIVATE KEY-----\nfake\n-----END RSA PRIVATE KEY-----',
     gatewayGitHubAppInstallUrl: 'https://github.com/apps/fro-bot-agent/installations/new',
