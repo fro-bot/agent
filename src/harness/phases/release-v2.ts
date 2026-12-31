@@ -18,7 +18,11 @@ import {createSessionReaderV2} from './session-v2.js'
  * `releaseRunV2` (`features/agent/drain-v2.ts`) holds the policy: drain on success, stop on anything else, confirm the
  * directory quiet, shut the server down. This adds what only the harness knows: the session retention to prune to (done
  * while the server is up and the directory is quiet, V1's order) and the verdict as a `DrainOutcome` plus the reason
- * persistence must be declined. No run summary is written into the session on V2 (see `ExecutionBackend.writeSummary`).
+ * persistence must be declined.
+ *
+ * No run summary is written into the session: the only V2 route that adds text to one
+ * (`POST /api/session/:id/synthetic`) queues it in the session inbox, and with the server about to shut down nothing
+ * delivers it, so it stayed queued in the saved database (#2029).
  */
 
 export interface RunReleaseV2Options {
@@ -34,8 +38,8 @@ export interface RunReleaseV2Options {
   readonly logger: Logger
   /** The event observation the execute phase kept open (`ExecutePhaseResult.liveObservation`): stopped here, once. */
   readonly liveObservation?: LiveObservationV2 | undefined
-  /** `ExecutePhaseResult.usageSources`: read once the directory is confirmed quiet. Absent means no usage to read. */
-  readonly usageSources?: readonly UsageSource[] | undefined
+  /** `ExecutePhaseResult.usageSource`: read once the directory is confirmed quiet. Absent means no usage to read. */
+  readonly usageSource?: UsageSource | undefined
   readonly refreshUsage?: (() => Promise<RunUsageV2>) | undefined
 }
 
@@ -99,7 +103,7 @@ export function releaseOptionsFromExecution(
     rootSessionId: execution.sessionId,
     ledger: execution.ownershipLedger,
     liveObservation: execution.liveObservation,
-    usageSources: execution.usageSources,
+    usageSource: execution.usageSource,
   }
 }
 
@@ -129,10 +133,10 @@ export async function runReleaseV2(options: RunReleaseV2Options): Promise<RunRel
       }
       // Usage only from a quiet directory: a turn that may still be running has not finished adding to it. One read, one
       // deadline, for the whole of it; the hook's own signal ends it too.
-      if (quiet && options.usageSources !== undefined) {
+      if (quiet && options.usageSource !== undefined) {
         seen.usage = await collectRunUsageV2({
           fetchRoute: serverHandle.fetch,
-          sources: options.usageSources,
+          source: options.usageSource,
           ...(options.ledger === undefined ? {} : {ledger: options.ledger}),
           signal: AbortSignal.any([signal, AbortSignal.timeout(USAGE_READ_BUDGET_MS)]),
         }).catch(() => null)

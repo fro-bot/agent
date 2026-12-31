@@ -5,8 +5,8 @@ import {mkdir, mkdtemp, rm, symlink, writeFile} from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest'
-import {createMockLogger} from '../../shared/test-helpers.js'
-import {inspectResponseFile, resolveResponseSurface} from './response-file.js'
+import {createMockLogger, serializeLoggerCalls} from '../../shared/test-helpers.js'
+import {resolveResponseSurface} from './response-file.js'
 import {runResponsePost} from './response-post.js'
 
 // GitHub, the head and the guard all say yes, so what delivery refuses here it refuses for what is in the file.
@@ -200,7 +200,7 @@ type OnDisk = string | {readonly linkTo: 'valid' | 'outsideDirectory'} | undefin
 
 const NONCE = 'run-nonce-1f0c'
 
-describe('the overflow gate and delivery judge a response file the same way', () => {
+describe('delivery judges a response file by what is on disk', () => {
   let root: string
   let primary: string
   let workspace: string
@@ -239,94 +239,81 @@ describe('the overflow gate and delivery judge a response file the same way', ()
     readonly surface: keyof typeof ROUTES
     readonly primary?: OnDisk
     readonly fallback?: OnDisk
-    readonly gate: 'present' | 'absent' | 'unknown'
     readonly delivery: 'posts' | 'file-read-failed' | 'parse-failed' | 'missing-verdict'
   }>([
     {
       name: 'a review with its verdict',
       surface: 'pr-review',
       primary: answer('approve'),
-      gate: 'present',
       delivery: 'posts',
     },
     {
       name: 'prose alone where a verdict is optional',
       surface: 'pr-review-permitted',
       primary: 'Looks good.\n',
-      gate: 'present',
       delivery: 'posts',
     },
     {
       name: 'prose alone where a verdict is required',
       surface: 'pr-review',
       primary: 'Looks good.\n',
-      gate: 'absent',
       delivery: 'missing-verdict',
     },
     {
       name: 'prose alone at a fallback path, verdict required',
       surface: 'pr-review',
       fallback: 'Looks good.\n',
-      gate: 'absent',
       delivery: 'missing-verdict',
     },
     {
       name: 'a verdict on a comment surface',
       surface: 'pr-comment',
       primary: answer('approve'),
-      gate: 'present',
       delivery: 'posts',
     },
     {
       name: 'a verdict that is not one, where optional',
       surface: 'pr-review-permitted',
       primary: answer('maybe'),
-      gate: 'present',
       delivery: 'posts',
     },
     {
       name: 'a response only at a fallback path',
       surface: 'pr-comment',
       fallback: 'Looks good.\n',
-      gate: 'present',
       delivery: 'posts',
     },
     {
       name: 'a malformed verdict on a comment surface',
       surface: 'pr-comment',
       primary: answer('maybe'),
-      gate: 'absent',
       delivery: 'parse-failed',
     },
     {
       name: 'a malformed verdict where one is required',
       surface: 'pr-review',
       primary: answer('maybe'),
-      gate: 'absent',
       delivery: 'parse-failed',
     },
-    {name: 'an empty file', surface: 'pr-comment', primary: '', gate: 'absent', delivery: 'parse-failed'},
-    {name: 'no file anywhere', surface: 'pr-comment', gate: 'absent', delivery: 'file-read-failed'},
+    {name: 'an empty file', surface: 'pr-comment', primary: '', delivery: 'parse-failed'},
+    {name: 'no file anywhere', surface: 'pr-comment', delivery: 'file-read-failed'},
     {
       name: 'an unreadable primary file, with a good fallback',
       surface: 'pr-comment',
       primary: {linkTo: 'valid'},
       fallback: 'Looks good.\n',
-      gate: 'unknown',
       delivery: 'file-read-failed',
     },
     {
       name: 'an unreadable fallback',
       surface: 'pr-comment',
       fallback: {linkTo: 'valid'},
-      gate: 'unknown',
       delivery: 'file-read-failed',
     },
     {
       name: 'a fallback path that leads outside the workspace',
       surface: 'pr-comment',
       fallback: {linkTo: 'outsideDirectory'},
-      gate: 'unknown',
       delivery: 'file-read-failed',
     },
   ])('$name', async row => {
@@ -341,8 +328,7 @@ describe('the overflow gate and delivery judge a response file the same way', ()
     expect(surface).toBe(row.surface)
 
     // #when
-    const gateLogger = createMockLogger()
-    const gate = await inspectResponseFile(primary, surface, gateLogger, candidates)
+    const logger = createMockLogger()
     const delivery = await runResponsePost(
       {
         octokit: {} as Octokit,
@@ -352,14 +338,11 @@ describe('the overflow gate and delivery judge a response file the same way', ()
         responseFilePath: primary,
         responseFilePathCandidates: candidates,
       },
-      createMockLogger(),
+      logger,
     )
 
-    // #then, with no warning of the gate's naming the run's file
-    expect(JSON.stringify(vi.mocked(gateLogger.warning).mock.calls)).not.toContain(NONCE)
-    expect({gate, delivery: delivery.delivered ? 'posts' : delivery.reason}).toEqual({
-      gate: row.gate,
-      delivery: row.delivery,
-    })
+    // #then, with no log naming the run's file
+    expect(serializeLoggerCalls(logger)).not.toContain(NONCE)
+    expect(delivery.delivered ? 'posts' : delivery.reason).toBe(row.delivery)
   })
 })

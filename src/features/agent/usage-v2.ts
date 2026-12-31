@@ -199,7 +199,7 @@ async function discoverDescendantsV2(
 }
 
 /**
- * The whole accounting read of an invocation (root, children, an overflow's first attempt) runs under one signal with this
+ * The whole accounting read of an invocation (root and children) runs under one signal with this
  * budget. It sits well inside the release hook's 20 s window (`PRE_SHUTDOWN_TIMEOUT_MS`), so a slow server costs the run
  * its numbers and never its shutdown.
  */
@@ -218,12 +218,10 @@ export interface UsageSource {
   readonly since: number
   /** `false` when totals cannot be vouched for (a continued session whose baseline was never read): the model only. */
   readonly vouched: boolean
-  /** Child sessions the run tracked for this tree, kept when its ledger is not the one at release (an archived first attempt). */
-  readonly tracked?: readonly string[]
 }
 
 /** The session ids a ledger tracks, shells excluded. */
-export function trackedSessionIds(ledger: OwnershipLedger | undefined): readonly string[] {
+function trackedSessionIds(ledger: OwnershipLedger | undefined): readonly string[] {
   return (ledger?.snapshot() ?? []).flatMap(entry => (isShellLedgerKey(entry.sessionId) ? [] : [entry.sessionId]))
 }
 
@@ -234,21 +232,23 @@ export interface RunUsageV2 {
 }
 
 /**
- * The usage of one session tree for this invocation: the root's growth since its baseline plus every child session this
- * invocation created (the ones `tracked` names, and any more the server lists below the root). `null` figures when the
- * root cannot be read: a child's usage without the root's would be a misleading partial.
+ * The invocation's usage: the root's growth since its baseline plus every child session this invocation created (the ones
+ * `ledger` tracks, and any more the server lists below the root). `null` figures when the root cannot be read: a child's
+ * usage without the root's would be a misleading partial. Never throws.
  *
  * `tokens` and `cost` are `null` (unknown) when the source cannot be vouched for, a child could not be read at all, the
  * server's list of children could not be read in full, or the deadline fired: a share is missing, so any sum would be a
  * lower bound. `cost` is also `null` when any contributing cost is unreadable. `model` is the root's, as of the read, and
  * is kept when the totals are not.
  */
-async function readTreeUsageV2(
-  fetchRoute: FetchRoute,
-  source: UsageSource,
-  tracked: ReadonlySet<string>,
-  signal: AbortSignal,
-): Promise<RunUsageV2> {
+export async function collectRunUsageV2(options: {
+  readonly fetchRoute: FetchRoute
+  readonly source: UsageSource
+  readonly ledger?: OwnershipLedger
+  readonly signal: AbortSignal
+}): Promise<RunUsageV2> {
+  const {fetchRoute, source, ledger, signal} = options
+  const tracked = new Set(trackedSessionIds(ledger))
   const root = await readSessionUsageV2(fetchRoute, source.rootSessionId, signal)
   if (root === null) return {tokens: null, cost: null, model: null}
   if (!source.vouched) return {tokens: null, cost: null, model: root.model}
@@ -273,53 +273,4 @@ async function readTreeUsageV2(
     cost = cost === null || child.cost === null ? null : cost + child.cost
   }
   return childUnreadable ? {tokens: null, cost: null, model: root.model} : {tokens, cost, model: root.model}
-}
-
-/**
- * The invocation's usage: every source's tree under the one `signal`, combined by `combineRunUsageV2`. The last source is
- * the one the run ended on (its tracked children are `ledger`'s too) and is read first, so a stall in an archived tree
- * costs the totals and never the final root's model. Never throws.
- */
-export async function collectRunUsageV2(options: {
-  readonly fetchRoute: FetchRoute
-  readonly sources: readonly UsageSource[]
-  readonly ledger?: OwnershipLedger
-  readonly signal: AbortSignal
-}): Promise<RunUsageV2> {
-  const {fetchRoute, sources, ledger, signal} = options
-  const trees: RunUsageV2[] = []
-  for (let index = sources.length - 1; index >= 0; index--) {
-    const source = sources[index]
-    if (source === undefined) continue
-    const tracked = new Set([
-      ...(source.tracked ?? []),
-      ...(index === sources.length - 1 ? trackedSessionIds(ledger) : []),
-    ])
-    trees[index] = await readTreeUsageV2(fetchRoute, source, tracked, signal)
-  }
-  let combined: RunUsageV2 = trees[0] ?? {tokens: null, cost: null, model: null}
-  for (const tree of trees.slice(1)) combined = combineRunUsageV2(combined, tree)
-  return combined
-}
-
-/**
- * Two attempts' settled usage as one: tokens summed, cost summed. Unknown when either attempt's totals are, never a lower
- * bound. `model` is the later attempt's own, and `null` when it has
- * none: the first attempt's session is archived and its model is never published as the run's.
- */
-function combineRunUsageV2(first: RunUsageV2, second: RunUsageV2): RunUsageV2 {
-  if (first.tokens == null || second.tokens == null) return {tokens: null, cost: null, model: second.model}
-  return {
-    tokens: {
-      input: first.tokens.input + second.tokens.input,
-      output: first.tokens.output + second.tokens.output,
-      reasoning: first.tokens.reasoning + second.tokens.reasoning,
-      cache: {
-        read: first.tokens.cache.read + second.tokens.cache.read,
-        write: first.tokens.cache.write + second.tokens.cache.write,
-      },
-    },
-    cost: first.cost === null || second.cost === null ? null : first.cost + second.cost,
-    model: second.model,
-  }
 }

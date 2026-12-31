@@ -240,7 +240,7 @@ describe('mapV2Event: failures and retries', () => {
     expect(mapV2Event(STEP_FAILED_FRAME)).toEqual({
       kind: 'step_failed',
       sessionId: TEXT_SESSION_ID,
-      error: {type: 'context_overflow', message: 'too long', status: null, retryAfterMs: null},
+      error: {type: 'provider.invalid-request', message: 'too long', status: null, retryAfterMs: null},
     })
   })
 

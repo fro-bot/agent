@@ -55,7 +55,6 @@ export interface ActionOpenCodeV2Client extends RemoteOpenCodeV2Client {
   readonly updateSession: (input: {
     readonly sessionId: string
     readonly title?: string
-    readonly archived?: boolean
     readonly signal?: AbortSignal
   }) => Promise<Result<undefined, V2CallError>>
   readonly putInstructionEntry: (
@@ -170,11 +169,11 @@ export function createActionOpenCodeV2Client(options: RemoteOpenCodeV2ClientOpti
         ...(signal === undefined ? {} : {signal}),
       }),
 
-    updateSession: async ({sessionId, title, archived, signal}) =>
+    updateSession: async ({sessionId, title, signal}) =>
       sendNoContent({
         method: 'PATCH',
         path: sessionPath(sessionId),
-        body: {...(title === undefined ? {} : {title}), ...(archived === undefined ? {} : {archived})},
+        body: title === undefined ? {} : {title},
         ...(signal === undefined ? {} : {signal}),
       }),
   }

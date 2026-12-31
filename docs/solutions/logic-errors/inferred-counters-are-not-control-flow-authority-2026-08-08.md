@@ -1,6 +1,7 @@
 ---
 title: Counters inferred from stream text cannot authorize a replay decision
 date: 2026-08-08
+last_updated: 2026-12-31
 category: logic-errors
 module: agent-execution
 problem_type: logic_error
@@ -21,6 +22,8 @@ tags:
 ---
 
 ## Problem
+
+The recovery gate described here guarded the Action's context-overflow restart, which has [since been removed](../best-practices/overflow-recovery-architecture-2026-08-03.md). The rule about inferred counters stands.
 
 The execution result carries `prsCreated`, `commitsCreated`, and `commentsPosted`. They look like a record of what the agent did, and a recovery gate used one of them to decide whether re-running was safe:
 

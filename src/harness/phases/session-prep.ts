@@ -33,7 +33,7 @@ interface SessionPrepContext {
   readonly priorWorkContext: readonly SessionSearchResult[]
 }
 
-export function buildSessionSearchQuery(
+function buildSessionSearchQuery(
   logicalKey: LogicalSessionKey | null,
   issueTitle: string | null,
   repo: string,

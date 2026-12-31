@@ -83,17 +83,14 @@ export async function searchSessionsV2(
     readonly limit?: number
     readonly caseSensitive?: boolean
     readonly sessionId?: string
-    readonly excludeSessionIds?: readonly string[]
   },
   logger: Logger,
 ): Promise<Result<readonly SessionSearchResult[], Error>> {
-  const {limit = 20, caseSensitive = false, sessionId, excludeSessionIds = []} = options
-  const excluded = new Set(excludeSessionIds)
+  const {limit = 20, caseSensitive = false, sessionId} = options
   const pattern = caseSensitive ? query : query.toLowerCase()
   logger.debug('Searching V2 sessions', {directory, limit, caseSensitive})
 
   if (sessionId != null) {
-    if (excluded.has(sessionId)) return ok([])
     const messages = await getSessionMessagesV2(client, sessionId, logger)
     if (!messages.success) return messages
     const matches = searchMessages(messages.data, pattern, caseSensitive)
@@ -108,7 +105,7 @@ export async function searchSessionsV2(
   let attempted = 0
   let succeeded = 0
   let firstReadError: Error | undefined
-  for (const session of listed.data.filter(s => !excluded.has(s.id)).slice(0, SEARCH_MAX_SESSIONS)) {
+  for (const session of listed.data.slice(0, SEARCH_MAX_SESSIONS)) {
     if (totalMatches >= limit) break
 
     attempted += 1

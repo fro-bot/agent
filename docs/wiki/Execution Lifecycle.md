@@ -1,6 +1,6 @@
 ---
 type: architecture
-last-updated: "2026-12-27"
+last-updated: "2026-12-31"
 updated-by: "ses_d462d3dfbffeFQ6vQWzC4R4BfV"
 sources:
   - src/harness/phases/sandbox-lifecycle.ts
@@ -11,7 +11,6 @@ sources:
   - src/features/reviews/reviewed-head.ts
   - src/harness/phases/brokered-push-plan.ts
   - src/features/delegated/commit-message.ts
-  - src/harness/phases/execute-v2.ts
   - src/harness/phases/release-v2.ts
   - src/harness/phases/observed-turn-v2.ts
   - src/harness/phases/v2-server.ts
@@ -195,7 +194,7 @@ V2 reads context through the native `/api/session` and session-context routes (`
 
 For an opted-in run, `src/harness/run.ts` starts the trace relay before OpenCode and stops it after server shutdown, letting cleanup proceed while it stops. The server launch checks that the relay is still live before enabling the plugin exporter. An unavailable relay does not block the turn or change its outcome. [[Setup and Configuration#Tracing a run]] describes what is exported and what stays with the relay.
 
-`execute-v2.ts` selects a backend whose session creation, prompt submission, overflow recovery, and prior-work search all use V2. Agent and model are session properties, while a prompt carries text and files. The event subscription must connect before the first send because the stream has no replay.
+`runExecute` calls `executeOpenCodeV2`, which creates or continues the session and submits the prompt over the V2 routes. Agent and model are session properties, while a prompt carries text and files. The event subscription must connect before the first send because the stream has no replay.
 
 V2 does not replay a failed admitted turn. The server handles transient provider retries. The Action retries eligible pre-send connection failures or explicit submission refusals; a transport failure of the prompt POST is instead `sendUncertain`. The request may already have been admitted, so resending could duplicate external effects. That case fails, stops the directory, and declines persistence and endorsement even if teardown later looks quiet.
 
