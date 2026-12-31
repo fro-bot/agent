@@ -1,7 +1,7 @@
 ---
 type: architecture
-last-updated: "2026-12-21"
-updated-by: "ses_d6a512d51ffezEWOB6iswf9Lcs"
+last-updated: "2026-12-27"
+updated-by: "ses_d462d3dfbffeFQ6vQWzC4R4BfV"
 sources:
   - src/harness/phases/sandbox-lifecycle.ts
   - src/harness/phases/delivery-check.ts
@@ -72,6 +72,12 @@ sources:
   - vitest.config.ts
   - scripts/vitest-home-isolation.ts
   - scripts/vitest-incomplete-run-reporter.ts
+  - packages/gateway/src/execute/session-store.ts
+  - packages/gateway/src/execute/waiting-line.ts
+  - packages/gateway/src/discord/mentions.ts
+  - packages/gateway/src/discord/thread-title.ts
+  - apps/workspace-agent/src/database-store.ts
+  - packages/runtime/src/session/prune-v2.ts
 summary: "Monorepo structure, module map, and the boundary between gateway execution and workspace checkout management"
 ---
 
@@ -133,9 +139,11 @@ The Discord gateway (`@fro-bot/gateway`) is a long-running daemon that bridges D
 
 **Discord** (`discord/`) — Client lifecycle wrapper (`client.ts`), slash command registry (`commands/`), mention handler (`mentions.ts`), channel helpers (`channels.ts`), presence updates (`presence.ts`), and streaming (`streaming.ts`). The streaming module relays OpenCode event output back into the Discord thread as the run progresses. The `/fro-bot` parent command hosts subcommands built through a shared guild-command factory (`guild-command.ts`) that owns the defer → guild-guard → authorize → work → failure-reply pipeline: `ping`, `add-project` (bind a repo to a channel), `clear-queue`, `cancel` (request cancellation of the executing run for the channel or run thread; see [[Operator Web Control Surface#Cancelling a Run]]), and `force-release-lock`. A `dispatch` subcommand (`commands/dispatch.ts`) is deliberately different from the mention path — instead of entering the gateway's per-channel queue or acquiring a local execution slot, it only asks GitHub Actions to accept a `workflow_dispatch` for the channel's bound repository and reports back the accepted run link. That request is issued through the gateway's GitHub App client and dispatch helper (`github/app-client.ts`, `github/dispatch.ts`), so a Discord operator can kick off an autonomous Action run without the gateway itself executing it.
 
-**Execute** (`execute/`) — The agent-execution pipeline triggered by an `@fro-bot` mention or a web launch. `run.ts` orchestrates the full run: acquires the coordination lock, creates a run-state record with heartbeat, and delegates to `run-core-v2.ts` for session creation, prompt send, and event-stream routing. `opencode-attach-v2.ts` connects to the remote OpenCode server, `prompt.ts` builds the Discord prompt, `concurrency.ts` enforces per-channel run limits via a serial queue (`queue.ts`), and `recovery.ts` handles interrupted runs. An in-memory abort registry (`abort-registry.ts`) plus `cancel.ts` back operator-initiated cancellation: a run registered under its `runId` can be aborted mid-flight and settles as `CANCELLED` rather than `FAILED` (see [[Operator Web Control Surface]]). `run-core-v2.ts` also counts inbound events so a stalled run can be distinguished from a lost-event timeout. Permission events emitted by OpenCode during a run are forwarded to Discord approval buttons via the approvals subsystem.
+**Execute** (`execute/`) — The agent-execution pipeline triggered by an `@fro-bot` mention or a web launch. `run.ts` orchestrates the full run: acquires the coordination lock, creates a run-state record with heartbeat, and delegates to `run-core-v2.ts` for session creation, prompt send, and event-stream routing. `opencode-attach-v2.ts` connects to the remote OpenCode server, `prompt.ts` builds the Discord prompt, `concurrency.ts` and the serial queue (`queue.ts`) allow one run per channel, `waiting-line.ts` keeps waiting requests in order of arrival, and `recovery.ts` handles interrupted runs. An in-memory abort registry (`abort-registry.ts`) plus `cancel.ts` back operator-initiated cancellation: a run registered under its `runId` can be aborted mid-flight and settles as `CANCELLED` rather than `FAILED` (see [[Operator Web Control Surface]]). `run-core-v2.ts` also counts inbound events so a stalled run can be distinguished from a lost-event timeout. Permission events emitted by OpenCode during a run are forwarded to Discord approval buttons via the approvals subsystem.
 
 The gateway has no separate drain stage: `run-core-v2.ts` owns completion before returning, and requires a stable, quiet directory before a run counts as done. Each run has its own OpenCode server, stopped on every way out, and the repository lock is released only after that stop is confirmed. An unconfirmed stop quarantines the run, holding its channel slot for a bounded window. Startup recovery stops the dead run's server rather than trusting persisted ownership, and never deletes coordination locks. See [[Background Subagents and Ownership]].
+
+Although each server is short-lived, the conversation is not. `session-store.ts` restores the channel's stored OpenCode database before the server starts and saves it after the stop, so a mention inside an existing thread continues that thread's session. New threads are renamed after the title OpenCode gives the session (`discord/thread-title.ts`), unless someone has renamed the thread first. [[Session Persistence]] covers the storage rules.
 
 **Approvals** (`approvals/`) — Discord approval UI for OpenCode permission gate events. When OpenCode asks for a file-system or shell permission during a gateway run, the coordinator (`coordinator.ts`) registers the pending request and the registry (`registry.ts`) manages the entry lifecycle across all in-flight runs. A Discord button click claims the entry (preventing duplicate replies), calls back to OpenCode's reply endpoint, and the authoritative `permission.replied` event from the SDK confirms settlement. The registry is the single source of truth; the coordinator is a thin forwarder bridging the SDK event stream to the registry.
 
@@ -145,7 +153,7 @@ The gateway has no separate drain stage: `run-core-v2.ts` owns completion before
 
 **Web** (`web/`, `operator-contract/`) — The authenticated operator web control surface: a browser-facing Hono server that lets a signed-in human launch, observe, and approve tool use within agent runs over HTTP and Server-Sent Events. It owns GitHub OAuth, server-side sessions, a numeric-user-ID allowlist, per-repo authorization, CSRF protection, the SSE observation pipeline, and a web tool-approval flow that drives the same approval registry as Discord — all speaking a frozen operator contract. Routes are mounted through a dependency-gated registration seam whose inventory is verified by an offline smoke check, so a missing dependency surfaces as a build failure rather than a silently absent endpoint. This is a second entry point into the same execution engine the Discord mention handler uses. See [[Operator Web Control Surface]].
 
-**Workspace API** (`workspace-api/`) — Typed client for the workspace-agent's clone, inspect, update, recovery, backup, and readiness endpoints (`client.ts`, `types.ts`). Before a gateway run begins, checkout preparation calls update under the repository lock and only falls back to clone when no checkout exists. The workspace service owns the mutation, journal, and per-repository mutex; the gateway owns admission and the resulting run-state record (see [[Operator Web Control Surface]]).
+**Workspace API** (`workspace-api/`) — Typed client for the workspace-agent's clone, inspect, update, recovery, backup, readiness, OpenCode start and stop, and session-database transfer endpoints (`client.ts`, `types.ts`). Before a gateway run begins, checkout preparation calls update under the repository lock and only falls back to clone when no checkout exists. The workspace service owns the mutation, journal, and per-repository mutex; the gateway owns admission and the resulting run-state record (see [[Operator Web Control Surface]]).
 
 A dirty checkout can now take one automatic preserve-and-replace recovery path before execution (`execute/checkout-recovery.ts`). The gateway requires enough remaining budget for every recovery call (no OpenCode server runs on the repository while the run prepares it), then preserves the old checkout as a backup and re-runs update. An uncertain recovery result triggers a fresh observation rather than reusing the original dirty refusal. Other checkout refusals still stop preparation. [[Operator Web Control Surface]] explains the outcomes and cancellation boundary.
 
@@ -161,7 +169,7 @@ The gateway runs as a Docker container alongside sidecars: the workspace-agent, 
 
 ### Workspace-Agent (`apps/workspace-agent/`)
 
-The control API (`server.ts`) clones repositories (`POST /clone`), inspects checkouts (`POST /inspect`), brings eligible default-branch checkouts forward (`POST /update`), previews and performs preserve-and-replace recovery, and lists or deletes retained backups. Control routes require the gateway's bearer; health and readiness do not. A per-repo mutex serializes mutations, and root-owned journals outside the checkout record update/recovery progress so interrupted work is reconciled before another mutation. Recovery moves the old tree into quarantine before publishing a fresh checkout rather than discarding it. These boundaries let the gateway coordinate runs without manipulating the checkout itself.
+The control API (`server.ts`) clones repositories (`POST /clone`), inspects checkouts (`POST /inspect`), brings eligible default-branch checkouts forward (`POST /update`), previews and performs preserve-and-replace recovery, and lists or deletes retained backups. It also starts and stops each run's OpenCode server and moves session databases in and out (`database-store.ts`). Control routes require the gateway's bearer; health and readiness do not. A per-repo mutex serializes mutations, and root-owned journals outside the checkout record update/recovery progress so interrupted work is reconciled before another mutation. Recovery moves the old tree into quarantine before publishing a fresh checkout rather than discarding it. These boundaries let the gateway coordinate runs without manipulating the checkout itself.
 
 The service retains root authority for protected staging, journal, and network fetch operations, but the OpenCode server and its tools run under a separate unprivileged identity. Fresh clones are staged in a root-owned directory and handed off through a symlink-safe filesystem walk; git operations against an existing agent-owned checkout run as that agent identity. See [[Setup and Configuration]] for the deployment boundary.
 
@@ -185,7 +193,7 @@ The runtime package exports five module groups:
 
 **Ownership** (`agent/ownership-ledger.ts`, `agent/ledger-reconcile.ts`) — A per-invocation, three-state ledger tracking background subagent executions the run owns, plus the reconciler that settles entries whose completion event the SSE stream never delivered. Both surfaces share it: the Action drains against it before publishing or persisting, and the gateway holds its concurrency slot against it. It is keyed on the child session id rather than the dispatch job id, because upstream reuses job ids and a job-keyed entry could be settled by a notification for a different execution. See [[Background Subagents and Ownership]].
 
-**Session** (`session/`) — V2 session reads, search, and mappers over a structural `SessionClientV2`, plus logical-key and database-version helpers (see [[Session Persistence]]). Pruning and logical-key resolution run in the Action's `prune-v2.ts` and `session-v2.ts`; V2 writes no run summary.
+**Session** (`session/`) — V2 session reads, search, and mappers over a structural `SessionClientV2`, plus logical-key and database-version helpers (see [[Session Persistence]]). Pruning (`prune-v2.ts`) and the HTTP session reader (`reader-v2.ts`) live here, shared by the Action and the workspace; logical-key resolution stays in the Action's `session-v2.ts`. V2 writes no run summary.
 
 **Object Store** (`object-store/`) — S3-compatible persistence: adapter, key builder, content sync, and endpoint/key validation (see [[Session Persistence]]).
 
@@ -257,7 +265,9 @@ The full, unabridged symbol rows for entries that [ARCHITECTURE.md](../../ARCHIT
 | `buildPendingQuestionsRoute` / `buildQuestionDecisionRoute` | Function | `packages/gateway/src/web/operator/{pending-questions-route,question-decision-route}.ts` | `GET /operator/runs/:runId/questions` (reconciliation listing) and `POST /operator/runs/:runId/questions/:requestId/decision` (answer or skip; a refused body is `400 {error: 'bad request', reason, questionIndex}`, the standard operator error envelope) |
 | `createWebQuestionOnRegistered` | Function | `packages/gateway/src/web/operator/web-question.ts` | Web question transport: emits the SSE open frame after registration and attaches the settle-frame render; fail-soft |
 | `createQuestionEffectsV2` | Function | `packages/gateway/src/execute/question-client-v2.ts` | Per-run `replyQuestion` / `rejectQuestion` effects over the v2 SDK client; failures collapse to reason codes, never SDK error text |
-| `recoverStaleRuns` | Function | `packages/gateway/src/execute/recovery.ts` | Startup sweep: terminalizes stale active runs only when the repo's OpenCode workspace is confirmed clear (busy/unknown leaves run and lock untouched); never deletes coordination locks. Also the periodic stranded-run sweep's worker (`EXECUTING` only, unowned only, no workspace gate) |
+| `recoverStaleRuns` | Function | `packages/gateway/src/execute/recovery.ts` | Startup sweep: terminalizes stale active runs only after the run's OpenCode server is confirmed stopped (busy/unknown leaves run and lock untouched); never deletes coordination locks. Also the periodic stranded-run sweep's worker (`EXECUTING` and `ACKNOWLEDGED`, unowned only, same server stop) |
+| `closeUnrunRequests` | Function | `packages/gateway/src/execute/recovery.ts` | Startup pass before `recoverStaleRuns`: records every `PENDING` request left by the previous process as `FAILED` and tells each waiting thread once |
+| `createSessionStore` | Function | `packages/gateway/src/execute/session-store.ts` | Restores the channel's stored OpenCode database before a run and saves it afterwards, conditional on the copy it read |
 | `classifyInspectResult` | Function | `packages/gateway/src/execute/provenance.ts` | Classifies a workspace `inspect()` result into a run-blocking `checkout-substituted` failure or a `CheckoutProvenance` the run carries forward |
 | `parseOperatorCheckoutProvenance` | Function | `packages/gateway/src/operator-contract/provenance.ts` | Field-by-field validator projecting persisted `runState.details.checkoutProvenance` into the wire-decoupled operator DTO |
 | `inspectCheckout` | Function | `apps/workspace-agent/src/inspect.ts` | `POST /inspect` handler: read-only report of an existing checkout (HEAD, worktree state, in-progress operation) |
@@ -306,14 +316,14 @@ Discord messageCreate event
               ├─→ concurrency cap + per-channel FIFO queue
               ├─→ thread creation (or the mention's thread, whose session continues)
               ├─→ S3 conditional-write lock acquisition
-              │     (coordination/lock.ts; heartbeat renews lease; expired takeover needs a clear workspace check)
+              │     (coordination/lock.ts; heartbeat renews lease; expired takeover needs a confirmed server stop)
               │
               ├─→ checkout preparation (under the repo lock, before EXECUTING)
               │     POST /update — network-free admission, then the bare fetch store,
               │     then a pack-stream import, then a journaled fast-forward
               │     → `no-checkout` retries once through ensureClone (fresh clone), then
               │       retries /update; `checkout-substituted` fails the run before any
-              │       agent session starts; `dirty` may attempt one,
+              │       agent session starts; `dirty` may attempt one
               │       budget-gated recovery and another /update; remaining refusals end
               │       the run before EXECUTING with a CheckoutPreparation record and a reply
               │       (Discord replies carry a one-click Recover button)
@@ -322,6 +332,10 @@ Discord messageCreate event
               │
               ├─→ run-state lifecycle
               │     PENDING → ACKNOWLEDGED → EXECUTING
+              │
+              ├─→ session restore, then server start (session-store.ts, run-server.ts)
+              │     stored database → workspace → POST /opencode/start
+              │     (an unreadable store runs no turn; an empty store starts empty)
               │
               ├─→ execute/run-core-v2.ts
               │     buildDiscordPrompt (+ provenance block appended) → OpenCode (workspace:9200, bearer auth)
@@ -353,7 +367,7 @@ Discord messageCreate event
                       evidence AND a quiet directory; human waits are independent: a pending question
                       never holds or ends it, and the inactivity watchdog stays paused for the whole drain)
                     code-written "started from" provenance line appended to the final reply
-                    run → COMPLETED; heartbeat stop; lock release
+                    server stop confirmed; run → COMPLETED; reply; session saved; lock release
                     on failure → FAILED; coarse error reply to thread
 ```
 

@@ -1,6 +1,7 @@
 ---
 title: Classifying an abort by AbortSignal.any's composite reason is racy — use a side-channel
 date: 2026-07-03
+last_updated: 2026-12-29
 category: logic-errors
 module: gateway
 problem_type: logic_error
@@ -39,11 +40,15 @@ When several abort sources are composed with `AbortSignal.any([...])`, the resul
 
 ## Solution
 
-Compose the signals for their *effect* (cancel the operation), but classify from an authoritative **side-channel** that records intent independently of scheduling order. Here, an abort registry whose `abort()` records the run and whose `isAborted(runId)` is queried in the catch handler:
+Compose the signals for their *effect* (cancel the operation), but classify from a **side-channel** that is separate from the composite. Here, that is the abort registry's own per-run `AbortController`: `abort()` aborts it, and the catch handler calls `isAborted(runId)`, which reads that controller's signal. The composite can also be aborted by the timeout or by gateway shutdown; the registry's controller is not.
 
 ```ts
 // packages/gateway/src/execute/run.ts — compose for effect
-const effectiveSignal = AbortSignal.any([timeoutSignal, cancelSignal])
+const effectiveSignal = AbortSignal.any([
+  timeoutSignal,
+  cancelSignal,
+  ...(deps.shutdownSignal === undefined ? [] : [deps.shutdownSignal]),
+])
 // ... run under effectiveSignal ...
 
 // classify from the registry, NOT from the composite reason:
@@ -51,33 +56,35 @@ const wasCancelled = abortRegistry.isAborted(runId)
 if (wasCancelled === true) {
   // settle CANCELLED
 } else {
-  // settle FAILED/timeout
+  // settle FAILED (timeout, shutdown or error)
 }
 ```
 
 ```ts
-// packages/gateway/src/execute/abort-registry.ts — the side-channel ground truth
-function abort(runId: string, reason?: string, meta?: CancelledByMetadata): boolean {
-  const entry = controllers.get(runId)
-  if (entry === undefined) return false
-  entry.aborted = true          // ← recorded intent, order-independent
-  entry.controller.abort(reason)
+// packages/gateway/src/execute/abort-registry.ts — the side-channel: one controller per run
+abort: (runId: string, reason?: unknown, metadata?: CancelledByMetadata): boolean => {
+  const controller = controllers.get(runId)
+  if (controller === undefined) {
+    return false
+  }
+  if (metadata !== undefined && metadataByRunId.has(runId) === false) {
+    metadataByRunId.set(runId, metadata)
+  }
+  controller.abort(reason)
   return true
-}
-function isAborted(runId: string): boolean {
-  return controllers.get(runId)?.aborted === true
-}
+},
+isAborted: (runId: string): boolean => controllers.get(runId)?.signal.aborted === true,
 ```
 
 `AbortSignal.any` still nests cleanly with any inner composition (e.g. run-core's own inactivity `AbortSignal.any`) — the fix is not about *how* to compose, it's about *not classifying from the composite*.
 
 ## Why This Works
 
-The registry records the *cause* the moment it is requested, decoupled from the timing of when each signal's abort event propagates. Whichever signal wins the race to fire, the registry still knows the operator requested a cancel, so classification is deterministic. The composite signal is used only for its job — aborting the work — not as a source of truth about why.
+Only an operator cancel aborts the registry's controller, so its signal answers one question: did the operator cancel? Whichever signal reaches the composite first, that answer does not change, so classification is deterministic. The composite signal is used only for its job — aborting the work — not as a source of truth about why.
 
 ## Prevention
 
-- **Never branch behavior on `AbortSignal.any(...).reason`.** If you compose N signals and need to know which one fired, keep a per-source flag/registry and consult that.
+- **Never branch behavior on `AbortSignal.any(...).reason`.** If you compose N signals and need to know which one fired, keep a separate controller or signal for each source and consult that.
 - **Separate "abort the operation" from "explain the abort."** Composition handles the former; a side-channel handles the latter.
 - **Test the near-simultaneous case.** A test where both the timeout and the cancel are armed and the cancel is requested must assert the classification comes out as cancel regardless — pin that the composite reason is *not* consulted.
 

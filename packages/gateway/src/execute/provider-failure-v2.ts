@@ -50,6 +50,8 @@ export interface ProviderFailure {
   readonly reason: ProviderFailureReason
   /** Allowlisted error class or source marker for logging. Upstream strings never pass through. */
   readonly errorName: ProviderFailureErrorName
+  /** The request is longer than the model's context: the conversation has outgrown it. */
+  readonly conversationTooLong?: true
 }
 
 function toReason(kind: ProviderFailureKind): ProviderFailureReason {
@@ -80,5 +82,9 @@ export function failureFromV2Error(error: V2ErrorInfo): ProviderFailure {
       ...(error.status === null ? {} : {status: error.status}),
     }),
   )
-  return {reason: toReason(classification.kind), errorName: 'unknown'}
+  return {
+    reason: toReason(classification.kind),
+    errorName: 'unknown',
+    ...(classification.kind === 'context-overflow' ? {conversationTooLong: true} : {}),
+  }
 }

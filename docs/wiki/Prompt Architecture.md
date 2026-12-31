@@ -1,7 +1,7 @@
 ---
 type: subsystem
-last-updated: "2026-12-14"
-updated-by: "ses_d8c408677ffekiO93fWuKRfBxH"
+last-updated: "2026-12-27"
+updated-by: "ses_d462d3dfbffeFQ6vQWzC4R4BfV"
 sources:
   - src/harness/phases/brokered-push-plan.ts
   - packages/runtime/src/agent/system-policy.ts
@@ -35,6 +35,8 @@ The prompt sent to the AI agent is the most complex artifact Fro Bot constructs.
 ## System Policy
 
 `buildSystemPolicy()` takes no arguments, so it cannot carry a run value. It holds the harness rules, the operating environment, the session-context note, the Response Protocol, the `gh` reference and the Output Contract. Every delivery, surface and response-mode branch is written as a rule keyed on a field of the user turn's `<delivery_selector>`. The policy holds all the rules; the selector chooses among them.
+
+The harness rules also state facts about the environment that the agent would otherwise learn by failing. One is that `/tmp` is refused, even as a `cd` target, and that scratch files belong in `$TMPDIR`. The permission rules already denied `/tmp`; saying so saves the agent a rejected command. [[Setup and Configuration]] explains the directory rules behind it.
 
 Before each prompt, `executeOpenCodeV2` (`src/features/agent/execution-v2.ts`) writes the policy to the root session's OpenCode instruction entry `frobot-0-policy`. It writes the `system-prompt-append` input to `frobot-1-caller`, or deletes that entry when the input is empty. Every run writes both entries without reading them first: OpenCode treats an unchanged write and a delete of a missing entry as no-ops, so fresh, resumed and overflow-replacement sessions all end up with the current policy. A network error or 5xx is retried once; any other failure ends the run before a prompt is sent. OpenCode renders entries in key order, so the policy comes before the caller text.
 

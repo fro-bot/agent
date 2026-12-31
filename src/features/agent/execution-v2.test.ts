@@ -873,6 +873,30 @@ describe('executeOpenCodeV2', () => {
     )
   })
 
+  it.each([
+    ['createSession', undefined],
+    ['switchModel', ROOT_SESSION_ID],
+  ] as const)('passes the model variant to %s', async (call, continueSessionId) => {
+    // #given
+    const server = createFakeServer({onPrompt: (_, pipe) => succeedWithText(pipe)})
+    const model = {providerID: 'anthropic', modelID: 'm', variant: 'xhigh'}
+
+    // #when
+    const result = executeOpenCodeV2(
+      promptOptions(),
+      logger,
+      {agent: null, model, timeoutMs: 60_000, ...(continueSessionId === undefined ? {} : {continueSessionId})},
+      handle(),
+      undefined,
+      server.client,
+    )
+    await advance(2_000)
+
+    // #then
+    expect(await result).toMatchObject({success: true})
+    expect(server.calls[call]).toHaveBeenCalledWith(expect.objectContaining({model}))
+  })
+
   it('cancels a question form at once and the run still completes', async () => {
     // #given
     const server = createFakeServer({

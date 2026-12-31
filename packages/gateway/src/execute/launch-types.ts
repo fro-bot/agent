@@ -337,6 +337,7 @@ export type ReplySinkTarget = 'source' | 'thread'
  *     when the run was started immediately (not queued). Callers that need to
  *     await the full run (e.g. the Discord adapter for backward compatibility)
  *     can await this promise. The web launch route ignores it and returns 202.
+ * - `shutting-down` — the gateway is stopping and started nothing; a record already written is closed.
  * - `{accepted: false, reason}` — run was rejected before admission; no
  *   `RunState` was created, no `runId` to poll.
  *   - `'cap'`          — global concurrency cap reached; no slot AND queue full.
@@ -347,6 +348,7 @@ export type ReplySinkTarget = 'source' | 'thread'
  *                        `OPERATOR_LAUNCH_PROMPT_MAX_LENGTH`; rejected before any run-state is written.
  */
 export type LaunchAdmission =
+  | {readonly accepted: false; readonly reason: 'shutting-down'}
   | {readonly accepted: true; readonly runId: string; readonly runPromise?: Promise<void>}
   | {readonly accepted: false; readonly reason: 'cap' | 'empty-prompt' | 'queue-full' | 'prompt-too-long'}
 
@@ -491,6 +493,17 @@ export interface LaunchWorkRequest {
    * `threadFactory` returns it. Absent: the thread, if any, is created for this run.
    */
   readonly threadId?: string
+
+  /** The messages a mention in a thread is made of, joined ones included: not part of the thread's history. */
+  readonly messageIds?: readonly string[]
+
+  /**
+   * For a mention in a thread people were already using: what its session starts with when it has none, or one that
+   * never ran. Called only then, and does not throw.
+   */
+  readonly newSession?: (
+    requestMessageIds: readonly string[],
+  ) => Promise<{readonly title: string; readonly context: string | null}>
 
   /** Who sent `promptText`, to label it when later messages join it. Absent once labelled, and for web launches. */
   readonly sender?: string

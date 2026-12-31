@@ -72,8 +72,9 @@ export function stripCodeSpans(text: string): string {
   const fenceAt = (position: number): {readonly character: '`' | '~'; readonly length: number} | null => {
     if (!isLineStart(position)) return null
 
+    // GFM: a fence may be indented by at most three spaces. Four makes an indented code block, not a fence.
     let cursor = position
-    while (cursor < text.length && text[cursor] === ' ' && cursor - position < 4) cursor += 1
+    while (cursor < text.length && text[cursor] === ' ' && cursor - position < 3) cursor += 1
     const character = text[cursor]
     if (character !== '`' && character !== '~') return null
 
@@ -101,7 +102,7 @@ export function stripCodeSpans(text: string): string {
     if (!isLineStart(position)) return false
 
     let cursor = position
-    while (cursor < text.length && text[cursor] === ' ' && cursor - position < 4) cursor += 1
+    while (cursor < text.length && text[cursor] === ' ' && cursor - position < 3) cursor += 1
     let length = 0
     while (text[cursor + length] === fence.character) length += 1
     if (length < fence.length) return false
@@ -128,6 +129,14 @@ export function stripCodeSpans(text: string): string {
     }
 
     const character = text[index]
+    // A backslash makes a following backtick or backslash literal, so an escaped backtick opens no span. The search for
+    // a closing run below reads the raw text: as in GFM, escapes do not apply inside code.
+    if (character === '\\' && (text[index + 1] === '`' || text[index + 1] === '\\')) {
+      output.push(text.slice(index, index + 2))
+      index += 2
+      continue
+    }
+
     if (character === '`') {
       let length = 1
       while (text[index + length] === '`') length += 1

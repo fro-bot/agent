@@ -1,7 +1,7 @@
 ---
 type: convention
-last-updated: "2026-12-21"
-updated-by: "ses_d6a512d51ffezEWOB6iswf9Lcs"
+last-updated: "2026-12-27"
+updated-by: "ses_d462d3dfbffeFQ6vQWzC4R4BfV"
 sources:
   - packages/runtime/src/session/generation.ts
   - packages/runtime/src/agent/event-v2.ts

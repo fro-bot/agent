@@ -1416,6 +1416,19 @@ describe('POST /operator/runs — capacity reject', () => {
     // #then — 503 unavailable (same as cap; queue depth is full, retry later)
     expect(response.status).toBe(503)
   })
+
+  it('returns a retryable 503 when launchWork starts nothing because the gateway is shutting down', async () => {
+    // #given
+    mockLaunchWork.mockResolvedValueOnce({accepted: false, reason: 'shutting-down'})
+    const app = buildApp(makeDeps())
+
+    // #when
+    const response = await postRuns(app, {repo: 'acme/widget', prompt: 'do something'})
+
+    // #then
+    expect(response.status).toBe(503)
+    expect(await response.json()).toEqual({error: 'unavailable'})
+  })
 })
 
 // ---------------------------------------------------------------------------

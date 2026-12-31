@@ -54,6 +54,8 @@ export interface V2SessionSummary {
   readonly outcome: V2SessionOutcome | null
   /** The session's title as stored: a generated one, a given one, the server's untitled placeholder, or `null`. */
   readonly title: string | null
+  /** When the most recent execution started (epoch ms), or `null` when none ever has. */
+  readonly busy: number | null
 }
 
 export interface V2ShellSummary {
@@ -201,10 +203,11 @@ function readInboxItemMeta(item: unknown): V2InboxItemMeta | null {
   }
 }
 
-/** A model as the Action config names it. V2 takes `{id, providerID}` on the wire. */
+/** A model as the Action config names it. V2 takes `{id, providerID, variant?}` on the wire. */
 export interface V2ModelRef {
   readonly providerID: string
   readonly modelID: string
+  readonly variant?: string
 }
 
 /** A file input of a prompt (`PromptInput.FileAttachment`): the server reads the `file:` URI itself. */
@@ -213,8 +216,12 @@ export interface V2PromptFile {
   readonly name?: string
 }
 
-function toWireModel(model: V2ModelRef): {readonly id: string; readonly providerID: string} {
-  return {id: model.modelID, providerID: model.providerID}
+function toWireModel(model: V2ModelRef): {readonly id: string; readonly providerID: string; readonly variant?: string} {
+  return {
+    id: model.modelID,
+    providerID: model.providerID,
+    ...(model.variant === undefined ? {} : {variant: model.variant}),
+  }
 }
 
 export interface RemoteOpenCodeV2Client {
@@ -540,6 +547,7 @@ export function createRemoteOpenCodeV2Client(options: RemoteOpenCodeV2ClientOpti
         directory: getStringProperty(getObjectProperty(info, 'location'), 'directory'),
         outcome: readOutcome(info),
         title: getStringProperty(info, 'title'),
+        busy: getNumberProperty(getObjectProperty(info, 'time'), 'busy'),
       })
     },
 

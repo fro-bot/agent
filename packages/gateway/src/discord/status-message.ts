@@ -135,7 +135,9 @@ function buildStatusContent(summaries: readonly string[]): string {
   // Count by action verb (first word of each summary)
   const counts = new Map<string, number>()
   for (const summary of summaries) {
-    const verb = summary.trim().split(/\s+/)[0] ?? 'worked'
+    const first = summary.trim().split(/\s+/)[0] ?? 'worked'
+    // Commands and tool names arrive quoted; a command's first word needs its quote closed.
+    const verb = first.startsWith('`') ? `\`${first.replaceAll('`', '')}\`` : first
     counts.set(verb, (counts.get(verb) ?? 0) + 1)
   }
 

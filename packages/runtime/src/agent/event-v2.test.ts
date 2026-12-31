@@ -773,3 +773,25 @@ describe('isFatalV2Event', () => {
     expect(isFatalV2Event({kind: 'execution_started', sessionId: 's'})).toBe(false)
   })
 })
+
+describe('mapV2Event: compaction', () => {
+  const event = (type: string, data: object) => ({id: 'evt_1', type, data})
+
+  it('reports a finished compaction', () => {
+    expect(mapV2Event(event('session.compaction.ended', {sessionID: 'ses_1', reason: 'auto'}))).toEqual({
+      kind: 'compaction',
+      sessionId: 'ses_1',
+    })
+  })
+
+  it.each(['session.compaction.started', 'session.compaction.delta', 'session.compaction.failed'])(
+    'ignores %s',
+    type => {
+      expect(mapV2Event(event(type, {sessionID: 'ses_1'}))).toBeNull()
+    },
+  )
+
+  it('rejects a compaction that names no session', () => {
+    expect(mapV2Event(event('session.compaction.ended', {}))).toMatchObject({kind: 'malformed'})
+  })
+})

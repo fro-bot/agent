@@ -1,6 +1,12 @@
 import type {Result} from '@bfra.me/es/result'
 import type {DirectoryObservation, DirectoryQuiescenceClient, InboxScope} from './directory-quiescence-v2.js'
-import type {V2CallError, V2InboxItemMeta, V2InboxSummary, V2ShellSummary} from './remote-client-v2.js'
+import type {
+  V2CallError,
+  V2InboxItemMeta,
+  V2InboxSummary,
+  V2SessionSummary,
+  V2ShellSummary,
+} from './remote-client-v2.js'
 
 import {err, ok} from '@bfra.me/es/result'
 import {afterEach, describe, expect, it, vi} from 'vitest'
@@ -108,9 +114,7 @@ function makeClient(
       }: {
         readonly sessionId: string
         readonly signal?: AbortSignal
-      }): Promise<
-        Result<{id: string; parentId: string | null; directory: string | null; outcome: null; title: null}, V2CallError>
-      > => {
+      }): Promise<Result<V2SessionSummary, V2CallError>> => {
         calls.push(`get:${sessionId}`)
         if (hooks.getHangs?.includes(sessionId) === true) {
           return new Promise<never>((_resolve, reject) => {
@@ -126,6 +130,7 @@ function makeClient(
           directory: here ? DIR : '/workspace/repos/other',
           outcome: null,
           title: null,
+          busy: null,
         })
       },
     ),

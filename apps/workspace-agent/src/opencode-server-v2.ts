@@ -45,6 +45,7 @@ import {
   SYSTEMATIC_V2_PLUGIN_ID,
   verifyPermissionRules,
   withProviderKeyFiles,
+  WORKSPACE_SCRATCH_DIR,
   WORKSPACE_TRACING_HOST,
 } from '@fro-bot/runtime/workspace-v2'
 import {MAX_CONFIG_FILE_BYTES, readOptionalBoundedFile, readOptionalSecretBlob} from './config.js'
@@ -409,7 +410,7 @@ export function createOpencodeRunsV2(options: OpencodeRunsV2Options): OpencodeRu
     readyTimeoutMs = 60_000,
     requestTimeoutMs = REQUEST_TIMEOUT_MS,
     binaryPath = OPENCODE_EXECUTABLE_PATH,
-    allowedExternalDirectories = [],
+    allowedExternalDirectories = [WORKSPACE_SCRATCH_DIR],
     pruneTimeoutMs = PRUNE_TIMEOUT_MS,
   } = options
   const {

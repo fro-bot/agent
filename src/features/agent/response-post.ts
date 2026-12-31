@@ -20,18 +20,13 @@ import type {ReviewEvent} from '../reviews/types.js'
 import * as fs from 'node:fs/promises'
 import * as path from 'node:path'
 import process from 'node:process'
-import {
-  parseResponseFile,
-  readTextNoFollow,
-  RESPONSE_FILE_VERDICT_REJECTION_REASONS,
-  RESPONSE_SURFACE_POLICIES,
-} from '@fro-bot/runtime'
+import {RESPONSE_SURFACE_POLICIES} from '@fro-bot/runtime'
 import {toErrorMessage} from '../../shared/errors.js'
 import {readThread} from '../comments/reader.js'
 import {buildRunMarker, postComment, withBotMarker} from '../comments/writer.js'
 import {checkForkOrSelfGuard, submitReviewWithHeadGuard} from '../reviews/review-guards.js'
 import {resolveReviewedHeadSha} from '../reviews/reviewed-head.js'
-import {resolveResponseSurface} from './response-file.js'
+import {readErrorDetail, readResponseFile, resolveResponseSurface, responsePathForLog} from './response-file.js'
 
 /**
  * Bounded retry count for transient (5xx/network) writer failures. A small
@@ -134,18 +129,6 @@ function errorCode(error: unknown): string | undefined {
   return undefined
 }
 
-function responsePathForLog(filePath: string): string {
-  return path.join(path.dirname(filePath), '<filename-redacted>')
-}
-
-function readErrorDetail(error: unknown, responseFilePathCandidates: readonly string[]): string {
-  const detail = toErrorMessage(error)
-  return responseFilePathCandidates.reduce(
-    (sanitized, candidate) => sanitized.replaceAll(candidate, responsePathForLog(candidate)),
-    detail,
-  )
-}
-
 async function inspectDirectory(
   directoryPath: string,
   redactedEntryNames: ReadonlySet<string>,
@@ -201,129 +184,55 @@ export async function readAndParseResponseFile(
     ...(params.responseFilePathCandidates?.fallbackPaths ?? []).filter(candidate => candidate !== responseFilePath),
   ]
   const candidateBasenames = new Set(responseFilePathCandidates.map(candidate => path.basename(candidate)))
-  const workspaceDir =
-    process.env.GITHUB_WORKSPACE === undefined || process.env.GITHUB_WORKSPACE.length === 0
-      ? undefined
-      : process.env.GITHUB_WORKSPACE
-  let raw: string | undefined
-  let actualResponseFilePath = responseFilePath
-  let readError: unknown
-  try {
-    raw = await readTextNoFollow(responseFilePath)
-  } catch (error) {
-    readError = error
-    if (errorCode(error) === 'ENOENT') {
-      for (const candidate of responseFilePathCandidates.slice(1)) {
-        try {
-          // Fallback candidates live under the checkout, which the sandbox user can shape: no symlinked directory in the
-          // middle of the path may lead the read outside it.
-          raw = await readTextNoFollow(candidate, workspaceDir === undefined ? {} : {within: workspaceDir})
-          actualResponseFilePath = candidate
-          break
-        } catch (candidateError) {
-          readError = candidateError
-          if (errorCode(candidateError) !== 'ENOENT') {
-            break
-          }
-        }
-      }
-    }
-
-    if (raw === undefined) {
-      const detail = readErrorDetail(readError, responseFilePathCandidates)
-      const directoryDiagnostics: Record<string, ResponseDirectoryDiagnostic> = {}
-      for (const candidate of responseFilePathCandidates) {
-        const directory = path.dirname(candidate)
-        if (directoryDiagnostics[directory] === undefined) {
-          directoryDiagnostics[directory] = await inspectDirectory(directory, candidateBasenames)
-        }
-      }
-
-      const primaryDirectoryDiagnostic = directoryDiagnostics[path.dirname(responseFilePath)]
-      const logPayload = {
-        responseFileDirectory: path.dirname(responseFilePath),
-        error: detail,
-        ...(primaryDirectoryDiagnostic ?? {
-          directoryStatus: 'inspection-failed' as const,
-          directoryEntriesObserved: null,
-          directoryEntriesTruncated: false,
-          directoryEntries: [],
-        }),
-        directoryDiagnostics,
-      }
-      if (executionSucceeded === false) {
-        logger.debug('Response-post: no response file after failed execution (expected)', logPayload)
-      } else {
-        logger.error('Response-post: failed to read response file', logPayload)
-      }
-      return failure('file-read-failed', detail)
-    }
-  }
-
   const surface = resolveResponseSurface(agentContext, triggerResult.context)
-  const parsed = parseResponseFile(raw, {surface})
-  const recoveredFromFallback = actualResponseFilePath !== responseFilePath
+  const read = await readResponseFile(responseFilePath, params.responseFilePathCandidates?.fallbackPaths ?? [], surface)
 
-  if (
-    parsed.success === false &&
-    (parsed.error.reason === 'verdict-on-non-review' ||
-      (RESPONSE_SURFACE_POLICIES[surface].verdictRequired === false &&
-        RESPONSE_FILE_VERDICT_REJECTION_REASONS[parsed.error.reason] === true))
-  ) {
-    // Keep parseResponseFile strict for its other callers, but recover the
-    // already-validated prose for delivery rather than discarding the turn.
-    //
-    // Two distinct recoveries, and the difference is load-bearing:
-    //  - verdict-on-non-review: a well-formed verdict landed on a comment
-    //    surface. Re-parse the file unchanged against the review surface, which
-    //    RE-VALIDATES the verdict — a malformed one still fails here rather
-    //    than being waved through.
-    //  - a verdict the parser cannot accept on a verdict-optional surface: the
-    //    verdict is already known bad, so strip the frontmatter and parse the
-    //    remaining prose.
-    const isStrayVerdict = parsed.error.reason === 'verdict-on-non-review'
-    const recoverableRaw = isStrayVerdict ? raw : bodyWithoutFrontmatter(raw)
-    const recoverable =
-      recoverableRaw == null
-        ? null
-        : parseResponseFile(recoverableRaw, {surface: isStrayVerdict ? 'pr-review' : surface})
-    if (recoverable != null && recoverable.success) {
-      if (isStrayVerdict === false) {
-        logger.warning('Response-post: invalid verdict on permitted surface; posting response body as a comment', {
-          surface,
-          reason: parsed.error.reason,
-        })
-      }
-      if (recoveredFromFallback) {
-        logger.warning('Response-post: recovered response file from fallback location', {
-          expectedResponsePath: responsePathForLog(responseFilePath),
-          actualResponsePath: responsePathForLog(actualResponseFilePath),
-          expectedResponseDirectory: path.dirname(responseFilePath),
-          actualResponseDirectory: path.dirname(actualResponseFilePath),
-        })
-      }
-
-      return {
-        success: true,
-        data: {
-          parsed: {body: recoverable.data.body},
-          surface,
-          recoveredFromFallback,
-          actualResponseFilePath,
-          droppedVerdict: true,
-        },
+  if (read.kind === 'missing' || read.kind === 'unreadable') {
+    const detail = readErrorDetail(read.error, responseFilePathCandidates)
+    const directoryDiagnostics: Record<string, ResponseDirectoryDiagnostic> = {}
+    for (const candidate of responseFilePathCandidates) {
+      const directory = path.dirname(candidate)
+      if (directoryDiagnostics[directory] === undefined) {
+        directoryDiagnostics[directory] = await inspectDirectory(directory, candidateBasenames)
       }
     }
+
+    const primaryDirectoryDiagnostic = directoryDiagnostics[path.dirname(responseFilePath)]
+    const logPayload = {
+      responseFileDirectory: path.dirname(responseFilePath),
+      error: detail,
+      ...(primaryDirectoryDiagnostic ?? {
+        directoryStatus: 'inspection-failed' as const,
+        directoryEntriesObserved: null,
+        directoryEntriesTruncated: false,
+        directoryEntries: [],
+      }),
+      directoryDiagnostics,
+    }
+    if (executionSucceeded === false) {
+      logger.debug('Response-post: no response file after failed execution (expected)', logPayload)
+    } else {
+      logger.error('Response-post: failed to read response file', logPayload)
+    }
+    return failure('file-read-failed', detail)
   }
 
-  if (parsed.success === false) {
+  if (read.kind === 'rejected' && read.error.reason !== 'missing-verdict') {
     logger.error('Response-post: response file failed validation', {
-      responseFileDirectory: path.dirname(actualResponseFilePath),
-      reason: parsed.error.reason,
+      responseFileDirectory: path.dirname(read.path),
+      reason: read.error.reason,
     })
-    return failure('parse-failed', parsed.error.message)
+    return failure('parse-failed', read.error.message)
   }
 
+  const actualResponseFilePath = read.path
+  const recoveredFromFallback = actualResponseFilePath !== responseFilePath
+  if (read.kind === 'accepted' && read.droppedVerdict?.stray === false) {
+    logger.warning('Response-post: invalid verdict on permitted surface; posting response body as a comment', {
+      surface,
+      reason: read.droppedVerdict.reason,
+    })
+  }
   if (recoveredFromFallback) {
     logger.warning('Response-post: recovered response file from fallback location', {
       expectedResponsePath: responsePathForLog(responseFilePath),
@@ -333,27 +242,24 @@ export async function readAndParseResponseFile(
     })
   }
 
-  return {success: true, data: {parsed: parsed.data, surface, recoveredFromFallback, actualResponseFilePath}}
-}
+  if (read.kind === 'rejected') {
+    logger.error('Response-post: pr-review surface has no verdict frontmatter', {
+      responseFileDirectory: path.dirname(responseFilePath),
+    })
+    return failure('missing-verdict', read.error.message)
+  }
 
-function bodyWithoutFrontmatter(raw: string): string | null {
-  const delimiter = '---'
-  if (raw.startsWith(delimiter) === false) return null
-
-  const afterOpen = raw.slice(delimiter.length)
-  const openNewlineIndex = afterOpen.indexOf('\n')
-  if (openNewlineIndex === -1) return null
-
-  const rest = afterOpen.slice(openNewlineIndex + 1)
-  const closeDelimiter = `\n${delimiter}`
-  const closeIndex = rest.indexOf(closeDelimiter)
-  if (closeIndex === -1) return null
-
-  const afterClose = rest.slice(closeIndex + closeDelimiter.length)
-  const bodyStartMatch = /^[ \t]*\n/.exec(afterClose)
-  if (bodyStartMatch == null) return null
-
-  return afterClose.slice(bodyStartMatch[0].length)
+  const {parsed, droppedVerdict} = read
+  return {
+    success: true,
+    data: {
+      parsed,
+      surface,
+      recoveredFromFallback,
+      actualResponseFilePath,
+      ...(droppedVerdict === undefined ? {} : {droppedVerdict: true}),
+    },
+  }
 }
 
 function appendDeliveryFooter(body: string, deliveryFooter: string | undefined): string {
@@ -531,19 +437,9 @@ export async function runResponsePost(params: RunResponsePostParams, logger: Log
   const body = withBotMarker(appendDeliveryFooter(parsed.body, deliveryFooter))
 
   if (parsed.verdict == null) {
-    // A pull_request trigger's surface is always 'pr-review' and requires a
-    // structured verdict — falling through to a plain comment here would
-    // silently downgrade a required review into a comment and still report
-    // delivered:true. Fail closed instead; nothing is posted.
-    if (RESPONSE_SURFACE_POLICIES[surface].verdictRequired) {
-      logger.error('Response-post: pr-review surface has no verdict frontmatter', {
-        responseFileDirectory: path.dirname(responseFilePath),
-      })
-      return failure('missing-verdict', 'pull_request responses must carry a verdict frontmatter')
-    }
-
     // A mention on a PR is review-permitted, not review-required. Its no-verdict
     // response intentionally falls through to the normal comment delivery path.
+    // Where a verdict is required, the read has already refused a response without one.
     const commentBody = withBotMarker(appendDeliveryFooter(parsed.body, deliveryFooter))
     const posted = await postCommentWithRetry(octokit, target, withRunMarker(commentBody), botLogin, logger)
     if (posted === false) {
