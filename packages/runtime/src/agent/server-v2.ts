@@ -259,6 +259,18 @@ export interface OpenCodeV2GitConfigEntry {
   readonly value: string
 }
 
+/**
+ * Makes git ask `gh`, logged in through `GH_CONFIG_DIR`, for the credential of one host (`https://github.com`, or a GHES
+ * origin). The empty value first drops any helper an outer config named for that host, so `gh` is the only one asked.
+ */
+export function ghCredentialHelperGitConfig(origin: string): readonly OpenCodeV2GitConfigEntry[] {
+  const key = `credential.${origin}.helper`
+  return [
+    {key, value: ''},
+    {key, value: '!gh auth git-credential'},
+  ]
+}
+
 export interface StartOpenCodeV2ServerOptions {
   /** The verified stock binary. */
   readonly binaryPath: string

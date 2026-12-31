@@ -192,6 +192,17 @@ describe('filterAgentEnv', () => {
     expect(result).toEqual(env)
   })
 
+  it('passes the gh telemetry switch and still drops a gh token', () => {
+    // #given
+    const env = {GH_TELEMETRY: 'false', GH_TOKEN: 'ghp_fixture', FRO_BOT_PAT: 'ghp_fixture', PATH: '/usr/bin'}
+
+    // #when
+    const result = filterAgentEnv(env)
+
+    // #then
+    expect(result).toEqual({GH_TELEMETRY: 'false', PATH: '/usr/bin'})
+  })
+
   it('retains FRO_BOT_OPENCODE_URL (load-bearing: session-tools file tool reads this env var to reach the loopback server)', () => {
     // #given
     const env = {FRO_BOT_OPENCODE_URL: 'http://127.0.0.1:54321', PATH: '/usr/bin'}

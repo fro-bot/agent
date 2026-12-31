@@ -16,6 +16,7 @@ export {
 export * from './agent/error-format/provider-failure.js'
 export * from './agent/error-format/types.js'
 export * from './agent/index.js'
+export {GH_CREATE_BODY_DELIVERY} from './agent/system-policy.js'
 export {WORKSPACE_SCRATCH_DIR} from './agent/workspace-config-v2.js'
 export * from './coordination/index.js'
 export * from './net/index.js'
