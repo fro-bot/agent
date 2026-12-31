@@ -11,7 +11,7 @@ import type {ApprovalActor, ApprovalRegistry} from '../../approvals/registry.js'
 import type {ApprovalFrameData} from '../../operator-contract/approval-frame.js'
 import type {OperatorLogger} from '../server.js'
 import {toErrorMessage} from '@fro-bot/runtime'
-import {boundApprovalDetail} from '../../approvals/approval-detail.js'
+import {approvalDetail} from '../../approvals/approval-detail.js'
 
 // ---------------------------------------------------------------------------
 // Deps
@@ -52,7 +52,7 @@ export interface WebApprovalTransportDeps {
  * 1. Attaches a settle renderer FIRST, so the `settled: true` frame is emitted on every settlement path
  *    (decision echo, deadline, cascade, supersede, teardown) even if the open frame below was dropped or the
  *    other transport's card never posted. Fail-soft: a throw is logged and swallowed (the settlement happened).
- * 2. Emits the open frame with `command` / `filepath` bounded by `boundApprovalDetail`. Fail-soft likewise.
+ * 2. Emits the open frame with the request's detail (`approvalDetail`). Fail-soft likewise.
  */
 export function createWebApprovalOnRegistered(
   deps: WebApprovalTransportDeps,
@@ -83,17 +83,10 @@ export function createWebApprovalOnRegistered(
         },
       )
 
-      // Build the bounded frame data. Apply boundApprovalDetail to command and
-      // filepath here — this transport is responsible for bounding the raw
-      // approval detail before it is sent in the SSE frame.
-      const boundedCommand = boundApprovalDetail(req.command)
-      const boundedFilepath = boundApprovalDetail(req.filepath)
-
       const frameData: ApprovalFrameData = {
         requestID,
         permission: req.permission,
-        ...(boundedCommand !== undefined && boundedCommand.length > 0 ? {command: boundedCommand} : {}),
-        ...(boundedFilepath !== undefined && boundedFilepath.length > 0 ? {filepath: boundedFilepath} : {}),
+        ...approvalDetail(req),
         settled: false,
       }
 

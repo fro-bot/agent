@@ -1,8 +1,7 @@
 /**
  * Approval detail bounding helper.
  *
- * Applied at the SSE frame-build site before the value is serialised
- * into an ApprovalFrame. The parser (coordinator.ts) keeps raw values so the
+ * Applied where the operator surfaces build what they are sent (`approvalDetail`). The parser (coordinator.ts) keeps raw values so the
  * Discord transport is unaffected.
  *
  * Guarantees:
@@ -13,6 +12,8 @@
  *  - JSON-safe: the result round-trips through JSON.stringify/parse unchanged
  *    (quotes and backslashes are left as-is; JSON.stringify handles them).
  */
+
+import type {ApprovalRequestDetail} from '../operator-contract/approval-frame.js'
 
 /** Maximum byte/character length for a bounded approval detail value (~4 KB). */
 export const APPROVAL_DETAIL_MAX_LENGTH = 4096
@@ -71,18 +72,41 @@ export function isRequestDetailTruncated(request: {
 /** Discord's limit for an embed field: the card's Action cannot show more. */
 export const APPROVAL_CARD_ACTION_MAX_LENGTH = 1024
 
-/**
- * Who is shown enough of a request to approve it; anyone may reject it. `any` surface; only the `dashboard`, when the
- * card would clamp the Action but the frame carries the command or path whole; or `none`.
- */
-export function approvableBy(request: {
-  readonly title: string
+interface ApprovalSubject {
   readonly command?: string | undefined
   readonly filepath?: string | undefined
-}): 'any' | 'dashboard' | 'none' {
-  if (isRequestDetailTruncated(request)) return 'none'
+  readonly patterns: readonly string[]
+}
+
+/** The patterns a request names, when it is neither a command nor a file. Each is cleaned first: an empty one adds nothing. */
+function targetOf(request: ApprovalSubject): string | undefined {
+  if (request.command !== undefined || request.filepath !== undefined) return undefined
+  return request.patterns
+    .map(convertControlCharacters)
+    .filter(pattern => pattern.trim() !== '')
+    .join(', ')
+}
+
+/** What the dashboard is sent about a request beside its kind: each value bounded, and only what there is to show. */
+export function approvalDetail(
+  request: ApprovalSubject,
+): Pick<ApprovalRequestDetail, 'command' | 'filepath' | 'target'> {
+  const command = boundApprovalDetail(request.command)
+  const filepath = boundApprovalDetail(request.filepath)
+  const target = boundApprovalDetail(targetOf(request))
+  return {
+    ...(command !== undefined && command !== '' ? {command} : {}),
+    ...(filepath !== undefined && filepath !== '' ? {filepath} : {}),
+    ...(target !== undefined && target !== '' ? {target} : {}),
+  }
+}
+
+/**
+ * Who is shown enough of a request to approve it; anyone may reject it. `any` surface; only the `dashboard`, when the
+ * card would clamp the Action but the dashboard is sent its detail whole; or `none`.
+ */
+export function approvableBy(request: ApprovalSubject & {readonly title: string}): 'any' | 'dashboard' | 'none' {
+  if (isRequestDetailTruncated(request) || isApprovalDetailTruncated(targetOf(request))) return 'none'
   if (request.title.length <= APPROVAL_CARD_ACTION_MAX_LENGTH) return 'any'
-  // Anything else about a request is only in its title, which the dashboard is not sent.
-  const inFrame = [request.command, request.filepath].some(value => (boundApprovalDetail(value) ?? '') !== '')
-  return inFrame ? 'dashboard' : 'none'
+  return Object.keys(approvalDetail(request)).length > 0 ? 'dashboard' : 'none'
 }

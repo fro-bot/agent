@@ -156,9 +156,14 @@ describe('createWebApprovalOnRegistered: the frame', () => {
     expect(framed({filepath: '/etc/hosts', command: undefined})).toMatchObject({filepath: '/etc/hosts'})
   })
 
-  it('omits a command and path the request does not have', () => {
+  it('omits a command and path the request does not have, and names its patterns instead', () => {
     const frame = framed({command: undefined, filepath: undefined})
-    expect(frame).toEqual({requestID: expect.any(String) as unknown, permission: 'bash', settled: false})
+    expect(frame).toEqual({
+      requestID: expect.any(String) as unknown,
+      permission: 'bash',
+      target: 'rm -rf /',
+      settled: false,
+    })
   })
 
   it('cuts an oversized command and strips its control characters', () => {

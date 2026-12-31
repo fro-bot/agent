@@ -181,10 +181,11 @@ describe('what the operator is shown for a V2 approval', () => {
     // #when
     const shown = await askThroughRun(frame)
 
-    // #then — `patterns` stays the detail, and the Discord title still falls back to it
+    // #then — `patterns` stays the detail: the dashboard's `target`, and the Discord title falls back to it
     expect(shown.frame).toEqual({
       requestID: 'per_183893b940016SU8uCIJklSPOY',
       permission: 'grep',
+      target: 'TODO|FIXME',
       settled: false,
     })
     expect(shown.request.patterns).toEqual(['TODO|FIXME'])

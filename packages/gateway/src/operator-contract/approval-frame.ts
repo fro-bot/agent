@@ -9,9 +9,9 @@
  * - **Settle/clear frame** (`settled: true`): emitted when the request is
  *   resolved (approved or rejected). The browser should dismiss the prompt.
  *
- * `command` and `filepath` are already bounded (length-capped + control-char
- * stripped) by the caller before the frame is built. The manager does not
- * re-bound them.
+ * `command`, `filepath` and `target` are already bounded (length-capped +
+ * control-char stripped) by the caller before the frame is built. The manager
+ * does not re-bound them.
  */
 
 // ---------------------------------------------------------------------------
@@ -26,8 +26,11 @@
  * (GET pending-approvals REST response). Defining it once prevents the two
  * surfaces from drifting when a new field is added.
  *
- * `command` and `filepath` are pre-bounded (length-capped + control-char
- * stripped) by the frame-build site before being placed here.
+ * `command`, `filepath` and `target` are pre-bounded (length-capped +
+ * control-char stripped) by the frame-build site before being placed here. A
+ * cut value carries no marker; an approve of one the Discord card could not
+ * show either answers `reject only`. None of them is redacted: they are what
+ * the tool asked for, a URL's query included.
  */
 export interface ApprovalRequestDetail {
   /** The unique request identifier — matches the registry entry. */
@@ -45,6 +48,13 @@ export interface ApprovalRequestDetail {
    * after bounding.
    */
   readonly filepath?: string
+  /**
+   * Bounded text of what any other request names: its patterns joined with
+   * ", " (a web fetch's URL, a tool's resource, which can be just `*`). Present
+   * only when the request has neither a command nor a filepath and the value
+   * is non-empty after bounding.
+   */
+  readonly target?: string
 }
 
 // ---------------------------------------------------------------------------
@@ -59,8 +69,8 @@ export interface ApprovalRequestDetail {
  * only `requestID` and `settled: true` so the browser can dismiss the prompt;
  * the other fields are absent on settle frames.
  *
- * `command` and `filepath` are pre-bounded (length-capped + control-char
- * stripped) by the frame-build site before being placed here.
+ * `command`, `filepath` and `target` are pre-bounded (length-capped +
+ * control-char stripped) by the frame-build site before being placed here.
  */
 export type ApprovalFrameData =
   | (ApprovalRequestDetail & {
