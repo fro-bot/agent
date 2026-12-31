@@ -684,9 +684,11 @@ export function createSpanExporter(options: SpanExporterOptions): SpanExporter {
         if (inFlight === undefined) startBatch()
         const waiting = inFlight
         if (waiting === undefined) break
+        // A batch that had already failed is only being cancelled: its end is not the try.
+        const alreadyFailed = waiting.counted
         await Promise.race([waiting.done, sleep(remaining)])
         // Still failing at the limit: that was the try, and the rest is dropped.
-        if (consecutiveFailures >= limits.maxConsecutiveFailures) break
+        if (!alreadyFailed && consecutiveFailures >= limits.maxConsecutiveFailures) break
       }
       // Whatever is still queued or in flight is cancelled and counted dropped (a request already fully received may still have
       // been accepted: a dropped count is an upper bound, and the Action-mode counts header, which only has exported and
