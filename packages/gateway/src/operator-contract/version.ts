@@ -1,6 +1,13 @@
 // Operator API contract version — build-time pinned, never negotiated over the wire.
 //
 // Changelog (latest first):
+//   1.17.0 — a bound repository's Discord threads are its sessions (additive). New routes
+//            `GET /operator/repos/:owner/:repo/threads` (`OperatorThreadListResponse`) and
+//            `GET /operator/repos/:owner/:repo/threads/:threadId/messages` (`OperatorThreadMessagesResponse`).
+//            `POST /operator/runs` accepts `threadId` to resume a thread and answers `{runId, threadId}`
+//            (`OperatorLaunchRequest`, `OperatorLaunchResponse`), with a 404 for a thread that is not the
+//            channel's, 409 `thread-closed` and 503 `discord-unavailable`. `RunSummary` gains an optional
+//            `threadId`. The gateway and the dashboard deploy as a pair (the pin must be 1.17.0).
 //   1.16.0 — `POST /operator/dispatch` joins the contract (additive; the route has been served since gateway
 //            v0.106.0, so this names its wire shapes and changes no behavior): `OperatorDispatchRequest`
 //            (`{repo, task, idempotencyKey?}`), `OperatorDispatchResponse` (`{outcome}`, with the closed
@@ -74,4 +81,4 @@
 // Security constraint: the version is BUILD-TIME pinned and is never supplied or
 // negotiated over the wire. Any endpoint reading a version header must reject
 // unrecognized versions fail-closed.
-export const OPERATOR_CONTRACT_VERSION = '1.16.0'
+export const OPERATOR_CONTRACT_VERSION = '1.17.0'

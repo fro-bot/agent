@@ -43,6 +43,7 @@ import type {RunIndex} from './run-index.js'
 import type {RunTask} from './run.js'
 
 import {getRunKey, parseRunState, toErrorMessage, transitionRun} from '@fro-bot/runtime'
+import {scopeIdFor} from '../web/sse/projection.js'
 import {toRuntimeLogger} from './runtime-logger.js'
 import {DROPPED_BY_CANCEL_NOTICE, dropThread} from './waiting-line.js'
 
@@ -257,11 +258,7 @@ function notifyObserverBestEffort(deps: CancelRunDeps, state: RunState, logger: 
  * entry's failure (thrown or a non-'ok' `DecisionOutcome`) is logged and the
  * remaining entries are still attempted — cancellation proceeds regardless.
  *
- * Scope resolution: `approvalScopeId` is the Discord thread id for `surface
- * === 'discord'` runs (mirrors `scopeIdFor` in `web/sse/projection.ts`) and
- * the run id otherwise (mirrors `web/operator/web-approval.ts`'s
- * `approvalScopeId: ctx.runId` and `decision-route.ts`'s
- * `approvalScopeId: run.run_id`).
+ * Scope resolution: the run's thread, or its id when it has none (`scopeIdFor` in `web/sse/projection.ts`).
  */
 async function settlePendingApprovals(
   deps: CancelRunDeps,
@@ -269,7 +266,7 @@ async function settlePendingApprovals(
   actor: ApprovalActor,
   logger: GatewayLogger,
 ): Promise<void> {
-  const approvalScopeId = runState.surface === 'discord' ? runState.thread_id : runState.run_id
+  const approvalScopeId = scopeIdFor(runState)
   const pending = deps.approvalRegistry.describePendingForScope(approvalScopeId)
   for (const entry of pending) {
     try {

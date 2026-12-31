@@ -154,6 +154,11 @@ describe('buildOperatorServerInputs — parity with production wiring', () => {
       approvalRegistry,
       questionRegistry,
       launchWorkDeps: makeStubLaunchWorkDeps(),
+      webThreads: {
+        openTurn: async () => ({kind: 'unavailable' as const}),
+        list: async () => ({kind: 'unavailable' as const}),
+        read: async () => ({kind: 'unavailable' as const}),
+      },
       dispatchWorkflow: makeStubDispatchWorkflow(),
       sessionStore: buildTestSessionStoreHarness().store,
       operatorWebConfig,
@@ -204,6 +209,11 @@ describe('buildOperatorServerInputs — parity with production wiring', () => {
       approvalRegistry: makeStubApprovalRegistry(),
       questionRegistry: makeStubQuestionRegistry(),
       launchWorkDeps: makeStubLaunchWorkDeps(),
+      webThreads: {
+        openTurn: async () => ({kind: 'unavailable' as const}),
+        list: async () => ({kind: 'unavailable' as const}),
+        read: async () => ({kind: 'unavailable' as const}),
+      },
       dispatchWorkflow: makeStubDispatchWorkflow(),
       sessionStore,
       operatorWebConfig: makeStubOperatorWebConfig(),
@@ -236,6 +246,11 @@ describe('buildOperatorServerInputs — parity with production wiring', () => {
       approvalRegistry: makeStubApprovalRegistry(),
       questionRegistry: makeStubQuestionRegistry(),
       launchWorkDeps: makeStubLaunchWorkDeps(),
+      webThreads: {
+        openTurn: async () => ({kind: 'unavailable' as const}),
+        list: async () => ({kind: 'unavailable' as const}),
+        read: async () => ({kind: 'unavailable' as const}),
+      },
       dispatchWorkflow: makeStubDispatchWorkflow(),
       sessionStore,
       operatorWebConfig: makeStubOperatorWebConfig(),
@@ -269,6 +284,11 @@ describe('buildOperatorServerInputs — parity with production wiring', () => {
         approvalRegistry: registry === 'approvalRegistry' ? undefined : makeStubApprovalRegistry(),
         questionRegistry: registry === 'questionRegistry' ? undefined : makeStubQuestionRegistry(),
         launchWorkDeps: makeStubLaunchWorkDeps(),
+        webThreads: {
+          openTurn: async () => ({kind: 'unavailable' as const}),
+          list: async () => ({kind: 'unavailable' as const}),
+          read: async () => ({kind: 'unavailable' as const}),
+        },
         dispatchWorkflow: makeStubDispatchWorkflow(),
         sessionStore: buildTestSessionStoreHarness().store,
         operatorWebConfig: makeStubOperatorWebConfig(),
@@ -304,6 +324,11 @@ describe('buildOperatorServerInputs — parity with production wiring', () => {
       runIndex,
       approvalRegistry,
       launchWorkDeps: makeStubLaunchWorkDeps(),
+      webThreads: {
+        openTurn: async () => ({kind: 'unavailable' as const}),
+        list: async () => ({kind: 'unavailable' as const}),
+        read: async () => ({kind: 'unavailable' as const}),
+      },
       dispatchWorkflow: makeStubDispatchWorkflow(),
       operatorPush: {
         store: {
@@ -367,6 +392,11 @@ describe('buildOperatorServerInputs — parity with production wiring', () => {
       runIndex,
       approvalRegistry,
       launchWorkDeps: makeStubLaunchWorkDeps(),
+      webThreads: {
+        openTurn: async () => ({kind: 'unavailable' as const}),
+        list: async () => ({kind: 'unavailable' as const}),
+        read: async () => ({kind: 'unavailable' as const}),
+      },
       dispatchWorkflow: makeStubDispatchWorkflow(),
       sessionStore: buildTestSessionStoreHarness().store,
       operatorWebConfig,
@@ -405,6 +435,11 @@ describe('buildOperatorServerInputs — parity with production wiring', () => {
       runIndex,
       approvalRegistry,
       launchWorkDeps: makeStubLaunchWorkDeps(),
+      webThreads: {
+        openTurn: async () => ({kind: 'unavailable' as const}),
+        list: async () => ({kind: 'unavailable' as const}),
+        read: async () => ({kind: 'unavailable' as const}),
+      },
       dispatchWorkflow: makeStubDispatchWorkflow(),
       sessionStore: buildTestSessionStoreHarness().store,
       operatorWebConfig,

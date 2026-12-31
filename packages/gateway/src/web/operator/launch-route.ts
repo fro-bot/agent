@@ -5,7 +5,8 @@
  * chosen repo through the transport-neutral launchWork engine. The run is
  * recorded as surface:'web' and attributed to the operator's GitHub identity.
  *
- * The route returns 202 {runId} after awaiting launchWork admission. Admission
+ * Every launch is a turn in a thread of the bound channel: one it opens, or the one `threadId` names. The route
+ * returns 202 {runId, threadId} after awaiting launchWork admission. Admission
  * is fast and bounded — launchWork returns after the run is admitted (or
  * rejected), not after the run completes. The gateway in-flight set owns the
  * immediate-run promise; the operator observes the run via the SSE run-stream
@@ -15,19 +16,19 @@
  *   1. Guard (browser/session/allowlist/CSRF) — installed by buildOperatorApp
  *   2. Operator rate limit (3/min, 10/hr, operator-keyed)
  *   3. Resolve session identity (display login for requester attribution)
- *   4. Parse and validate request body {repo, prompt, idempotencyKey?}: types, owner/repo shape
+ *   4. Parse and validate request body {repo, prompt, idempotencyKey?, threadId?}: types, owner/repo shape
  *   5. Prompt checks, BEFORE repo access: length cap (OPERATOR_LAUNCH_PROMPT_MAX_LENGTH, UTF-16 code
  *      units → 400 `prompt-too-long`), then empty fail-fast (→ 400 `prompt is required`). They depend on
  *      nothing the server owns, so a bound, unbound and denylisted repo all get the same answer and the
  *      prompt checks cannot be used to probe which repos exist.
  *   6. resolveRepoAccess — name validation, ONE server-owned binding read, then the
  *      denylist (never trust the client); anything but `allowed` → 404
- *   7. Per-operator idempotency guard (${githubUserId}:${clientKey}). A repeated key with a different
- *      prompt echoes the FIRST run; the later prompt is discarded (first launch wins).
+ *   7. Per-operator idempotency guard (${githubUserId}:${clientKey}). A repeat gets the first launch's answer,
+ *      waiting for it when it is still under way; a different request under the same key is a 400.
  *   8. Generate runId + reserve idempotency key (if present)
- *   9. Await launchWork admission (returns LaunchAdmission, not the full run)
- *  10. On accepted: commit idempotency + return 202 {runId}
- *      On rejected/throw: rollback idempotency + return coarse error
+ *   9. Open the thread turn (503 while Discord is not connected, 404 for a thread not of the bound channel, 409 for a
+ *      locked one), then await launchWork admission (returns LaunchAdmission, not the full run)
+ *  10. On accepted: commit idempotency + return 202. Anything else: rollback idempotency + a coarse error
  *
  * Security invariants:
  *   - Server-owned repo resolution: client body names a repo; the server resolves
@@ -45,18 +46,18 @@
 
 import type {Hono} from 'hono'
 import type {RepoBinding} from '../../bindings/types.js'
+import type {WebThreads} from '../../discord/web-threads.js'
 import type {RunMentionDeps} from '../../execute/run.js'
 import type {RateLimiter} from '../../http/rate-limit.js'
-import type {ApprovalFrameData} from '../../operator-contract/approval-frame.js'
 import type {DenylistCache} from '../../redaction/denylist.js'
 import type {DurableSessionStore} from '../auth/session.js'
 import type {OperatorLogger} from '../server.js'
-import type {RunObservationManager} from '../sse/manager.js'
 import type {IdempotencyGuard} from './idempotency.js'
 import {createHash, randomUUID} from 'node:crypto'
 import {parseRepoSlug} from '@fro-bot/runtime'
 import {launchWork} from '../../execute/run.js'
 import {createRateLimiter} from '../../http/rate-limit.js'
+import {OPERATOR_DISCORD_UNAVAILABLE, OPERATOR_THREAD_CLOSED} from '../../operator-contract/index.js'
 import {
   OPERATOR_LAUNCH_PROMPT_MAX_LENGTH,
   OPERATOR_LAUNCH_PROMPT_TOO_LONG,
@@ -65,12 +66,13 @@ import {getOperatorAuthContext, registerOperatorRoute} from '../operator-route.j
 import {notFoundResponse, rateLimitedResponse} from '../safe-response.js'
 import {IDEMPOTENCY_KEY_MAX_LENGTH, IDEMPOTENCY_MAX_ENTRIES, IDEMPOTENCY_TTL_MS} from './idempotency.js'
 import {resolveRepoAccess} from './route-helpers.js'
-import {createWebApprovalOnPending} from './web-approval.js'
-import {createWebReplySink, createWebStatusSink} from './web-sinks.js'
 
 // ---------------------------------------------------------------------------
 // Constants
 // ---------------------------------------------------------------------------
+
+/** A Discord snowflake. */
+const THREAD_ID_PATTERN = /^\d{1,20}$/
 
 /** Per-operator launch rate limit: 3 requests per minute. */
 const LAUNCH_RATE_LIMIT_PER_MIN = 3
@@ -122,44 +124,28 @@ export interface LaunchRouteDeps {
    * When absent, a fresh limiter is created with LAUNCH_RATE_LIMIT_PER_HR.
    */
   readonly perHrRateLimiter?: RateLimiter
-  /**
-   * Run-observation manager for wiring the web ReplySink's output and approval
-   * frames to the SSE run-stream.
-   *
-   * When present:
-   * - `observeOutput` pushes live output deltas and the final answer frame.
-   * - `observeApproval` fans out approval frames to subscribers.
-   *
-   * When absent (e.g. in tests that don't exercise streaming), output is
-   * buffered but not streamed — the sink degrades gracefully to a no-op, and
-   * approval frames are silently dropped.
-   */
-  readonly runObservationManager?: Pick<RunObservationManager, 'observeOutput' | 'observeApproval'>
-}
-
-// ---------------------------------------------------------------------------
-// Web prompt builder
-// ---------------------------------------------------------------------------
-
-/**
- * Build a web-appropriate prompt for the agent.
- *
- * Omits Discord-thread/persona framing (DISCORD_MECHANICAL_GUIDANCE) that is
- * inappropriate for a web-launched run. The prompt is passed through as-is
- * with only the repo context prepended.
- */
-function buildWebPrompt(args: {readonly messageText: string; readonly owner: string; readonly repo: string}): string {
-  return `Repository: ${args.owner}/${args.repo}\n\n${args.messageText}`
+  /** The bound channel's threads: every web run is a turn in one. */
+  readonly webThreads: Pick<WebThreads, 'openTurn'>
 }
 
 // ---------------------------------------------------------------------------
 // Route builder
 // ---------------------------------------------------------------------------
 
-/** The request an idempotency key is bound to, held beside the guard's runId marker for the same lifetime. */
+/** What a launch answers. */
+interface LaunchAnswer {
+  readonly status: 202 | 400 | 404 | 409 | 500 | 503
+  readonly body: Readonly<Record<string, string>>
+}
+
+/**
+ * The request an idempotency key is bound to, and its answer, held beside the guard's runId marker for the same
+ * lifetime. A repeat waits for that answer, so two overlapping requests get one thread and the same reply.
+ */
 interface LaunchFingerprint {
   readonly fingerprint: string
   readonly expiresAt: number
+  readonly answer: Promise<LaunchAnswer>
 }
 
 /**
@@ -167,9 +153,9 @@ interface LaunchFingerprint {
  * and the prompt exactly as submitted (the run stores it as submitted, so a whitespace difference is a different
  * prompt). The key itself and the operator are already part of the map key.
  */
-function fingerprintLaunchRequest(owner: string, repo: string, prompt: string): string {
+function fingerprintLaunchRequest(owner: string, repo: string, prompt: string, threadId: string | undefined): string {
   return createHash('sha256')
-    .update(JSON.stringify([owner, repo, prompt]), 'utf8')
+    .update(JSON.stringify([owner, repo, prompt, threadId ?? null]), 'utf8')
     .digest('hex')
 }
 
@@ -191,7 +177,7 @@ function pruneLaunchFingerprints(fingerprints: Map<string, LaunchFingerprint>, n
  * The guard runs first (browser/session/allowlist/CSRF); this handler runs only
  * if the guard allows the request.
  *
- * Response body: {runId: string} — the stable UUID for the launched run.
+ * Response body: {runId, threadId} — the launched run, and the thread it is a turn in.
  * The operator subscribes to GET /operator/runs/:runId/stream to observe.
  */
 export function buildLaunchRoute(app: Hono, deps: LaunchRouteDeps): void {
@@ -210,6 +196,10 @@ export function buildLaunchRoute(app: Hono, deps: LaunchRouteDeps): void {
   const launchFingerprints = new Map<string, LaunchFingerprint>()
 
   registerOperatorRoute(app, 'POST', '/operator/runs', async c => {
+    // The one 404 body, whether it is answered at once or repeated to an overlapping request.
+    const respond = (answer: LaunchAnswer): Response =>
+      answer.status === 404 ? notFoundResponse(c) : c.json(answer.body, answer.status)
+
     // ── Gate 1: Read authenticated context set by the guard ──────────────────
     // In production the guard always sets this; undefined is unreachable.
     // Return not-found as a safe fallback (no oracle — same shape as all denials).
@@ -257,6 +247,11 @@ export function buildLaunchRoute(app: Hono, deps: LaunchRouteDeps): void {
     const repoField = bodyObj.repo
     const promptField = bodyObj.prompt
     const idempotencyKeyField = bodyObj.idempotencyKey
+    const threadIdField = bodyObj.threadId
+    if (threadIdField !== undefined && (typeof threadIdField !== 'string' || !THREAD_ID_PATTERN.test(threadIdField))) {
+      deps.logger.warn({githubUserId, gate: 'bad-body'}, 'launch: denied — invalid threadId')
+      return c.json({error: 'bad request'}, 400)
+    }
     if (typeof idempotencyKeyField === 'string' && idempotencyKeyField.length > IDEMPOTENCY_KEY_MAX_LENGTH) {
       deps.logger.warn({githubUserId, gate: 'bad-body'}, 'launch: denied — idempotency key is too long')
       return c.json({error: 'bad request'}, 400)
@@ -321,7 +316,7 @@ export function buildLaunchRoute(app: Hono, deps: LaunchRouteDeps): void {
     // a concurrent duplicate arriving while the first is reserved-not-committed
     // echoes the reserved runId and does NOT launch twice.
     const fingerprintKey = idempotencyKey === undefined ? undefined : `${githubUserId}:${idempotencyKey}`
-    const fingerprint = fingerprintLaunchRequest(boundOwner, boundRepo, promptField)
+    const fingerprint = fingerprintLaunchRequest(boundOwner, boundRepo, promptField, threadIdField)
     if (idempotencyKey !== undefined && fingerprintKey !== undefined) {
       const priorRunId = deps.idempotencyGuard.check(githubUserId, idempotencyKey)
       if (priorRunId !== undefined) {
@@ -334,147 +329,85 @@ export function buildLaunchRoute(app: Hono, deps: LaunchRouteDeps): void {
         // Duplicate within window — echo the prior runId, no double-launch. A live entry this route holds no
         // fingerprint for (evicted, or written by something else) keeps the echo.
         deps.logger.info({githubUserId, gate: 'idempotent'}, 'launch: idempotent — echoing prior runId')
-        return c.json({runId: priorRunId}, 202)
+        if (prior === undefined) return c.json({runId: priorRunId}, 202)
+        return respond(await prior.answer)
       }
     }
 
     // ── Gate 8: Generate runId + reserve idempotency key ───────────────────
-    // The route owns the runId so it can return 202 {runId} and pass it to
-    // launchWork (which uses it for admission and run-index registration).
-    // Reserve BEFORE launchWork so a concurrent duplicate during the admission
-    // window echoes this runId and does NOT launch twice.
+    // Reserved before anything is awaited, so a concurrent duplicate waits for this launch and starts none.
     const runId = randomUUID()
-
-    if (idempotencyKey !== undefined && fingerprintKey !== undefined) {
-      deps.idempotencyGuard.reserve(githubUserId, idempotencyKey, runId)
-      launchFingerprints.set(fingerprintKey, {fingerprint, expiresAt: deps.now() + IDEMPOTENCY_TTL_MS})
-      pruneLaunchFingerprints(launchFingerprints, deps.now())
-    }
-
-    // ── Gate 9: Await launchWork admission ───────────────────────────────────
-    // Build the LaunchWorkRequest with web-specific sinks, real approval transport,
-    // and web prompt builder. The channelId is the bound channel's: a web run waits in the same line as its mentions.
-    //
-    // The web replySink is wired to the run-observation manager so subscribers
-    // on GET /operator/runs/:runId/stream receive live output deltas and a
-    // terminal final-answer frame. When the manager is absent (e.g. in tests
-    // that don't exercise streaming), the sink degrades to a buffering no-op.
-    //
-    // launchWork returns after ADMISSION (not after the run). The gateway in-flight
-    // set owns the immediate-run promise; awaiting here does NOT hang the connection.
-    const operatorIdentity = {
+    const operator = {
       kind: 'web-operator' as const,
       githubUserId,
       login: sessionEntry.login,
       sessionCorrelationId: sessionId,
     }
 
-    const manager = deps.runObservationManager
-    const observeOutput =
-      manager === undefined
-        ? (_text: string, _opts?: {final?: boolean; droppedCount?: number}): void => {
-            // No-op: manager absent (e.g. in tests that don't exercise streaming).
-          }
-        : (text: string, opts?: {final?: boolean; droppedCount?: number}): void =>
-            manager.observeOutput(runId, text, opts)
-
-    // Mirror the observeOutput closure pattern: build a per-run observeApproval
-    // closure that captures runId and delegates to the manager. When the manager
-    // is absent (e.g. in tests that don't exercise streaming), approval frames
-    // are silently dropped — the registry registration still happens and the
-    // deadline still settles fail-closed.
-    const observeApproval =
-      manager === undefined
-        ? (_runId: string, _data: ApprovalFrameData): void => {
-            // No-op: manager absent (e.g. in tests that don't exercise streaming).
-          }
-        : (approvalRunId: string, data: ApprovalFrameData): void => manager.observeApproval(approvalRunId, data)
-
-    const request = {
-      promptText: promptField,
-      // The operator's text is shown back on the run card, so launchWork stores it as submitted.
-      persistOperatorPrompt: true,
-      runId,
-      channelId: binding.channelId,
-      guildId: undefined,
-      surface: 'web' as const,
-      binding,
-      requester: operatorIdentity,
-      statusSink: createWebStatusSink(),
-      replySink: createWebReplySink({runId, observeOutput}),
-      createApprovalOnPending: createWebApprovalOnPending({observeApproval, logger: deps.logger}),
-      promptBuilder: buildWebPrompt,
-    }
-
-    // Await admission (fast, bounded — does NOT await the run itself).
-    // The finally block guarantees rollback on ANY non-commit exit:
-    //   - launchWork returns {accepted:false} → rollback
-    //   - launchWork throws → rollback
-    //   - any post-admission/pre-commit route error → rollback
-    // This prevents a reserved-but-never-resolved key from blocking the operator's own key.
-    let committed = false
-    try {
-      const admission = await launchWork(request, deps.launchWorkDeps)
-
-      if (admission.accepted === true) {
-        // Commit the idempotency entry now that admission succeeded.
-        if (idempotencyKey !== undefined) {
-          deps.idempotencyGuard.commit(githubUserId, idempotencyKey)
-          if (fingerprintKey !== undefined) {
-            launchFingerprints.set(fingerprintKey, {fingerprint, expiresAt: deps.now() + IDEMPOTENCY_TTL_MS})
-          }
-        }
-        committed = true
-        deps.logger.info({githubUserId, runId: admission.runId, owner: boundOwner, repo: boundRepo}, 'launch: accepted')
-        return c.json({runId: admission.runId}, 202)
-      }
-
-      // Admission rejected — map reason to a coarse HTTP error.
-      // rollback happens in finally.
-      if (admission.reason === 'cap' || admission.reason === 'queue-full' || admission.reason === 'shutting-down') {
-        deps.logger.warn(
-          {githubUserId, owner: boundOwner, repo: boundRepo, gate: admission.reason},
-          'launch: rejected — unavailable',
-        )
-        return c.json({error: 'unavailable'}, 503)
-      }
-
-      // The route already enforces the cap above; launchWork re-checks at the persistence boundary.
-      if (admission.reason === OPERATOR_LAUNCH_PROMPT_TOO_LONG) {
-        deps.logger.warn(
-          {githubUserId, owner: boundOwner, repo: boundRepo, gate: admission.reason},
-          'launch: rejected — prompt too long',
-        )
-        return c.json({error: 'bad request', reason: OPERATOR_LAUNCH_PROMPT_TOO_LONG}, 400)
-      }
-
-      // 'empty-prompt' — defensive; the route already validates empty prompt above.
-      deps.logger.warn(
-        {githubUserId, owner: boundOwner, repo: boundRepo, gate: 'empty-prompt'},
-        'launch: rejected — empty prompt',
-      )
-      return c.json({error: 'bad request'}, 400)
-    } catch (launchError: unknown) {
-      deps.logger.error(
-        {
-          githubUserId,
+    // ── Gate 9: Open the thread turn and await launchWork admission ────────
+    // launchWork returns after ADMISSION (not after the run). The gateway in-flight set owns the run's promise.
+    const launch = async (): Promise<LaunchAnswer> => {
+      const logged = {githubUserId, owner: boundOwner, repo: boundRepo}
+      try {
+        const turn = await deps.webThreads.openTurn({
+          binding,
+          threadId: threadIdField,
+          prompt: promptField,
           runId,
-          owner: boundOwner,
-          repo: boundRepo,
-          // The error NAME only: a message can quote prompt-bearing record text.
-          err: launchError instanceof Error ? launchError.name : typeof launchError,
-        },
-        'launch: launchWork threw — rolling back idempotency',
-      )
-      // rollback happens in finally; return a coarse 500.
-      return c.json({error: 'internal error'}, 500)
-    } finally {
-      // Guarantee rollback on any non-commit exit (rejected, thrown, or any
-      // post-admission/pre-commit route error). No-op if already committed or
-      // if no idempotency key was supplied.
-      if (committed === false && idempotencyKey !== undefined) {
-        deps.idempotencyGuard.rollback(githubUserId, idempotencyKey)
+          operator,
+        })
+        if (turn.kind !== 'ready') {
+          deps.logger.warn({...logged, gate: `thread-${turn.kind}`}, 'launch: rejected — thread')
+          if (turn.kind === 'not-found') return {status: 404, body: {error: 'not-found'}}
+          if (turn.kind === 'closed') return {status: 409, body: {error: 'conflict', reason: OPERATOR_THREAD_CLOSED}}
+          return {status: 503, body: {error: 'unavailable', reason: OPERATOR_DISCORD_UNAVAILABLE}}
+        }
+
+        const admission = await launchWork(turn.request, deps.launchWorkDeps)
+        if (admission.accepted === true) {
+          deps.logger.info({...logged, runId: admission.runId}, 'launch: accepted')
+          const threadId = turn.threadId()
+          return {status: 202, body: {runId: admission.runId, ...(threadId === undefined ? {} : {threadId})}}
+        }
+
+        deps.logger.warn({...logged, gate: admission.reason}, 'launch: rejected')
+        if (admission.reason === 'cap' || admission.reason === 'queue-full' || admission.reason === 'shutting-down') {
+          return {status: 503, body: {error: 'unavailable'}}
+        }
+        if (admission.reason === 'thread-unavailable') {
+          return {status: 503, body: {error: 'unavailable', reason: OPERATOR_DISCORD_UNAVAILABLE}}
+        }
+        // The route already enforces the prompt bounds above; launchWork re-checks them.
+        if (admission.reason === OPERATOR_LAUNCH_PROMPT_TOO_LONG) {
+          return {status: 400, body: {error: 'bad request', reason: OPERATOR_LAUNCH_PROMPT_TOO_LONG}}
+        }
+        return {status: 400, body: {error: 'bad request'}}
+      } catch (launchError: unknown) {
+        // The error NAME only: a message can quote prompt-bearing record text.
+        const name = launchError instanceof Error ? launchError.name : typeof launchError
+        deps.logger.error({...logged, runId, err: name}, 'launch: launch threw — rolling back idempotency')
+        return {status: 500, body: {error: 'internal error'}}
       }
     }
+
+    if (idempotencyKey !== undefined) deps.idempotencyGuard.reserve(githubUserId, idempotencyKey, runId)
+    const answer = launch()
+    if (fingerprintKey !== undefined) {
+      launchFingerprints.set(fingerprintKey, {fingerprint, expiresAt: deps.now() + IDEMPOTENCY_TTL_MS, answer})
+      pruneLaunchFingerprints(launchFingerprints, deps.now())
+    }
+
+    const outcome = await answer
+    if (idempotencyKey !== undefined) {
+      // A refused or failed launch frees the key, so the operator can try again.
+      if (outcome.status !== 202) {
+        deps.idempotencyGuard.rollback(githubUserId, idempotencyKey)
+      } else if (fingerprintKey !== undefined) {
+        // Acceptance restarts the window, for the guard and the fingerprint alike.
+        deps.idempotencyGuard.commit(githubUserId, idempotencyKey)
+        launchFingerprints.set(fingerprintKey, {fingerprint, expiresAt: deps.now() + IDEMPOTENCY_TTL_MS, answer})
+      }
+    }
+    return respond(outcome)
   })
 }

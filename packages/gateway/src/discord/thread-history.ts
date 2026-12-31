@@ -21,7 +21,7 @@ import {
   QUEUED_REPLY,
   senderName,
 } from '../execute/waiting-line.js'
-import {sendMessage} from './io.js'
+import {parseWebPrompt} from './web-prompt.js'
 
 /** One page, the most Discord returns at once. */
 export const HISTORY_MESSAGE_LIMIT = 100
@@ -38,6 +38,9 @@ export const COMPACTED_NOTICE = 'This conversation got long, so OpenCode summari
 export const SESSION_TOO_LONG_REPLY =
   'This conversation is too long for the model now. Mention me in the channel to start a new thread; I can still look this one up there.'
 
+/** Said in a thread that opened only after its request was given up on. */
+export const NOT_STARTED_REPLY = 'I didn’t start this request: Discord took too long to open it. Please send it again.'
+
 /** The bot's own lines that say nothing about the work. Its status message and prompts are told apart by shape. */
 const NOTICES: ReadonlySet<string> = new Set([
   NO_SAVED_SESSION_NOTICE,
@@ -53,6 +56,7 @@ const NOTICES: ReadonlySet<string> = new Set([
   DROPPED_BY_WORKSPACE_RESTART_NOTICE,
   UNRUN_NOTE,
   SESSION_NOT_SAVED_REPLY,
+  NOT_STARTED_REPLY,
 ])
 
 export interface NewThreadSession {
@@ -66,6 +70,8 @@ export interface ThreadSessionOptions {
   /** The messages the request itself is made of: not history. */
   readonly requestMessageIds: readonly string[]
   readonly logger: GatewayLogger
+  /** Says something to the thread. Not waited for. */
+  readonly say: (content: string) => Promise<unknown>
 }
 
 const byId = (a: {readonly id: string}, b: {readonly id: string}): number => Number(BigInt(a.id) - BigInt(b.id))
@@ -79,18 +85,23 @@ function toEntry(message: Message, botUserId: string): string | null | 'empty' {
   const files = [...message.attachments.values()].map(file => `[attachment: ${file.name}]`)
   const body = [text, ...files].filter(part => part !== '').join(' ')
   if (body === '') return message.author.bot || message.stickers.size > 0 ? null : 'empty'
+  // A web launch's prompt is posted by the bot, in the operator's words.
+  const web = own ? parseWebPrompt(message, body) : null
+  const sender = web?.login ?? senderName(message.member?.displayName ?? message.author.displayName)
   // The `@` keeps a member who is named like the bot apart from it.
-  const name = own ? 'fro-bot (you)' : `@${senderName(message.member?.displayName ?? message.author.displayName)}`
+  const name = own && web === null ? 'fro-bot (you)' : `@${sender}`
   // Continuation lines are indented, so no message can pose as another entry or as the end of the history.
-  return `${name}: ${body.replaceAll('\n', '\n  ')}`
+  return `${name}: ${(web?.text ?? body).replaceAll('\n', '\n  ')}`
+}
+
+/** Asked before reading a thread: Discord answers a read without this permission with an empty page, not an error. */
+export async function canReadHistory(thread: AnyThreadChannel): Promise<boolean> {
+  const me = await thread.guild.members.fetchMe()
+  return thread.permissionsFor(me)?.has(PermissionFlagsBits.ReadMessageHistory) === true
 }
 
 async function readEarlier(thread: AnyThreadChannel, options: ThreadSessionOptions) {
-  // Discord answers a read without this permission with an empty page, not an error.
-  const me = await thread.guild.members.fetchMe()
-  if (thread.permissionsFor(me)?.has(PermissionFlagsBits.ReadMessageHistory) !== true) {
-    throw new Error('missing Read Message History')
-  }
+  if (!(await canReadHistory(thread))) throw new Error('missing Read Message History')
   const newest = options.requestMessageIds
     .map(id => ({id}))
     .sort(byId)
@@ -154,10 +165,14 @@ export async function startSessionFromThread(
   options: ThreadSessionOptions,
 ): Promise<NewThreadSession> {
   const {botUserId, logger} = options
-  // Not waited for: a slow Discord must not hold up the turn. `sendMessage` logs a failure.
+  // Not waited for: a slow Discord must not hold up the turn.
   const say = (content: string): void => {
-    // eslint-disable-next-line no-void
-    void sendMessage(thread, {content}, logger)
+    options.say(content).catch((error: unknown) => {
+      logger.warn(
+        {threadId: thread.id, err: error instanceof Error ? error.message : typeof error},
+        'thread-history: could not say something to the thread',
+      )
+    })
   }
   let timer: ReturnType<typeof setTimeout> | undefined
   try {

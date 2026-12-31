@@ -29,12 +29,12 @@
 
 import type {Surface} from '@fro-bot/runtime'
 
-import type {PermissionReply, PermissionRequest} from '../approvals/coordinator.js'
-import type {ApprovalRegistry} from '../approvals/registry.js'
+import type {PermissionReply} from '../approvals/coordinator.js'
 import type {RepoBinding} from '../bindings/types.js'
 import type {MessageContentOptions} from '../discord/io.js'
 import type {TransitionResult} from '../discord/status-message.js'
 import type {OperatorIdentity} from '../operator-contract/identity.js'
+import type {WebMirror} from './web-mirror.js'
 
 // ---------------------------------------------------------------------------
 // RequesterIdentity — discriminated union for transport-neutral caller identity
@@ -350,7 +350,10 @@ export type ReplySinkTarget = 'source' | 'thread'
 export type LaunchAdmission =
   | {readonly accepted: false; readonly reason: 'shutting-down'}
   | {readonly accepted: true; readonly runId: string; readonly runPromise?: Promise<void>}
-  | {readonly accepted: false; readonly reason: 'cap' | 'empty-prompt' | 'queue-full' | 'prompt-too-long'}
+  | {
+      readonly accepted: false
+      readonly reason: 'cap' | 'empty-prompt' | 'queue-full' | 'prompt-too-long' | 'thread-unavailable'
+    }
 
 // ---------------------------------------------------------------------------
 // LaunchWorkRequest — transport-neutral engine input
@@ -409,7 +412,7 @@ export interface LaunchWorkRequest {
   readonly promptText: string
 
   /**
-   * Opt-in: store `promptText` — exactly as submitted, before `promptBuilder` and checkout provenance are
+   * Opt-in: store `promptText` — exactly as submitted, before the prompt is built around it and checkout provenance is
    * applied — on the run record (`details.operatorPrompt`) so the operator surface can show it.
    *
    * Only the web launch route sets this. It is deliberately NOT keyed on `surface`, so a future non-operator
@@ -435,27 +438,6 @@ export interface LaunchWorkRequest {
    * The caller is responsible for generating a valid UUID (e.g. `crypto.randomUUID()`).
    */
   readonly runId?: string
-
-  /**
-   * Optional injectable prompt builder.
-   *
-   * When present, the engine calls this function instead of `buildDiscordPrompt`
-   * to construct the prompt text passed to OpenCode. This allows a web launch
-   * to omit Discord-thread/persona framing (DISCORD_MECHANICAL_GUIDANCE) that
-   * is inappropriate for a web-launched run.
-   *
-   * When absent (the default for Discord), `buildDiscordPrompt` is used exactly
-   * as today — Discord behavior is unchanged.
-   *
-   * The builder receives the raw prompt text, owner, and repo. It must return
-   * a non-empty string. The engine does not validate the returned string beyond
-   * the existing empty-prompt check at the front door.
-   */
-  readonly promptBuilder?: (args: {
-    readonly messageText: string
-    readonly owner: string
-    readonly repo: string
-  }) => string
 
   /**
    * Optional thread factory called by the engine after `readyz` passes, before
@@ -493,6 +475,9 @@ export interface LaunchWorkRequest {
    * `threadFactory` returns it. Absent: the thread, if any, is created for this run.
    */
   readonly threadId?: string
+
+  /** What web subscribers are shown of this turn. */
+  readonly web?: WebMirror
 
   /** The messages a mention in a thread is made of, joined ones included: not part of the thread's history. */
   readonly messageIds?: readonly string[]
@@ -562,48 +547,6 @@ export interface LaunchWorkRequest {
    * `sendMessage`. See `ReplySink` for the full contract.
    */
   readonly replySink: ReplySink
-
-  /**
-   * Optional factory for the transport-specific approval notification callback.
-   *
-   * When present, the engine calls this factory once — after `ensureClone`,
-   * `readyz`, thread creation, lock acquisition, and run-state setup — passing
-   * all engine-owned context the transport needs to register entries in the
-   * approval registry, set deadlines, and wire reply routing. The factory
-   * returns the `onPending` callback that the coordinator calls for each
-   * permission request.
-   *
-   * When absent (the default), the engine uses the Discord approval transport
-   * (`createDiscordApprovalOnPending`). Discord behavior is unchanged.
-   *
-   * A web transport provides this factory to push approval notifications to SSE
-   * subscribers and register entries in the approval registry with a web scope
-   * ID — without duplicating engine internals or using stale binding paths.
-   *
-   * The factory must not throw. The returned callback must not throw — the
-   * coordinator wraps it defensively.
-   *
-   * @example
-   * ```ts
-   * // Web transport:
-   * const request: LaunchWorkRequest = {
-   *   // ...
-   *   createApprovalOnPending: (ctx) => (req) => {
-   *     ctx.approvalRegistry.register({
-   *       requestID: req.requestID,
-   *       sessionID: req.sessionID,
-   *       approvalScopeId: ctx.runId,   // web scope: runId or session correlation ID
-   *       directory: ctx.directory,
-   *       request: req,
-   *       effects: { postReply: ctx.postReplyFactory(req.sessionID) },
-   *       deadlineMs: ctx.approvalDeadlineMs,
-   *     })
-   *     hub.notify({ runId: ctx.runId, repo: ctx.repo, request: req })
-   *   },
-   * }
-   * ```
-   */
-  readonly createApprovalOnPending?: (context: ApprovalTransportContext) => (request: PermissionRequest) => void
 }
 
 // ---------------------------------------------------------------------------
@@ -617,8 +560,7 @@ export interface LaunchWorkRequest {
  * that captures the per-request `sessionID`. The factory receives the
  * `sessionID` and returns a function that POSTs the decision to OpenCode.
  *
- * Defined here (in `launch-types.ts`) so `ApprovalTransportContext` can
- * reference it without creating a circular import with `discord-transport.ts`.
+ * Defined here (in `launch-types.ts`) to avoid a circular import with `discord-transport.ts`.
  * `discord-transport.ts` re-exports this type for backwards compatibility.
  */
 export type PostReplyFactory = (
@@ -628,74 +570,3 @@ export type PostReplyFactory = (
   directory: string,
   decision: PermissionReply,
 ) => Promise<{readonly ok: boolean; readonly error?: string}>
-
-// ---------------------------------------------------------------------------
-// ApprovalTransportContext — engine-owned context passed to the approval factory
-// ---------------------------------------------------------------------------
-
-/**
- * Engine-owned context passed to `LaunchWorkRequest.createApprovalOnPending`.
- *
- * Contains everything a transport needs to register approval entries in the
- * shared registry, set deadlines, and wire reply routing — without duplicating
- * engine internals or using stale binding paths.
- *
- * All fields are set by the engine at the point it has canonical directory,
- * deadline, runId/repo, registry, and postReply factory available (after
- * `ensureClone`, `readyz`, thread creation, lock acquisition, and run-state
- * setup).
- *
- * ## Field ownership
- *
- * - `approvalRegistry` — program-scoped registry; the trust anchor for
- *   fail-closed settlement. The transport calls `register()` here.
- * - `directory` — canonical workspace path (`canonicalWorkspaceTarget`; never the
- *   potentially stale `binding.workspacePath`). Use this for reply routing.
- * - `approvalDeadlineMs` — per-approval deadline aligned with the run budget.
- *   Pass to `registry.register({ deadlineMs })`.
- * - `runId` — stable UUID for this run. Use as `approvalScopeId` for web
- *   transports (or derive a scope token from it).
- * - `repo` — `owner/repo` string for audit, logging, and correlation.
- * - `replySink` — the run's reply sink. Available if the transport wants to
- *   post a waiting-status message (Discord does; a web transport may use its
- *   own channel instead).
- * - `postReplyFactory` — factory for the per-request `postReply` closure.
- *   Call `postReplyFactory(sessionID)` once per `onPending` invocation to
- *   create the closure that POSTs the decision to OpenCode.
- */
-export interface ApprovalTransportContext {
-  /** Program-scoped approval registry. The transport calls `register()` here. */
-  readonly approvalRegistry: ApprovalRegistry
-  /**
-   * Canonical workspace directory (`canonicalWorkspaceTarget`) — the directory the run's sessions use.
-   * Use for `registry.register({ directory })` and reply routing.
-   */
-  readonly directory: string
-  /**
-   * Per-approval deadline in milliseconds, aligned with the run budget.
-   * Pass to `registry.register({ deadlineMs })`.
-   * `undefined` when no deadline is configured.
-   */
-  readonly approvalDeadlineMs: number | undefined
-  /**
-   * Stable UUID for this run.
-   * Use as `approvalScopeId` for web transports (or derive a scope token).
-   */
-  readonly runId: string
-  /**
-   * `owner/repo` string for audit, logging, and correlation.
-   */
-  readonly repo: string
-  /**
-   * The run's reply sink. Available if the transport wants to post a
-   * waiting-status message. Discord uses this; a web transport may use
-   * its own notification channel instead.
-   */
-  readonly replySink: ReplySink
-  /**
-   * Factory for the per-request `postReply` closure.
-   * Call `postReplyFactory(sessionID)` once per `onPending` invocation.
-   * The returned function POSTs the decision to OpenCode's reply endpoint.
-   */
-  readonly postReplyFactory: PostReplyFactory
-}

@@ -4353,7 +4353,7 @@ describe('waiting refresh — live status and replay', () => {
     harness.manager.shutdown()
   })
 
-  it('scopes a Discord run by its thread and a web run by its run id', async () => {
+  it('scopes a gateway run by its thread and a github run by its run id', async () => {
     // #given a Discord run in thread T and a github run, each observed
     const harness = makeWaitingHarness()
     const discord = collectFrames(harness.manager, 'run-d')

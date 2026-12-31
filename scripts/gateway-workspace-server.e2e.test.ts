@@ -24,6 +24,7 @@ import type {LaunchWorkRequest} from '../packages/gateway/src/execute/launch-typ
 import type {RunMentionDeps, RunTask} from '../packages/gateway/src/execute/run.js'
 import {Buffer} from 'node:buffer'
 import {execFileSync} from 'node:child_process'
+import {randomUUID} from 'node:crypto'
 import {existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync} from 'node:fs'
 import {readFile} from 'node:fs/promises'
 import http from 'node:http'
@@ -41,6 +42,8 @@ import {createOpencodeProxyV2} from '../apps/workspace-agent/src/opencode-proxy-
 import {createOpencodeRunsV2, prepareRunDatabase} from '../apps/workspace-agent/src/opencode-server-v2.js'
 import {createApp} from '../apps/workspace-agent/src/server.js'
 import {createApprovalRegistry} from '../packages/gateway/src/approvals/registry.js'
+import {makeFakeDiscord} from '../packages/gateway/src/discord/test-helpers.js'
+import {createWebThreads} from '../packages/gateway/src/discord/web-threads.js'
 import {abortRegistry} from '../packages/gateway/src/execute/abort-registry.js'
 import {createConcurrencyRegistry} from '../packages/gateway/src/execute/concurrency.js'
 import {attachOpencodeV2} from '../packages/gateway/src/execute/opencode-attach-v2.js'
@@ -661,6 +664,39 @@ describe.skipIf(!hasBinary)('one server per run: the gateway against the real wo
       ['COMPLETED', discord.threadId],
     ])
     expect(discord.sends.join('\n')).not.toMatch(/wasn’t saved/)
+  }, 90_000)
+
+  it('continues a session started on the web from a mention in its thread', async () => {
+    // #given a web launch, which opens the thread
+    const {deps, store} = makeGateway(service)
+    const discord = makeFakeDiscord('channel-widget')
+    const turn = await createWebThreads(discord.client, deps).openTurn({
+      binding: makeDiscordMentions('widget').binding,
+      threadId: undefined,
+      prompt: 'remember the codeword FIG',
+      runId: randomUUID(),
+      operator: {kind: 'web-operator', githubUserId: 1, login: 'octocat', sessionCorrelationId: 'sess-1'},
+    })
+    if (turn.kind !== 'ready') throw new Error(turn.kind)
+    const admission = await launchWork(turn.request, deps)
+    if (!admission.accepted) throw new Error(admission.reason)
+    await admission.runPromise
+    const threadId = turn.threadId() ?? ''
+    expect(discord.threads.get(threadId)?.sent.join('\n')).toContain(ANSWER)
+
+    // #when the thread is mentioned
+    const mentions = makeDiscordMentions('widget', threadId)
+    await runMention(mentions.inThread('what was the codeword?'), mentions.binding, deps)
+
+    // #then the request holds the web turn
+    const asked = service.provider.lastTurn().messages
+    expect(asked).toContain('remember the codeword FIG')
+    expect(asked).toContain('what was the codeword?')
+    expect(store.runRecords().map(record => [record.phase, record.thread_id])).toEqual([
+      ['COMPLETED', threadId],
+      ['COMPLETED', threadId],
+    ])
+    expect(mentions.sends.join('\n')).not.toMatch(/wasn’t saved/)
   }, 90_000)
 
   it('makes a thread people were using into a session named after it, from its earlier messages', async () => {

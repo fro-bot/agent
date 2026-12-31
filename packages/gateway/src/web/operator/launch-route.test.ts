@@ -3,8 +3,7 @@
  *
  * Load-bearing tests (written first):
  *   1. AWAIT-ADMISSION: route awaits launchWork admission (not the full run) and returns 202.
- *   2. WEB APPROVAL TRANSPORT: route wires createWebApprovalOnPending (register+observe);
- *      Discord transport NOT used.
+ *   2. THREAD: every launch is a turn in a thread; a thread that is not the bound channel's is not found.
  *   3. IDEMPOTENCY ISOLATION: operator A key 'x' and operator B key 'x' → two runIds.
  *
  * launchWork is mocked at the module level so route tests do not need real
@@ -15,6 +14,7 @@
 
 import type {ApprovalRegistry} from '../../approvals/registry.js'
 import type {RepoBinding} from '../../bindings/types.js'
+import type {WebTurn, WebTurnInput} from '../../discord/web-threads.js'
 import type {LaunchAdmission, LaunchWorkRequest} from '../../execute/launch-types.js'
 import type {RunMentionDeps} from '../../execute/run.js'
 import type {RepoKey} from '../../redaction/denylist.js'
@@ -129,6 +129,7 @@ function makeLaunchWorkDeps(): RunMentionDeps {
     queue: {
       enqueue: vi.fn(() => 'queued' as const),
       takeNext: vi.fn(() => undefined),
+      waitingChannels: vi.fn(() => []),
       pendingCount: vi.fn(() => 0),
       clear: vi.fn(() => []),
       removeBy: vi.fn(() => undefined),
@@ -177,6 +178,22 @@ function makeLaunchWorkDeps(): RunMentionDeps {
   }
 }
 
+const NEW_THREAD = '1500000000000000001'
+
+/** A thread turn as `web-threads.ts` hands it over; how the request is built is tested there. */
+async function readyTurn(input: WebTurnInput): Promise<WebTurn> {
+  const request = {
+    runId: input.runId,
+    promptText: input.prompt,
+    persistOperatorPrompt: true,
+    surface: 'web',
+    channelId: input.binding.channelId,
+    binding: input.binding,
+    requester: input.operator,
+  } as unknown as LaunchWorkRequest
+  return {kind: 'ready', request, threadId: () => input.threadId ?? NEW_THREAD}
+}
+
 function makeDeps(overrides?: Partial<LaunchRouteDeps>): LaunchRouteDeps {
   return {
     sessionStore: makeSessionStore(),
@@ -184,13 +201,12 @@ function makeDeps(overrides?: Partial<LaunchRouteDeps>): LaunchRouteDeps {
     denylistCache: makeDenylistCache(),
     idempotencyGuard: createIdempotencyGuard(),
     launchWorkDeps: makeLaunchWorkDeps(),
+    webThreads: {openTurn: vi.fn(readyTurn)},
     logger: {debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn()},
     now: () => 0,
     // Pass-through rate limiters (always allow) for most tests
     perMinRateLimiter: {allow: () => true},
     perHrRateLimiter: {allow: () => true},
-    // runObservationManager absent by default — tests that exercise output routing
-    // pass it explicitly via overrides.
     ...overrides,
   }
 }
@@ -279,73 +295,6 @@ describe('POST /operator/runs — AWAIT-ADMISSION (load-bearing)', () => {
     expect(launchWorkRunIndex.register).toHaveBeenCalledTimes(1)
     const body = (await response.json()) as {runId: string}
     expect(launchWorkRunIndex.register).toHaveBeenCalledWith(body.runId, expect.any(Object))
-  })
-})
-
-// ---------------------------------------------------------------------------
-// LOAD-BEARING TEST 2: WEB APPROVAL TRANSPORT (register + observe, not auto-deny)
-// ---------------------------------------------------------------------------
-
-describe('POST /operator/runs — WEB APPROVAL TRANSPORT (load-bearing)', () => {
-  it('uses createWebApprovalOnPending (register+observe) — not Discord transport', async () => {
-    // #given — the web route always supplies createApprovalOnPending (not undefined).
-    // Capture the request passed to launchWork to verify createApprovalOnPending is set.
-    let capturedCreateApprovalOnPending: LaunchWorkRequest['createApprovalOnPending']
-    mockLaunchWork.mockImplementationOnce(async (request: LaunchWorkRequest) => {
-      capturedCreateApprovalOnPending = request.createApprovalOnPending
-      return {accepted: true, runId: request.runId ?? 'mock-run-id'}
-    })
-    const deps = makeDeps()
-    const app = buildApp(deps)
-
-    // #when
-    const response = await postRuns(app, {repo: 'acme/widget', prompt: 'do something'})
-
-    // #then — 202 returned; the route wired createApprovalOnPending (not undefined)
-    expect(response.status).toBe(202)
-    expect(typeof capturedCreateApprovalOnPending).toBe('function')
-  })
-
-  it('wires observeApproval from the runObservationManager into the transport', async () => {
-    // #given — a manager with observeApproval spy
-    const observeApproval = vi.fn()
-    const observeOutput = vi.fn()
-    const runObservationManager = {observeOutput, observeApproval}
-
-    // Capture the createApprovalOnPending factory from the launchWork call
-    let capturedFactory: LaunchWorkRequest['createApprovalOnPending']
-    mockLaunchWork.mockImplementationOnce(async (request: LaunchWorkRequest) => {
-      capturedFactory = request.createApprovalOnPending
-      return {accepted: true, runId: request.runId ?? 'mock-run-id'}
-    })
-
-    const deps = makeDeps({runObservationManager})
-    const app = buildApp(deps)
-
-    // #when
-    const response = await postRuns(app, {repo: 'acme/widget', prompt: 'do something'})
-
-    // #then — 202 returned; factory is a function (the real transport, not auto-deny)
-    expect(response.status).toBe(202)
-    expect(typeof capturedFactory).toBe('function')
-  })
-
-  it('surface is web (not discord) — run is attributed to web surface', async () => {
-    // #given — capture the request passed to launchWork to verify surface:'web'
-    let capturedSurface: string | undefined
-    mockLaunchWork.mockImplementationOnce(async (request: {readonly surface?: string; readonly runId?: string}) => {
-      capturedSurface = request.surface
-      return {accepted: true, runId: request.runId ?? 'mock-run-id'}
-    })
-    const deps = makeDeps()
-    const app = buildApp(deps)
-
-    // #when
-    const response = await postRuns(app, {repo: 'acme/widget', prompt: 'do something'})
-
-    // #then
-    expect(response.status).toBe(202)
-    expect(capturedSurface).toBe('web')
   })
 })
 
@@ -801,29 +750,8 @@ describe('POST /operator/runs — rate limit', () => {
   })
 })
 
-describe('POST /operator/runs — prompt uses web builder (not buildDiscordPrompt)', () => {
-  it('web prompt builder is used (no Discord-thread guidance in prompt)', async () => {
-    // #given — capture the request passed to launchWork
-    let capturedRequest: {surface?: string; runId?: string; promptBuilder?: unknown} | undefined
-    mockLaunchWork.mockImplementationOnce(async request => {
-      capturedRequest = {surface: request.surface, runId: request.runId, promptBuilder: request.promptBuilder}
-      return {accepted: true, runId: request.runId ?? 'mock-run-id'}
-    })
-    const deps = makeDeps()
-    const app = buildApp(deps)
-
-    // #when
-    const response = await postRuns(app, {repo: 'acme/widget', prompt: 'fix the bug'})
-
-    // #then — 202 with web surface; promptBuilder is set (not undefined)
-    expect(response.status).toBe(202)
-    expect(capturedRequest?.surface).toBe('web')
-    expect(typeof capturedRequest?.promptBuilder).toBe('function')
-  })
-})
-
 describe('POST /operator/runs — security', () => {
-  it('response carries only runId (no token, prompt, workspacePath, or internal IDs)', async () => {
+  it('response carries only the run and thread ids (no token, prompt, workspacePath, or internal IDs)', async () => {
     // #given
     const deps = makeDeps()
     const app = buildApp(deps)
@@ -833,7 +761,7 @@ describe('POST /operator/runs — security', () => {
     const body = (await response.json()) as Record<string, unknown>
 
     // #then — only runId in response
-    expect(Object.keys(body)).toEqual(['runId'])
+    expect(Object.keys(body)).toEqual(['runId', 'threadId'])
     expect(body.token).toBeUndefined()
     expect(body.prompt).toBeUndefined()
     expect(body.workspacePath).toBeUndefined()
@@ -1361,32 +1289,6 @@ describe('POST /operator/runs — array and null body rejection', () => {
 })
 
 // ---------------------------------------------------------------------------
-// Discord-path regression: absent seams → Discord behavior unchanged
-// ---------------------------------------------------------------------------
-
-describe('Discord-path regression — absent runId/promptBuilder/createApprovalOnPending', () => {
-  it('launchWorkRequest without runId uses crypto.randomUUID (Discord path unchanged)', async () => {
-    // #given — capture the request passed to launchWork
-    let capturedRunId: string | undefined
-    mockLaunchWork.mockImplementationOnce(async (request: {readonly runId?: string}) => {
-      capturedRunId = request.runId
-      return {accepted: true, runId: request.runId ?? 'mock-run-id'}
-    })
-    const deps = makeDeps()
-    const app = buildApp(deps)
-
-    // #when
-    const response = await postRuns(app, {repo: 'acme/widget', prompt: 'do something'})
-    const body = (await response.json()) as {runId: string}
-
-    // #then — route always supplies a runId (UUID format)
-    expect(body.runId).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/)
-    // The runId passed to launchWork matches the one returned in the response
-    expect(capturedRunId).toBe(body.runId)
-  })
-})
-
-// ---------------------------------------------------------------------------
 // Capacity reject (cap) → 503
 // ---------------------------------------------------------------------------
 
@@ -1501,107 +1403,6 @@ describe('LaunchAdmission type — compile-time shape check', () => {
     const rejected: LaunchAdmission = {accepted: false, reason: 'cap'}
     expect(rejected.accepted).toBe(false)
     expect((rejected as {accepted: false; reason: string}).reason).toBe('cap')
-  })
-})
-
-// ---------------------------------------------------------------------------
-// ReplySink wired to runObservationManager — output routing
-// ---------------------------------------------------------------------------
-
-describe('POST /operator/runs — replySink wired to runObservationManager', () => {
-  it('replySink append routes output delta to manager.observeOutput with the route runId', async () => {
-    // #given — a manager spy and a captured replySink from launchWork
-    const observeOutput = vi.fn()
-    const observeApproval = vi.fn()
-    const runObservationManager = {observeOutput, observeApproval}
-
-    let capturedReplySink: {append: (t: string) => void; flush: () => Promise<unknown>} | undefined
-    let capturedRunId: string | undefined
-    mockLaunchWork.mockImplementationOnce(
-      async (request: {readonly runId?: string; readonly replySink?: typeof capturedReplySink}) => {
-        capturedReplySink = request.replySink
-        capturedRunId = request.runId
-        return {accepted: true, runId: request.runId ?? 'mock-run-id'}
-      },
-    )
-
-    const deps = makeDeps({runObservationManager})
-    const app = buildApp(deps)
-
-    // #when — launch the route so launchWork captures the replySink
-    const response = await postRuns(app, {repo: 'acme/widget', prompt: 'do something'})
-    expect(response.status).toBe(202)
-    if (capturedReplySink === undefined || capturedRunId === undefined)
-      throw new Error('launchWork did not capture replySink/runId')
-
-    // #when — simulate the engine appending output text
-    capturedReplySink.append('hello ')
-    capturedReplySink.append('world')
-
-    // #then — each append pushed a delta to the manager with the route's runId
-    // opts is undefined for delta frames (no final flag)
-    expect(observeOutput).toHaveBeenCalledTimes(2)
-    expect(observeOutput).toHaveBeenNthCalledWith(1, capturedRunId, 'hello ', undefined)
-    expect(observeOutput).toHaveBeenNthCalledWith(2, capturedRunId, 'world', undefined)
-  })
-
-  it('replySink flush routes final answer to manager.observeOutput with final:true', async () => {
-    // #given — a manager spy and a captured replySink from launchWork
-    const observeOutput = vi.fn()
-    const observeApproval = vi.fn()
-    const runObservationManager = {observeOutput, observeApproval}
-
-    let capturedReplySink: {append: (t: string) => void; flush: () => Promise<unknown>} | undefined
-    let capturedRunId: string | undefined
-    mockLaunchWork.mockImplementationOnce(
-      async (request: {readonly runId?: string; readonly replySink?: typeof capturedReplySink}) => {
-        capturedReplySink = request.replySink
-        capturedRunId = request.runId
-        return {accepted: true, runId: request.runId ?? 'mock-run-id'}
-      },
-    )
-
-    const deps = makeDeps({runObservationManager})
-    const app = buildApp(deps)
-
-    // #when — launch and simulate engine output
-    const response = await postRuns(app, {repo: 'acme/widget', prompt: 'do something'})
-    expect(response.status).toBe(202)
-    if (capturedReplySink === undefined || capturedRunId === undefined)
-      throw new Error('launchWork did not capture replySink/runId')
-    capturedReplySink.append('the answer')
-    observeOutput.mockClear() // clear the append delta call
-
-    // #when — engine flushes (terminal)
-    await capturedReplySink.flush()
-
-    // #then — final frame pushed with the full buffer and final:true
-    expect(observeOutput).toHaveBeenCalledTimes(1)
-    expect(observeOutput).toHaveBeenCalledWith(capturedRunId, 'the answer', {final: true})
-  })
-
-  it('replySink degrades to a no-op when runObservationManager is absent', async () => {
-    // #given — no manager in deps
-    let capturedReplySink: {append: (t: string) => void; flush: () => Promise<unknown>} | undefined
-    mockLaunchWork.mockImplementationOnce(
-      async (request: {readonly runId?: string; readonly replySink?: typeof capturedReplySink}) => {
-        capturedReplySink = request.replySink
-        return {accepted: true, runId: request.runId ?? 'mock-run-id'}
-      },
-    )
-
-    const deps = makeDeps() // no runObservationManager
-    const app = buildApp(deps)
-
-    // #when
-    const response = await postRuns(app, {repo: 'acme/widget', prompt: 'do something'})
-    expect(response.status).toBe(202)
-    if (capturedReplySink === undefined) throw new Error('launchWork did not capture replySink')
-    const sink = capturedReplySink
-
-    // #when — append and flush do not throw (graceful no-op)
-    expect(() => sink.append('some text')).not.toThrow()
-    await expect(sink.flush()).resolves.toBeUndefined()
   })
 })
 
@@ -1801,5 +1602,150 @@ describe('POST /operator/runs — persistence opt-in and admission mapping (cont
       .map(call => JSON.stringify(call))
       .join('\n')
     expect(logged).not.toContain('SENTINEL-PROMPT-TEXT')
+  })
+})
+
+describe('POST /operator/runs — the thread', () => {
+  it('opens one, and answers with its id', async () => {
+    // #given
+    const deps = makeDeps()
+
+    // #when
+    const res = await postRuns(buildApp(deps), {repo: 'acme/widget', prompt: 'do it'})
+
+    // #then
+    expect(res.status).toBe(202)
+    expect(await res.json()).toEqual({runId: expect.any(String) as unknown, threadId: NEW_THREAD})
+    expect(deps.webThreads.openTurn).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({threadId: undefined, prompt: 'do it'}),
+    )
+    expect(mockLaunchWork.mock.calls[0]?.[0]).toMatchObject({surface: 'web', requester: {kind: 'web-operator'}})
+  })
+
+  it('resumes the thread it is given', async () => {
+    // #given
+    const deps = makeDeps()
+
+    // #when
+    const res = await postRuns(buildApp(deps), {repo: 'acme/widget', prompt: 'do it', threadId: '42'})
+
+    // #then
+    expect(await res.json()).toMatchObject({threadId: '42'})
+    expect(deps.webThreads.openTurn).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({threadId: '42'}))
+  })
+
+  it.each([42, '', 'abc', '1'.repeat(21), null])('refuses %s as a thread id', async threadId => {
+    // #given
+    const deps = makeDeps()
+
+    // #when
+    const res = await postRuns(buildApp(deps), {repo: 'acme/widget', prompt: 'do it', threadId})
+
+    // #then
+    expect(res.status).toBe(400)
+    expect(deps.webThreads.openTurn).not.toHaveBeenCalled()
+  })
+
+  it.each<[WebTurn['kind'], number, object]>([
+    ['not-found', 404, {error: 'not-found'}],
+    ['closed', 409, {error: 'conflict', reason: 'thread-closed'}],
+    ['unavailable', 503, {error: 'unavailable', reason: 'discord-unavailable'}],
+  ])('launches nothing when the thread is %s', async (kind, status, body) => {
+    // #given
+    const deps = makeDeps({webThreads: {openTurn: vi.fn(async () => ({kind}) as WebTurn)}})
+
+    // #when
+    const res = await postRuns(buildApp(deps), {repo: 'acme/widget', prompt: 'do it', threadId: '42'})
+
+    // #then
+    expect(res.status).toBe(status)
+    expect(await res.json()).toEqual(body)
+    expect(mockLaunchWork).not.toHaveBeenCalled()
+  })
+
+  it('gives a thread from elsewhere the same answer as an unbound repository', async () => {
+    // #given
+    const elsewhere = makeDeps({webThreads: {openTurn: vi.fn(async () => ({kind: 'not-found'}) as const)}})
+    const unbound = makeDeps({bindingsLookup: makeBindingsLookup(null)})
+    const body = {repo: 'acme/widget', prompt: 'do it', threadId: '42'}
+
+    // #when
+    const [first, second] = await Promise.all([postRuns(buildApp(elsewhere), body), postRuns(buildApp(unbound), body)])
+
+    // #then
+    expect([first.status, await first.text()]).toEqual([second.status, await second.text()])
+  })
+
+  it('says Discord is unavailable when the engine could not open the thread', async () => {
+    // #given
+    mockLaunchWork.mockResolvedValue({accepted: false, reason: 'thread-unavailable'})
+
+    // #when
+    const res = await postRuns(buildApp(makeDeps()), {repo: 'acme/widget', prompt: 'do it'})
+
+    // #then
+    expect(res.status).toBe(503)
+    expect(await res.json()).toEqual({error: 'unavailable', reason: 'discord-unavailable'})
+  })
+
+  it('opens one thread for two overlapping requests with the same key, and answers both alike', async () => {
+    // #given the first is still opening its thread
+    const gate = {open: (): void => {}}
+    const held = new Promise<void>(resolve => {
+      gate.open = resolve
+    })
+    const openTurn = vi.fn(async (input: WebTurnInput) => {
+      await held
+      return readyTurn(input)
+    })
+    const app = buildApp(makeDeps({webThreads: {openTurn}}))
+    const body = {repo: 'acme/widget', prompt: 'do it', idempotencyKey: 'k'}
+
+    // #when
+    const both = Promise.all([postRuns(app, body), postRuns(app, body)])
+    await new Promise(resolve => setTimeout(resolve, 10))
+    gate.open()
+    const [first, second] = await both
+
+    // #then
+    expect(openTurn).toHaveBeenCalledOnce()
+    expect(mockLaunchWork).toHaveBeenCalledOnce()
+    expect(await second.json()).toEqual(await first.json())
+    expect(second.status).toBe(202)
+  })
+
+  it('counts the same key with another thread id as a different request', async () => {
+    // #given
+    const app = buildApp(makeDeps())
+    await postRuns(app, {repo: 'acme/widget', prompt: 'do it', idempotencyKey: 'k', threadId: '42'})
+
+    // #when
+    const res = await postRuns(app, {repo: 'acme/widget', prompt: 'do it', idempotencyKey: 'k', threadId: '43'})
+
+    // #then
+    expect(res.status).toBe(400)
+    expect(mockLaunchWork).toHaveBeenCalledOnce()
+  })
+
+  it('gives two overlapping requests for a missing thread the same answer', async () => {
+    // #given the first is still looking for the thread
+    const gate = Promise.withResolvers<void>()
+    const openTurn = vi.fn(async (): Promise<WebTurn> => {
+      await gate.promise
+      return {kind: 'not-found'}
+    })
+    const app = buildApp(makeDeps({webThreads: {openTurn}}))
+    const body = {repo: 'acme/widget', prompt: 'do it', idempotencyKey: 'k', threadId: '42'}
+
+    // #when
+    const both = Promise.all([postRuns(app, body), postRuns(app, body)])
+    await new Promise(resolve => setTimeout(resolve, 10))
+    gate.resolve()
+    const [first, second] = await both
+
+    // #then
+    expect(openTurn).toHaveBeenCalledOnce()
+    expect([first.status, await first.json()]).toEqual([404, {error: 'not-found'}])
+    expect([second.status, await second.json()]).toEqual([404, {error: 'not-found'}])
   })
 })

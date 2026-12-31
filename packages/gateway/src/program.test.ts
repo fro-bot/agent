@@ -1471,7 +1471,7 @@ describe('button interaction handler (approval flow)', () => {
     // #then
     expect(interaction.editReply).toHaveBeenCalledWith(
       expect.objectContaining({
-        content: 'This request is too long to show in full, so it can only be rejected.',
+        content: 'This request is too long to show in full here, so it can only be rejected here.',
         allowedMentions: {parse: []},
       }),
     )
@@ -2619,7 +2619,7 @@ describe('launch route wiring — POST /operator/runs', () => {
     expect(send).toHaveBeenCalledExactlyOnceWith('thread', expect.objectContaining({embeds: ANY_ARRAY}))
   })
 
-  it('a web-launched run gets the SSE frames but no Discord post', async () => {
+  it('a web-launched run gets the SSE frames and the post in its thread', async () => {
     // #given
     const serverDeps = await captureOperatorServerDeps()
     const runDeps = serverDeps.launchWorkDeps
@@ -2668,9 +2668,12 @@ describe('launch route wiring — POST /operator/runs', () => {
       setTimeout(resolve, 0)
     })
 
-    // #then the SSE open frame is emitted and nothing is posted to Discord
+    // #then the SSE open frame is emitted, and the prompt is posted in the run's thread too
     expect(frames.filter(frame => frame.type === 'question')).toHaveLength(1)
-    expect(send).not.toHaveBeenCalled()
+    expect(send).toHaveBeenCalledExactlyOnceWith(
+      'thread',
+      expect.objectContaining({embeds: expect.any(Array) as unknown}),
+    )
   })
 
   it("announces a Discord-launched run's registered approvals on its SSE stream (open, then settled)", async () => {

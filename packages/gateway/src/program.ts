@@ -48,6 +48,7 @@ import {handleMention, userIsAuthorized} from './discord/mentions.js'
 import {handleQuestionInteraction} from './discord/question-interactions.js'
 import {parseQuestionCustomId} from './discord/questions.js'
 import {handleRecoverEntryButtonClick, parseRecoverEntryCustomId} from './discord/recover-checkout-button.js'
+import {createWebThreads} from './discord/web-threads.js'
 import {abortRegistry} from './execute/abort-registry.js'
 import {createInFlightCancels} from './execute/cancel.js'
 import {totalRecoveryBudgetMs} from './execute/checkout-recovery.js'
@@ -209,6 +210,8 @@ export interface BuildOperatorServerInputs {
    * a missing dep and verify the launch route is absent.
    */
   readonly launchWorkDeps?: NonNullable<OperatorServerDeps['launchWorkDeps']>
+  /** The bound channels' Discord threads, for the launch and thread routes. */
+  readonly webThreads?: NonNullable<OperatorServerDeps['webThreads']>
   /** Existing transport-neutral workflow dispatcher shared with Discord dispatch. */
   readonly dispatchWorkflow: DispatchWorkflow
   /**
@@ -283,6 +286,7 @@ export function buildOperatorServerInputs(inputs: BuildOperatorServerInputs): {
     questionRegistry,
     cancelRunDeps,
     launchWorkDeps,
+    webThreads,
     dispatchWorkflow,
     operatorPush,
     operatorPushHealth,
@@ -349,6 +353,7 @@ export function buildOperatorServerInputs(inputs: BuildOperatorServerInputs): {
     // launchWorkDeps: server.ts gates POST /operator/runs on this dep being present.
     // Shared with the Discord mention path so both use the same run-state instances.
     launchWorkDeps,
+    webThreads,
     dispatchWorkflow,
     runObservationManager,
     runIndex,
@@ -756,7 +761,7 @@ export function makeGatewayProgram(deps: GatewayProgramDeps, config: GatewayConf
                     : outcome === 'already-claimed'
                       ? 'Already decided.'
                       : outcome === 'reject-only'
-                        ? 'This request is too long to show in full, so it can only be rejected.'
+                        ? 'This request is too long to show in full here, so it can only be rejected here.'
                         : 'Failed to record decision, try again.'
 
             await editInteractionAsync(interaction, {content: ackContent}, buttonLog)
@@ -783,11 +788,9 @@ export function makeGatewayProgram(deps: GatewayProgramDeps, config: GatewayConf
     // instances and cannot diverge.
     //
     // botUserId is read lazily via a getter: client.user is set after login, but
-    // the operator server starts before login. On the web path botUserId is
-    // destructured by executeWorkOnHeldSlot but never consumed — the web path
-    // always supplies a promptBuilder that does not use it. On the Discord path
-    // the messageCreate handler spreads these deps and overrides botUserId with
-    // the concrete client.user.id value.
+    // the operator server starts before login. A web launch is refused until
+    // then, so no run reads it early. The messageCreate handler spreads these
+    // deps and overrides botUserId with the concrete client.user.id value.
     // ---------------------------------------------------------------------------
     // Operator push dispatcher — set later (inside the operator-web block) only
     // when config.operatorPush is present and the object store passes its
@@ -811,8 +814,7 @@ export function makeGatewayProgram(deps: GatewayProgramDeps, config: GatewayConf
       attachToken: config.workspaceOpencodeToken,
       runTimeoutMs: config.runTimeoutMs,
       runInactivityTimeoutMs: config.runInactivityTimeoutMs,
-      // Lazy getter: client.user is non-null after login. Web-launched runs
-      // always supply a promptBuilder so botUserId is never read on that path.
+      // Lazy getter: client.user is non-null after login.
       get botUserId() {
         return client.user?.id ?? ''
       },
@@ -821,24 +823,23 @@ export function makeGatewayProgram(deps: GatewayProgramDeps, config: GatewayConf
       approvalRegistry,
       questionRegistry,
       requestGate,
+      observeRunOutput: (runId, text, options) => runObservationManager.observeOutput(runId, text, options),
+      operatorOrigin: config.operatorWeb?.publicOrigin,
       // Every run's registered questions are announced on the run's SSE stream (open and settle
       // frames), whichever surface launched it: web operators may answer any run's question.
-      createQuestionOnRegistered: ({runId, repo, surface, replySink}) =>
+      createQuestionOnRegistered: ({runId, repo, replySink}) =>
         composeQuestionHooks(
           [
             createWebQuestionOnRegistered({
               observeQuestion: (observedRunId, data) => runObservationManager.observeQuestion(observedRunId, data),
               logger,
             })({questionRegistry, runId, repo}),
-            // Discord-launched runs also post the prompt into their thread. Web-launched runs have no
-            // Discord thread, so they get no Discord post.
-            surface === 'discord'
-              ? createDiscordQuestionOnRegistered({
-                  questionRegistry,
-                  operatorOrigin: config.operatorWeb?.publicOrigin,
-                  logger,
-                })({replySink, runId})
-              : undefined,
+            // Every run has a thread: the question is posted there too.
+            createDiscordQuestionOnRegistered({
+              questionRegistry,
+              operatorOrigin: config.operatorWeb?.publicOrigin,
+              logger,
+            })({replySink, runId}),
           ],
           logger,
         ),
@@ -1172,6 +1173,7 @@ export function makeGatewayProgram(deps: GatewayProgramDeps, config: GatewayConf
         questionRegistry,
         cancelRunDeps,
         launchWorkDeps: runEngineDeps,
+        webThreads: createWebThreads(client, runEngineDeps),
         dispatchWorkflow,
         operatorPush,
         operatorPushHealth: pushHealth.getStatus,

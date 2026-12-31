@@ -2,7 +2,6 @@ import {beforeEach, describe, expect, it, vi} from 'vitest'
 /* eslint-disable perfectionist/sort-imports -- ./test-helpers.js must import before any real module
    it mocks, to register vi.mock() side effects before those modules are evaluated */
 import {
-  awaitLaunchWorkRun,
   CHANNEL_ID,
   makeApprovalRegistry,
   makeBinding,
@@ -855,91 +854,6 @@ describe('runMention', () => {
         }),
       )
     })
-
-    it('createApprovalOnPending factory: ApprovalTransportContext.directory equals the canonical directory and approvalDeadlineMs is positive', async () => {
-      // Regression guard: the factory must receive the canonical owner/repo-derived directory,
-      // not the stale binding.workspacePath.
-      const {launchWork} = await import('./run.js')
-      setupHappyPath()
-
-      const CANONICAL_PATH = '/workspace/repos/acme/widget'
-      const ensureClone = vi.fn().mockResolvedValue({success: true as const, data: CANONICAL_PATH})
-      const staleBinding = {...makeBinding(), workspacePath: '/old/stale/path'}
-
-      let capturedContext: import('./launch-types.js').ApprovalTransportContext | undefined
-      const createApprovalOnPending = vi
-        .fn()
-        .mockImplementation((ctx: import('./launch-types.js').ApprovalTransportContext) => {
-          capturedContext = ctx
-          return (_req: import('../approvals/coordinator.js').PermissionRequest) => {
-            /* no-op */
-          }
-        })
-
-      const noopSettle = (_delivered: boolean) => {
-        /* no-op */
-      }
-      const request: import('./launch-types.js').LaunchWorkRequest = {
-        promptText: 'do the thing',
-        channelId: CHANNEL_ID,
-        guildId: undefined,
-        surface: 'discord',
-        binding: staleBinding,
-        requester: {kind: 'discord-user', userId: 'user-111'},
-        statusSink: {
-          noteActivity: vi.fn(),
-          setBusy: vi.fn(),
-          resolveToAnswer: vi.fn().mockResolvedValue({transition: 'delegated'}),
-          resolveToFailure: vi.fn().mockResolvedValue({transition: 'delegated'}),
-          dispose: vi.fn().mockResolvedValue(undefined),
-          setReaction: vi.fn(),
-        },
-        replySink: {
-          send: vi.fn().mockResolvedValue({success: true, data: undefined}),
-          append: vi.fn(),
-          flush: vi.fn().mockResolvedValue({kind: 'sent', charCount: 0}),
-          buffered: vi.fn().mockReturnValue(''),
-          hasVisibleOutput: vi.fn().mockReturnValue(false),
-          markVisibleOutputSent: vi.fn(),
-          markVisibleOutputPending: vi.fn().mockReturnValue(noopSettle),
-        },
-        createApprovalOnPending,
-      }
-
-      const update = vi
-        .fn()
-        .mockResolvedValueOnce({success: true as const, data: {kind: 'no-checkout' as const}})
-        .mockResolvedValue({
-          success: true as const,
-          data: {
-            kind: 'ready' as const,
-            change: 'unchanged' as const,
-            branch: 'main',
-            sha: 'a'.repeat(40),
-            checkedAt: '2026-01-01T00:00:00.000Z',
-          },
-        })
-      const deps = makeDeps({ensureClone, update, runTimeoutMs: 600_000})
-
-      // #when — await the run promise so the run completes before asserting
-      await awaitLaunchWorkRun(launchWork, request, deps)
-
-      // #then — factory was called
-      expect(createApprovalOnPending).toHaveBeenCalledOnce()
-      expect(capturedContext).toBeDefined()
-
-      // #and — directory is the canonical owner/repo-derived path, NOT the stale binding path
-      expect(capturedContext?.directory).toBe(CANONICAL_PATH)
-      expect(capturedContext?.directory).not.toBe('/old/stale/path')
-
-      // #and — approvalDeadlineMs is a positive number (not undefined, not zero)
-      expect(typeof capturedContext?.approvalDeadlineMs).toBe('number')
-      expect(capturedContext?.approvalDeadlineMs).toBeGreaterThan(0)
-      // Must be strictly less than runTimeoutMs (aligned with remaining budget)
-      expect(capturedContext?.approvalDeadlineMs).toBeLessThan(600_000)
-      // Must not exceed 13 minutes (Discord interaction-token guard)
-      expect(capturedContext?.approvalDeadlineMs).toBeLessThanOrEqual(13 * 60_000)
-    })
   })
 
   // ── Approval wait and timeout UX ────────────────────────────────────────
@@ -1273,13 +1187,13 @@ describe('runMention', () => {
   })
 })
 
-describe('TDZ regression: throwing createApprovalOnPending factory', () => {
+describe('TDZ regression: throwing approval announce hook', () => {
   beforeEach(() => {
     vi.clearAllMocks()
   })
 
   it('factory that throws is handled cleanly: outer catch fires, concurrency slot released, no unhandled error', async () => {
-    // Regression guard: if `createApprovalOnPending` throws, the outer catch block must
+    // Regression guard: if `createApprovalOnRegistered` throws, the outer catch block must
     // handle the error gracefully. The inner try/finally (which calls coordinator.dispose)
     // is never entered because coordinator is only created AFTER the factory call succeeds.
     // The outer finally must still release the concurrency slot.
@@ -1289,8 +1203,8 @@ describe('TDZ regression: throwing createApprovalOnPending factory', () => {
     const {launchWork} = await import('./run.js')
     setupHappyPath()
 
-    const FACTORY_ERROR = new Error('createApprovalOnPending factory threw')
-    const createApprovalOnPending = vi.fn().mockImplementation(() => {
+    const FACTORY_ERROR = new Error('createApprovalOnRegistered threw')
+    const createApprovalOnRegistered = vi.fn().mockImplementation(() => {
       throw FACTORY_ERROR
     })
 
@@ -1324,7 +1238,6 @@ describe('TDZ regression: throwing createApprovalOnPending factory', () => {
         markVisibleOutputSent: vi.fn(),
         markVisibleOutputPending: vi.fn().mockReturnValue(noopSettle),
       },
-      createApprovalOnPending,
     }
 
     const deps = makeDeps({
@@ -1340,8 +1253,8 @@ describe('TDZ regression: throwing createApprovalOnPending factory', () => {
     // #when — must not throw "Cannot access 'coordinator' before initialization"
     // and must not throw at all (error is caught and handled internally).
     // launchWork now returns LaunchAdmission (not void); await the run promise too.
-    const admission = await launchWork(request, deps)
-    // The factory throws inside executeWorkOnHeldSlot (fire-and-forget); await the run promise
+    const admission = await launchWork(request, {...deps, createApprovalOnRegistered})
+    // The hook throws inside executeWorkOnHeldSlot (fire-and-forget); await the run promise
     // so the outer finally (slot release) runs before we assert.
     if (admission.accepted === true && admission.runPromise !== undefined) {
       await admission.runPromise
@@ -1753,13 +1666,13 @@ function captureOnPending() {
   return captured
 }
 
-describe('approval transport selection', () => {
+describe('approval transport', () => {
   beforeEach(() => {
     vi.clearAllMocks()
   })
 
-  it('discord approval behavior is unchanged when no approval factory is provided (default path)', async () => {
-    // #given — a standard Discord mention with no createApprovalOnPending override
+  it('wires the Discord approval transport to the coordinator', async () => {
+    // #given — a standard Discord mention
     const {runMention} = await import('./run.js')
     setupHappyPath()
 
@@ -1833,158 +1746,6 @@ describe('approval transport selection', () => {
       expect(announce).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({requestID: 'per_d1'}))
       expect(order.slice(0, 2)).toEqual(['register', 'announce'])
     })
-
-    it('a run launched with its own approval transport (web) does not use the Discord announce hook', async () => {
-      // #given a web-surface launch that supplies its own transport
-      const {launchWork} = await import('./run.js')
-      setupHappyPath()
-      const captured = captureOnPending()
-      const createApprovalOnRegistered = vi.fn(() => vi.fn())
-      const webOnPending = vi.fn()
-      const noopSettle = (_delivered: boolean) => undefined
-      const launch: import('./launch-types.js').LaunchWorkRequest = {
-        promptText: 'do the thing',
-        channelId: CHANNEL_ID,
-        guildId: undefined,
-        surface: 'web',
-        binding: makeBinding(),
-        requester: {kind: 'web-operator', githubUserId: 1, login: 'octocat', sessionCorrelationId: 's'},
-        statusSink: {
-          noteActivity: vi.fn(),
-          setBusy: vi.fn(),
-          resolveToAnswer: vi.fn().mockResolvedValue({transition: 'delegated'}),
-          resolveToFailure: vi.fn().mockResolvedValue({transition: 'delegated'}),
-          dispose: vi.fn().mockResolvedValue(undefined),
-          setReaction: vi.fn(),
-        },
-        replySink: {
-          send: vi.fn().mockResolvedValue({success: true, data: undefined}),
-          append: vi.fn(),
-          flush: vi.fn().mockResolvedValue({kind: 'sent', charCount: 0}),
-          buffered: vi.fn().mockReturnValue(''),
-          hasVisibleOutput: vi.fn().mockReturnValue(false),
-          markVisibleOutputSent: vi.fn(),
-          markVisibleOutputPending: vi.fn().mockReturnValue(noopSettle),
-        },
-        createApprovalOnPending: () => webOnPending,
-      }
-
-      // #when
-      await awaitLaunchWorkRun(launchWork, launch, {...makeDeps(), createApprovalOnRegistered})
-      captured.onPending?.(request)
-
-      // #then the web transport announces for itself; the Discord hook is never built (no double frames)
-      expect(webOnPending).toHaveBeenCalledOnce()
-      expect(createApprovalOnRegistered).not.toHaveBeenCalled()
-    })
-  })
-
-  it('createApprovalOnPending factory is called with engine-owned context and its callback is used instead of Discord transport', async () => {
-    // #given — a LaunchWorkRequest with a createApprovalOnPending factory (simulating web transport)
-    const {launchWork} = await import('./run.js')
-    setupHappyPath()
-
-    // Capture the context the engine passes to the factory
-    let capturedContext: import('./launch-types.js').ApprovalTransportContext | undefined
-    const webApprovalOnPending = vi.fn()
-    const webFactory = vi.fn((ctx: import('./launch-types.js').ApprovalTransportContext) => {
-      capturedContext = ctx
-      return webApprovalOnPending
-    })
-
-    let capturedOnPending: ((req: import('../approvals/coordinator.js').PermissionRequest) => void) | undefined
-    mockCreatePermissionCoordinator.mockImplementation(coordinatorDeps => {
-      capturedOnPending = coordinatorDeps.onPending
-      return {
-        onPermissionAsked: vi.fn(),
-        onPermissionReplied: vi.fn(),
-        pending: vi.fn().mockReturnValue([]),
-        dispose: vi.fn(),
-        addOwnedSession: vi.fn(),
-        isOwned: vi.fn().mockReturnValue(true),
-      }
-    })
-
-    const noopSettle = (_delivered: boolean) => {
-      /* no-op */
-    }
-    const request: import('./launch-types.js').LaunchWorkRequest = {
-      promptText: 'do the thing',
-      channelId: CHANNEL_ID,
-      guildId: undefined,
-      surface: 'web',
-      binding: makeBinding(),
-      requester: {kind: 'web-operator', githubUserId: 12345, login: 'octocat', sessionCorrelationId: 'sess-abc'},
-      statusSink: {
-        noteActivity: vi.fn(),
-        setBusy: vi.fn(),
-        resolveToAnswer: vi.fn().mockResolvedValue({transition: 'delegated'}),
-        resolveToFailure: vi.fn().mockResolvedValue({transition: 'delegated'}),
-        dispose: vi.fn().mockResolvedValue(undefined),
-        setReaction: vi.fn(),
-      },
-      replySink: {
-        send: vi.fn().mockResolvedValue({success: true, data: undefined}),
-        append: vi.fn(),
-        flush: vi.fn().mockResolvedValue({kind: 'sent', charCount: 0}),
-        buffered: vi.fn().mockReturnValue(''),
-        hasVisibleOutput: vi.fn().mockReturnValue(false),
-        markVisibleOutputSent: vi.fn(),
-        markVisibleOutputPending: vi.fn().mockReturnValue(noopSettle),
-      },
-      createApprovalOnPending: webFactory,
-    }
-    const deps = makeDeps()
-
-    // #when — launch with web surface and createApprovalOnPending factory
-    // Await the run promise so the run completes before asserting
-    await awaitLaunchWorkRun(launchWork, request, deps)
-
-    // #then — factory was called exactly once (engine called it with context)
-    expect(webFactory).toHaveBeenCalledOnce()
-
-    // #then — context carries all engine-owned fields a web transport needs
-    expect(capturedContext).toBeDefined()
-    // canonical directory (owner/repo-derived, not stale binding.workspacePath)
-    expect(capturedContext?.directory).toBe('/workspace/repos/acme/widget')
-    // approval deadline (aligned with run budget)
-    expect(
-      capturedContext?.approvalDeadlineMs === undefined || typeof capturedContext?.approvalDeadlineMs === 'number',
-    ).toBe(true)
-    // runId — stable UUID for this run
-    expect(typeof capturedContext?.runId).toBe('string')
-    expect(capturedContext?.runId.length).toBeGreaterThan(0)
-    // repo — owner/repo string
-    expect(typeof capturedContext?.repo).toBe('string')
-    expect(capturedContext?.repo).toContain('/')
-    // approvalRegistry — the program-scoped registry
-    expect(capturedContext?.approvalRegistry).toBeDefined()
-    expect(typeof capturedContext?.approvalRegistry?.register).toBe('function')
-    expect(typeof capturedContext?.approvalRegistry?.handleDecision).toBe('function')
-    // replySink — the run's reply sink
-    expect(capturedContext?.replySink).toBeDefined()
-    expect(typeof capturedContext?.replySink?.send).toBe('function')
-    // postReplyFactory — factory for per-request SDK reply closures
-    expect(typeof capturedContext?.postReplyFactory).toBe('function')
-
-    // #then — coordinator was created with an onPending callback
-    expect(capturedOnPending).toBeDefined()
-
-    // #when — simulate a permission request arriving
-    if (capturedOnPending !== undefined) {
-      capturedOnPending({
-        requestID: 'per_web_1',
-        sessionID: 'ses_web_1',
-        permission: 'bash',
-        patterns: [],
-        title: 'Run command: ls',
-      })
-    }
-
-    // #then — the web callback was called (not Discord transport)
-    expect(webApprovalOnPending).toHaveBeenCalledExactlyOnceWith(
-      expect.objectContaining({requestID: 'per_web_1', permission: 'bash'}),
-    )
   })
 
   it('web surface run compiles and executes without unsafe casts', async () => {

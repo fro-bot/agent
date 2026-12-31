@@ -13,7 +13,7 @@ import {toErrorMessage, transitionRun} from '@fro-bot/runtime'
 
 import {toRuntimeLogger} from './runtime-logger.js'
 
-export const QUEUED_REPLY = "Queued — I'll start this when the current task finishes."
+export const QUEUED_REPLY = "Queued — I'll start this when it's its turn."
 export const JOINED_REPLY = 'Added to the request already waiting in this thread.'
 export const DROPPED_BY_CANCEL_NOTICE =
   'The running task was cancelled, so your waiting message was not run. Send it again to run it.'
@@ -71,6 +71,29 @@ function labelled(sender: string | undefined, text: string): string {
   return sender === undefined ? text : `${senderName(sender)}: ${text}`
 }
 
+/** The prompt of `task` with `request` added, or `undefined` when that is too long for one turn. */
+function joinedPrompt(task: RunTask, request: LaunchWorkRequest): string | undefined {
+  const {sender, promptText} = task.request
+  const joined = `${labelled(sender, promptText)}\n\n${labelled(request.sender, request.promptText)}`
+  return joined.length > JOINED_PROMPT_MAX_LENGTH ? undefined : joined
+}
+
+/** Whether `joinWaiting` would add `request` to a waiting turn now. Changes nothing. */
+export function canJoinWaiting(queue: ChannelQueue<RunTask>, channelId: string, request: LaunchWorkRequest): boolean {
+  const {threadId} = request
+  if (threadId === undefined) return false
+  let fits = false
+  queue.updateLast(
+    channelId,
+    task => task.threadId === threadId,
+    task => {
+      fits = joinedPrompt(task, request) !== undefined
+      return undefined
+    },
+  )
+  return fits
+}
+
 /**
  * Add a thread's mention to the newest request waiting for that thread, while it fits. Synchronous, so the request is
  * either still waiting and takes the message, or has started and the message waits for the next turn.
@@ -87,8 +110,10 @@ export function joinWaiting(
     task => task.threadId === threadId,
     task => {
       const {sender, ...waiting} = task.request
-      const promptText = `${labelled(sender, waiting.promptText)}\n\n${labelled(request.sender, request.promptText)}`
-      if (promptText.length > JOINED_PROMPT_MAX_LENGTH) return undefined
+      const promptText = joinedPrompt(task, request)
+      if (promptText === undefined) return undefined
+      // A web launch that joins a turn asked for in Discord: show that turn to it.
+      if (request.surface === 'web') waiting.web?.show()
       const messageIds = [...(waiting.messageIds ?? []), ...(request.messageIds ?? [])]
       return {...task, request: {...waiting, promptText, messageIds}}
     },
@@ -111,6 +136,7 @@ export async function closeDropped(
 ): Promise<void> {
   const {coordinationConfig, identity, logger} = deps
   const threads = new Map<string, RunTask>()
+  const records: {readonly task: RunTask; readonly state: RunState}[] = []
   for (const task of tasks) {
     const {owner, repo} = task.request.binding
     try {
@@ -123,19 +149,27 @@ export async function closeDropped(
         task.adoptionEtag,
         toRuntimeLogger(logger),
       )
-      if (closed.success) await deps.runObserver?.observe(closed.data.state)
+      if (closed.success) records.push({task, state: closed.data.state})
       else logger.warn({runId: task.runId, err: closed.error.message}, 'waiting-line: record not closed')
     } catch (error: unknown) {
       logger.warn({runId: task.runId, err: toErrorMessage(error)}, 'waiting-line: record not closed')
     }
     if (task.threadId !== '') threads.set(task.threadId, task)
   }
-  if (notice === null) return
-  for (const task of threads.values()) {
+  for (const task of notice === null ? [] : threads.values()) {
     try {
-      await task.request.replySink.send('thread', {content: notice})
+      await task.request.replySink.send('thread', {content: notice ?? ''})
     } catch (error: unknown) {
       logger.warn({runId: task.runId, err: toErrorMessage(error)}, 'waiting-line: could not tell a thread')
+    }
+  }
+  // Told first: a run's web subscribers are closed by its terminal status.
+  for (const {task, state} of records) {
+    task.request.web?.finish()
+    try {
+      await deps.runObserver?.observe(state)
+    } catch (error: unknown) {
+      logger.warn({runId: task.runId, err: toErrorMessage(error)}, 'waiting-line: record not observed')
     }
   }
 }

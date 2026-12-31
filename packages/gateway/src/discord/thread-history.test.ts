@@ -1,9 +1,10 @@
 import type {AnyThreadChannel} from 'discord.js'
 
-import {DiscordAPIError, PermissionFlagsBits, PermissionsBitField} from 'discord.js'
+import {DiscordAPIError, MessageFlags, MessageFlagsBitField, PermissionFlagsBits, PermissionsBitField} from 'discord.js'
 import {describe, expect, it, vi} from 'vitest'
 
 import {JOINED_REPLY} from '../execute/waiting-line.js'
+import {sendMessage} from './io.js'
 import {
   HISTORY_CHAR_LIMIT,
   HISTORY_MESSAGE_LIMIT,
@@ -11,6 +12,7 @@ import {
   STARTER_UNREADABLE_NOTICE,
   startSessionFromThread,
 } from './thread-history.js'
+import {formatWebPrompt} from './web-prompt.js'
 
 const BOT = '999'
 const logger = {debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn()}
@@ -20,14 +22,26 @@ interface FakeMessage {
   readonly from?: string
   readonly text?: string
   readonly bot?: boolean
+  readonly flags?: number
   readonly system?: boolean
   readonly files?: readonly string[]
   readonly stickers?: number
   readonly components?: number
 }
 
-function message({id, from = 'Ana', text = '', bot, system, files = [], stickers = 0, components = 0}: FakeMessage) {
+function message({
+  id,
+  from = 'Ana',
+  text = '',
+  bot,
+  system,
+  files = [],
+  stickers = 0,
+  components = 0,
+  flags = 0,
+}: FakeMessage) {
   return {
+    flags: new MessageFlagsBitField(flags),
     id: String(id),
     system: system === true,
     author: {id: from === 'bot' ? BOT : `user-${from}`, bot: from === 'bot' || bot === true, displayName: from},
@@ -83,7 +97,12 @@ function thread(options: {
 }
 
 const read = async (channel: AnyThreadChannel, requestMessageIds: readonly string[] = ['1000']) =>
-  startSessionFromThread(channel, {botUserId: BOT, requestMessageIds, logger})
+  startSessionFromThread(channel, {
+    botUserId: BOT,
+    requestMessageIds,
+    logger,
+    say: async content => sendMessage(channel, {content}, logger),
+  })
 
 const lines = (context: string | null): string[] => (context ?? '').split('\n')
 
@@ -196,6 +215,29 @@ describe('startSessionFromThread', () => {
     // #then
     expect(lines(started.context).slice(2, -1)).toEqual(['@Ana: since the deploy'])
     expect(sent).toEqual([STARTER_UNREADABLE_NOTICE])
+  })
+
+  it('attributes a web prompt to its operator, and the same words in an answer to the bot', async () => {
+    // #given a prompt the bot posted for a web launch, and an answer of its own that says the same
+    const prompt = formatWebPrompt('octocat', 'fix the login\nplease')[0] ?? ''
+    const {channel} = thread({
+      messages: [
+        {id: 1, bot: true, from: 'bot', text: prompt, flags: MessageFlags.SuppressNotifications},
+        {id: 2, bot: true, from: 'bot', text: prompt},
+      ],
+    })
+
+    // #when
+    const started = await read(channel)
+
+    // #then
+    expect(lines(started.context).slice(2, -1)).toEqual([
+      '@octocat: fix the login',
+      '  please',
+      'fro-bot (you): **octocat** (web):',
+      '  fix the login',
+      '  please',
+    ])
   })
 
   it('names attachments, and no message can pose as another line or as the end', async () => {

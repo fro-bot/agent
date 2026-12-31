@@ -476,7 +476,7 @@ function makeEntry(requestID: string, postDeadlineReply = vi.fn().mockResolvedVa
       request: makeRequest(requestID),
       directory: '/ws',
       effects: {postReply: vi.fn()},
-      rejectOnly: false,
+      approvableBy: 'any',
       registration: Symbol('registration'),
       runId: null,
       renderFns: [],

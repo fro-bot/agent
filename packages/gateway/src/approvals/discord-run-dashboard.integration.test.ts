@@ -61,7 +61,7 @@ type EmbedOutcome = 'posted' | 'retryable-failure' | 'terminal-failure' | 'defer
  * `'deferred'` leaves every embed send in flight: each call is a `card` the test settles with `postCard` /
  * `failCard`, so a decision can land while the Discord post is still pending.
  */
-function setup(embed: EmbedOutcome = 'posted', approvalDeadlineMs?: number) {
+function setup(embed: EmbedOutcome = 'posted', approvalDeadlineMs?: number, operatorOrigin?: string) {
   const logger = makeLogger()
   const registry = createApprovalRegistry({logger})
   const frames: {runId: string; data: ApprovalFrameData}[] = []
@@ -107,6 +107,7 @@ function setup(embed: EmbedOutcome = 'posted', approvalDeadlineMs?: number) {
     approvalDeadlineMs,
     onDeadlineSettled: undefined,
     postReplyFactory: () => postReply,
+    operatorOrigin,
     logger,
   })
 
@@ -708,5 +709,118 @@ describe('Discord-launched run: a card that fails while the request is not open'
     expect(postReply).toHaveBeenCalledExactlyOnceWith('per_1', '/workspace/acme/widget', 'reject')
     expect(noticeCount(send)).toBe(1)
     expect(settledFrames('per_1')).toHaveLength(1)
+  })
+})
+
+describe('a request too long for the Discord card', () => {
+  const ORIGIN = 'https://operator.example.com'
+  const command = `echo ${'x'.repeat(2_000)}`
+  const shell = (value: string): PermissionRequest => ({
+    ...makeRequest(),
+    permission: 'shell',
+    command: value,
+    title: `shell: ${value}`,
+  })
+  const url = `https://example.com/${'q'.repeat(2_000)}`
+  const fetch: PermissionRequest = {
+    requestID: 'per_1',
+    sessionID: SESSION_ID,
+    permission: 'webfetch',
+    patterns: [url],
+    title: `webfetch: ${url}`,
+  }
+  const filepath = `/srv/${'d/'.repeat(800)}f`
+  const read: PermissionRequest = {...fetch, permission: 'read', filepath, title: `read: ${filepath}`}
+
+  const decide = async (harness: ReturnType<typeof setup>, actor: ApprovalActor, decision: 'once' | 'always') =>
+    harness.registry.handleDecision({
+      requestID: 'per_1',
+      approvalScopeId: THREAD_ID,
+      runId: RUN_ID,
+      decision,
+      actor,
+    })
+
+  /** The description and button ids of the posted card. */
+  const card = (harness: ReturnType<typeof setup>) => {
+    const options = harness.send.mock.calls.find(call => call[1].embeds !== undefined)?.[1] as unknown as {
+      embeds: readonly {toJSON: () => {description?: string}}[]
+      components: readonly {toJSON: () => unknown}[]
+    }
+    return {
+      description: options.embeds[0]?.toJSON().description,
+      buttons: JSON.stringify(options.components.map(row => row.toJSON())),
+    }
+  }
+
+  it.each([
+    ['a command', shell(command)],
+    ['a path', read],
+  ])('with %s can be approved on the dashboard, and not in Discord', async (_label, request) => {
+    // #given
+    const harness = setup('posted', undefined, ORIGIN)
+    harness.onPending(request)
+
+    // #when a Discord approve arrives anyway, through a stale or forged button
+    const fromDiscord = await decide(harness, DISCORD_USER, 'once')
+
+    // #then it is refused, the request stays open, and the card says where it can be approved
+    expect(fromDiscord).toBe('reject-only')
+    expect(harness.postReply).not.toHaveBeenCalled()
+    expect(card(harness).buttons).not.toContain('fb-approve')
+    expect(card(harness).description).toContain(`approved on the dashboard (<${ORIGIN}>)`)
+
+    // #when the dashboard approves it
+    expect(await decide(harness, WEB_OPERATOR, 'once')).toBe('ok')
+
+    // #then that answer stands
+    expect(harness.postReply).toHaveBeenCalledOnce()
+    expect(await decide(harness, DISCORD_USER, 'once')).not.toBe('ok')
+    expect(harness.postReply).toHaveBeenCalledOnce()
+  })
+
+  it.each([
+    ['known only by its pattern', fetch],
+    ['cut in the dashboard’s view too', shell(`echo ${'x'.repeat(5_000)}`)],
+  ])('%s can only be rejected, on both sides', async (_label, request) => {
+    // #given
+    const harness = setup('posted', undefined, ORIGIN)
+    harness.onPending(request)
+
+    // #when / #then
+    expect(await decide(harness, DISCORD_USER, 'once')).toBe('reject-only')
+    expect(await decide(harness, WEB_OPERATOR, 'once')).toBe('reject-only')
+    expect(await decide(harness, WEB_OPERATOR, 'always')).toBe('reject-only')
+    expect(card(harness).description).toBe('Too long to show here, so it can only be rejected.')
+    expect(
+      await harness.registry.handleDecision({
+        requestID: 'per_1',
+        approvalScopeId: THREAD_ID,
+        runId: RUN_ID,
+        decision: 'reject',
+        actor: WEB_OPERATOR,
+      }),
+    ).toBe('ok')
+  })
+
+  it('says nothing of the dashboard when no web address is configured', () => {
+    // #given
+    const harness = setup()
+
+    // #when
+    harness.onPending(shell(command))
+
+    // #then
+    expect(card(harness).description).toBe('Too long to show here, so it can only be rejected.')
+  })
+
+  it('is not covered by a run grant', async () => {
+    // #given
+    const harness = setup()
+    harness.onPending(shell(command))
+
+    // #when / #then
+    expect(await harness.registry.autoApprove('per_1')).toBe('reject-only')
+    expect(harness.postReply).not.toHaveBeenCalled()
   })
 })

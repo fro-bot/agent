@@ -1,0 +1,625 @@
+import type {RunState} from '@fro-bot/runtime'
+import type {WebTurnInput} from '../discord/web-threads.js'
+import type {RunMentionDeps} from './run.js'
+
+import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest'
+/* eslint-disable perfectionist/sort-imports -- ./test-helpers.js must import before any real module
+   it mocks, to register vi.mock() side effects before those modules are evaluated */
+import {CHANNEL_ID, makeBinding, makeDeps, mockRunOpenCodeCoreV2, mockRuntime, setupHappyPath} from './test-helpers.js'
+import {cancelRun, createInFlightCancels} from './cancel.js'
+import {createConcurrencyRegistry} from './concurrency.js'
+import * as promptModule from './prompt.js'
+import {makeFakeDiscord} from '../discord/test-helpers.js'
+import {NO_SAVED_SESSION_NOTICE, NOT_STARTED_REPLY} from '../discord/thread-history.js'
+import {createWebThreads} from '../discord/web-threads.js'
+import {createChannelQueue} from './queue.js'
+import {UNRUN_NOTE} from './recovery.js'
+import {abortRegistry} from './abort-registry.js'
+import {makeStoredRuns} from './stored-runs.fixture.js'
+/* eslint-enable perfectionist/sort-imports */
+
+// ---------------------------------------------------------------------------
+// Turns asked for on the web: real thread request, real line, real run records; the OpenCode loop is held.
+// ---------------------------------------------------------------------------
+
+let drain: () => Promise<unknown> = async () => {}
+
+async function setup(options: {cap?: number; isShuttingDown?: () => boolean} = {}) {
+  const actual = await vi.importActual<typeof import('@fro-bot/runtime')>('@fro-bot/runtime')
+  setupHappyPath()
+  vi.mocked(promptModule.buildDiscordPrompt).mockImplementation(({messageText}) => messageText)
+  mockRuntime.createRun.mockImplementation(actual.createRun)
+  mockRuntime.transitionRun.mockImplementation(actual.transitionRun)
+
+  /** What a web subscriber of each run would see, in order. */
+  const seen: string[] = []
+  const finals = new Map<string, string>()
+  const observeRunOutput = (runId: string, text: string, options?: {final?: boolean}) => {
+    if (options?.final !== true) return
+    finals.set(runId, text)
+    seen.push(`output ${runId}`)
+  }
+  const runObserver = {
+    observe: async (state: RunState) => {
+      seen.push(`${state.phase} ${state.run_id}`)
+    },
+  }
+
+  const turns: {prompt: string; finish: () => void}[] = []
+  /** What each turn that started a session from its thread was given to start with. */
+  const histories: (string | null)[] = []
+  mockRunOpenCodeCoreV2.mockImplementation(async params => {
+    if (params.newSession !== undefined) histories.push((await params.newSession()).context)
+    return new Promise<void>((resolve, reject) => {
+      params.signal.addEventListener('abort', () => reject(new Error('aborted')), {once: true})
+      turns.push({
+        prompt: params.promptText,
+        finish: () => {
+          params.sink.append(`answer ${turns.length}`)
+          resolve()
+        },
+      })
+    })
+  })
+
+  const store = makeStoredRuns()
+  const deps = makeDeps({
+    coordinationConfig: store.config,
+    concurrency: createConcurrencyRegistry(options.cap ?? 2),
+    ...(options.isShuttingDown === undefined ? {} : {isShuttingDown: options.isShuttingDown}),
+    queue: createChannelQueue(),
+    // The fake Discord's bot.
+    botUserId: 'bot',
+    observeRunOutput,
+    runObserver,
+    runIndex: {register: vi.fn(), lookup: async () => undefined} as unknown as RunMentionDeps['runIndex'],
+  })
+  const discord = makeFakeDiscord(CHANNEL_ID)
+  const webThreads = createWebThreads(discord.client, deps)
+  const {launchWork} = await import('./run.js')
+
+  let launches = 0
+  const launch = async (prompt: string, threadId?: string, on = {threads: webThreads, binding: makeBinding()}) => {
+    const runId = `web-run-${++launches}`
+    const turn = await on.threads.openTurn({
+      binding: on.binding,
+      threadId,
+      prompt,
+      runId,
+      operator: {kind: 'web-operator', githubUserId: 1, login: 'octocat', sessionCorrelationId: 's'},
+    } satisfies WebTurnInput)
+    if (turn.kind !== 'ready') throw new Error(turn.kind)
+    const admission = await launchWork(turn.request, deps)
+    return {admission, runId, threadId: turn.threadId() ?? ''}
+  }
+
+  const started = async (count: number) => vi.waitFor(() => expect(turns).toHaveLength(count))
+  const finishAll = async () =>
+    vi.waitFor(
+      () => {
+        for (const turn of turns) turn.finish()
+        expect(deps.concurrency.activeCount()).toBe(0)
+      },
+      {timeout: 5_000, interval: 10},
+    )
+  drain = finishAll
+  /** Another bound channel on the same gateway. */
+  const otherChannel = () => {
+    const other = makeFakeDiscord('channel-2')
+    return {threads: createWebThreads(other.client, deps), binding: {...makeBinding(), channelId: 'channel-2'}}
+  }
+  return {deps, store, discord, otherChannel, launch, turns, histories, started, finishAll, seen, finals}
+}
+
+async function cancel(deps: RunMentionDeps, runId: string): Promise<void> {
+  await cancelRun(
+    {runId, actor: {kind: 'discord-user', discordUserId: 'u'}, logger: deps.logger},
+    {
+      coordinationConfig: deps.coordinationConfig,
+      identity: deps.identity,
+      runIndex: {lookup: async () => ({repo: 'acme/widget', surface: 'web' as const, startedAt: ''})},
+      queue: deps.queue,
+      abortRegistry,
+      inFlightCancels: createInFlightCancels(),
+      isRunQuarantined: () => false,
+      approvalRegistry: deps.approvalRegistry,
+      postCancelNotice: async () => {},
+      runObserver: deps.runObserver,
+    },
+  )
+}
+
+beforeEach(() => {
+  vi.clearAllMocks()
+})
+
+afterEach(async () => {
+  await drain()
+})
+
+describe('a turn asked for on the web', () => {
+  it('records its thread, and ends the stream with the answer before the run is terminal', async () => {
+    // #given
+    const {store, launch, turns, started, finishAll, seen, finals} = await setup()
+
+    // #when
+    const {runId, threadId} = await launch('do it')
+    await started(1)
+    await finishAll()
+    await vi.waitFor(() => expect(seen).toContain(`COMPLETED ${runId}`))
+
+    // #then
+    expect(turns[0]?.prompt).toContain('do it')
+    expect(store.records()).toMatchObject([{run_id: runId, thread_id: threadId, surface: 'web'}])
+    expect(finals.get(runId)).toContain('answer 1')
+    expect(seen.indexOf(`output ${runId}`)).toBeLessThan(seen.indexOf(`COMPLETED ${runId}`))
+  })
+
+  it('tells the thread and the stream that it waits', async () => {
+    // #given the channel is busy
+    const {discord, launch, started, finishAll, finals} = await setup()
+    await launch('first')
+    await started(1)
+
+    // #when
+    const second = await launch('second')
+    await finishAll()
+    await vi.waitFor(() => expect(finals.get(second.runId)).toBeDefined())
+
+    // #then
+    expect(finals.get(second.runId)).toMatch(/^Queued/)
+    expect(discord.threads.get(second.threadId)?.sent).toEqual([
+      expect.stringContaining('second') as unknown,
+      expect.stringMatching(/^Queued/) as unknown,
+    ])
+  })
+
+  it('joins the turn waiting in its thread, and shows that turn', async () => {
+    // #given a second turn waits in a thread
+    const {discord, launch, turns, started, finishAll, finals} = await setup()
+    await launch('busy')
+    await started(1)
+    const waiting = await launch('first thing')
+
+    // #when
+    const joined = await launch('and this', waiting.threadId)
+
+    // #then one turn, under the id already waiting
+    expect(joined.admission).toEqual({accepted: true, runId: waiting.runId})
+    expect(discord.threads.size).toBe(2)
+    await finishAll()
+    expect(turns).toHaveLength(2)
+    expect(turns[1]?.prompt).toContain('octocat: first thing\n\noctocat: and this')
+    await vi.waitFor(() => expect(finals.get(waiting.runId)).toContain('answer'))
+  })
+
+  it('tells the stream that it was dropped before the run is closed', async () => {
+    // #given a turn waits behind the one working in its thread
+    const {deps, launch, started, seen, finals} = await setup()
+    const running = await launch('busy')
+    await started(1)
+    const waiting = await launch('next', running.threadId)
+
+    // #when
+    await cancel(deps, running.runId)
+
+    // #then
+    await vi.waitFor(() => expect(seen).toContain(`CANCELLED ${waiting.runId}`))
+    expect(finals.get(waiting.runId)).toMatch(/not run/i)
+    expect(seen.indexOf(`output ${waiting.runId}`)).toBeLessThan(seen.indexOf(`CANCELLED ${waiting.runId}`))
+  })
+})
+
+/** A send the test lets through when it likes. */
+function holdSend(thread: {send: (options: {content?: string}) => Promise<unknown>}) {
+  const real = thread.send
+  const gate = Promise.withResolvers<void>()
+  const send = vi.fn(async (options: {content?: string}) => {
+    await gate.promise
+    return real(options)
+  })
+  Object.assign(thread, {send})
+  return {release: () => gate.resolve(), asked: async () => vi.waitFor(() => expect(send).toHaveBeenCalled())}
+}
+
+/** One slot: a turn waits in `thread`, and a second prompt for it is held in its send. */
+async function holdingAJoin(queued: (launch: Awaited<ReturnType<typeof setup>>['launch']) => Promise<unknown>[]) {
+  const shutdown = {begun: false}
+  const gateway = await setup({cap: 1, isShuttingDown: () => shutdown.begun})
+  const {discord, launch, turns, started} = gateway
+  const thread = discord.addThread()
+  await launch('busy')
+  await started(1)
+  await launch('first thing', thread.id)
+  for (const request of queued(launch)) await request
+  const held = holdSend(thread)
+  const joining = launch('and this', thread.id)
+  await held.asked()
+  /** The waiting turn starts, so the held prompt has nothing left to join. */
+  const startTheTarget = async () => {
+    turns[0]?.finish()
+    await started(2)
+  }
+  const posted = () => thread.sent.filter(content => content.endsWith('and this')).length
+  return {...gateway, shutdown, thread, held, joining, startTheTarget, posted}
+}
+
+const NO_ROOM = {accepted: false, reason: 'cap'}
+const UNAVAILABLE = {accepted: false, reason: 'thread-unavailable'}
+
+describe('a launch that is refused', () => {
+  it('leaves nothing in its thread when there is no room', async () => {
+    // #given every slot is taken
+    const {deps, discord, store, launch} = await setup()
+    const thread = discord.addThread()
+    deps.concurrency.tryAcquire('channel-a')
+    deps.concurrency.tryAcquire('channel-b')
+
+    // #when
+    const refused = await launch('do it', thread.id)
+
+    // #then
+    expect(refused.admission).toEqual(NO_ROOM)
+    expect(thread.sent).toEqual([])
+    expect(store.records()).toEqual([])
+    deps.concurrency.release('channel-a')
+    deps.concurrency.release('channel-b')
+  })
+
+  it('leaves nothing in its thread when the line is full', async () => {
+    // #given a turn works and the line takes no more
+    const {deps, discord, launch, started} = await setup()
+    await launch('busy')
+    await started(1)
+    vi.spyOn(deps.queue, 'isFull').mockReturnValue(true)
+    vi.spyOn(deps.queue, 'enqueue').mockReturnValue('full')
+    const thread = discord.addThread()
+
+    // #when
+    const refused = await launch('do it', thread.id)
+
+    // #then
+    expect(refused.admission).toEqual({accepted: false, reason: 'queue-full'})
+    expect(thread.sent).toEqual([])
+  })
+
+  it('records nothing when its prompt cannot be posted', async () => {
+    // #given
+    const {deps, discord, store, launch} = await setup()
+    const thread = discord.addThread()
+    Object.assign(thread, {send: async () => Promise.reject(new Error('Missing Permissions'))})
+
+    // #when
+    const refused = await launch('do it', thread.id)
+
+    // #then
+    expect(refused.admission).toEqual(UNAVAILABLE)
+    expect(store.records()).toEqual([])
+    expect(deps.concurrency.activeCount()).toBe(0)
+  })
+
+  it('does not join the waiting turn when its prompt cannot be posted', async () => {
+    // #given a turn waits in a thread
+    const {discord, store, launch, turns, started, finishAll} = await setup()
+    await launch('busy')
+    await started(1)
+    const waiting = await launch('first thing')
+    const thread = discord.threads.get(waiting.threadId)
+    Object.assign(thread ?? {}, {send: async () => Promise.reject(new Error('Missing Permissions'))})
+
+    // #when
+    const refused = await launch('and this', waiting.threadId)
+
+    // #then
+    expect(refused.admission).toEqual(UNAVAILABLE)
+    expect(store.records()).toHaveLength(2)
+    await finishAll()
+    expect(turns[1]?.prompt).not.toContain('and this')
+  })
+
+  it('records nothing, indexes nothing and frees the slot when the thread cannot be created', async () => {
+    // #given
+    const {deps, discord, store, launch, turns, started} = await setup()
+    discord.create.mockRejectedValueOnce(new Error('Missing Permissions'))
+
+    // #when
+    const refused = await launch('do it')
+
+    // #then
+    expect(refused.admission).toEqual(UNAVAILABLE)
+    expect(store.records()).toEqual([])
+    expect(deps.runIndex?.register).not.toHaveBeenCalled()
+    expect(turns).toEqual([])
+
+    // #when
+    await launch('again')
+
+    // #then
+    await started(1)
+  })
+
+  it('says so in a thread that opens too late', async () => {
+    // #given a thread Discord is slow to create
+    const {discord, store, launch} = await setup()
+    const late = Promise.withResolvers<ReturnType<typeof discord.addThread>>()
+    discord.create.mockReturnValueOnce(late.promise)
+    vi.useFakeTimers()
+
+    // #when
+    const launching = launch('do it')
+    await vi.advanceTimersByTimeAsync(10_100)
+    const refused = await launching
+    const thread = discord.addThread()
+    late.resolve(thread)
+    await vi.advanceTimersByTimeAsync(100)
+    vi.useRealTimers()
+
+    // #then
+    expect(refused.admission).toEqual(UNAVAILABLE)
+    expect(thread.sent.at(-1)).toBe(NOT_STARTED_REPLY)
+    expect(store.records()).toEqual([])
+  })
+})
+
+describe('the prompt in a thread that has no session yet', () => {
+  it('is not read back as history, joined ones included', async () => {
+    // #given a turn waits in a thread people used
+    const {discord, launch, turns, histories, started, finishAll} = await setup()
+    const thread = discord.addThread({history: [{content: 'the login fails', from: 'Ana'}]})
+    await launch('busy')
+    await started(1)
+    await launch('first thing', thread.id)
+    await launch('and this', thread.id)
+
+    // #when
+    await finishAll()
+
+    // #then
+    expect(turns[1]?.prompt).toContain('octocat: first thing\n\noctocat: and this')
+    expect(histories).toEqual([expect.stringContaining('@Ana: the login fails') as unknown])
+    expect(histories[0]).not.toContain('first thing')
+    expect(histories[0]).not.toContain('and this')
+  })
+
+  it('is posted once when the turn it meant to join starts meanwhile', async () => {
+    // #given a turn waits in a thread, and the next prompt is slow to post
+    const {discord, launch, turns, started, finishAll} = await setup()
+    const thread = discord.addThread()
+    await launch('busy')
+    await started(1)
+    await launch('first thing', thread.id)
+    const held = holdSend(thread)
+
+    // #when the waiting turn starts before the post has landed
+    const joining = launch('and this', thread.id)
+    await held.asked()
+    turns[0]?.finish()
+    await started(2)
+    held.release()
+    const joined = await joining
+
+    // #then it is a turn of its own
+    expect(joined.admission).toMatchObject({accepted: true, runId: joined.runId})
+    await finishAll()
+    expect(turns).toHaveLength(3)
+    expect(thread.sent.filter(content => content.endsWith('and this'))).toHaveLength(1)
+  })
+
+  it('waits for a slot when the turn it meant to join ran and another channel took it', async () => {
+    // #given
+    const {deps, launch, turns, started, finishAll, otherChannel, held, joining, startTheTarget, posted} =
+      await holdingAJoin(() => [])
+    await startTheTarget()
+    turns[1]?.finish()
+    await vi.waitFor(() => expect(deps.concurrency.activeCount()).toBe(0))
+    await launch('elsewhere', undefined, otherChannel())
+    await started(3)
+
+    // #when
+    held.release()
+    const joined = await joining
+
+    // #then accepted, its prompt posted once
+    expect(joined.admission).toEqual({accepted: true, runId: joined.runId})
+    expect(posted()).toBe(1)
+
+    // #and it runs when the slot frees up
+    turns[2]?.finish()
+    await started(4)
+    expect(turns[3]?.prompt).toContain('and this')
+    await finishAll()
+  })
+
+  it('is accepted behind a full line when the turn it meant to join starts', async () => {
+    // #given the line holds its five, the thread's turn first
+    const {turns, finishAll, held, joining, startTheTarget, posted} = await holdingAJoin(launch =>
+      ['2', '3', '4', '5'].map(async prompt => launch(prompt)),
+    )
+    await startTheTarget()
+
+    // #when
+    held.release()
+    const joined = await joining
+
+    // #then the place the target left is its own
+    expect(joined.admission).toEqual({accepted: true, runId: joined.runId})
+    expect(posted()).toBe(1)
+    await finishAll()
+    expect(turns).toHaveLength(7)
+  })
+
+  it('is still dropped by a cancel made while its prompt was being sent', async () => {
+    // #given the slot is gone too
+    const {deps, store, launch, turns, started, finishAll, otherChannel, held, joining, startTheTarget, posted} =
+      await holdingAJoin(() => [])
+    await startTheTarget()
+    await cancel(deps, store.records()[1]?.run_id ?? '')
+    await vi.waitFor(() => expect(deps.concurrency.activeCount()).toBe(0))
+    await launch('elsewhere', undefined, otherChannel())
+    await started(3)
+
+    // #when
+    held.release()
+    const joined = await joining
+
+    // #then its record is closed and it never runs
+    expect(joined.admission).toEqual({accepted: true, runId: joined.runId})
+    expect(store.records().find(record => record.run_id === joined.runId)?.phase).toBe('CANCELLED')
+    expect(posted()).toBe(1)
+    await finishAll()
+    expect(turns).toHaveLength(3)
+  })
+
+  it('shows the web what the thread is told about its history', async () => {
+    // #given a thread the bot opened, whose session is gone
+    const {discord, launch, started, finishAll, finals} = await setup()
+    const thread = discord.addThread()
+
+    // #when
+    const {runId} = await launch('do it', thread.id)
+    await started(1)
+    await finishAll()
+
+    // #then
+    expect(thread.sent).toContain(NO_SAVED_SESSION_NOTICE)
+    await vi.waitFor(() => expect(finals.get(runId)).toContain(NO_SAVED_SESSION_NOTICE))
+  })
+})
+
+describe('a launch queued as the run ahead of it ends, with the slot taken', () => {
+  it('is accepted, waits, and starts when the other channel’s run ends', async () => {
+    // #given one slot, and a second launch stopped at its record write behind the first
+    const {deps, discord, launch, turns, started, finishAll, finals, otherChannel} = await setup({cap: 1})
+    const actual = await vi.importActual<typeof import('@fro-bot/runtime')>('@fro-bot/runtime')
+    await launch('first')
+    await started(1)
+    const written = Promise.withResolvers<void>()
+    mockRuntime.createRun.mockImplementationOnce(async (...args: Parameters<typeof actual.createRun>) => {
+      await written.promise
+      return actual.createRun(...args)
+    })
+    const calls = mockRuntime.createRun.mock.calls.length
+    const second = launch('second')
+    await vi.waitFor(() => expect(mockRuntime.createRun).toHaveBeenCalledTimes(calls + 1))
+    turns[0]?.finish()
+    await vi.waitFor(() => expect(deps.concurrency.activeCount()).toBe(0))
+    await launch('elsewhere', undefined, otherChannel())
+    await started(2)
+
+    // #when
+    written.resolve()
+    const queued = await second
+
+    // #then its thread and prompt stand for a run that was accepted
+    expect(queued.admission).toEqual({accepted: true, runId: queued.runId})
+    expect(discord.threads.get(queued.threadId)?.sent).toEqual([
+      expect.stringContaining('second') as unknown,
+      expect.stringMatching(/^Queued/) as unknown,
+    ])
+
+    // #and the other channel's run ending starts it
+    turns[1]?.finish()
+    await started(3)
+    await finishAll()
+    await vi.waitFor(() => expect(finals.get(queued.runId)).toContain('answer'))
+  })
+})
+
+describe('a long prompt that fails halfway', () => {
+  it('leaves none of it behind, and a retry posts all of it', async () => {
+    // #given the second message of a two-part prompt cannot be sent, once
+    const {discord, store, launch, started} = await setup()
+    const thread = discord.addThread()
+    const real = thread.send
+    let sends = 0
+    Object.assign(thread, {
+      send: async (options: {content?: string}) =>
+        ++sends === 2 ? Promise.reject(new Error('Discord 500')) : real(options),
+    })
+    const posted = async () => [...(await thread.messages.fetch({limit: 100})).values()].map(m => m.cleanContent)
+    const prompt = 'x'.repeat(3_000)
+
+    // #when
+    const refused = await launch(prompt, thread.id)
+
+    // #then
+    expect(refused.admission).toEqual({accepted: false, reason: 'thread-unavailable'})
+    expect(await posted()).toEqual([])
+    expect(store.records()).toEqual([])
+
+    // #when
+    await launch(prompt, thread.id)
+    await started(1)
+
+    // #then both parts are there, once
+    const parts = (await posted()).filter(content => content.startsWith('**octocat**'))
+    expect(parts).toHaveLength(2)
+  })
+})
+
+/** The admissions that begin in `act`, which the shutdown drain waits for. */
+async function admissionsBegunBy(act: () => unknown) {
+  const {getInFlightRuns} = await import('./run.js')
+  const before = new Set(getInFlightRuns())
+  await act()
+  const begun = [...getInFlightRuns()].filter(entry => !before.has(entry))
+  const state = {done: false}
+  const drained = Promise.all(begun).then(() => {
+    state.done = true
+  })
+  await new Promise(resolve => setTimeout(resolve, 10))
+  return {begun: begun.length, state, drained}
+}
+
+describe('shutdown begins after a web prompt is posted', () => {
+  it('closes the record, says so in the thread and starts nothing, and the drain waits from the thread on', async () => {
+    // #given a launch whose thread and prompt are posted, its record still being written
+    let shuttingDown = false
+    const {deps, store, discord, launch, turns} = await setup({isShuttingDown: () => shuttingDown})
+    const actual = await vi.importActual<typeof import('@fro-bot/runtime')>('@fro-bot/runtime')
+    const written = Promise.withResolvers<void>()
+    mockRuntime.createRun.mockImplementationOnce(async (...args: Parameters<typeof actual.createRun>) => {
+      await written.promise
+      return actual.createRun(...args)
+    })
+    let launching: ReturnType<typeof launch> | undefined
+    const drain = await admissionsBegunBy(async () => {
+      launching = launch('fix it')
+      await vi.waitFor(() => expect(mockRuntime.createRun).toHaveBeenCalled())
+    })
+
+    // #when
+    shuttingDown = true
+    expect(drain).toMatchObject({begun: 1, state: {done: false}})
+    written.resolve()
+    await drain.drained
+    const launched = await launching
+
+    // #then
+    expect(launched?.admission).toEqual({accepted: false, reason: 'shutting-down'})
+    expect(discord.threads.get(launched?.threadId ?? '')?.sent).toEqual([
+      expect.stringContaining('fix it') as unknown,
+      UNRUN_NOTE,
+    ])
+    expect(store.records().map(record => record.phase)).toEqual(['CANCELLED'])
+    expect(turns).toHaveLength(0)
+    expect(deps.concurrency.activeCount()).toBe(0)
+  })
+
+  it('joins nothing with a prompt posted to join a waiting turn, and says so in the thread', async () => {
+    // #given the prompt is still being sent
+    const {store, shutdown, thread, held, joining, posted} = await holdingAJoin(() => [])
+    const records = store.records().length
+
+    // #when
+    shutdown.begun = true
+    held.release()
+    const joined = await joining
+
+    // #then
+    expect(joined.admission).toEqual({accepted: false, reason: 'shutting-down'})
+    expect(posted()).toBe(1)
+    expect(thread.sent.at(-1)).toBe(UNRUN_NOTE)
+    expect(store.records()).toHaveLength(records)
+  })
+})

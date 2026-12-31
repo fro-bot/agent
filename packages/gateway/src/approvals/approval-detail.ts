@@ -67,3 +67,22 @@ export function isRequestDetailTruncated(request: {
 }): boolean {
   return isApprovalDetailTruncated(request.command) || isApprovalDetailTruncated(request.filepath)
 }
+
+/** Discord's limit for an embed field: the card's Action cannot show more. */
+export const APPROVAL_CARD_ACTION_MAX_LENGTH = 1024
+
+/**
+ * Who is shown enough of a request to approve it; anyone may reject it. `any` surface; only the `dashboard`, when the
+ * card would clamp the Action but the frame carries the command or path whole; or `none`.
+ */
+export function approvableBy(request: {
+  readonly title: string
+  readonly command?: string | undefined
+  readonly filepath?: string | undefined
+}): 'any' | 'dashboard' | 'none' {
+  if (isRequestDetailTruncated(request)) return 'none'
+  if (request.title.length <= APPROVAL_CARD_ACTION_MAX_LENGTH) return 'any'
+  // Anything else about a request is only in its title, which the dashboard is not sent.
+  const inFrame = [request.command, request.filepath].some(value => (boundApprovalDetail(value) ?? '') !== '')
+  return inFrame ? 'dashboard' : 'none'
+}

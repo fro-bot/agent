@@ -24,6 +24,8 @@ import type {ObservationFrame} from '../sse/manager.js'
 import {acquireLock, createHeartbeatController, transitionRun} from '@fro-bot/runtime'
 import {Hono} from 'hono'
 import {afterEach, describe, expect, it, vi} from 'vitest'
+import {makeFakeDiscord} from '../../discord/test-helpers.js'
+import {createWebThreads} from '../../discord/web-threads.js'
 import {createRunIndex} from '../../execute/run-index.js'
 import {toOperatorRunStatus, toRunSummary} from '../../operator-contract/index.js'
 import {projectRunStatusWithKey} from '../../redaction/surface-gate.js'
@@ -191,6 +193,7 @@ function makeHarness(store: Store = makeStore()): Harness {
     queue: {
       enqueue: vi.fn(() => 'queued' as const),
       takeNext: vi.fn(() => undefined),
+      waitingChannels: vi.fn(() => []),
       pendingCount: vi.fn(() => 0),
       clear: vi.fn(() => []),
       removeBy: vi.fn(() => undefined),
@@ -230,6 +233,7 @@ function makeHarness(store: Store = makeStore()): Harness {
     denylistCache: {getDenylistState: async () => undefined, isRepoDenied: () => denylist.denied},
     idempotencyGuard: createIdempotencyGuard(),
     launchWorkDeps: launchDeps,
+    webThreads: createWebThreads(makeFakeDiscord(BINDING.channelId).client, launchDeps),
     logger: capture.logger,
     now: () => 0,
     perMinRateLimiter: {allow: () => true},

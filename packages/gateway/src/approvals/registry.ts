@@ -60,7 +60,7 @@ import type {PermissionReply, PermissionReplyEvent, PermissionRequest, Settlemen
 import type {ApprovalGateEntry, GateActor, RequestGate, ScopePolicy, TerminalOutcome} from './request-gate.js'
 import type {EchoWait} from './run-grants.js'
 
-import {boundApprovalDetail, isRequestDetailTruncated} from './approval-detail.js'
+import {approvableBy, boundApprovalDetail} from './approval-detail.js'
 import {createRequestGate} from './request-gate.js'
 import {startEchoWait} from './run-grants.js'
 
@@ -180,12 +180,6 @@ export interface RegisterParams {
    * NOT called when the button wins before the deadline, or on dispose.
    */
   readonly onDeadlineSettled?: () => void | Promise<void>
-  /**
-   * The transport cannot show the operator the whole request on its own surface (the Discord card clamps the Action
-   * field), so only `reject` is accepted. A request whose `command` or `filepath` was cut by length is reject-only
-   * whatever this says: the registry derives that itself, for every transport.
-   */
-  readonly rejectOnly?: boolean
 }
 
 /**
@@ -309,8 +303,8 @@ export interface ApprovalPayload {
   readonly request: PermissionRequest
   readonly directory: string
   readonly effects: ApprovalSideEffects
-  /** Only `reject` is accepted: part of the request is hidden from the operator. Fixed at registration. */
-  readonly rejectOnly: boolean
+  /** Who may approve (see `approvableBy`): derived here from the request at registration, never from the transport. */
+  readonly approvableBy: ReturnType<typeof approvableBy>
   /** Identity of the `register` call that created this entry. */
   readonly registration: RegistrationId
   /** The run that raised the request; null when the registrant did not say. */
@@ -390,16 +384,21 @@ export function createApprovalRegistry(deps: {
 
   function register(params: RegisterParams): RegistrationId {
     const {requestID, sessionID, approvalScopeId, directory, request, effects, deadlineMs, onDeadlineSettled} = params
-    // Fail closed when any part of what is being approved is hidden: the frame's detail was cut by length, or the
-    // transport said its own surface cannot show it in full.
-    const rejectOnly = params.rejectOnly === true || isRequestDetailTruncated(request)
     const registration: RegistrationId = Symbol(`approval:${requestID}`)
     const entry: ApprovalGateEntry = {
       family: 'approval',
       requestID,
       sessionID,
       scopeId: approvalScopeId,
-      payload: {request, directory, effects, rejectOnly, registration, runId: params.runId ?? null, renderFns: []},
+      payload: {
+        request,
+        directory,
+        effects,
+        approvableBy: approvableBy(request),
+        registration,
+        runId: params.runId ?? null,
+        renderFns: [],
+      },
       ops: {
         // The next two return the underlying promise instead of wrapping it in an async function:
         // an async wrapper adds microtask ticks to the fail-close chain, whose depth the
@@ -543,7 +542,10 @@ export function createApprovalRegistry(deps: {
 
     // Refuse before the claim, so a refused approve leaves the entry open for the operator's reject. The scope check
     // runs first: a caller outside the entry's scope learns nothing about it.
-    if (decision !== 'reject' && entry.payload.rejectOnly) {
+    // Fail closed when the actor's surface could not show all of what is being approved. Only a web operator is shown
+    // the frame; every other actor is held to what the Discord card can show.
+    const shown = entry.payload.approvableBy
+    if (decision !== 'reject' && (shown === 'none' || (shown === 'dashboard' && actor.kind !== 'web-operator'))) {
       if (!approvalScopePolicy(entry, {scopeId: approvalScopeId, actor})) return 'channel-mismatch'
       logger.warn({requestID, decision}, 'ApprovalRegistry: approve refused — request cannot be shown in full')
       return 'reject-only'
@@ -631,8 +633,8 @@ export function createApprovalRegistry(deps: {
     if (entry === undefined) return 'not-found'
 
     // A grant is an earlier approval of something the operator saw; it does not cover a part they were never shown.
-    // The entry stays open, so the operator can still reject it.
-    if (entry.payload.rejectOnly) return 'reject-only'
+    // The entry stays open for the operator to decide.
+    if (entry.payload.approvableBy !== 'any') return 'reject-only'
 
     // The grant acts inside the entry's own scope, so the strict scope policy passes by construction.
     const admission = gate.admit(entry, {scopeId: entry.scopeId, actor: RUN_GRANT_ACTOR}, approvalScopePolicy)
