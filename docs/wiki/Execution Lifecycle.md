@@ -1,7 +1,7 @@
 ---
 type: architecture
-last-updated: "2026-12-21"
-updated-by: "ses_d6a512d51ffezEWOB6iswf9Lcs"
+last-updated: "2026-12-27"
+updated-by: "ses_d462d3dfbffeFQ6vQWzC4R4BfV"
 sources:
   - src/harness/phases/sandbox-lifecycle.ts
   - src/harness/phases/repo-skills.ts
@@ -89,6 +89,7 @@ sources:
   - src/features/triggers/author-utils.ts
   - packages/runtime/src/agent/system-policy.ts
   - src/features/delegated/brokered-push-head.ts
+  - packages/gateway/src/execute/run-server.ts
 summary: "Action phases on OpenCode V2, from bootstrap and prompt submission through verified release and persistence"
 ---
 
@@ -346,7 +347,7 @@ Two scoped S3 conditional-write locks (`If-None-Match` / `If-Match`) coordinate 
 
 The shared remote event reader (`packages/runtime/src/agent/remote-client-v2.ts`) caps each decoded SSE frame at 32 Mi characters, including frames still waiting for a delimiter. An oversized frame fails the run rather than triggering a reconnect; a network chunk containing many small frames is still valid.
 
-A gateway run listens to one OpenCode event stream (`packages/gateway/src/execute/run-core-v2.ts`) and treats losing it as the end of the run. A transport failure ends the stream rather than reconnecting past events the run never saw, and the transport error is kept as the failure's cause. The prompt is sent only after the stream's first frame, `server.connected`, has been read (the server registers its listener before it emits that frame, and replays nothing to a late connection); a stream that does not connect within 10 s, ends first, fails, or opens with another frame fails the run as `unreachable` before anything is sent. It leaves through the termination barrier like any other early exit: a run that owns nothing sends no abort, while sessions it already owns from an earlier turn are settled first (and the run is quarantined if they cannot be confirmed settled). A second `server.connected` on one stream counts as a loss. A silence watchdog (`streamSilenceTimeoutMs`, 30 s, set in `packages/gateway/src/execute/run.ts`) fails the run when no event at all, heartbeats included, arrives for that long. Unlike the inactivity watchdog it is never paused by a drain or a pending approval or question. Every one of these ends the run as `stream-ended` through the termination barrier: the run's directory is stopped and confirmed quiet before the lock is released, or the run is quarantined. The `/event` connection is closed on every exit of the run, so it never outlives the lock and slot. The barrier is also where pending approvals and questions are fail-closed, for every failure it handles, not only these: it rejects them to OpenCode before any root stop, so a button pressed while the barrier is confirming is refused (`already-claimed`, then `not-found`) and cannot reach OpenCode.
+A gateway run listens to one OpenCode event stream (`packages/gateway/src/execute/run-core-v2.ts`) and treats losing it as the end of the run. A transport failure ends the stream rather than reconnecting past events the run never saw, and the transport error is kept as the failure's cause. The prompt is sent only after the stream's first frame, `server.connected`, has been read (the server registers its listener before it emits that frame, and replays nothing to a late connection); a stream that does not connect within 10 s, ends first, fails, or opens with another frame fails the run as `unreachable` before anything is sent. Like any other early exit, it then stops the run's OpenCode server. A second `server.connected` on one stream counts as a loss. A silence watchdog (`streamSilenceTimeoutMs`, 30 s, set in `packages/gateway/src/execute/run.ts`) fails the run when no event at all, heartbeats included, arrives for that long. Unlike the inactivity watchdog it is never paused by a drain or a pending approval or question. Every one of these losses ends the run as `stream-ended`. The run's server is stopped, and the lock is released only once that stop is confirmed; otherwise the run is quarantined. The `/event` connection is closed on every exit of the run, so it never outlives the lock and slot. Pending approvals and questions are fail-closed on every failure, not only these: the run loop rejects them to OpenCode as it fails, without holding up the server stop, so a button pressed afterwards is refused (`already-claimed`, then `not-found`).
 
 ### Annotated Action Phase Pipeline
 

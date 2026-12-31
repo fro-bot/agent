@@ -102,6 +102,8 @@ export const frames = {
     const captured = EXECUTION_FAILED_FRAME.data as {error: Record<string, unknown>}
     return withData(onSession(EXECUTION_FAILED_FRAME, session) as Frame, {error: {...captured.error, ...error}})
   },
+  compaction: (stage: 'ended' | 'failed' | 'started', session = ROOT) =>
+    ({...(onSession(EXECUTION_STARTED_FRAME, session) as Frame), type: `session.compaction.${stage}`}) as object,
   interrupted: (session = ROOT, reason: 'inactivity' | 'shutdown' | 'superseded' | 'user' = 'user') =>
     withData(onSession(EXECUTION_INTERRUPTED_USER_FRAME, session) as Frame, {reason}),
   delta: (text: string, session = ROOT, ordinal = 0, messageId?: string) =>
@@ -394,6 +396,8 @@ export interface StartOptions {
   readonly sessionId?: string
   /** What the read of that session answers; absent, the session exists. */
   readonly findSessionResult?: () => ReturnType<RemoteOpenCodeV2Client['getSession']>
+  readonly newSession?: () => Promise<{readonly title: string; readonly context: string | null}>
+  readonly onCompacted?: () => void
   readonly subscribeResult?: () => ReturnType<RemoteOpenCodeV2Client['subscribeEvents']>
   /** Sessions in the active list before any interrupt. Defaults to the root, so the interrupt has something to stop. */
   readonly active?: readonly string[]
@@ -528,6 +532,8 @@ export function startRun(options: StartOptions = {}): Run {
               : null
             : options.outcome(interrupt.mock.calls.length),
         title: options.sessionTitle ?? null,
+        // A session the run finds has run before.
+        busy: 1,
       })
     }),
     prompt,
@@ -563,6 +569,8 @@ export function startRun(options: StartOptions = {}): Run {
     ...(options.onOwnershipChange === undefined ? {} : {onOwnershipChange: options.onOwnershipChange}),
     ...(options.onHumanWaitTerminal === undefined ? {} : {onHumanWaitTerminal: options.onHumanWaitTerminal}),
     ...(options.onSessionTitle === undefined ? {} : {onSessionTitle: options.onSessionTitle}),
+    ...(options.newSession === undefined ? {} : {newSession: options.newSession}),
+    ...(options.onCompacted === undefined ? {} : {onCompacted: options.onCompacted}),
     directoryStability: options.directoryStability ?? FIXTURE_DIRECTORY_STABILITY,
   }).then(
     () => {

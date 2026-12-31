@@ -77,6 +77,7 @@ vi.mock('../discord/streaming.js', () => ({
 }))
 
 vi.mock('./prompt.js', () => ({
+  WORKSPACE_GUIDANCE: 'workspace guidance',
   buildDiscordPrompt: vi.fn().mockReturnValue('Repository: acme/widget\n\ndo the thing'),
   EmptyPromptError: class EmptyPromptError extends Error {
     constructor() {

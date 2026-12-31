@@ -220,12 +220,20 @@
       },
     },
     {
-      // Systematic's reusable connect workflow runs with our credentials: review each pin bump, never automerge.
-      // groupName null keeps it out of the "GitHub Actions" group, whose PR would otherwise lose automerge for every member.
-      matchManagers: ['github-actions'],
-      matchPackageNames: ['marcusrbrown/systematic'],
-      groupName: null,
-      automerge: false,
+      // One PR per Systematic release: the npm pins and the connect.yaml workflow pin move together, and it automerges
+      // once approved. connect.yaml runs with our credentials, so that approval is the review of the new workflow SHA.
+      // prPriority puts it ahead of other updates when a PR limit is reached.
+      matchPackageNames: ['@fro.bot/systematic', 'marcusrbrown/systematic'],
+      groupName: 'Systematic',
+      commitMessageTopic: 'Systematic',
+      semanticCommitType: 'build',
+      automerge: true,
+      platformAutomerge: true,
+      prPriority: 10,
+      // 0 means no limit: the PR opens even when other Renovate PRs fill the queue.
+      prConcurrentLimit: 0,
+      branchConcurrentLimit: 0,
+      prHourlyLimit: 0,
     },
     {
       // The @aws-sdk changelog fetch walks the whole aws-sdk-js-v3 repo tree (~165s per run).

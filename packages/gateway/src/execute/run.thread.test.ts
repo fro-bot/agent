@@ -14,6 +14,7 @@ import {
   mockRuntime,
   setupHappyPath,
 } from './test-helpers.js'
+import {COMPACTED_NOTICE, NO_SAVED_SESSION_NOTICE, SESSION_TOO_LONG_REPLY} from '../discord/thread-history.js'
 import {createConcurrencyRegistry} from './concurrency.js'
 import {createChannelQueue} from './queue.js'
 import {makeStoredRuns} from './stored-runs.fixture.js'
@@ -59,6 +60,8 @@ function makeThreadMessage() {
 }
 
 const sessionIds = () => mockRunOpenCodeCoreV2.mock.calls.map(([params]) => params.sessionId)
+const sentTo = (channel: {send: ReturnType<typeof vi.fn>}): string[] =>
+  channel.send.mock.calls.map(([options]) => (options as {content?: string}).content ?? '')
 
 describe('a mention in a thread', () => {
   beforeEach(() => {
@@ -172,5 +175,106 @@ describe('the session of a run that has no thread yet, or none', () => {
 
     // #then
     expect(sessionIds()).toEqual([undefined])
+  })
+})
+
+describe('what the thread and the agent are told', () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+  })
+
+  it('starts a thread’s missing session from its earlier messages, read only when the core asks', async () => {
+    // #given a thread the bot started, whose session the core does not find
+    const {deps, runMention} = await setup()
+    const {message, channel} = makeThreadMessage()
+    const earlier = {
+      id: '2',
+      system: false,
+      author: {id: 'user-9', bot: false, displayName: 'Bo'},
+      member: null,
+      cleanContent: 'the login is broken',
+      attachments: new Map(),
+      stickers: new Map(),
+      components: [],
+    }
+    const fetch = vi.fn(async () => new Map([[earlier.id, earlier]]))
+    Object.assign(channel, {
+      name: 'login bug',
+      ownerId: deps.botUserId,
+      messages: {fetch},
+      fetchStarterMessage: vi.fn(async () => null),
+      guild: {members: {fetchMe: async () => ({})}},
+      permissionsFor: () => ({has: () => true}),
+    })
+    Object.assign(message, {id: '50'})
+    let started: unknown
+    mockRunOpenCodeCoreV2.mockImplementationOnce(async params => {
+      expect(fetch).not.toHaveBeenCalled()
+      started = await params.newSession?.()
+    })
+
+    // #when
+    await runMention(message, makeBinding(), deps)
+
+    // #then
+    expect(fetch).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({before: '50'}))
+    expect(started).toEqual({
+      title: 'login bug',
+      context: expect.stringContaining('@Bo: the login is broken') as unknown,
+    })
+    expect(sentTo(channel)).toContain(NO_SAVED_SESSION_NOTICE)
+  })
+
+  it('has no history to read for the thread it has just opened', async () => {
+    // #given
+    const {deps, runMention} = await setup()
+
+    // #when
+    await runMention(makeMessage(), makeBinding(), deps)
+
+    // #then
+    expect(mockRunOpenCodeCoreV2.mock.calls[0]?.[0].newSession).toBeUndefined()
+  })
+
+  it('tells the agent about its sessions and where to copy the repository', async () => {
+    // #given
+    const {deps, runMention} = await setup()
+
+    // #when
+    await runMention(makeThreadMessage().message, makeBinding(), deps)
+
+    // #then
+    expect(mockRunOpenCodeCoreV2.mock.calls[0]?.[0].promptText).toContain('workspace guidance')
+  })
+
+  it('says in the thread that the conversation was compacted', async () => {
+    // #given
+    const {deps, runMention} = await setup()
+    const {message, channel} = makeThreadMessage()
+    mockRunOpenCodeCoreV2.mockImplementationOnce(async params => params.onCompacted?.())
+
+    // #when
+    await runMention(message, makeBinding(), deps)
+
+    // #then
+    expect(sentTo(channel).filter(content => content === COMPACTED_NOTICE)).toHaveLength(1)
+  })
+
+  it('fails with a readable message when the conversation no longer fits the model', async () => {
+    // #given
+    const {deps, store, runMention} = await setup()
+    const {message, channel} = makeThreadMessage()
+    // The error class run.ts is given by the helpers' mock of the run core.
+    const {RunCoreError} = await import('./run-core-shared.js')
+    mockRunOpenCodeCoreV2.mockRejectedValueOnce(
+      Object.assign(new RunCoreError('session-error', 'provider failure'), {conversationTooLong: true}),
+    )
+
+    // #when
+    await runMention(message, makeBinding(), deps)
+
+    // #then
+    expect(sentTo(channel).filter(content => content.startsWith(SESSION_TOO_LONG_REPLY))).toHaveLength(1)
+    expect(store.records().map(record => record.phase)).toEqual(['FAILED'])
   })
 })

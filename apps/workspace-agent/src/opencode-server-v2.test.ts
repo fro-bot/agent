@@ -1314,8 +1314,10 @@ describe('createOpencodeRunsV2', () => {
       expect(rules).toEqual(
         expect.arrayContaining([{action: 'external_directory', resource: `${SKILLS}/*`, effect: 'allow'}]),
       )
-      // #then it is the only allow, so the package root, the cache and every unrelated path still fall to the ask
+      // #then besides the agent's scratch directory it is the only allow, so the package root, the cache and every
+      // unrelated path still fall to the ask
       expect(rules.filter(rule => rule.action === 'external_directory' && rule.effect === 'allow')).toEqual([
+        {action: 'external_directory', resource: '/home/opencode/scratch/*', effect: 'allow'},
         {action: 'external_directory', resource: `${SKILLS}/*`, effect: 'allow'},
       ])
       expect(rules.filter(rule => rule.action === 'external_directory' && rule.resource === '*')).toEqual([
@@ -1330,8 +1332,10 @@ describe('createOpencodeRunsV2', () => {
       const {start, capture} = await spawnWith(setup(), async () => [])
       const rules = start?.config?.permissions as {action: string; resource: string; effect: string}[]
 
-      // #then no exception is configured and the operator is told once
-      expect(rules.filter(rule => rule.action === 'external_directory' && rule.effect === 'allow')).toEqual([])
+      // #then no exception is configured for it and the operator is told once
+      expect(rules.filter(rule => rule.action === 'external_directory' && rule.effect === 'allow')).toEqual([
+        {action: 'external_directory', resource: '/home/opencode/scratch/*', effect: 'allow'},
+      ])
       expect(capture.serialized()).toContain('bundled Systematic skills directory was not found')
     })
 

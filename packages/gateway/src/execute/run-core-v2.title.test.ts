@@ -153,7 +153,8 @@ describe('runOpenCodeCoreV2: the session title read when the run ends', () => {
     vi.mocked(run.client.getSession).mockImplementation(
       async () =>
         new Promise(resolve => {
-          answer = () => resolve(ok({id: ROOT, parentId: null, directory: null, outcome: null, title: 'late title'}))
+          answer = () =>
+            resolve(ok({id: ROOT, parentId: null, directory: null, outcome: null, title: 'late title', busy: 1}))
         }),
     )
 

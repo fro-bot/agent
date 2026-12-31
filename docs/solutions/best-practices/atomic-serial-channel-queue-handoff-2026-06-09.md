@@ -98,7 +98,7 @@ when teardown proceeds, stranding run-state and holding the repo lock until the 
 startup recovery sweep.
 
 The `isShuttingDown()` gate closes the window at the source: once shutdown is observed, no
-new handoff fires, so nothing is added to the in-flight set after the drain begins. Dropping
+new handoff fires, so no run is added to the in-flight set by a hand-off after the drain begins. Dropping
 pending tasks is correct because the queue is in-memory and already lossy across restarts —
 the gate simply makes the documented contract honest. It is also consistent with the
 `messageCreate` guard that already refuses *new* mentions during shutdown.
@@ -178,11 +178,13 @@ records; the next start closes them to `FAILED` (`closeUnrunRequests`), however 
 their threads. Only records from before that process started are closed, so one it has just admitted is never
 killed mid-admission.
 The lossy-queue contract stands; the durable admission record just gains a recovery owner.
-The gateway also drains an in-flight-run set on shutdown via `Promise.all([...set])`, which
-snapshots the set at call time — a handoff that fires mid-drain escapes the await. That is the
-same snapshot shape this doc warns about, but here it is accepted: the bounded drain has a hard
-deadline and the startup recovery sweep terminalizes any run the drain misses, so a missed
-handoff degrades to a recovered `FAILED`, not a lost run.
+The gateway also drains an in-flight set on shutdown via `Promise.all([...set])`, which
+snapshots the set at call time. The set holds every started run, hand-offs included, and every
+admission under way. The snapshot is complete because nothing enters the set afterwards that
+needs waiting for: no hand-off starts once shutdown is observed, an admission that has not
+started its run by then closes its record and starts none, and one that arrives later writes
+nothing. "Complete" covers the set, not the outcome: the drain has a hard deadline, so a run
+longer than it is still cut off, and the startup recovery sweep terminalizes what is left.
 
 ## When to Apply
 
@@ -207,9 +209,10 @@ client.on('messageCreate', message => {
 await Promise.all(inFlightRuns)
 // A handoff `void startRun(nextTask)` firing inside an in-flight run's finally
 // adds its promise AFTER this snapshot — it is never awaited, then gets killed.
+// So does an admission that entered before shutdown and starts its run later.
 ```
 
-**Fixed (gate new work at the source):**
+**Fixed (gate new work at the source, and track what is already under way):**
 
 ```typescript
 } finally {
@@ -221,9 +224,12 @@ await Promise.all(inFlightRuns)
     else void startRun(nextTask).catch(err => logger.error({channelId, err}, 'handoff failed'))
   }
 }
-// Promise.all(inFlightRuns) is now a complete snapshot: nothing new is added after
-// shutdown is set.
+// The same gate closes admission: checked on entry, and again with no await before the
+// run would start. Every admission is in the set from its first moment. Together those make
+// Promise.all(inFlightRuns) a complete snapshot: nothing that needs waiting for is added
+// after shutdown is set.
 ```
+`startRun` here is the helper that adds its promise to the set.
 
 ## Related
 

@@ -111,6 +111,7 @@ describe('buildCIConfigV2', () => {
         'opencode_worktree_create',
         'opencode_session_create',
         'opencode_session_prompt',
+        'opencode_api',
         'websearch',
       ])
     })
@@ -171,15 +172,18 @@ describe('buildCIConfigV2', () => {
       expect(evaluatePermissionV2('question', '*', rules)).toBe('deny')
     })
 
-    it('denies the tools that move, create or prompt sessions and create worktrees', () => {
+    it('denies the tools that move, create or prompt sessions and create worktrees, and the API that can do the same', () => {
       // #given / #when
       const rules = permissionsOf(build().content)
 
       // #then
       expect(evaluatePermissionV2('opencode_session_move', '*', rules)).toBe('deny')
       expect(evaluatePermissionV2('opencode_worktree_create', '*', rules)).toBe('deny')
+      expect(evaluatePermissionV2('edit', '.', rules)).toBe('deny')
+      expect(evaluatePermissionV2('edit', 'src/index.ts', rules)).not.toBe('deny')
       expect(evaluatePermissionV2('opencode_session_create', '*', rules)).toBe('deny')
       expect(evaluatePermissionV2('opencode_session_prompt', '*', rules)).toBe('deny')
+      expect(evaluatePermissionV2('opencode_api', 'POST /api/session', rules)).toBe('deny')
     })
 
     it('keeps the deny last so no built-in agent allow outranks it', () => {

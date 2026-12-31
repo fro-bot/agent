@@ -70,6 +70,7 @@ export interface PruningConfig {
 export interface ModelConfig {
   readonly providerID: string
   readonly modelID: string
+  readonly variant?: string
 }
 
 export type OutputMode = 'auto' | 'working-dir' | 'branch-pr'

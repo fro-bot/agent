@@ -102,7 +102,7 @@ The original gateway requirements promised one session per thread. Later plans d
 - R16. A run interrupted by a restart of the gateway or the workspace does not resume by itself. The bot says in the thread that the run was interrupted, and the next mention continues the session.
 - R17. Cancelling a run leaves its session usable for the next mention.
 - R18. An "always allow" answer lasts for the current run only, as it does today.
-- R19. A session that outgrows the model's context does not leave the thread stuck. The bot says when earlier context was dropped. If the session can no longer continue at all, the next mention starts again from the thread's messages.
+- R19. The bot says when earlier context was dropped. If a session can no longer continue at all, the bot says so and asks for a new thread in the channel. The session is kept, and the new thread can look it up.
 
 **Shared checkout**
 

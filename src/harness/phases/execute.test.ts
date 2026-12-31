@@ -246,6 +246,19 @@ async function restart(first: AgentResultV2, second: AgentResultV2) {
   return runExecute(createBootstrap(0), createRouting(), createCacheRestore(), createSessionPrep(), createMetrics())
 }
 
+async function runWithHook(beforeAgent: () => Promise<void>): Promise<void> {
+  await runExecute(
+    createBootstrap(1_000),
+    createRouting(),
+    createCacheRestore(),
+    createSessionPrep(),
+    createMetrics(),
+    undefined,
+    undefined,
+    beforeAgent,
+  )
+}
+
 describe('runExecute overflow recovery', () => {
   beforeEach(() => {
     vi.clearAllMocks()
@@ -331,6 +344,43 @@ describe('runExecute overflow recovery', () => {
   afterEach(() => {
     vi.unstubAllEnvs()
     vi.restoreAllMocks()
+  })
+
+  describe('the hook that runs just before the agent starts', () => {
+    it('gets the output-mode state once, before the first execution and not again for a restart', async () => {
+      // #given an overflowing first execution, so the phase starts the agent twice
+      mocks.getInput.mockReturnValue('')
+      mocks.resolveOutputMode.mockReturnValue('working-dir')
+      const order: string[] = []
+      mocks.executeOpenCodeV2
+        .mockImplementationOnce(async () => {
+          order.push('agent')
+          return createAgentResult()
+        })
+        .mockImplementationOnce(async () => {
+          order.push('agent')
+          return createAgentResult({success: true, exitCode: 0, sessionId: 'recovery-session', llmError: null})
+        })
+      const beforeAgent = vi.fn(async () => {
+        order.push('hook')
+      })
+
+      // #when
+      await runWithHook(beforeAgent)
+
+      // #then
+      expect(order).toEqual(['hook', 'agent', 'agent'])
+      expect(beforeAgent).toHaveBeenCalledExactlyOnceWith({requested: 'omitted', resolved: 'working-dir'})
+    })
+
+    it('is not called when no agent runs', async () => {
+      vi.stubEnv('SKIP_AGENT_EXECUTION', 'true')
+      const beforeAgent = vi.fn(async () => {})
+
+      await runWithHook(beforeAgent)
+
+      expect(beforeAgent).not.toHaveBeenCalled()
+    })
   })
 
   it('hands the execution span to every execution it starts, the overflow restart included', async () => {
@@ -668,6 +718,71 @@ describe('runExecute overflow recovery', () => {
     })
   })
 
+  it.each([
+    ['the primary file carries a verdict the surface does not take', {primary: true}],
+    ['the response is only at a fallback path', {primary: false}],
+  ])('does not restart when delivery would post what is there: %s', async (_label, {primary}) => {
+    // #given an overflowed attempt that left an answer, on a comment surface
+    const responseFilePath = '/fixture/fro-bot-response.md'
+    const fallbackPath = '/fixture/workspace/fro-bot-response.md'
+    const {parseResponseFile} = await vi.importActual<typeof import('@fro-bot/runtime')>('@fro-bot/runtime')
+    mocks.parseResponseFile.mockImplementation(parseResponseFile)
+    mocks.readResponseFile.mockImplementation(async (file: string) => {
+      if (primary && file === responseFilePath) return '---\nverdict: approve\n---\nLooks good.\n'
+      if (!primary && file === fallbackPath) return 'Looks good.\n'
+      throw Object.assign(new Error('missing'), {code: 'ENOENT'})
+    })
+    mocks.executeOpenCodeV2.mockResolvedValueOnce(createAgentResult())
+    const bootstrap = createBootstrap(1_000, {delivery: 'file-convention', responseFilePath})
+    const routing = createRouting()
+    const comment = {...routing.triggerResult.context, eventType: 'issue_comment' as const}
+
+    // #when
+    const result = await runExecute(
+      {...bootstrap, responseFilePathCandidates: {expectedPath: responseFilePath, fallbackPaths: [fallbackPath]}},
+      {...routing, triggerResult: {...routing.triggerResult, context: comment}},
+      createCacheRestore(),
+      createSessionPrep(),
+      createMetrics(),
+    )
+
+    // #then the answer is left in place and nothing is replayed
+    expect(mocks.executeOpenCodeV2).toHaveBeenCalledOnce()
+    expect(mocks.removeResponseFile).not.toHaveBeenCalled()
+    expect(result.overflowRecovery).toBeUndefined()
+  })
+
+  it.each([
+    ['the primary file', {primary: true}],
+    ['a fallback path, the primary missing', {primary: false}],
+  ])('restarts over a review without a verdict, which delivery would refuse: %s', async (_label, {primary}) => {
+    // #given an overflowed attempt that left prose alone, on the surface that requires a verdict
+    const responseFilePath = '/fixture/fro-bot-response.md'
+    const fallbackPath = '/fixture/workspace/fro-bot-response.md'
+    const {parseResponseFile} = await vi.importActual<typeof import('@fro-bot/runtime')>('@fro-bot/runtime')
+    mocks.parseResponseFile.mockImplementation(parseResponseFile)
+    mocks.readResponseFile.mockImplementation(async (file: string) => {
+      if (file === (primary ? responseFilePath : fallbackPath)) return 'Looks good.\n'
+      throw Object.assign(new Error('missing'), {code: 'ENOENT'})
+    })
+    const recovered = createAgentResult({success: true, exitCode: 0, error: null, llmError: null, sessionId: 'next'})
+    mocks.executeOpenCodeV2.mockResolvedValueOnce(createAgentResult()).mockResolvedValueOnce(recovered)
+    const bootstrap = createBootstrap(60_000, {delivery: 'file-convention', responseFilePath})
+
+    // #when
+    const result = await runExecute(
+      {...bootstrap, responseFilePathCandidates: {expectedPath: responseFilePath, fallbackPaths: [fallbackPath]}},
+      createRouting(),
+      createCacheRestore(),
+      createSessionPrep(),
+      createMetrics(),
+    )
+
+    // #then
+    expect(mocks.executeOpenCodeV2).toHaveBeenCalledTimes(2)
+    expect(result.sessionId).toBe('next')
+  })
+
   it('deletes a stale file-convention response before the fresh attempt', async () => {
     // #given the first attempt overflows after writing a response artifact
     const responseFilePath = '/fixture/fro-bot-response.md'
@@ -786,7 +901,7 @@ describe('runExecute overflow recovery', () => {
     })
     mocks.executeOpenCodeV2.mockResolvedValueOnce(deliveredOverflowResult).mockResolvedValueOnce(recoveredResult)
     mocks.readResponseFile.mockResolvedValue('A valid response body')
-    mocks.parseResponseFile.mockReturnValue({success: true, data: {body: 'A valid response body'}})
+    mocks.parseResponseFile.mockReturnValue({success: true, data: {body: 'A valid response body', verdict: 'approve'}})
 
     // #when the execute phase runs
     const result = await runExecute(

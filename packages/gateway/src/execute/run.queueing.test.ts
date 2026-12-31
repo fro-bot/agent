@@ -469,7 +469,7 @@ describe('isShuttingDown — handoff shutdown gate', () => {
       max: 3,
     }
     const queue = makeDefaultQueue()
-    const isShuttingDown = vi.fn().mockReturnValue(true)
+    const isShuttingDown = vi.fn(() => mockRunOpenCodeCoreV2.mock.calls.length > 0)
 
     const deps = makeDeps({concurrency: sharedConcurrency, queue, isShuttingDown})
     const message = makeMessage()

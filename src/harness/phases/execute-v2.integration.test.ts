@@ -587,7 +587,12 @@ const SHELL_MARKER = 'release-fixture-job-d41'
 const AUTOMATION_REJECT_MESSAGE = "This automated run does not allow this action. Don't retry it; continue without it."
 
 /** Execute, then release the way `run.ts` does, with the grace for a shell-held root shortened. */
-async function runPastShellGrace(script: Parameters<typeof startScriptedProvider>[0], timeoutMs = 120_000) {
+async function runPastShellGrace(
+  script: Parameters<typeof startScriptedProvider>[0],
+  timeoutMs = 120_000,
+  /** A message to the root session after the attempt has returned and before release: a turn the attempt never saw. */
+  lateMessage?: string,
+) {
   const box = createSandbox()
   sandboxes.push(box)
   const provider = await startScriptedProvider(script)
@@ -600,6 +605,14 @@ async function runPastShellGrace(script: Parameters<typeof startScriptedProvider
     const result = await executePhase(real, box, timeoutMs)
     const requestsAtReturn = provider.requests.filter(item => item.hasTools).length
     const shellsAtReturn = result.ownershipLedger?.snapshot().filter(entry => entry.sessionId.startsWith('shell:'))
+    if (lateMessage !== undefined) {
+      const sent = await real.fetch(`/api/session/${result.sessionId}/prompt`, {
+        method: 'POST',
+        headers: {'content-type': 'application/json'},
+        body: JSON.stringify({text: lateMessage}),
+      })
+      expect(sent.status).toBeLessThan(300)
+    }
     const release = await runReleaseV2(
       releaseOptionsFromExecution(result, {
         serverHandle: real,
@@ -1451,26 +1464,27 @@ describe.skipIf(!hasBinary)('runExecute on OpenCode V2 against the real stock bi
   }, 300_000)
 
   it('stops a hung shell the drain is the first to see, long before the deadline, and reports the run incomplete', async () => {
-    // #given a subagent whose first shell is cancelled, and which then starts a second one only after the attempt has
-    // settled on the first one's notice
+    // #given a root whose turn has ended and settled the attempt, and which is then woken and runs a subagent that
+    // starts a shell that never ends
     const job = 'sleep 615'
 
     // #when
     const run = await runPastShellGrace(
       [
-        {tool: 'subagent', args: {agent: 'general', description: 'fg child', prompt: 'start the job'}},
-        {tool: 'shell', args: {command: 'sleep 614', background: true}},
+        {text: 'The root is done.'},
+        {tool: 'subagent', args: {agent: 'general', description: 'late child', prompt: 'start the job'}},
+        {tool: 'shell', args: {command: job, background: true}},
         {text: 'The child started the job.'},
-        {text: 'The child is done.'},
         {text: 'The root heard from the child.'},
-        {tool: 'shell', args: {command: job, background: true}, delayMs: 3_000},
       ],
       600_000,
+      'delegate the job',
     )
 
-    // #then the attempt never saw the second shell
+    // #then the attempt never saw the shell, and the model did start it
     expect(run.result).toMatchObject({success: true, exitCode: 0})
-    expect(run.shellsAtReturn).toHaveLength(1)
+    expect(run.shellsAtReturn).toHaveLength(0)
+    expect(run.provider.requests.filter(item => item.hasTools).length).toBeGreaterThan(run.requestsAtReturn)
     // #and the drain ended on the grace, not on the nine minutes it had, and its stop left the directory quiet
     expect(run.release.drain.expired).toBe(true)
     expect(run.releaseMs).toBeLessThan(90_000)

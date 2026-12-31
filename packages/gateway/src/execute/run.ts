@@ -30,7 +30,6 @@ import type {RepoQuiescenceChecker} from './repo-quiescence.js'
 import type {RunCoreErrorKind} from './run-core-shared.js'
 import type {RunIndex} from './run-index.js'
 import type {RunServer, RunServerStartFailure, RunServerStop} from './run-server.js'
-
 import {
   acquireLock,
   createHeartbeatController,
@@ -54,6 +53,7 @@ import {setRunReaction} from '../discord/reactions.js'
 import {buildRecoverEntryButton} from '../discord/recover-checkout-button.js'
 import {createStatusController} from '../discord/status-message.js'
 import {createDiscordStreamSink} from '../discord/streaming.js'
+import {COMPACTED_NOTICE, SESSION_TOO_LONG_REPLY, startSessionFromThread} from '../discord/thread-history.js'
 import {createThreadTitler} from '../discord/thread-title.js'
 import {
   OPERATOR_LAUNCH_PROMPT_MAX_LENGTH,
@@ -82,7 +82,7 @@ import {
   RECOVER_SUFFIX,
   withRecoveryNote,
 } from './preparation-reply.js'
-import {buildDiscordPrompt, EmptyPromptError} from './prompt.js'
+import {buildDiscordPrompt, EmptyPromptError, WORKSPACE_GUIDANCE} from './prompt.js'
 import {
   formatProvenanceForPrompt,
   formatProvenanceLine,
@@ -91,6 +91,7 @@ import {
   toRemoteFreshnessFromUpdateReady,
 } from './provenance.js'
 import {createFormDirectoryV2, createQuestionEffectsV2} from './question-client-v2.js'
+import {UNRUN_NOTE} from './recovery.js'
 import {RunCoreError} from './run-core-shared.js'
 import {runOpenCodeCoreV2} from './run-core-v2.js'
 import {createRunServer, formatStartFailureReply, needsOperator} from './run-server.js'
@@ -105,6 +106,7 @@ import {
   inArrivalOrder,
   JOINED_REPLY,
   joinWaiting,
+  QUEUED_REPLY,
 } from './waiting-line.js'
 
 // ---------------------------------------------------------------------------
@@ -708,13 +710,13 @@ const INTERRUPTED_UNCONFIRMED_REPLY =
 // ---------------------------------------------------------------------------
 
 /**
- * Promises of the runs started on a slot: the immediate path, the hand-off to a queued task, and the hand-off when a
- * quarantine hold ends. Graceful shutdown waits for them, so each can stop its OpenCode server. Module-scoped so it
- * survives across `launchWork` calls within the same process.
+ * What graceful shutdown waits for: the runs started on a slot (the immediate path, the hand-off to a queued task, and
+ * the hand-off when a quarantine hold ends), so each can stop its OpenCode server, and the admissions under way, so none
+ * is cut off with its record half made. Module-scoped so it survives across `launchWork` calls within the same process.
  */
 const inFlightRuns = new Set<Promise<void>>()
 
-/** The runs in flight now, for the graceful-shutdown drain and test inspection. */
+/** The runs and admissions in flight now, for the graceful-shutdown drain and test inspection. */
 export function getInFlightRuns(): ReadonlySet<Promise<void>> {
   return inFlightRuns
 }
@@ -1733,7 +1735,8 @@ async function executeWorkOnHeldSlot(task: RunTask): Promise<void> {
       // ── Checkout provenance for the agent — engine-level insertion ─────────────────
       // Appended here, AFTER whichever prompt builder just ran (Discord's or a custom
       // one), so no builder can leave it out.
-      const promptTextWithProvenance = `${promptText}\n\n${formatProvenanceForPrompt(provenance)}`
+      // The workspace guidance goes in the same way, for the same reason.
+      const promptTextWithProvenance = `${promptText}\n\n${WORKSPACE_GUIDANCE}\n\n${formatProvenanceForPrompt(provenance)}`
 
       // ── Remaining budget — single origin for hard abort AND approval deadline ──
       //
@@ -1921,6 +1924,7 @@ async function executeWorkOnHeldSlot(task: RunTask): Promise<void> {
                 onRegistered: buildQuestionOnRegistered(),
               })
 
+        const fetchNewSession = request.newSession
         try {
           await runOpenCodeCoreV2({
             client,
@@ -1946,6 +1950,13 @@ async function executeWorkOnHeldSlot(task: RunTask): Promise<void> {
             // A thread and its session share an identity. Web runs have no thread and create their own session.
             sessionId: request.surface === 'discord' && threadId !== '' ? `ses_discord_${threadId}` : undefined,
             onSessionTitle: request.onSessionTitle,
+            newSession:
+              fetchNewSession === undefined ? undefined : async () => fetchNewSession(request.messageIds ?? []),
+            onCompacted: () => {
+              replySink.send('thread', {content: COMPACTED_NOTICE}).catch((error: unknown) => {
+                logger.warn({repo, runId, err: toErrorMessage(error)}, 'run: could not post the compaction notice')
+              })
+            },
             ownershipLedger,
             onOwnershipChange: persistOwnership,
           })
@@ -2382,13 +2393,15 @@ async function executeWorkOnHeldSlot(task: RunTask): Promise<void> {
             ? INTERRUPTED_BY_SHUTDOWN_REPLY
             : sessionsUnreadable
               ? SESSIONS_UNREADABLE_REPLY
-              : startFailure === undefined
-                ? serverStop.exited
-                  ? hasVisibleOutput === true
-                    ? SERVER_EXITED_AFTER_OUTPUT_REPLY
-                    : SERVER_EXITED_REPLY
-                  : undefined
-                : formatStartFailureReply(startFailure)
+              : execError instanceof RunCoreError && execError.conversationTooLong === true
+                ? SESSION_TOO_LONG_REPLY
+                : startFailure === undefined
+                  ? serverStop.exited
+                    ? hasVisibleOutput === true
+                      ? SERVER_EXITED_AFTER_OUTPUT_REPLY
+                      : SERVER_EXITED_REPLY
+                    : undefined
+                  : formatStartFailureReply(startFailure)
           const userMessage = withProvenanceLine(
             serverMessage ??
               (isTimeout === true
@@ -2687,7 +2700,17 @@ export async function launchWork(request: LaunchWorkRequest, deps: RunMentionDep
     return {accepted: false, reason: OPERATOR_LAUNCH_PROMPT_TOO_LONG}
   }
 
-  return inArrivalOrder(deps.queue, request.channelId, async droppedBy => admit(request, deps, droppedBy))
+  const admission = inArrivalOrder(deps.queue, request.channelId, async droppedBy => admit(request, deps, droppedBy))
+  const settled: Promise<void> = admission.then(
+    () => {},
+    () => {},
+  )
+  inFlightRuns.add(settled)
+  // eslint-disable-next-line no-void
+  void settled.finally(() => {
+    inFlightRuns.delete(settled)
+  })
+  return admission
 }
 
 /** Admit a request: join it to a waiting one, start it, or queue it. */
@@ -2701,6 +2724,12 @@ async function admit(
   const binding = request.binding
   const repo = `${binding.owner}/${binding.repo}`
   const coordLogger = toRuntimeLogger(logger)
+
+  // Once shutdown has begun nothing new is taken up, so the drain's one look at what is in flight misses nothing.
+  if (deps.isShuttingDown?.() === true) {
+    await request.replySink.send('source', {content: UNRUN_NOTE})
+    return {accepted: false, reason: 'shutting-down'}
+  }
 
   // A message for a thread that already waits becomes part of that turn: no new record, no new place in the line.
   const joinedRunId = joinWaiting(queue, channelId, request)
@@ -2831,6 +2860,13 @@ async function admit(
     return {accepted: true, runId}
   }
 
+  // Shutdown began while it was being admitted: its run is not started. Nothing is awaited between this look and it.
+  if (willBeRefused === false && deps.isShuttingDown?.() === true) {
+    if (slotResult === 'ok') concurrency.release(channelId)
+    await closeDropped(deps, [task], UNRUN_NOTE)
+    return {accepted: false, reason: 'shutting-down'}
+  }
+
   if (slotResult === 'ok') {
     // Immediate path — slot already acquired. The in-flight set owns the promise; launchWork returns admission early.
     //
@@ -2871,7 +2907,7 @@ async function admit(
   }
 
   await request.replySink.send(noticeTarget(request, threadId), {
-    content: "Queued — I'll start this when the current task finishes.",
+    content: QUEUED_REPLY,
   })
   return {accepted: true, runId}
 }
@@ -3197,7 +3233,12 @@ export async function runMention(message: Message, binding: RepoBinding, deps: R
     sender: message.member?.displayName ?? message.author.displayName,
     ...(existingThread === null
       ? {onSessionTitle: (title: string) => setThreadTitle?.(title)}
-      : {threadId: existingThread.id}),
+      : {
+          threadId: existingThread.id,
+          messageIds: [message.id],
+          newSession: async (requestMessageIds: readonly string[]) =>
+            startSessionFromThread(existingThread, {botUserId: deps.botUserId, requestMessageIds, logger}),
+        }),
   }
 
   // ── Delegate to launchWork (the transport-agnostic front door) ────────────

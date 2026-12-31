@@ -111,9 +111,12 @@ export function createActionOpenCodeV2Client(options: RemoteOpenCodeV2ClientOpti
     }
   }
 
-  const toWireModel = (model: V2ModelRef): {readonly id: string; readonly providerID: string} => ({
+  const toWireModel = (
+    model: V2ModelRef,
+  ): {readonly id: string; readonly providerID: string; readonly variant?: string} => ({
     id: model.modelID,
     providerID: model.providerID,
+    ...(model.variant === undefined ? {} : {variant: model.variant}),
   })
   const sessionPath = (sessionId: string): string => `/api/session/${encodeURIComponent(sessionId)}`
   const entryPath = (sessionId: string, key: string): string =>

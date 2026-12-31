@@ -1,6 +1,7 @@
 ---
 title: A failed run reported success because it had no delivery surface
 date: 2026-08-07
+last_updated: 2026-12-29
 category: logic-errors
 module: response-delivery
 problem_type: logic_error
@@ -59,6 +60,8 @@ Previously the unresolvable-target case logged a warning and fell through to `re
 ```
 
 The resolvable-target path is deliberately unchanged: there the failure _was_ delivered, the reader can see it, and returning `0` still encodes something true. The `setFailed` text is fixed and action-owned — no provider-controlled content reaches it.
+
+A resolved target does not by itself prove delivery: with `response-mode: none` the run deliberately posts nothing and still exits `0`.
 
 ### 2. Make the failure diagnosable
 

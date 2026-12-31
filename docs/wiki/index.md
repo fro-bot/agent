@@ -1,7 +1,7 @@
 ---
 type: architecture
-last-updated: "2026-12-21"
-updated-by: "ses_d6a512d51ffezEWOB6iswf9Lcs"
+last-updated: "2026-12-27"
+updated-by: "ses_d462d3dfbffeFQ6vQWzC4R4BfV"
 sources:
   - docs/wiki/Architecture Overview.md
   - docs/wiki/Background Subagents and Ownership.md
@@ -34,7 +34,7 @@ An Obsidian-powered project wiki maintained by Fro Bot. This vault provides huma
 
 | Page | Type | Summary |
 | --- | --- | --- |
-| [Session Persistence](Session%20Persistence.md) | subsystem | Generation-isolated session transport, V1-to-V2 history import, session tools, and durable run memory |
+| [Session Persistence](Session%20Persistence.md) | subsystem | Generation-isolated session transport, gateway channel sessions, V1-to-V2 history import, session tools, and durable run memory |
 | [Background Subagents and Ownership](Background%20Subagents%20and%20Ownership.md) | subsystem | How ownership accounting, V2 directory release, and isolated-process teardown contain background work |
 | [Prompt Architecture](Prompt%20Architecture.md) | subsystem | How the multi-section XML-tagged prompt is assembled and why each section exists |
 | [Setup and Configuration](Setup%20and%20Configuration.md) | subsystem | Pinned V2 installation, credential and permission boundaries, hosted-runner isolation, and optional run tracing |
@@ -54,7 +54,7 @@ An Obsidian-powered project wiki maintained by Fro Bot. This vault provides huma
 
 ## About This Wiki
 
-[[Execution Lifecycle]] follows the Action from GitHub routing and head-aware deduplication through review delivery, delivery verification, usage outputs, and cancellation. [[Setup and Configuration]] explains runtime pins, credentials, isolation, and optional OpenTelemetry tracing. [[Prompt Architecture]] describes the event and review facts the agent sees, and [[Session Persistence]] explains how runs share history.
+[[Execution Lifecycle]] follows the Action from GitHub routing and head-aware deduplication through review delivery, delivery verification, usage outputs, and cancellation. [[Setup and Configuration]] explains runtime pins, credentials, isolation, and optional OpenTelemetry tracing. [[Prompt Architecture]] describes the event and review facts the agent sees, and [[Session Persistence]] explains how Action runs and Discord threads keep their history.
 
 - **Audience:** Human developers — contributors, reviewers, and maintainers
 - **Content:** Descriptive documentation (how the system works, why decisions were made)

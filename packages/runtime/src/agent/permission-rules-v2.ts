@@ -32,12 +32,16 @@ export interface PermissionRuleV2 {
  * `session.create` and `session.prompt` (on by default from OpenCode 2.6.6). Those two start or drive sessions the run
  * does not own, which it neither waits for nor counts; `create` takes a directory with no `external_directory` check,
  * and `prompt` reaches any session in the database, restored ones included.
+ *
+ * `opencode_api` (on by default from OpenCode 2.7.0) lets a script call the server's own HTTP API with
+ * `fetch('opencode:///api/...')`. It creates, prompts, changes and deletes sessions without asking for the four above.
  */
 export const FORBIDDEN_TOOL_ACTIONS_V2 = [
   'opencode_session_move',
   'opencode_worktree_create',
   'opencode_session_create',
   'opencode_session_prompt',
+  'opencode_api',
 ] as const
 
 /**
@@ -135,6 +139,9 @@ export function buildPermissionRulesV2(input: PermissionRulesInput): Result<read
   for (const action of FORBIDDEN_TOOL_ACTIONS_V2) {
     rules.push({action, resource: '*', effect: 'deny'})
   }
+  // From OpenCode 2.7.0 `worktree_create` is offered and asked as `edit`, so its name above no longer matches. It asks
+  // about the project directory itself, which is `.` when the server's directory is a real path; no file edit is `.`.
+  rules.push({action: 'edit', resource: '.', effect: 'deny'})
 
   return ok(rules)
 }

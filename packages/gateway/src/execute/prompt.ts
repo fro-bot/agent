@@ -6,6 +6,8 @@
  * formatting concerns.
  */
 
+import {WORKSPACE_SCRATCH_DIR} from '@fro-bot/runtime'
+
 /**
  * Discord-mechanical guidance prepended to every mention prompt.
  *
@@ -20,6 +22,13 @@ export const DISCORD_MECHANICAL_GUIDANCE = `You are responding in a Discord thre
 - Format for chat: use markdown, code blocks for code, short paragraphs.
 - For long enumerations (file lists, search results, logs, command output): summarize the key points or attach the full content — never paste a long raw list inline.
 - No sycophancy, no sign-offs, no apologies. Get to the point.`
+
+/** What a gateway run's agent needs to know about its sessions and its workspace. */
+export const WORKSPACE_GUIDANCE = `Working in this workspace:
+- Earlier work in this repository is in your other sessions: use session_list, session_search and session_read to find it.
+- Other threads share this checkout and later turns reuse it. Make changes that must outlive this turn, or that would collide with another thread, in a separate copy under ${WORKSPACE_SCRATCH_DIR}.
+- Do not use \`git worktree add\` for that copy: the checkout check refuses it. Clone or copy the repository instead.
+- If files mentioned earlier in the conversation are gone, say so.`
 
 /** Parameters for building a Discord agent prompt. */
 export interface DiscordPromptParams {

@@ -13,6 +13,7 @@ import {toErrorMessage, transitionRun} from '@fro-bot/runtime'
 
 import {toRuntimeLogger} from './runtime-logger.js'
 
+export const QUEUED_REPLY = "Queued — I'll start this when the current task finishes."
 export const JOINED_REPLY = 'Added to the request already waiting in this thread.'
 export const DROPPED_BY_CANCEL_NOTICE =
   'The running task was cancelled, so your waiting message was not run. Send it again to run it.'
@@ -60,9 +61,14 @@ export async function inArrivalOrder<T>(
   }
 }
 
+/** A display name as it may stand in a prompt: one line, bounded. */
+export function senderName(name: string): string {
+  return name.replaceAll(/[\p{Cc}\p{Cf}]+/gu, ' ').slice(0, 80)
+}
+
 /** A message under its sender's name. No name: the text already carries its labels. */
 function labelled(sender: string | undefined, text: string): string {
-  return sender === undefined ? text : `${sender.replaceAll(/[\p{Cc}\p{Cf}]+/gu, ' ').slice(0, 80)}: ${text}`
+  return sender === undefined ? text : `${senderName(sender)}: ${text}`
 }
 
 /**
@@ -83,7 +89,8 @@ export function joinWaiting(
       const {sender, ...waiting} = task.request
       const promptText = `${labelled(sender, waiting.promptText)}\n\n${labelled(request.sender, request.promptText)}`
       if (promptText.length > JOINED_PROMPT_MAX_LENGTH) return undefined
-      return {...task, request: {...waiting, promptText}}
+      const messageIds = [...(waiting.messageIds ?? []), ...(request.messageIds ?? [])]
+      return {...task, request: {...waiting, promptText, messageIds}}
     },
   )
   return joined?.runId

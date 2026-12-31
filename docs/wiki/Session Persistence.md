@@ -1,7 +1,7 @@
 ---
 type: subsystem
-last-updated: "2026-12-21"
-updated-by: "ses_d6a512d51ffezEWOB6iswf9Lcs"
+last-updated: "2026-12-27"
+updated-by: "ses_d462d3dfbffeFQ6vQWzC4R4BfV"
 sources:
   - src/services/cache/paths.ts
   - src/harness/phases/log-snapshot.ts
@@ -20,7 +20,7 @@ sources:
   - src/harness/phases/session-v2.ts
   - src/harness/phases/v1-import-wait.ts
   - src/harness/phases/release-v2.ts
-  - src/harness/phases/prune-v2.ts
+  - packages/runtime/src/session/prune-v2.ts
   - src/services/cache/cache-key.ts
   - src/shared/cache-save-result.ts
   - packages/runtime/src/session/logical-key.ts
@@ -44,7 +44,9 @@ sources:
   - src/harness/post.ts
   - src/services/cache/types.ts
   - src/harness/phases/cleanup.ts
-summary: "Generation-isolated session transport, V1-to-V2 history import, session tools, and durable run memory"
+  - packages/gateway/src/execute/session-store.ts
+  - apps/workspace-agent/src/database-store.ts
+summary: "Generation-isolated session transport, gateway channel sessions, V1-to-V2 history import, session tools, and durable run memory"
 ---
 
 # Session Persistence
@@ -136,7 +138,7 @@ The implementation lives in `packages/runtime/src/object-store/` and consists of
 
 - **`types.ts`** — Defines the `ObjectStoreAdapter` interface, the `UploadCondition` a file upload may carry, and typed error factories (`ValidationError`, `PathTraversalError`, `ObjectStoreOperationError`). `isPreconditionFailedError` recognizes a refused conditional write: S3's 412 `PreconditionFailed`, or 409 `ConditionalRequestConflict` when another write to the key was in flight; in both cases nothing was written. The interface keeps the core upload/download/list operations required and exposes the conditional (ETag-guarded) and recency-aware operations — `conditionalPut`, `conditionalDelete`, `getObject`, and `listWithMetadata` — as optional, so backends that do not need them are not forced to implement them. `conditionalPut` also accepts an optional `tagging` string: the coordination layer (see [[Execution Lifecycle]]) tags its run-state objects so a bucket lifecycle policy can expire them on its own schedule. Tagging is applied only on real AWS S3 (`config.endpoint == null`); custom S3-compatible endpoints skip it, since their tagging support varies. Session database objects themselves are not tagged — the tag path is specific to the short-lived coordination records, not the durable session backup.
 
-The coordination read and delete operations also accept an optional abort signal. The S3 adapter passes it to the SDK request and, for a streamed `getObject` response, destroys the body stream when the signal aborts. Cancellation therefore covers both waiting for headers and consuming the body, and returns an error result rather than a successful partial read. This lets the post-action lock-release deadline bound real I/O, not merely stop awaiting a request that continues in the background ([[Execution Lifecycle]]).
+File uploads, downloads, and listings, along with the coordination read and delete operations, accept an optional abort signal. The S3 adapter passes it to the SDK request and, for a streamed `getObject` response, destroys the body stream when the signal aborts. Cancellation therefore covers both waiting for headers and consuming the body, and returns an error result rather than a successful partial read. This lets the post-action lock-release deadline bound real I/O, not merely stop awaiting a request that continues in the background ([[Execution Lifecycle]]).
 
 The adapter's error formatter (`packages/runtime/src/object-store/sanitize-s3-error.ts`) redacts signing parameters and authorization values before truncating the diagnostic to 500 characters. It scans signing parameters without repeatedly rescanning long names, so malformed error text does not turn redaction into an expensive part of a failed storage operation.
 
@@ -167,6 +169,18 @@ On `isolate-agent` runs, the shared OpenCode log directory can be handed to a la
 The copy admits only regular runner-owned files and spends one budget across the whole tree: 100 MiB and 10,000 visited entries. Symlinks and special files are skipped; exceeding either bound discards the partial copy rather than publishing it as complete. Unsafe sandbox teardown suppresses log publication entirely. Session and artifact uploads also use verified file handles (`packages/runtime/src/shared/safe-read.ts`, called by `s3-adapter.ts`), so a symlink or special file at an upload path is refused and the size comes from the handle actually streamed. This protects file selection, not the truth of model-written log content.
 
 The common settings parser (`packages/runtime/src/object-store/settings.ts`) gives the Action, gateway, and backfill the same prefix, endpoint, expected-owner, and encryption validation. A supplied expected owner is a 12-digit AWS account ID, and a KMS key requires an effective `aws:kms` mode; custom endpoints therefore need that mode explicitly when using KMS. Surface-specific credential reads and region requirements stay outside the parser. See [[Setup and Configuration]].
+
+## Gateway Channel Sessions
+
+The gateway keeps memory between turns too, by a different route from the Action's. Each repository has one stored OpenCode database, and because a repository is bound to one channel, that database is the channel's. It sits in the gateway's coordination object store under the gateway's own identity, so it never mixes with the Action's copy. Web launches use the same copy as Discord mentions.
+
+`packages/gateway/src/execute/session-store.ts` restores the database under the repository lock, before the run's OpenCode server starts, and uploads it to the workspace. After the server is confirmed stopped and the reply has gone out, it downloads the database again and saves it. A run whose server died partway can still save its turn, provided the database left behind passes the workspace's checks.
+
+The store distinguishes "nothing there" from "could not read it", for the same reason the Action does. Only a confirmed empty store starts an empty database. A failed read, an incomplete listing, a missing ETag, or a failed upload runs no turn at all, because a turn started on an empty database would look like the bot had forgotten the conversation. The save is conditional on the ETag the restore found (create-only when there was none) and happens only while the lock record still names this acquisition. If it cannot be saved, the stored copy stays as it was and the run's outcome is unchanged.
+
+`apps/workspace-agent/src/database-store.ts` handles the file in transit. Transfers are streamed and capped at 512 MiB. Before a database is offered for download, the workspace prunes it through the live server, stops that server, and removes anything a later server would resume or deliver: execution claims, background-job rows, queued inbox messages, and wake flags (`STORED_DATABASE_STATEMENTS` in `packages/runtime/src/agent/held-claims-v2.ts`). SQLite's `quick_check` then has to pass. A restored database is cleaned and checked again before its server starts, and a damaged one refuses the start instead of being replaced with an empty one.
+
+Within that database, a Discord thread is its session. Every run in a thread uses the session id `ses_discord_<thread id>`, so a new mention there continues the earlier conversation. Only a "not found" answer creates the session; any other read failure ends the run. Ownership records, "always" approval grants, and the reply all start empty each time. Web runs have no thread and create their own session. [[Operator Web Control Surface]] describes the shared line that orders these turns.
 
 ## Session Operations
 
@@ -216,7 +230,7 @@ Time-based triggers are subtler. Earlier, `schedule` runs keyed their logical se
 
 ## Pruning
 
-V2 applies the retention policy through `src/harness/phases/prune-v2.ts` during its bounded, quiet-directory pre-shutdown phase. It does not wait until Finalize after the server has exited.
+V2 applies the retention policy through `packages/runtime/src/session/prune-v2.ts`, which the Action and the workspace share. The Action prunes during its bounded, quiet-directory pre-shutdown phase rather than waiting until Finalize, when the server has exited. The workspace prunes with the default limits before it stops a server whose database will be kept.
 
 Without pruning, the storage directory would grow unboundedly. The pruning module uses a dual-condition retention policy:
 
