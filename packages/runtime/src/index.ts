@@ -2,7 +2,6 @@
 // called one directly would skip the shared stop rule, which is the duplicate this export list prevents.
 export {
   createAgentError,
-  createContextOverflowError,
   createErrorInfo,
   createLLMFetchError,
   createLLMTimeoutError,

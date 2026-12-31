@@ -348,7 +348,6 @@ async function arrange(
       resolvedOutputMode: 'working-dir',
       outputModeMigration: {requested: 'omitted', resolved: 'working-dir'},
       observationGap: false,
-      recoveryBoundaryUnresolved: false,
       executionDurationMs: 10,
       ownershipLedger: ledger,
     })

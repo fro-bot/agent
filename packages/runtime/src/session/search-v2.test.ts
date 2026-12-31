@@ -181,25 +181,15 @@ describe('searchSessionsV2', () => {
     expect(result.success && result.data[0]?.matches).toHaveLength(1)
   })
 
-  it('scopes to one session and honours excludeSessionIds', async () => {
+  it('scopes to one session', async () => {
     // #given
     const client = clientFor(store)
 
     // #when
     const scoped = await searchSessionsV2('cache', client, '/work/repo', {sessionId: 'ses_b'}, logger)
-    const excluded = await searchSessionsV2('cache', client, '/work/repo', {excludeSessionIds: ['ses_a']}, logger)
-    const scopedAndExcluded = await searchSessionsV2(
-      'cache',
-      client,
-      '/work/repo',
-      {sessionId: 'ses_a', excludeSessionIds: ['ses_a']},
-      logger,
-    )
 
     // #then
     expect(scoped.success && scoped.data.map(r => r.sessionId)).toEqual(['ses_b'])
-    expect(excluded.success && excluded.data.map(r => r.sessionId)).toEqual(['ses_b'])
-    expect(scopedAndExcluded.success && scopedAndExcluded.data).toEqual([])
   })
 
   it('skips a session whose messages cannot be read and still searches the rest', async () => {

@@ -3,7 +3,6 @@ import type {ErrorInfo} from './types.js'
 
 import {ownValue} from '../payload-accessors.js'
 import {
-  classifyContextOverflowError,
   classifyModelNotFoundError,
   classifyProviderAuthError,
   classifyQuotaError,
@@ -34,15 +33,13 @@ import {
  * | terminal usage-limit text                                  | quota                  | text       | yes              |
  * | terminal `Model not found:` text                           | model-not-found        | text       | yes              |
  * | terminal auth wording, "model is not supported"            | auth / model-not-found | hint       | no               |
- * | `ContextOverflowError`                                     | context-overflow       | structured | surface policy   |
  * | terminal context-length wording                            | context-overflow       | text       | label only       |
  * | `MessageAbortedError`                                      | aborted                | structured | surface policy   |
  * | anything else                                              | unclassified           | none       | no               |
  *
- * `context-overflow` and `aborted` report `stop: false`: the response is surface policy (the Action restarts in a
- * fresh session, the gateway waits for compaction and checks its own cancel signal), not a shared decision. A
- * context overflow told only by its message is weaker evidence: its `errorInfo` stays the generic one, and the Action
- * does not restart on it.
+ * `context-overflow` and `aborted` report `stop: false`: the response is surface policy (the gateway says the
+ * conversation is too long, and checks its own cancel signal), not a shared decision. OpenCode V2 has no error type for
+ * a context overflow, so only the message tells one: its `errorInfo` stays the generic one.
  *
  * `terminalSignalFromPayload` is the one place a raw OpenCode error payload becomes a typed signal, so the Action and
  * the gateway hand the rule the same input for the same payload.
@@ -232,12 +229,9 @@ function classifyTerminalPayload(signal: TerminalPayloadSignal): ProviderFailure
   const message = signal.message !== undefined && signal.message.length > 0 ? signal.message : undefined
 
   // Structured: exact error names, then quota status/code. Text is deliberately withheld from the quota
-  // classifier here so a structured overflow or auth marker is never outranked by text.
+  // classifier here so a structured auth marker is never outranked by text.
   const auth = classifyProviderAuthError({kind: 'session-error', name})
   if (auth !== null) return result('auth', 'structured', true, auth, 'structured')
-
-  const overflow = classifyContextOverflowError({kind: 'session-error', name})
-  if (overflow !== null) return result('context-overflow', 'structured', false, overflow, 'structured')
 
   if (name === 'MessageAbortedError') {
     const generic = classifyGeneric(signal)

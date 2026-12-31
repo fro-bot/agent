@@ -531,7 +531,7 @@ export const EXECUTION_FAILED_FRAME = frame('session.execution.failed', {
 export const STEP_FAILED_FRAME = frame('session.step.failed', {
   sessionID: TEXT_SESSION_ID,
   assistantMessageID: TEXT_MESSAGE_ID,
-  error: {type: 'context_overflow', message: 'too long'},
+  error: {type: 'provider.invalid-request', message: 'too long'},
 })
 
 export const REASONING_FRAMES = [

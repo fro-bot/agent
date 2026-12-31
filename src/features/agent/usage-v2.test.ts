@@ -1,6 +1,6 @@
 import {createOwnershipLedger, shellLedgerKey} from '@fro-bot/runtime'
 import {describe, expect, it, vi} from 'vitest'
-import {collectRunUsageV2, parseSessionUsageV2, readSessionUsageV2, type UsageSource} from './usage-v2.js'
+import {collectRunUsageV2, parseSessionUsageV2, readSessionUsageV2} from './usage-v2.js'
 
 function sessionRecord(input: number, cost: number, model: {providerID: string; id: string} | null = null) {
   return {
@@ -55,15 +55,11 @@ async function collect(options: {
   readonly fetchRoute: ReturnType<typeof routeOf>
   readonly baseline?: ReturnType<typeof parseSessionUsageV2>
   readonly ledger?: ReturnType<typeof createOwnershipLedger>
-  readonly sources?: readonly UsageSource[]
   readonly signal?: AbortSignal
 }) {
-  const sources = options.sources ?? [
-    {rootSessionId: 'ses_root', baseline: options.baseline ?? null, since: 1_000, vouched: true},
-  ]
   return collectRunUsageV2({
     fetchRoute: options.fetchRoute,
-    sources,
+    source: {rootSessionId: 'ses_root', baseline: options.baseline ?? null, since: 1_000, vouched: true},
     signal: options.signal ?? new AbortController().signal,
     ...(options.ledger === undefined ? {} : {ledger: options.ledger}),
   })
@@ -309,128 +305,6 @@ describe('children the ledger never heard of', () => {
   })
 })
 
-describe('collectRunUsageV2 over two attempts', () => {
-  const tree = (id: string, input: number, cost: number | null, model: {providerID: string; id: string} | null) =>
-    [
-      id,
-      cost === null
-        ? {
-            data: {
-              id,
-              tokens: {input, output: 1, reasoning: 1, cache: {read: 1, write: 1}},
-              ...(model === null ? {} : {model}),
-            },
-          }
-        : {
-            data: {
-              ...sessionRecord(input, cost, model).data,
-              id,
-              tokens: {input, output: 1, reasoning: 1, cache: {read: 1, write: 1}},
-            },
-          },
-    ] as const
-  const sources: readonly UsageSource[] = [
-    {rootSessionId: 'ses_first', baseline: null, since: 1_000, vouched: true},
-    {rootSessionId: 'ses_second', baseline: null, since: 2_000, vouched: true},
-  ]
-
-  it("sums tokens and cost and takes the replacement's model", async () => {
-    // #given
-    const fetchRoute = routeOf(
-      Object.fromEntries([
-        tree('ses_first', 1, 0.5, {providerID: 'p', id: 'a'}),
-        tree('ses_second', 2, 0.25, {providerID: 'p', id: 'b'}),
-      ]),
-    )
-
-    // #when / #then
-    expect(await collect({fetchRoute, sources})).toEqual({
-      tokens: {input: 3, output: 2, reasoning: 2, cache: {read: 2, write: 2}},
-      cost: 0.75,
-      model: 'p/b',
-    })
-  })
-
-  it("never puts the first attempt's model in place of a replacement with none", async () => {
-    // #given
-    const fetchRoute = routeOf(
-      Object.fromEntries([tree('ses_first', 1, 0.5, {providerID: 'p', id: 'a'}), tree('ses_second', 2, 0.25, null)]),
-    )
-
-    // #when / #then
-    expect(await collect({fetchRoute, sources})).toMatchObject({tokens: {input: 3}, cost: 0.75, model: null})
-  })
-
-  it("is unknown, not a lower bound, when either tree is, and keeps the replacement's model", async () => {
-    // #given a first attempt that cannot be read, then one that has no cost, then a first one that cannot be vouched for
-    const second = tree('ses_second', 2, 0.25, {providerID: 'p', id: 'b'})
-    const unreadable = await collect({fetchRoute: routeOf(Object.fromEntries([second])), sources})
-    const costless = await collect({
-      fetchRoute: routeOf(Object.fromEntries([tree('ses_first', 1, null, null), second])),
-      sources,
-    })
-    const unvouched = await collect({
-      fetchRoute: routeOf(Object.fromEntries([tree('ses_first', 1, 0.5, null), second])),
-      sources: [{...sources[0]!, vouched: false}, sources[1]!],
-    })
-
-    // #then
-    expect(unreadable).toEqual({tokens: null, cost: null, model: 'p/b'})
-    expect(costless).toMatchObject({tokens: {input: 3}, cost: null})
-    expect(unvouched).toEqual({tokens: null, cost: null, model: 'p/b'})
-  })
-
-  it('counts a first-attempt child its tracking kept even when discovery does not list it, and blanks when it is gone', async () => {
-    // #given the first attempt tracked `ses_kid`; the server lists no children, as it may for an archived tree
-    const second = tree('ses_second', 2, 0.25, {providerID: 'p', id: 'b'})
-    const withKid = [{...sources[0]!, tracked: ['ses_kid']}, sources[1]!]
-    const readable = await collect({
-      fetchRoute: routeOf(Object.fromEntries([tree('ses_first', 1, 0.5, null), tree('ses_kid', 4, 0.1, null), second])),
-      sources: withKid,
-    })
-    const missing = await collect({
-      fetchRoute: routeOf(Object.fromEntries([tree('ses_first', 1, 0.5, null), second])),
-      sources: withKid,
-    })
-
-    // #then a readable record is counted (1 + 4 + 2); a missing one blanks the totals and the final root's model stays
-    expect(readable).toMatchObject({tokens: {input: 7}, cost: 0.85, model: 'p/b'})
-    expect(missing).toEqual({tokens: null, cost: null, model: 'p/b'})
-  })
-
-  it("keeps the final root's model, and blanks the totals, when the archived tree stalls", async () => {
-    // #given the replacement answers and the archived first root hangs until the deadline fires
-    const controller = new AbortController()
-    const base = routeOf(Object.fromEntries([tree('ses_second', 2, 0.25, {providerID: 'p', id: 'b'})]))
-    const fetchRoute = vi.fn(async (path: string, init?: RequestInit): Promise<Response> => {
-      if (!path.includes('ses_first')) return base(path)
-      return new Promise<Response>((_resolve, reject) => {
-        init?.signal?.addEventListener('abort', () => reject(new Error('aborted')), {once: true})
-        setTimeout(() => controller.abort(), 5)
-      })
-    })
-
-    // #when
-    const usage = await collectRunUsageV2({fetchRoute, sources, signal: controller.signal})
-
-    // #then
-    expect(usage).toEqual({tokens: null, cost: null, model: 'p/b'})
-    expect(fetchRoute.mock.calls[0]?.[0]).toBe('/api/session/ses_second')
-  })
-
-  it('reads an archived first attempt like any other, from its retained root id', async () => {
-    // #given the first session carries an archive time, as after the overflow restart
-    const archived = {data: {...sessionRecord(1, 0.5).data, id: 'ses_first', time: {archived: 1_500}}}
-    const fetchRoute = routeOf({
-      ses_first: archived,
-      ...Object.fromEntries([tree('ses_second', 2, 0.25, {providerID: 'p', id: 'b'})]),
-    })
-
-    // #when / #then
-    expect((await collect({fetchRoute, sources})).tokens?.input).toBe(3)
-  })
-})
-
 describe('the shared deadline', () => {
   it('stops paging: no list request is made once the signal has fired', async () => {
     // #given a root with children listed one per page, and a signal that fires after the first page is served
@@ -446,7 +320,7 @@ describe('the shared deadline', () => {
     // #when
     const usage = await collectRunUsageV2({
       fetchRoute,
-      sources: [{rootSessionId: 'ses_root', baseline: null, since: 1_000, vouched: true}],
+      source: {rootSessionId: 'ses_root', baseline: null, since: 1_000, vouched: true},
       signal: controller.signal,
     })
 
@@ -471,7 +345,7 @@ describe('the shared deadline', () => {
     // #when
     const usage = await collectRunUsageV2({
       fetchRoute,
-      sources: [{rootSessionId: 'ses_root', baseline: null, since: 1_000, vouched: true}],
+      source: {rootSessionId: 'ses_root', baseline: null, since: 1_000, vouched: true},
       signal: controller.signal,
     })
 
@@ -492,7 +366,7 @@ describe('the shared deadline', () => {
     // #when the deadline fires while the root read hangs
     const pending = collectRunUsageV2({
       fetchRoute,
-      sources: [{rootSessionId: 'ses_root', baseline: null, since: 1_000, vouched: true}],
+      source: {rootSessionId: 'ses_root', baseline: null, since: 1_000, vouched: true},
       signal: controller.signal,
     })
     controller.abort()

@@ -707,7 +707,6 @@ describe('run', () => {
         resolvedOutputMode: 'branch-pr',
         outputModeMigration: {requested: 'omitted', resolved: 'branch-pr'},
         observationGap: false,
-        recoveryBoundaryUnresolved: false,
         executionDurationMs: 10,
         ownershipLedger: ledgerInstance,
       }
@@ -830,7 +829,6 @@ describe('run', () => {
       resolvedOutputMode: 'branch-pr',
       outputModeMigration: {requested: 'omitted', resolved: 'branch-pr'},
       observationGap: false,
-      recoveryBoundaryUnresolved: false,
       executionDurationMs: 10,
     })
 
@@ -923,7 +921,6 @@ async function mockHappyPathThrough(overrides?: {
     resolvedOutputMode: 'branch-pr',
     outputModeMigration: {requested: 'omitted', resolved: 'branch-pr'},
     observationGap: overrides?.observationGap ?? false,
-    recoveryBoundaryUnresolved: false,
     executionDurationMs: 10,
     ownershipLedger: {} as OwnershipLedger,
   })
@@ -1228,100 +1225,6 @@ describe('knownExecutionVeto threading (src/harness/run.ts)', () => {
       )
     },
   )
-
-  it('an unresolved recovery boundary (execution.recoveryBoundaryUnresolved) alone reaches the veto', async () => {
-    // #given drain itself settles cleanly (unknownCount: 0), but the overflow-recovery
-    // boundary carries its own unresolved ownership fact forward -- run.ts ORs this into
-    // ownershipUnresolved separately from drain's own unknownCount
-    const {runBootstrap} = await import('./phases/bootstrap.js')
-    const {runRouting} = await import('./phases/routing.js')
-    const {runDedup} = await import('./phases/dedup.js')
-    const {runAcquireLock} = await import('./phases/acquire-lock.js')
-    const {runAcknowledge} = await import('./phases/acknowledge.js')
-    const {runCacheRestore} = await import('./phases/cache-restore.js')
-    const {runSessionPrep} = await import('./phases/session-prep.js')
-    const {runExecute} = await import('./phases/execute.js')
-    const {runReleaseV2} = await import('./phases/release-v2.js')
-    const {runReviewReconciliation} = await import('./phases/review-reconciliation.js')
-    const {runFinalizeWithResult} = await import('./phases/finalize.js')
-    const {runCleanup} = await import('./phases/cleanup.js')
-
-    vi.mocked(runBootstrap).mockResolvedValue(createBootstrap())
-    vi.mocked(runRouting).mockResolvedValue(createRouting())
-    vi.mocked(runDedup).mockResolvedValue({shouldProceed: true, entity: {entityType: 'pr', entityNumber: 42}})
-    vi.mocked(runAcquireLock).mockResolvedValue({outcome: 's3-disabled'})
-    vi.mocked(runAcknowledge).mockResolvedValue({
-      repo: 'owner/repo',
-      eventType: 'issue_comment',
-      commentId: 99,
-      issueNumber: 42,
-      issueType: 'pr',
-      botLogin: 'fro-bot',
-    })
-    vi.mocked(runCacheRestore).mockResolvedValue({
-      cacheResult: {hit: false, key: 'cache-key', restoredPath: '', corrupted: false, source: 'cache'},
-      cacheStatus: 'miss',
-      serverHandle: {
-        url: 'http://127.0.0.1:4096',
-        shutdown: vi.fn(),
-      } as unknown as OpenCodeV2ServerHandle,
-    })
-    vi.mocked(runSessionPrep).mockResolvedValue({
-      recentSessions: [],
-      priorWorkContext: [],
-      attachmentResult: null,
-      normalizedWorkspace: '/workspace',
-      logicalKey: null,
-      continueSessionId: null,
-      isContinuation: false,
-      sessionTitle: null,
-    })
-    vi.mocked(runExecute).mockResolvedValue({
-      success: true,
-      exitCode: 0,
-      sessionId: 'ses_root',
-      error: null,
-      tokenUsage: null,
-      model: null,
-      cost: null,
-      prsCreated: [],
-      commitsCreated: [],
-      commentsPosted: 0,
-      llmError: null,
-      resolvedOutputMode: 'branch-pr',
-      outputModeMigration: {requested: 'omitted', resolved: 'branch-pr'},
-      observationGap: false,
-      recoveryBoundaryUnresolved: true,
-      executionDurationMs: 10,
-      ownershipLedger: {} as OwnershipLedger,
-    })
-    vi.mocked(runReleaseV2).mockResolvedValue({
-      drain: {expired: false, cancelledCount: 0, settledCount: 0, unknownCount: 0},
-      persistenceDeclineReason: undefined,
-    })
-    vi.mocked(runReviewReconciliation).mockResolvedValue({reconciled: false, reason: 'not-applicable'})
-    vi.mocked(runFinalizeWithResult).mockResolvedValue({exitCode: 0, deliveryKind: 'comment'})
-    vi.mocked(runCleanup).mockResolvedValue({quiescenceConfirmed: true, continuityUnverified: false})
-
-    // #when the run executes end to end
-    await run()
-
-    // #then the veto fires even though drain's own unknownCount was 0
-    expect(vi.mocked(runReviewReconciliation)).toHaveBeenCalledWith(
-      expect.objectContaining({knownExecutionVeto: true}),
-      expect.anything(),
-    )
-    expect(vi.mocked(runFinalizeWithResult)).toHaveBeenCalledWith(
-      expect.anything(),
-      expect.anything(),
-      expect.anything(),
-      expect.anything(),
-      expect.anything(),
-      expect.anything(),
-      expect.anything(),
-      expect.objectContaining({knownExecutionVeto: true}),
-    )
-  })
 
   it('a later cleanup-reported teardown failure (quiescence/continuity) is not attributed to this earlier veto', async () => {
     // #given knownExecutionVeto is false (both observationGap and ownershipUnresolved clean),

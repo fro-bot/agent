@@ -26,8 +26,7 @@ export async function listSessionsForDirectoryV2(
 
 /**
  * Root sessions in `directory` for retention: the unarchived ones AND the archived ones, each listed once. An archived
- * session (the context-overflow path archives the one it replaces) is out of every other listing by design, so it would
- * never age out; retention is the one reader that must see it. Both listings must succeed: pruning from half the
+ * session is out of every other listing by design, so it would never age out; retention is the one reader that must see it. Both listings must succeed: pruning from half the
  * sessions would count the other half as absent.
  */
 export async function listSessionsForPruningV2(

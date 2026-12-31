@@ -473,7 +473,6 @@ async function arrange(plan: RunPlan): Promise<void> {
     resolvedOutputMode: 'working-dir' as const,
     outputModeMigration: {requested: 'omitted' as const, resolved: 'working-dir' as const},
     observationGap: false,
-    recoveryBoundaryUnresolved: false,
     executionDurationMs: 10,
     ownershipLedger: ledger,
   }

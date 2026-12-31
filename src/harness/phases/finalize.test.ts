@@ -162,7 +162,6 @@ function createExecution(overrides: Partial<ExecutePhaseResult> = {}): ExecutePh
       resolved: 'branch-pr',
     },
     observationGap: false,
-    recoveryBoundaryUnresolved: false,
     executionDurationMs: 0,
     ...overrides,
   }
@@ -561,54 +560,6 @@ describe('runFinalize file-convention delivery', () => {
     expect(mocks.setFailed).toHaveBeenCalledWith(
       'The agent execution completed, but the response artifact was not found at the expected path, so no response was delivered.',
     )
-  })
-
-  it('marks a recovered overflow run in the job summary and keeps one response delivery', async () => {
-    // #given a successful execution recovered in a fresh session
-    const bootstrap = createBootstrap()
-    const routing = createRouting()
-    const execution = createExecution({
-      overflowRecovery: {recovered: true, archivedSessionId: 'archived-session-1', archiveSucceeded: true},
-    })
-    const metrics = createMetrics()
-    mocks.runResponsePost.mockResolvedValue({delivered: true, kind: 'review'})
-
-    // #when finalize runs
-    const exitCode = await runFinalize(
-      bootstrap,
-      routing,
-      cacheRestore,
-      execution,
-      metrics,
-      Date.now(),
-      createMockLogger(),
-    )
-
-    // #then the recovery marker is visible in the job summary and delivery remains singular
-    expect(exitCode).toBe(0)
-    expect(mocks.summaryAddRaw).toHaveBeenCalledWith(
-      '<p>Recovered from context overflow (fresh review session; archived archived-session-1)</p>\n',
-    )
-    expect(mocks.runResponsePost).toHaveBeenCalledTimes(1)
-  })
-
-  it('does not add an overflow recovery marker for a normal run', async () => {
-    // #given a normal successful execution
-    const bootstrap = createBootstrap()
-    const routing = createRouting()
-    const execution = createExecution()
-    const metrics = createMetrics()
-    mocks.runResponsePost.mockResolvedValue({delivered: true, kind: 'comment'})
-
-    // #when finalize runs
-    await runFinalize(bootstrap, routing, cacheRestore, execution, metrics, Date.now(), createMockLogger())
-
-    // #then the job summary has no overflow recovery marker
-    expect(
-      mocks.summaryAddRaw.mock.calls.some(
-        ([value]) => typeof value === 'string' && value.includes('Recovered from context overflow'),
-      ),
-    ).toBe(false)
   })
 
   it('uses a trusted comment instead of a review for a failed pull_request execution', async () => {

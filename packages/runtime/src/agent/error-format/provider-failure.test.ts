@@ -191,15 +191,6 @@ describe('classifyProviderFailure — terminal payload, structured', () => {
     expect(result).toMatchObject({kind: 'unclassified', evidence: 'none', stop: false})
   })
 
-  it('reports ContextOverflowError as context-overflow without stopping', () => {
-    // #given / #when
-    const result = classifyProviderFailure({source: 'terminal-payload', name: 'ContextOverflowError'})
-
-    // #then — recovery is surface policy, so the shared rule does not stop
-    expect(result).toMatchObject({kind: 'context-overflow', evidence: 'structured', stop: false})
-    expect(result.errorInfo.type).toBe('context_overflow')
-  })
-
   it('reports MessageAbortedError as aborted without stopping', () => {
     // #given / #when
     const result = classifyProviderFailure({
@@ -452,21 +443,6 @@ describe('classifyProviderFailure — terminal payload, generic ladder', () => {
 })
 
 describe('classifyProviderFailure — precedence', () => {
-  it('structured overflow beats usage-limit text', () => {
-    // #given
-    const signal = {
-      source: 'terminal-payload',
-      name: 'ContextOverflowError',
-      message: 'Usage limit reached. Enable usage from your available balance',
-    } as const
-
-    // #when
-    const result = classifyProviderFailure(signal)
-
-    // #then
-    expect(result).toMatchObject({kind: 'context-overflow', evidence: 'structured', stop: false})
-  })
-
   it('structured auth beats usage-limit text', () => {
     // #given / #when
     const result = classifyProviderFailure({
@@ -634,7 +610,6 @@ describe('classifyProviderFailure — classificationPath', () => {
 
   it.each([
     {label: 'ProviderAuthError', signal: {name: 'ProviderAuthError'}, expected: 'structured'},
-    {label: 'ContextOverflowError', signal: {name: 'ContextOverflowError'}, expected: 'structured'},
     {label: 'status 402', signal: {status: 402}, expected: 'structured'},
     {label: 'quota code', signal: {code: 'insufficient_quota'}, expected: 'structured'},
     {

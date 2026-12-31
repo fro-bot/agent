@@ -1,7 +1,7 @@
 ---
 title: Session archive is a V2 PATCH through the runtime remote client, not an SDK write
 date: 2026-08-03
-last_updated: 2026-12-21
+last_updated: 2026-12-31
 category: logic-errors
 module: agent-execution
 problem_type: logic_error
@@ -10,7 +10,7 @@ symptoms:
   - "Archiving by sending a `time: {archived}` object does nothing: the V2 route takes a boolean `archived` flag"
   - "A session read back from the server carries `time.archived`, a different shape from the write field"
   - "An archive request that needs an `as unknown as` cast to compile has the wrong request shape"
-  - "An unbounded archive request holds the run past its deadline when the server never answers"
+  - "An unbounded best-effort request holds the run past its deadline when the server never answers"
 root_cause: wrong_api
 resolution_type: code_fix
 severity: medium
@@ -27,7 +27,7 @@ tags:
 
 ## Problem
 
-Overflow recovery archives a session so the next run does not continue it. The archive is a write on one field, and the write shape differs from the read shape:
+Archiving a session is a write on one field, and the write shape differs from the read shape. The Action no longer archives anything (its [context-overflow restart](../best-practices/overflow-recovery-architecture-2026-08-03.md) was removed), but archived sessions still exist in saved databases, and listings and logical-key resolution skip them.
 
 - **Write:** `PATCH /api/session/{id}` with body `{archived: true}`. The server handler calls `session.archive` (or `session.unarchive` for `false`).
 - **Read:** the session carries `time.archived`, a timestamp. `listSessionsV2` and the storage mappers (`search-v2.ts`, `storage-mappers-v2.ts` under `packages/runtime/src/session/`) read it and skip archived sessions.
@@ -53,33 +53,23 @@ const update = client.updateSession as unknown as (options: {
 
 ## Solution
 
-Archive through the runtime's own remote V2 client. `updateSession` in `packages/runtime/src/agent/remote-client-action-v2.ts` sends the `PATCH` and returns a `Result`:
+Send the write shape the route takes, through the runtime's own remote V2 client (`packages/runtime/src/agent/remote-client-action-v2.ts`), which returns a `Result`. Its `updateSession` carries only a title now; an archive caller would add `archived?: boolean` to its input and body:
 
 ```ts
-updateSession: async ({sessionId, title, archived, signal}) =>
+updateSession: async ({sessionId, title, signal}) =>
   sendNoContent({
     method: 'PATCH',
     path: sessionPath(sessionId), // `/api/session/${encodeURIComponent(sessionId)}`
-    body: {...(title === undefined ? {} : {title}), ...(archived === undefined ? {} : {archived})},
+    body: title === undefined ? {} : {title},
     ...(signal === undefined ? {} : {signal}),
   }),
 ```
 
-The caller is the `archive` method of `createExecutionBackendV2` in `src/harness/phases/execute-v2.ts`. The backend builds its client with `createActionClientV2(serverHandle)` and calls:
-
-```ts
-client.updateSession({sessionId, archived: true, signal: controller.signal})
-```
-
-The archive is best-effort and bounded:
-
-- `ARCHIVE_TIMEOUT_MS` (10 s) races the request, and an `AbortController` aborts a client that honors the signal.
-- A timeout, an error `Result` or a thrown error logs a warning and returns `false`. `archive` never throws.
-- A session left unarchived is re-continued next run, so a failed archive degrades recovery and does not fail the run.
+A best-effort side request made after the execution deadline needs its own bound: race it against a timer, abort it, and never let it throw.
 
 ## Why This Works
 
-The request body is typed by `updateSession`'s input (`{sessionId, title?, archived?, signal?}`), so a wrong shape fails type checking instead of needing a cast. The `PATCH` carries only the fields the caller set, and the server turns `archived: true` into an archive event that the read side later reports as `time.archived`. The write flag and the read timestamp describe one fact in two shapes.
+The request body is typed by `updateSession`'s input, so a wrong shape fails type checking instead of needing a cast. The `PATCH` carries only the fields the caller set, and the server turns `archived: true` into an archive event that the read side later reports as `time.archived`. The write flag and the read timestamp describe one fact in two shapes.
 
 ## Prevention
 
@@ -91,5 +81,4 @@ The request body is typed by `updateSession`'s input (`{sessionId, title?, archi
 ## Related Issues
 
 - fro-bot/agent#1311 / PR #1313: the overflow-recovery work that needed a session-archive primitive.
-- See also: [Overflow-recovery architecture](../best-practices/overflow-recovery-architecture-2026-08-03.md), where the archive step runs.
-- `docs/wiki/Session Persistence.md`, "Archiving and Overflow Recovery": the same path described for readers.
+- See also: [Why the Action has no context-overflow restart](../best-practices/overflow-recovery-architecture-2026-08-03.md).

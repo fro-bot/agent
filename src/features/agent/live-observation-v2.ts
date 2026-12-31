@@ -40,9 +40,6 @@ export type AgentResultV2 = AgentResult & {
   readonly liveObservation?: LiveObservationV2
   /** An attempt's prompt POST failed after it may have been sent; see `AttemptResultV2.sendUncertain`. */
   readonly sendUncertain?: boolean
-  /**
-   * The session trees whose usage this invocation accounts for, to be read once at release: one per attempt (an overflow
-   * restart adds the replacement's). Absent when no session was started.
-   */
-  readonly usageSources?: readonly UsageSource[]
+  /** The session tree whose usage this invocation accounts for, to be read once at release. Absent when no session was started. */
+  readonly usageSource?: UsageSource
 }

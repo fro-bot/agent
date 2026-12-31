@@ -79,7 +79,7 @@ export interface ActivityTrackerV2 {
    * a terminal. A REST read that began under one revision and ends under another is stale and is discarded.
    */
   rootRevision: number
-  /** A terminal provider failure (the shared rule's `stop`, or context overflow). First one wins. */
+  /** A terminal provider failure (the shared rule's `stop`). First one wins. */
   terminalProviderError?: ErrorInfo
   /** The first generic (non-terminal) failure. Dropped when a terminal one arrives. */
   genericError?: ErrorInfo
@@ -878,9 +878,8 @@ export interface EventStreamResult {
 
 /**
  * A recorded failure plus the Action's settlement decision. `terminal` failures settle on first observation (no
- * poll grace cycles, no retry): the shared rule's `stop`, plus a structured `context-overflow`, which the Action treats
- * as terminal so `recoverFromContextOverflow` (gated on `llmError.type === 'context_overflow'`) still fires. A
- * label-only result (hint or message evidence, or no evidence) is not terminal and waits.
+ * poll grace cycles, no retry): the shared rule's `stop`. A label-only result (hint or message evidence, or no
+ * evidence) is not terminal and waits.
  */
 export interface ObservedActivityError {
   readonly error: ErrorInfo
@@ -889,8 +888,7 @@ export interface ObservedActivityError {
 
 /** The one place the Action turns a shared classification into a settlement decision. */
 export function observeClassification(classification: ProviderFailureClassification): ObservedActivityError {
-  const overflow = classification.kind === 'context-overflow' && classification.evidence === 'structured'
-  return {error: classification.errorInfo, terminal: classification.stop || overflow}
+  return {error: classification.errorInfo, terminal: classification.stop}
 }
 
 /**

@@ -392,8 +392,6 @@ export interface ExecutionConfig {
   readonly timeoutMs: number
   readonly continueSessionId?: string
   readonly sessionTitle?: string
-  /** Whether the agent can directly affect external GitHub state during execution. */
-  readonly credentialProvisioned?: boolean
 }
 
 export interface EnsureOpenCodeResult {
