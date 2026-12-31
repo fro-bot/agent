@@ -5,7 +5,7 @@
  * (`startOpenCodeV2Server`). This module adds what only the workspace needs:
  *
  * - the child runs as the unprivileged agent identity with an environment built from an allowlist;
- * - each run has its own database directory, key files and loopback port, and its server's working directory is the
+ * - each run has its own database directory, key files, `gh` login and loopback port, and its server's working directory is the
  *   run's repository checkout. A repository has at most one server at a time, and no server exists without a run;
  * - a server is offered to the proxy only after the plugin, permission and credential gates have passed, and one that
  *   fails a gate never serves (opencode-credentials-v2.ts, fro-bot/agent#1992);
@@ -26,8 +26,14 @@
 
 import type {OpenCodeV2ServerHandle, Logger as RuntimeLogger} from '@fro-bot/runtime/workspace-v2'
 import type {DatabaseStore} from './database-store.js'
-import type {CredentialResult, PreparedKeyFiles, ProviderKeyEntry, SpawnConfig} from './opencode-credentials-v2.js'
-import type {Logger, RunTarget, StartRunRequest, StartRunResult, StopRunResult} from './types.js'
+import type {
+  CredentialResult,
+  PreparedGithubLogin,
+  PreparedKeyFiles,
+  ProviderKeyEntry,
+  SpawnConfig,
+} from './opencode-credentials-v2.js'
+import type {GithubLogin, Logger, RunTarget, StartRunRequest, StartRunResult, StopRunResult} from './types.js'
 import {chmod, mkdir, mkdtemp, chown as nodeChown, readdir, rm, rmdir, stat, unlink} from 'node:fs/promises'
 import path from 'node:path'
 import process from 'node:process'
@@ -65,6 +71,7 @@ import {
 import {
   modelProviderId,
   parseAuthBlob,
+  prepareGithubLogin,
   prepareKeyFiles,
   spawnConfigFromMergedConfig,
   verifyCredentialGate,
@@ -140,6 +147,8 @@ export function buildOpencodeV2Env(parentEnv: NodeJS.ProcessEnv, databasePath: s
     OPENCODE_DB: databasePath,
     // The egress allowlist blocks models.opencode.ai (403); the bundled snapshot is the floor, so the fetch is noise.
     OPENCODE_DISABLE_MODELS_FETCH: '1',
+    // `gh` sends telemetry unless told not to.
+    GH_TELEMETRY: 'false',
   }
 
   for (const name of PROXY_ENV_NAMES) copyEnvIfSet(parentEnv, env, name)
@@ -230,6 +239,8 @@ export interface OpencodeRunsV2Deps {
   readonly readAuthBlob: () => string | null
   /** Writes the key files of one server start. Default: `prepareKeyFiles()`. */
   readonly prepareKeyFiles: (entries: readonly ProviderKeyEntry[]) => Promise<CredentialResult<PreparedKeyFiles>>
+  /** Writes the `gh` login of one server start that was given one. Default: `prepareGithubLogin()`. */
+  readonly prepareGithubLogin: (github: GithubLogin) => Promise<CredentialResult<PreparedGithubLogin>>
   /**
    * The model and the inline-authenticated providers the NEXT server will see. Called once per start, after the server
    * is up, because the file is agent-writable and a later server may load a different one. May throw for an unreadable
@@ -303,6 +314,8 @@ interface Run {
   readonly directory: string
   /** The start said a database was uploaded for it. */
   readonly expectsDatabase: boolean
+  /** What the run's `gh` and `git` log in as. */
+  readonly github: GithubLogin | undefined
   /** Aborted by a stop: it cancels a start in flight and the gates. */
   readonly abort: AbortController
   /** `unconfirmed`: the process may still be alive, so the repository stays held. */
@@ -426,6 +439,7 @@ export function createOpencodeRunsV2(options: OpencodeRunsV2Options): OpencodeRu
     readAuthBlob = () => readOptionalSecretBlob(authFilePath(parentEnv)),
     readSpawnConfig = () => readSpawnConfigFromFile(),
     prepareKeyFiles: prepareKeys = async (entries: readonly ProviderKeyEntry[]) => prepareKeyFiles({entries, logger}),
+    prepareGithubLogin: prepareLogin = async (github: GithubLogin) => prepareGithubLogin({github, logger}),
     resolveBundledSkillsDirs = async (skillsLogger: RuntimeLogger) =>
       resolveSystematicSkillsDirsV2(AGENT_XDG_CACHE_HOME, DEFAULT_SYSTEMATIC_VERSION, skillsLogger),
   } = options.deps ?? {}
@@ -628,6 +642,19 @@ export function createOpencodeRunsV2(options: OpencodeRunsV2Options): OpencodeRu
         return await abandon({ok: false, error: 'prepare-failed'})
       }
       removeKeys = keys.data.remove
+      let github: PreparedGithubLogin | undefined
+      if (run.github !== undefined) {
+        const prepared = await prepareLogin(run.github)
+        if (!prepared.success) {
+          logger.error('opencode-server-v2: cannot write the gh login', {...context, message: prepared.error.message})
+          return await abandon({ok: false, error: 'prepare-failed'})
+        }
+        github = prepared.data
+        // Goes with the key files: at a stop, when the server dies, and in the boot sweep.
+        removeKeys = async () => {
+          await Promise.all([keys.data.remove(), prepared.data.remove()])
+        }
+      }
       if (keyEntries.length > 0) {
         logger.info('opencode-server-v2: provider credentials provisioned', {
           providers: Object.keys(keys.data.keyFiles),
@@ -655,7 +682,11 @@ export function createOpencodeRunsV2(options: OpencodeRunsV2Options): OpencodeRu
             // The plugin stays off in the workspace; the spawn writes the launcher variable that says so.
             tracingHost: WORKSPACE_TRACING_HOST,
             config: configWithKeyFiles(config, keys.data.keyFiles),
-            env: buildOpencodeV2Env(parentEnv, databasePath),
+            env: {
+              ...buildOpencodeV2Env(parentEnv, databasePath),
+              ...(github === undefined ? {} : {GH_CONFIG_DIR: github.configDir}),
+            },
+            gitConfig: github?.gitConfig,
             // The guard for the agent's `opencode` command (#2369) goes in the root-owned base directory
             // (`<base>/run-x/opencode.db`), which the agent can traverse but not write.
             cliShimParentDirectory: path.dirname(path.dirname(databasePath)),
@@ -838,7 +869,7 @@ export function createOpencodeRunsV2(options: OpencodeRunsV2Options): OpencodeRu
     return closed ? {...result, shuttingDown: true} : result
   }
 
-  const start = async ({owner, repo, runId, database}: StartRunRequest): Promise<StartRunResult> => {
+  const start = async ({owner, repo, runId, database, github}: StartRunRequest): Promise<StartRunResult> => {
     if (closed) return {ok: false, error: 'shutting-down'}
     if (boot === undefined) return {ok: false, error: 'not-ready'}
     const repository = `${owner}/${repo}`
@@ -867,6 +898,7 @@ export function createOpencodeRunsV2(options: OpencodeRunsV2Options): OpencodeRu
       directory: path.join(rootDir, owner, repo),
       abort: new AbortController(),
       expectsDatabase: database === true,
+      github,
       phase: 'starting',
       keep: false,
     }
