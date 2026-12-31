@@ -861,6 +861,7 @@ sudo security add-trusted-cert -d -r trustRoot \
 The mitmproxy addon at `deploy/mitmproxy/allowlist.py` enforces a static allowlist of permitted outbound hosts. Changes require restarting the mitmproxy container. The allowlist covers:
 
 - GitHub API + raw content
+- GitHub Actions logs and artifacts, from the storage hosts GitHub publishes in `https://api.github.com/meta` (`domains.actions`). If a log download is refused with a 403, compare the list
 - npm registry
 - Discord API + gateway
 - LLM providers (Anthropic, OpenAI, Google)
