@@ -78,10 +78,13 @@ interface ApprovalSubject {
   readonly patterns: readonly string[]
 }
 
-/** The patterns a request names, when it is neither a command nor a file. */
+/** The patterns a request names, when it is neither a command nor a file. Each is cleaned first: an empty one adds nothing. */
 function targetOf(request: ApprovalSubject): string | undefined {
   if (request.command !== undefined || request.filepath !== undefined) return undefined
-  return request.patterns.filter(pattern => pattern !== '').join(', ')
+  return request.patterns
+    .map(convertControlCharacters)
+    .filter(pattern => pattern.trim() !== '')
+    .join(', ')
 }
 
 /** What the dashboard is sent about a request beside its kind: each value bounded, and only what there is to show. */
@@ -103,8 +106,7 @@ export function approvalDetail(
  * card would clamp the Action but the dashboard is sent its detail whole; or `none`.
  */
 export function approvableBy(request: ApprovalSubject & {readonly title: string}): 'any' | 'dashboard' | 'none' {
-  if (isRequestDetailTruncated(request)) return 'none'
+  if (isRequestDetailTruncated(request) || isApprovalDetailTruncated(targetOf(request))) return 'none'
   if (request.title.length <= APPROVAL_CARD_ACTION_MAX_LENGTH) return 'any'
-  if (isApprovalDetailTruncated(targetOf(request))) return 'none'
   return Object.keys(approvalDetail(request)).length > 0 ? 'dashboard' : 'none'
 }

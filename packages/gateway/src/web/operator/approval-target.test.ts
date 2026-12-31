@@ -162,6 +162,7 @@ describe('what a request is for, on the web', () => {
   it.each([
     ['one URL past the cap', [urlOfLength(APPROVAL_DETAIL_MAX_LENGTH + 1)]],
     ['several patterns past it together, the first too long for the card', [urlOfLength(3_000), urlOfLength(3_000)]],
+    ['several patterns past it together, the first short', ['ok', urlOfLength(APPROVAL_DETAIL_MAX_LENGTH)]],
   ])('cuts %s and takes only a reject', async (_name, resources) => {
     const raised = raise(ask('webfetch', resources))
     expectShown(raised, 'webfetch', {target: resources.join(', ').slice(0, APPROVAL_DETAIL_MAX_LENGTH)})
@@ -170,9 +171,24 @@ describe('what a request is for, on the web', () => {
     expect(await raised.decide('reject')).toBe(200)
   })
 
-  it('takes only a reject for a long request with nothing to show', async () => {
-    // #given a pattern that is all control characters: the card's Action is long, the dashboard is sent nothing
-    const raised = raise(ask('webfetch', ['\u0007'.repeat(2_000)]))
+  it('names every pattern on the Discord card, and leaves approving to the dashboard when they do not all fit', async () => {
+    // #given two requests whose first pattern alone would fit the card
+    const short = ask('skill', ['review', '', 'deploy'])
+    const long = ask('webfetch', ['ok', urlOfLength(2_000)])
+
+    // #then the card shows both patterns of the first, and offers no approve for the second
+    expect(short.title).toBe('skill: review, deploy')
+    expect(approvalCardRejectOnly(short)).toBe(false)
+    expect(approvalCardRejectOnly(long)).toBe(true)
+    expect(await raise(long).decide('once')).toBe(200)
+  })
+
+  it.each([
+    ['one pattern', ['\u0007'.repeat(2_000)]],
+    ['several patterns', ['\u0007'.repeat(2_000), '\u0007']],
+  ])('takes only a reject for a long request with nothing to show: %s', async (_name, resources) => {
+    // #given patterns that are all control characters: the card's Action is long, the dashboard is sent nothing
+    const raised = raise(ask('webfetch', resources))
 
     // #then
     expectShown(raised, 'webfetch', {})
