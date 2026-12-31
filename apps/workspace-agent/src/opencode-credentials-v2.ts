@@ -210,8 +210,9 @@ export interface PrepareGithubLoginOptions extends Omit<PrepareKeyFilesOptions, 
 }
 
 /**
- * Writes a `gh` config directory holding the login, beside the key files, so the boot sweep covers it too. `hosts.yml`
- * is all `gh` needs, and it does not write there: it never could, as the directory is root's.
+ * Writes a `gh` config directory holding the login, beside the key files, so the boot sweep covers it too. The
+ * `version` in `config.yml` is required: without it `gh` migrates the config on every command, cannot write to root's
+ * directory, and fails.
  */
 export async function prepareGithubLogin(
   options: PrepareGithubLoginOptions,
@@ -231,10 +232,12 @@ export async function prepareGithubLogin(
     configDir = await makeRunDirectory(baseDir)
     const account = {oauth_token: token}
     const hosts = {[host]: {...account, user: login, git_protocol: 'https', users: {[login]: account}}}
-    const file = path.join(configDir, 'hosts.yml')
     // JSON is YAML, and needs no escaping rules of our own.
-    await writeFile(file, JSON.stringify(hosts), {mode: 0o400, flag: 'wx'})
-    await chown(file, uid, gid)
+    for (const [name, content] of Object.entries({'config.yml': {version: '1'}, 'hosts.yml': hosts})) {
+      const file = path.join(configDir, name)
+      await writeFile(file, JSON.stringify(content), {mode: 0o400, flag: 'wx'})
+      await chown(file, uid, gid)
+    }
     const gitConfig = [
       ...ghCredentialHelperGitConfig(`https://${host}`),
       {key: 'user.name', value: login},

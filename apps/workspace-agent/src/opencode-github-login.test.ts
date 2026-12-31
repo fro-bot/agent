@@ -77,8 +77,14 @@ describe('prepareGithubLogin', () => {
     const login = await prepare()
 
     // #then
-    expect(readdirSync(login.configDir)).toEqual(['hosts.yml'])
-    expect(statSync(path.join(login.configDir, 'hosts.yml')).mode & 0o777).toBe(0o400)
+    expect(readdirSync(login.configDir).sort()).toEqual(['config.yml', 'hosts.yml'])
+    for (const name of readdirSync(login.configDir)) {
+      expect(statSync(path.join(login.configDir, name)).mode & 0o777).toBe(0o400)
+    }
+    // Without the version, the `gh` in the workspace image (2.97) tries to migrate a directory it cannot write and
+    // fails every command. A newer `gh` here does not show it, so it is pinned by content.
+    const config = readFileSync(path.join(login.configDir, 'config.yml'), 'utf8')
+    expect(JSON.parse(config)).toEqual({version: '1'})
     expect(statSync(login.configDir).mode & 0o777).toBe(0o711)
     // The token is in the file `gh` reads and in nothing handed to the server's environment.
     expect(readFileSync(path.join(login.configDir, 'hosts.yml'), 'utf8')).toContain(GITHUB.token)
@@ -101,10 +107,11 @@ describe('prepareGithubLogin', () => {
     await new Promise<void>(resolve => api.listen(socket, resolve))
     const login = await prepare()
     try {
-      // Test-only setting, then the directory is closed to writes as the root-owned one is to the agent.
-      await writeFile(path.join(login.configDir, 'config.yml'), JSON.stringify({http_unix_socket: socket}), {
-        mode: 0o400,
-      })
+      // Adds a test-only setting, then closes the directory to writes as the root-owned one is to the agent.
+      const config = path.join(login.configDir, 'config.yml')
+      await chmod(config, 0o600)
+      await writeFile(config, JSON.stringify({version: '1', http_unix_socket: socket}))
+      await chmod(config, 0o400)
       await chmod(login.configDir, 0o500)
 
       // #when
