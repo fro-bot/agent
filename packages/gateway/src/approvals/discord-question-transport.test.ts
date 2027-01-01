@@ -66,6 +66,7 @@ function question(overrides: Partial<QuestionInfo> = {}): QuestionInfo {
 
 function setup(
   options: {
+    readonly sendCard?: ReplySink['sendCard']
     readonly sendError?: unknown
     readonly operatorOrigin?: string | undefined
     readonly editError?: unknown
@@ -95,6 +96,7 @@ function setup(
       sendMessage(fakeThread, payload, logger),
     ),
     markVisibleOutputPending: vi.fn(() => settlePending),
+    ...(options.sendCard === undefined ? {} : {sendCard: options.sendCard}),
   } as unknown as ReplySink & {readonly send: ReturnType<typeof vi.fn>}
 
   const hook = createDiscordQuestionOnRegistered({
@@ -235,6 +237,22 @@ describe('native prompt', () => {
 // ---------------------------------------------------------------------------
 // Web fallback
 // ---------------------------------------------------------------------------
+
+describe('a run whose cards mention somebody', () => {
+  it('posts the question through sendCard', async () => {
+    // #given
+    const sendCard = vi.fn(async () => ({success: false, error: new Error('no')}))
+    const {ask, replySink} = setup({sendCard})
+
+    // #when
+    ask([question()])
+    await flush()
+
+    // #then
+    expect(sendCard).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({embeds: ANY_ARRAY}))
+    expect(replySink.send).not.toHaveBeenCalled()
+  })
+})
 
 describe('web fallback notice', () => {
   const cases: readonly {

@@ -278,6 +278,11 @@ export interface ReplySink {
    * Used in the approval `onPending` closure (`:476`, `:493` in `run.ts`).
    */
   readonly markVisibleOutputPending: () => (delivered: boolean) => void
+  /**
+   * Posts a message that asks for a person, an approval or a question, and mentions them. Present on a scheduled run
+   * only; absent, such a message is an ordinary `send` to the thread.
+   */
+  readonly sendCard?: (options: Parameters<ReplySink['send']>[1]) => Promise<unknown>
 
   // ── Acks and failure notes (maps to sendMessage via io.ts) ────────────────
 

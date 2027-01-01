@@ -55,7 +55,7 @@ import {createPermissionCoordinator} from '../approvals/coordinator.js'
 import {createDiscordApprovalOnPending} from '../approvals/discord-transport.js'
 import {createQuestionCoordinator} from '../approvals/question-coordinator.js'
 import {createRunGrants, scopeAlwaysToRun} from '../approvals/run-grants.js'
-import {sendMessage} from '../discord/io.js'
+import {notifyUser, sendMessage, type MessageContentOptions} from '../discord/io.js'
 import {loadTurn, messageExtras} from '../discord/message-files.js'
 import {setRunReaction} from '../discord/reactions.js'
 import {buildRecoverEntryButton} from '../discord/recover-checkout-button.js'
@@ -3096,6 +3096,8 @@ export interface ThreadTurn {
   readonly guildId: string | undefined
   readonly persistOperatorPrompt?: boolean
   readonly existingThread: AnyThreadChannel | null
+  /** Whom approvals and questions of this turn mention: the owner of a scheduled run. */
+  readonly askUserId?: string
   /** Creates the turn's thread under `name`. Called only when there is no `existingThread`. */
   readonly openThread: (name: string) => Promise<AnyThreadChannel>
   /**
@@ -3135,6 +3137,7 @@ export function createThreadRequest(turn: ThreadTurn, deps: RunMentionDeps): Lau
   // and no-op everything else. After threadFactory runs, real sinks take over.
   let realStatusSink: StatusSink | null = null
   let realReplySink: ReplySink | null = null
+  const {askUserId} = turn
   let setThreadTitle: ((title: string) => void) | null = null
   let openedThreadId: string | undefined
 
@@ -3190,6 +3193,14 @@ export function createThreadRequest(turn: ThreadTurn, deps: RunMentionDeps): Lau
         /* no-op settle handle — thread not yet created */
       }
     },
+    ...(askUserId === undefined
+      ? {}
+      : {
+          sendCard: async (options: MessageContentOptions) => {
+            if (options.content !== undefined && options.embeds === undefined) web?.notice(options.content)
+            return realReplySink?.sendCard?.(options)
+          },
+        }),
   }
 
   // Called by the engine at admission, before the run record. The engine never imports Discord types.
@@ -3246,6 +3257,9 @@ export function createThreadRequest(turn: ThreadTurn, deps: RunMentionDeps): Lau
       hasVisibleOutput: () => streamSink.hasVisibleOutput(),
       markVisibleOutputSent: () => streamSink.markVisibleOutputSent(),
       markVisibleOutputPending: () => streamSink.markVisibleOutputPending(),
+      ...(askUserId === undefined
+        ? {}
+        : {sendCard: async (options: MessageContentOptions) => notifyUser(rawThread, askUserId, options, logger)}),
     }
 
     return {ok: true, threadId: rawThread.id}

@@ -524,3 +524,19 @@ describe('createDiscordApprovalOnPending — delivery failure of a request that 
     expect(approvalRegistry.rejectUndeliverable).toHaveBeenCalledWith(request.requestID, expect.any(Symbol))
   })
 })
+
+describe('createDiscordApprovalOnPending — a run whose cards mention somebody', () => {
+  it('posts the card through sendCard, and the waiting status as an ordinary message', async () => {
+    // #given
+    const replySink = makeReplySink()
+    const sendCard = vi.fn(async () => ({success: true, data: {id: 'msg_card'}}))
+    const onPending = createDiscordApprovalOnPending(makeDeps({replySink: {...replySink, sendCard}}))
+
+    // #when
+    onPending(makeRequest())
+
+    // #then
+    expect(sendCard).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({embeds: expect.any(Array) as unknown}))
+    expect(replySink.sentCalls.map(call => call.options.embeds)).toEqual([undefined])
+  })
+})

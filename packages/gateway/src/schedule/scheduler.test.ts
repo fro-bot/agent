@@ -1,8 +1,8 @@
 import type {RunState} from '@fro-bot/runtime'
-import type {Message} from 'discord.js'
 import type {RunMentionDeps} from '../execute/run.js'
 import type {Schedule, StoredSchedule} from './store.js'
 
+import {DiscordAPIError, type Message} from 'discord.js'
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest'
 /* eslint-disable perfectionist/sort-imports -- ./test-helpers.js must import before any real module
    it mocks, to register vi.mock() side effects before those modules are evaluated */
@@ -127,11 +127,14 @@ async function setup(
     return {roles: {cache: {has: (id: string) => has && id === role}}, permissions: {has: () => has}}
   })
   const channelSent: string[] = []
+  const channelNotified: {content: string; users: readonly string[]}[] = []
   const channel = await discord.client.channels.fetch(CHANNEL_ID)
   Object.assign(channel as object, {
     guild: {members: {fetch: fetchMember}},
-    send: async ({content}: {content: string}) => {
+    isSendable: () => true,
+    send: async ({content, allowedMentions}: {content: string; allowedMentions?: {users?: readonly string[]}}) => {
       channelSent.push(content)
+      if (allowedMentions?.users !== undefined) channelNotified.push({content, users: allowedMentions.users})
     },
   })
   discord.fetch.mockClear()
@@ -241,6 +244,11 @@ async function setup(
     member,
     fetchMember,
     channelSent,
+    /** Every message that could notify somebody, and where it went. */
+    notifications: () => [
+      ...channelNotified.map(message => ({...message, where: 'channel'})),
+      ...[...discord.threads.values()].flatMap(thread => thread.notified.map(m => ({...m, where: thread.id}))),
+    ],
     binding,
     bindingsStore,
     readyz,
@@ -292,8 +300,9 @@ describe('a due schedule', () => {
     expect(t.saved().nextRunAt).toBe(START + DAY)
     expect(t.turns[0]?.sessionId).toBe(`ses_discord_${thread?.id}`)
     expect(t.turns[0]?.title).toBe(thread?.name)
-    // The first run has nothing to be told.
-    expect(t.turns[0]?.context).toBeNull()
+    // The first run has no earlier runs to be told of, and is told when to mention its owner.
+    expect(t.turns[0]?.context).toContain('Write <@222> in it only if')
+    expect(t.turns[0]?.context).not.toContain('Earlier runs')
   })
 
   it('claims the run before it opens the thread', async () => {
@@ -596,7 +605,10 @@ describe('after a restart', () => {
   it('starts a run that was claimed and never launched, once', async () => {
     // #given: the process died between the claim and the launch
     const t = await setup()
-    await t.add({claim: {runId: 'claimed', plannedAt: START, answer: null, continued: false}, nextRunAt: START + DAY})
+    await t.add({
+      claim: {runId: 'claimed', plannedAt: START, answer: null, needsOwner: false, continued: false},
+      nextRunAt: START + DAY,
+    })
     const next = t.boot()
 
     // #when
@@ -855,7 +867,10 @@ describe('a run that has to wait', () => {
   it('counts a run that began before a long outage as failed, and goes on', async () => {
     // #given: a record that says the run is working, which nothing will close
     const t = await setup()
-    await t.add({claim: {runId: 'old', plannedAt: START - DAY, answer: null, continued: false}, nextRunAt: START})
+    await t.add({
+      claim: {runId: 'old', plannedAt: START - DAY, answer: null, needsOwner: false, continued: false},
+      nextRunAt: START,
+    })
     const stale = new Date(Date.now() - 2 * HOUR).toISOString()
     const created = await t.actual.createRun(
       t.deps.coordinationConfig,
@@ -944,7 +959,7 @@ describe('a read that never answers', () => {
     // #given: the run record of the first cannot be read
     const spy = shorten(60_000)
     const t = await setup()
-    await t.add({claim: {runId: 'stuck', plannedAt: START, answer: null, continued: false}})
+    await t.add({claim: {runId: 'stuck', plannedAt: START, answer: null, needsOwner: false, continued: false}})
     await t.add({id: 'two'})
     const asked: string[] = []
     t.runs.onBefore('getObject', async key => {
@@ -1167,7 +1182,7 @@ describe('who may, and where', () => {
     expect(t.saved().state).toEqual({status: 'paused', reason: 'owner-not-allowed'})
     expect(t.threads()).toEqual([])
     expect(t.channelSent).toEqual([
-      'Paused the scheduled task "check the open pull requests": marcus may no longer start tasks here.',
+      '<@222> Paused the scheduled task "check the open pull requests": marcus may no longer start tasks here.',
     ])
     expect(t.fetchMember).toHaveBeenCalledWith({user: '222', force: true})
   })
@@ -1223,7 +1238,7 @@ describe('who may, and where', () => {
     // #then
     expect(t.saved().state).toEqual({status: 'paused', reason: 'binding-changed'})
     expect(t.channelSent).toEqual([
-      'Paused the scheduled task "check the open pull requests": this channel is no longer bound to acme/widget.',
+      '<@222> Paused the scheduled task "check the open pull requests": this channel is no longer bound to acme/widget.',
     ])
     expect(t.threads()).toEqual([])
   })
@@ -1233,7 +1248,7 @@ describe('a paused schedule', () => {
   it('does not start a run it still owes', async () => {
     // #given: claimed, never launched, and paused since
     const t = await setup()
-    const claim = {runId: 'claimed', plannedAt: START, answer: null, continued: false}
+    const claim = {runId: 'claimed', plannedAt: START, answer: null, needsOwner: false, continued: false}
     await t.add({claim, state: {status: 'paused', reason: 'operator'}})
 
     // #when
@@ -1563,5 +1578,251 @@ describe('the scheduler', () => {
 
     // #then
     expect(t.records.calls).toEqual([])
+  })
+})
+
+describe('telling the owner', () => {
+  const NEEDS = '<@222> pull request 14 waits for your review'
+  const ran = async (answer: string) => {
+    const t = await setup()
+    await t.add()
+    await t.scheduler.tick()
+    await t.started(1)
+    t.turns[0]?.finish(answer)
+    await t.over(t.deps)
+    return t
+  }
+
+  it('notifies once after an answer that mentions the owner, also after a restart', async () => {
+    // #given
+    const t = await ran(NEEDS)
+    expect(t.notifications()).toEqual([])
+
+    // #when
+    await t.scheduler.tick()
+    await t.scheduler.tick()
+    const next = t.boot()
+    await next.scheduler.tick()
+
+    // #then
+    expect(t.notifications()).toEqual([
+      {
+        content: '<@222> The scheduled task "check the open pull requests" needs you.',
+        users: ['222'],
+        where: t.threads()[0]?.id,
+      },
+    ])
+  })
+
+  it('still notifies when the gateway restarts before the run is settled', async () => {
+    // #given
+    const t = await ran(NEEDS)
+
+    // #when
+    const next = t.boot()
+    await next.scheduler.tick()
+
+    // #then
+    expect(t.notifications()).toHaveLength(1)
+  })
+
+  it.each([
+    ['somebody else, everyone and a role', '<@999> @everyone <@&222> look'],
+    ['nobody', 'there is nothing to do'],
+  ])('notifies nobody for an answer that mentions %s', async (_what, answer) => {
+    // #given
+    const t = await ran(answer)
+
+    // #when
+    await t.scheduler.tick()
+
+    // #then
+    expect(t.saved().runs).toMatchObject([{outcome: 'completed'}])
+    expect(t.notifications()).toEqual([])
+  })
+
+  it('notifies for a mention in an earlier message of the run than the last', async () => {
+    // #given: the report, then a short closing line
+    const t = await ran(`${NEEDS}\n\nThat is all for today.`)
+
+    // #when
+    await t.scheduler.tick()
+
+    // #then
+    expect(t.notifications()).toHaveLength(1)
+  })
+
+  it('says in the thread that a run failed', async () => {
+    // #given
+    const t = await setup()
+    await t.add()
+    await t.scheduler.tick()
+    await t.started(1)
+    t.turns[0]?.fail()
+    await t.over(t.deps)
+
+    // #when
+    await t.scheduler.tick()
+    await t.scheduler.tick()
+
+    // #then
+    expect(t.notifications()).toEqual([
+      {
+        content: '<@222> This run of the scheduled task "check the open pull requests" failed.',
+        users: ['222'],
+        where: t.threads()[0]?.id,
+      },
+    ])
+  })
+
+  it('says in the channel that a run could not be started when there is no thread', async () => {
+    // #given
+    const t = await setup()
+    await t.add()
+    t.discord.create.mockRejectedValueOnce(new Error('Missing Permissions'))
+
+    // #when
+    await t.scheduler.tick()
+    await t.scheduler.tick()
+    await t.scheduler.tick()
+
+    // #then
+    expect(t.notifications()).toEqual([
+      {
+        content: '<@222> Could not start the scheduled task "check the open pull requests".',
+        users: ['222'],
+        where: 'channel',
+      },
+    ])
+  })
+
+  it('notifies once for a run interrupted by a restart, and not after another one', async () => {
+    // #given: the run is working when the process is replaced
+    const t = await setup()
+    await t.add()
+    await t.scheduler.tick()
+    await t.started(1)
+    const [run] = t.runRecords()
+    const [, object] = [...t.runs.objects].find(([key]) => key.includes('/runs/')) as [string, {etag: string}]
+    const interrupted = await t.actual.transitionRun(
+      t.deps.coordinationConfig,
+      'discord-gateway',
+      'acme/widget',
+      run?.run_id as string,
+      'FAILED',
+      object.etag,
+      {debug: () => {}},
+    )
+    expect(interrupted.success).toBe(true)
+
+    // #when
+    await t.boot().scheduler.tick()
+    await t.boot().scheduler.tick()
+
+    // #then
+    expect(t.notifications()).toHaveLength(1)
+    expect(t.notifications()[0]?.content).toContain('failed')
+  })
+
+  it('notifies nobody of a cancelled or a skipped run', async () => {
+    // #given: a run that waits in the line, cancelled there, and a skip while another is going
+    const t = await setup({cap: 1})
+    await t.add()
+    await t.add({id: 'two', nextRunAt: START + HOUR})
+    await t.scheduler.tick()
+    await t.started(1)
+    t.advance(DAY)
+    await t.scheduler.tick()
+    expect(t.saved().skippedAt).not.toBeNull()
+    const cancelled = await t.actual.createRun(
+      t.deps.coordinationConfig,
+      'discord-gateway',
+      'acme/widget',
+      {...t.runRecords()[0], run_id: 'gone', phase: 'CANCELLED', details: {scheduleId: 'three'}} as RunState,
+      {debug: () => {}},
+    )
+    expect(cancelled.success).toBe(true)
+    await t.add({
+      id: 'three',
+      claim: {runId: 'gone', plannedAt: START, answer: null, needsOwner: false, continued: false},
+      nextRunAt: START + 9 * DAY,
+    })
+
+    // #when
+    await t.scheduler.tick()
+
+    // #then
+    expect(t.saved('three').runs).toMatchObject([{outcome: 'cancelled'}])
+    expect(t.notifications()).toEqual([])
+  })
+
+  it('notifies only once the outcome is saved', async () => {
+    // #given: the write that settles the run fails
+    const t = await ran(NEEDS)
+    t.records.failNext('conditionalPut')
+
+    // #when
+    await t.scheduler.tick()
+
+    // #then
+    expect(t.notifications()).toEqual([])
+
+    // #when
+    await t.scheduler.tick()
+
+    // #then
+    expect(t.notifications()).toHaveLength(1)
+  })
+
+  it.each([
+    ['refuses it', new DiscordAPIError({message: 'Thread is locked', code: 160_005}, 160_005, 403, 'POST', '/', {}), 1],
+    ['may have taken it', new Error('the request timed out'), 0],
+  ])('goes to the channel only when the thread %s', async (_what, error, inChannel) => {
+    // #given
+    const t = await ran(NEEDS)
+    Object.assign(t.threads()[0] as object, {
+      send: async () => {
+        throw error
+      },
+    })
+
+    // #when
+    await t.scheduler.tick()
+
+    // #then
+    expect(t.notifications().filter(message => message.where === 'channel')).toHaveLength(inChannel)
+  })
+
+  it('tells a run that waited to mention the owner it was launched for', async () => {
+    // #given: a run waits in the line while somebody else becomes the owner
+    const t = await setup()
+    await t.add()
+    await t.add({id: 'two'})
+    await t.scheduler.tick()
+    await t.started(1)
+    await t.store.change('two', current => ({...current, owner: {id: '333', name: 'ana'}}))
+
+    // #when: the line moves on
+    t.turns[0]?.finish()
+    await t.started(2)
+
+    // #then
+    expect(t.turns[1]?.context).toContain('Write <@222> in it only if marcus')
+    expect(t.turns[1]?.context).not.toContain('<@333>')
+  })
+
+  it("posts a scheduled run's approval and question cards so that the owner is notified", async () => {
+    // #given
+    const t = await setup()
+    await t.add()
+    await t.scheduler.tick()
+    await t.started(1)
+    const request = vi.mocked(runModule.launchWork).mock.calls.at(-1)?.[0]
+
+    // #when
+    await request?.replySink.sendCard?.({components: []})
+
+    // #then
+    expect(t.notifications()).toEqual([{content: '<@222>', users: ['222'], where: t.threads()[0]?.id}])
   })
 })

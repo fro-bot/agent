@@ -15,7 +15,8 @@
  * **Invariants (enforced, no escape hatch):**
  * - `allowedMentions: {parse: []}` is ALWAYS applied — agent or interpolated
  *   text can NEVER ping `@everyone`, roles, or users. There is NO override
- *   parameter; the guard cannot be opted out.
+ *   parameter; the guard cannot be opted out. The one exception is
+ *   `notifyUser`, which may ping exactly the one user it is given.
  * - All helpers catch Discord API errors, log via the injected `GatewayLogger`
  *   with **redacted** context (operation name + target id + sanitized error
  *   message ONLY — never raw content/embeds/payload), and return a `Result`.
@@ -226,6 +227,27 @@ export async function sendMessage<T = unknown>(
       },
       'io: sendMessage failed',
     )
+    return err(error instanceof Error ? error : new Error(sanitized))
+  }
+}
+
+/**
+ * The only send that can notify anybody: a new message that mentions `userId`, and may notify that user and nobody
+ * else, whatever the rest of it says. Never throws.
+ */
+export async function notifyUser<T = unknown>(
+  target: SendCapable,
+  userId: string,
+  options: MessageContentOptions,
+  logger: GatewayLogger,
+): Promise<Result<T, Error>> {
+  const content = options.content === undefined ? `<@${userId}>` : `<@${userId}> ${options.content}`
+  try {
+    const sent: unknown = await target.send({...options, content, allowedMentions: {parse: [], users: [userId]}})
+    return ok(sent as T)
+  } catch (error: unknown) {
+    const sanitized = toErrorMessage(error)
+    logger.warn({op: 'notifyUser', err: sanitized}, 'io: notifyUser failed')
     return err(error instanceof Error ? error : new Error(sanitized))
   }
 }

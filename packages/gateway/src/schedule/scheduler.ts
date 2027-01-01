@@ -12,16 +12,16 @@ import type {RunMentionDeps} from '../execute/run.js'
 import type {Schedule, ScheduleRun, ScheduleStore, StoredSchedule} from './store.js'
 
 import {getRunKey, parseRunState, readLock, toErrorMessage} from '@fro-bot/runtime'
-import {ChannelType, RESTJSONErrorCodes} from 'discord.js'
+import {ChannelType, DiscordAPIError, RESTJSONErrorCodes} from 'discord.js'
 
-import {sendMessage} from '../discord/io.js'
+import {notifyUser, sendMessage} from '../discord/io.js'
 import {checkTriggerRole} from '../discord/mentions.js'
 import {splitMessage} from '../discord/web-prompt.js'
 import {isRunLive, isRunQuarantined} from '../execute/live-run-registry.js'
 import {createThreadRequest, launchWork, threadSessionId} from '../execute/run.js'
 import {unlessAborted} from '../execute/session-store.js'
-import {earlierRuns} from './earlier-runs.js'
-import {isMissing} from './store.js'
+import {runContext} from './earlier-runs.js'
+import {isMissing, scheduleTitle} from './store.js'
 import {nextTimes} from './when.js'
 
 export const SCHEDULER_INTERVAL_MS = 15_000
@@ -84,11 +84,9 @@ type Launch = 'launched' | 'ended' | 'failed' | 'no-room'
 const isEnded = (phase: RunRecord['phase']): phase is ScheduleRun['outcome'] =>
   phase === 'completed' || phase === 'failed' || phase === 'cancelled'
 
-const titleOf = (task: string): string => task.trim().split('\n', 1)[0]?.trim() ?? ''
-
 function threadName(task: string, at: number, timeZone: string): string {
   const date = new Intl.DateTimeFormat('sv-SE', {timeZone, dateStyle: 'short'}).format(at)
-  return `${titleOf(task).slice(0, THREAD_NAME_MAX - date.length - 3)} · ${date}`
+  return `${scheduleTitle(task).slice(0, THREAD_NAME_MAX - date.length - 3)} · ${date}`
 }
 
 export function createScheduler(deps: SchedulerDeps): Scheduler {
@@ -97,7 +95,7 @@ export function createScheduler(deps: SchedulerDeps): Scheduler {
   /** Threads of runs started here, which a claim does not record. */
   const threads = new Map<string, string>()
   /** Answers of runs that are not settled, for one the store did not take. */
-  const answers = new Map<string, string>()
+  const answers = new Map<string, Pick<Claim, 'answer' | 'needsOwner'>>()
   let timer: ReturnType<typeof setInterval> | undefined
   let stopped = false
   let ticking = false
@@ -138,7 +136,22 @@ export function createScheduler(deps: SchedulerDeps): Scheduler {
     return {...found, phase: phase === 'FAILED' ? 'failed' : 'cancelled'}
   }
 
-  /** The one place a run's outcome is saved. `null` when it could not be: the next tick settles it again. */
+  /** Posts in the run's thread, or in the channel when there is none, and notifies the owner. Never throws. */
+  async function tell(schedule: Schedule, threadId: string | null, content: string): Promise<void> {
+    for (const id of threadId === null ? [schedule.channelId] : [threadId, schedule.channelId]) {
+      const channel = await client.channels.fetch(id).catch(() => null)
+      if (channel?.isSendable() !== true) continue
+      const sent = await notifyUser(channel, schedule.owner.id, {content}, logger)
+      // Only a refusal goes on to the channel: after any other failure the message may have been posted.
+      if (sent.success || !(sent.error instanceof DiscordAPIError)) return
+    }
+    logger.warn({scheduleId: schedule.id}, 'schedules: could not tell the owner')
+  }
+
+  /**
+   * The one place a run's outcome is saved, and the owner told of it: after the save, so once. `null` when it could not
+   * be saved: the next tick settles it again.
+   */
   async function recordOutcome(
     stored: StoredSchedule,
     claim: Claim,
@@ -148,7 +161,7 @@ export function createScheduler(deps: SchedulerDeps): Scheduler {
     const {schedule} = stored
     const sessionId = threadId === null ? null : threadSessionId(threadId)
     const {runId, plannedAt, continued} = claim
-    const answer = claim.answer ?? answers.get(runId) ?? null
+    const {answer, needsOwner} = claim.answer === null ? (answers.get(runId) ?? claim) : claim
     const saved = await store.update(stored, {
       ...schedule,
       claim: null,
@@ -157,6 +170,13 @@ export function createScheduler(deps: SchedulerDeps): Scheduler {
     })
     if (!saved.success) return null
     forget(runId)
+    const name = `scheduled task "${scheduleTitle(schedule.task)}"`
+    if (outcome === 'failed') {
+      const what = threadId === null ? `Could not start the ${name}.` : `This run of the ${name} failed.`
+      await tell(schedule, threadId, what)
+    } else if (outcome === 'completed' && needsOwner) {
+      await tell(schedule, threadId, `The ${name} needs you.`)
+    }
     return saved.data
   }
 
@@ -256,13 +276,7 @@ export function createScheduler(deps: SchedulerDeps): Scheduler {
       reason === 'owner-not-allowed'
         ? `${schedule.owner.name} may no longer start tasks here`
         : `this channel is no longer bound to ${schedule.repository.owner}/${schedule.repository.repo}`
-    try {
-      const channel = await client.channels.fetch(schedule.channelId)
-      if (channel === null || !('send' in channel)) return true
-      await sendMessage(channel, {content: `Paused the scheduled task "${titleOf(schedule.task)}": ${why}.`}, logger)
-    } catch (error: unknown) {
-      logger.warn({scheduleId: schedule.id, err: toErrorMessage(error)}, 'schedules: could not say a pause')
-    }
+    await tell(schedule, null, `Paused the scheduled task "${scheduleTitle(schedule.task)}": ${why}.`)
     return true
   }
 
@@ -298,7 +312,7 @@ export function createScheduler(deps: SchedulerDeps): Scheduler {
     launches.set(runId, 'launched')
     const claimed = await store.update(stored, {
       ...schedule,
-      claim: {runId, plannedAt, answer: null, continued: false},
+      claim: {runId, plannedAt, answer: null, needsOwner: false, continued: false},
       nextRunAt: due ? after(schedule, now) : schedule.nextRunAt,
       skippedAt: due && refusedBefore ? schedule.nextRunAt : schedule.skippedAt,
     })
@@ -332,6 +346,7 @@ export function createScheduler(deps: SchedulerDeps): Scheduler {
           surface: 'discord',
           requester: {kind: 'discord-user', userId: owner.id},
           sender: owner.name,
+          askUserId: owner.id,
           runId,
           guildId: channel.guildId,
           existingThread: null,
@@ -355,11 +370,18 @@ export function createScheduler(deps: SchedulerDeps): Scheduler {
           messageIds: [],
           client: () => connected,
           // Read when the run starts: people may have gone on in an earlier thread while it waited.
-          startSession: async () => ({title: name, context: earlierRuns(store.get(id)?.schedule ?? schedule)}),
+          // The owner stays the one this run was launched for, whose mention its cards and answer are checked for.
+          startSession: async () => ({
+            title: name,
+            context: runContext({...(store.get(id)?.schedule ?? schedule), owner}),
+          }),
         },
         run,
       )
-      const onAnswer = async (text: string): Promise<void> => saveAnswer(id, runId, text)
+      const onAnswer = async (answer: string): Promise<void> => {
+        const needsOwner = answer.includes(`<@${owner.id}>`) || answer.includes(`<@!${owner.id}>`)
+        await saveAnswer(id, runId, {answer, needsOwner})
+      }
       // For a run that waited: the role read again, and the binding it was launched with.
       const mayStillRun = async (): Promise<boolean> => {
         const current = store.get(id)?.schedule
@@ -394,25 +416,12 @@ export function createScheduler(deps: SchedulerDeps): Scheduler {
     return {kind: 'failed'}
   }
 
-  /** Writes `edit` to the schedule as it is now, again when another write got in between. `null`: nothing to do. */
-  async function change(id: string, edit: (schedule: Schedule) => Schedule | null): Promise<boolean> {
-    for (let attempt = 0; attempt < 3; attempt += 1) {
-      const stored = store.get(id)
-      const next = stored === null ? null : edit(stored.schedule)
-      if (stored === null || next === null) return true
-      const written = await store.update(stored, next)
-      if (written.success) return true
-      if (written.error.kind === 'failed') return false
-    }
-    return false
-  }
-
-  async function saveAnswer(scheduleId: string, runId: string, text: string): Promise<void> {
-    answers.set(runId, text)
-    const saved = await change(scheduleId, schedule =>
-      schedule.claim?.runId === runId ? {...schedule, claim: {...schedule.claim, answer: text}} : null,
+  async function saveAnswer(id: string, runId: string, answered: Pick<Claim, 'answer' | 'needsOwner'>): Promise<void> {
+    answers.set(runId, answered)
+    const saved = await store.change(id, schedule =>
+      schedule.claim?.runId === runId ? {...schedule, claim: {...schedule.claim, ...answered}} : null,
     )
-    if (!saved) throw new Error('the schedule record was not written')
+    if (saved === 'failed') throw new Error('the schedule record was not written')
   }
 
   function noteThreadContinued(threadId: string): void {
@@ -429,9 +438,10 @@ export function createScheduler(deps: SchedulerDeps): Scheduler {
     const marked = store.list().find(({schedule}) => mark(schedule) !== null)
     if (marked === undefined) return
     const warn = (): void => logger.warn({scheduleId: marked.schedule.id, threadId}, 'schedules: run not marked')
-    change(marked.schedule.id, mark)
+    store
+      .change(marked.schedule.id, mark)
       .then(saved => {
-        if (!saved) warn()
+        if (saved === 'failed') warn()
       })
       .catch(warn)
   }
