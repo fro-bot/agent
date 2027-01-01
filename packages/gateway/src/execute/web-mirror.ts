@@ -1,6 +1,6 @@
 /**
- * What a turn's web subscribers are shown: everything its thread is told. A turn asked for on the web is shown from
- * the start; one asked for in Discord only once a web launch joins it.
+ * What a turn's web subscribers are shown: everything its thread is told, whether it was asked for in Discord or on
+ * the web.
  */
 
 import type {RunState} from '@fro-bot/runtime'
@@ -8,8 +8,6 @@ import type {RunState} from '@fro-bot/runtime'
 export type ObserveOutput = (text: string, options?: {readonly final?: boolean}) => void
 
 export interface WebMirror {
-  readonly show: () => void
-  readonly shown: () => boolean
   readonly append: (text: string) => void
   /** A message of its own in the thread: kept apart from what surrounds it. */
   readonly notice: (text: string) => void
@@ -18,7 +16,6 @@ export interface WebMirror {
 }
 
 export function createWebMirror(observeOutput: ObserveOutput): WebMirror {
-  let shown = false
   let finished = false
   let buffer = ''
   /** The last thing added was a notice, so what follows starts a new paragraph. */
@@ -38,22 +35,16 @@ export function createWebMirror(observeOutput: ObserveOutput): WebMirror {
   }
 
   return {
-    show: () => {
-      shown = true
-    },
-    shown: () => shown,
     append: text => {
-      if (!shown) return
       add(text, afterNotice)
       afterNotice = false
     },
     notice: text => {
-      if (!shown) return
       add(text, true)
       afterNotice = true
     },
     finish: () => {
-      if (!shown || finished) return
+      if (finished) return
       finished = true
       push(buffer, {final: true})
     },
@@ -68,7 +59,7 @@ const TERMINAL: ReadonlySet<RunState['phase']> = new Set(['COMPLETED', 'FAILED',
 
 /**
  * An observer that keeps terminal states back until `release`. A run's web subscribers are closed by its terminal
- * status, so a turn shown on the web announces it only after the last thing its thread is told.
+ * status, so a turn with a web mirror announces it only after the last thing its thread is told.
  */
 export function holdTerminal(observer: RunStateObserver): RunStateObserver & {readonly release: () => Promise<void>} {
   const held: RunState[] = []

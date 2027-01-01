@@ -5105,6 +5105,25 @@ describe('waiting refresh — binding store unavailable', () => {
       },
     )
 
+    it.each(['unavailable', 'denied', 'throws'] as const)(
+      'keeps no output of a run after a %s terminal projection',
+      async terminal => {
+        // #given a finished turn's output, on a run whose terminal projection does not succeed
+        const harness = makeWaitingHarness({projectBase: makeHeldExecuting(terminal).projectBase})
+        harness.manager.observeOutput('run-A', 'the answer', {final: true})
+
+        // #when
+        await harness.manager.observe(makeRunState({run_id: 'run-A', surface: 'discord', phase: 'COMPLETED'}))
+        const reconnect = collectFrames(harness.manager, 'run-A')
+        await drain()
+
+        // #then
+        expect(reconnect.frames.map(frame => frame.type)).toEqual(['reset'])
+
+        harness.manager.shutdown()
+      },
+    )
+
     it('lets a successful terminal projection still emit and close after an older in-flight EXECUTING', async () => {
       // #given a held EXECUTING projection and a terminal observe that succeeds
       const executing = makeDeferred<RunStatusProjection>()

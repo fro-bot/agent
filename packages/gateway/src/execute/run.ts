@@ -766,8 +766,8 @@ function releaseSlot(deps: RunMentionDeps, channelId: string): void {
 
 /** Run `task` on a slot it already holds, in the in-flight set until it settles. The promise never rejects. */
 async function startRunOnHeldSlot(task: RunTask, failureMessage: string): Promise<void> {
-  // A turn shown on the web ends its stream with what the thread was told, so its terminal status waits for that.
-  const web = task.request.web?.shown() === true ? task.request.web : undefined
+  // A mirrored turn ends its stream with what the thread was told, so its terminal status waits for that.
+  const web = task.request.web
   const observer = task.deps.runObserver
   const held = web === undefined || observer === undefined ? undefined : holdTerminal(observer)
   const run = executeWorkOnHeldSlot(
@@ -3044,14 +3044,17 @@ export interface ThreadTurn {
 
 /**
  * The launch request for a turn in a thread. Until the thread exists, only replies to the source message reach Discord.
- * What reaches Discord is also shown on the web, for a turn the web asked for or joined.
+ * What reaches Discord is also shown on the web, when the operator web surface is on.
  */
 export function createThreadRequest(turn: ThreadTurn, deps: RunMentionDeps): LaunchWorkRequest {
   const {binding, channelId, existingThread} = turn
   const {logger} = deps
   const runId = turn.runId ?? crypto.randomUUID()
-  const web = createWebMirror((text, options) => deps.observeRunOutput?.(runId, text, options))
-  if (turn.surface === 'web') web.show()
+  const {observeRunOutput} = deps
+  const web =
+    observeRunOutput === undefined
+      ? undefined
+      : createWebMirror((text, options) => observeRunOutput(runId, text, options))
   const react = (state: Parameters<StatusSink['setReaction']>[0]): void => {
     const source = turn.source()
     // eslint-disable-next-line no-void
@@ -3080,7 +3083,7 @@ export function createThreadRequest(turn: ThreadTurn, deps: RunMentionDeps): Lau
       if (realStatusSink === null) return {transition: 'delegated' as const}
       const result = await realStatusSink.resolveToFailure(note)
       // Edited into the status message, so no send will carry it.
-      if (result.transition === 'handled') web.notice(note)
+      if (result.transition === 'handled') web?.notice(note)
       return result
     },
     dispose: async () => {
@@ -3092,14 +3095,14 @@ export function createThreadRequest(turn: ThreadTurn, deps: RunMentionDeps): Lau
   const replySink: ReplySink = {
     send: async (target, options) => {
       // Cards (approvals, questions) have their own frames on the web.
-      if (options.content !== undefined && options.embeds === undefined) web.notice(options.content)
+      if (options.content !== undefined && options.embeds === undefined) web?.notice(options.content)
       const source = turn.source()
       if (target === 'source' && source !== undefined) return sendMessage(source, options, logger)
       if (realReplySink !== null) return realReplySink.send(target, options)
       return undefined
     },
     append: (text: string) => {
-      web.append(text)
+      web?.append(text)
       realReplySink?.append(text)
     },
     flush: async options => {
@@ -3203,7 +3206,7 @@ export function createThreadRequest(turn: ThreadTurn, deps: RunMentionDeps): Lau
     replySink,
     threadFactory,
     threadGone,
-    web,
+    ...(web === undefined ? {} : {web}),
     sender: turn.sender,
     ...(existingThread === null
       ? {onSessionTitle: (title: string) => setThreadTitle?.(title)}

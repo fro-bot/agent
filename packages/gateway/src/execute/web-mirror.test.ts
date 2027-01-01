@@ -11,24 +11,9 @@ function mirror() {
 }
 
 describe('createWebMirror', () => {
-  it('shows nothing until the turn is one the web asked for', () => {
-    // #given a turn asked for in Discord
-    const {web, frames} = mirror()
-
-    // #when
-    web.append('an answer')
-    web.notice('a notice')
-    web.finish()
-
-    // #then
-    expect(web.shown()).toBe(false)
-    expect(frames).toEqual([])
-  })
-
   it('streams the answer and the notices, and ends with all of it once', () => {
     // #given
     const {web, frames} = mirror()
-    web.show()
 
     // #when
     web.notice('Queued')
@@ -53,7 +38,6 @@ describe('createWebMirror', () => {
     const web = createWebMirror(() => {
       throw new Error('boom')
     })
-    web.show()
 
     // #then
     expect(() => {

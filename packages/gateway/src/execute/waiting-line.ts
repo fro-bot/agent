@@ -112,8 +112,6 @@ export function joinWaiting(
       const {sender, ...waiting} = task.request
       const promptText = joinedPrompt(task, request)
       if (promptText === undefined) return undefined
-      // A web launch that joins a turn asked for in Discord: show that turn to it.
-      if (request.surface === 'web') waiting.web?.show()
       const messageIds = [...(waiting.messageIds ?? []), ...(request.messageIds ?? [])]
       return {...task, request: {...waiting, promptText, messageIds}}
     },

@@ -1,15 +1,24 @@
 import type {RunState} from '@fro-bot/runtime'
+import type {Message} from 'discord.js'
 import type {WebTurnInput} from '../discord/web-threads.js'
 import type {RunMentionDeps} from './run.js'
 
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest'
 /* eslint-disable perfectionist/sort-imports -- ./test-helpers.js must import before any real module
    it mocks, to register vi.mock() side effects before those modules are evaluated */
-import {CHANNEL_ID, makeBinding, makeDeps, mockRunOpenCodeCoreV2, mockRuntime, setupHappyPath} from './test-helpers.js'
+import {
+  CHANNEL_ID,
+  makeBinding,
+  makeDeps,
+  makeMessage,
+  mockRunOpenCodeCoreV2,
+  mockRuntime,
+  setupHappyPath,
+} from './test-helpers.js'
 import {cancelRun, createInFlightCancels} from './cancel.js'
 import {createConcurrencyRegistry} from './concurrency.js'
 import * as promptModule from './prompt.js'
-import {makeFakeDiscord} from '../discord/test-helpers.js'
+import {makeFakeDiscord, snowflakeAt} from '../discord/test-helpers.js'
 import {NO_SAVED_SESSION_NOTICE, NOT_STARTED_REPLY} from '../discord/thread-history.js'
 import {createWebThreads} from '../discord/web-threads.js'
 import {createChannelQueue} from './queue.js'
@@ -34,7 +43,10 @@ async function setup(options: {cap?: number; isShuttingDown?: () => boolean} = {
   /** What a web subscriber of each run would see, in order. */
   const seen: string[] = []
   const finals = new Map<string, string>()
+  /** Every output frame, in order. */
+  const frames: {runId: string; text: string; final: boolean}[] = []
   const observeRunOutput = (runId: string, text: string, options?: {final?: boolean}) => {
+    frames.push({runId, text, final: options?.final === true})
     if (options?.final !== true) return
     finals.set(runId, text)
     seen.push(`output ${runId}`)
@@ -52,9 +64,12 @@ async function setup(options: {cap?: number; isShuttingDown?: () => boolean} = {
     if (params.newSession !== undefined) histories.push((await params.newSession()).context)
     return new Promise<void>((resolve, reject) => {
       params.signal.addEventListener('abort', () => reject(new Error('aborted')), {once: true})
+      let finished = false
       turns.push({
         prompt: params.promptText,
         finish: () => {
+          if (finished) return
+          finished = true
           params.sink.append(`answer ${turns.length}`)
           resolve()
         },
@@ -76,7 +91,20 @@ async function setup(options: {cap?: number; isShuttingDown?: () => boolean} = {
   })
   const discord = makeFakeDiscord(CHANNEL_ID)
   const webThreads = createWebThreads(discord.client, deps)
-  const {launchWork} = await import('./run.js')
+  const {launchWork, runMention} = await import('./run.js')
+
+  /** A mention in one of the fake Discord's threads. Settles when its turn is admitted and, if started, over. */
+  const mention = async (content: string, thread: ReturnType<typeof discord.addThread>) => {
+    const message = {
+      ...makeMessage(),
+      id: snowflakeAt(100),
+      channel: thread,
+      client: discord.client,
+      content,
+      member: {displayName: 'Ana'},
+    } as unknown as Message
+    return runMention(message, makeBinding(), deps)
+  }
 
   let launches = 0
   const launch = async (prompt: string, threadId?: string, on = {threads: webThreads, binding: makeBinding()}) => {
@@ -108,7 +136,21 @@ async function setup(options: {cap?: number; isShuttingDown?: () => boolean} = {
     const other = makeFakeDiscord('channel-2')
     return {threads: createWebThreads(other.client, deps), binding: {...makeBinding(), channelId: 'channel-2'}}
   }
-  return {deps, store, discord, otherChannel, launch, turns, histories, started, finishAll, seen, finals}
+  return {
+    deps,
+    store,
+    discord,
+    otherChannel,
+    launch,
+    mention,
+    turns,
+    histories,
+    started,
+    finishAll,
+    seen,
+    finals,
+    frames,
+  }
 }
 
 async function cancel(deps: RunMentionDeps, runId: string): Promise<void> {
@@ -207,6 +249,65 @@ describe('a turn asked for on the web', () => {
     await vi.waitFor(() => expect(seen).toContain(`CANCELLED ${waiting.runId}`))
     expect(finals.get(waiting.runId)).toMatch(/not run/i)
     expect(seen.indexOf(`output ${waiting.runId}`)).toBeLessThan(seen.indexOf(`CANCELLED ${waiting.runId}`))
+  })
+})
+
+describe('a turn asked for in Discord', () => {
+  it('streams its text from the start, and ends the stream before the run is terminal', async () => {
+    // #given
+    const {discord, store, mention, started, turns, finishAll, seen, finals, frames} = await setup()
+
+    // #when
+    const mentioned = mention('do it', discord.addThread())
+    await started(1)
+    turns[0]?.finish()
+    await mentioned
+    await finishAll()
+    const runId = store.records()[0]?.run_id ?? ''
+    await vi.waitFor(() => expect(seen).toContain(`COMPLETED ${runId}`))
+
+    // #then
+    const deltas = frames.filter(frame => !frame.final).map(frame => frame.text)
+    expect(frames.filter(frame => frame.final)).toEqual([{runId, text: deltas.join(''), final: true}])
+    expect(finals.get(runId)).toContain('answer 1')
+    expect(seen.indexOf(`output ${runId}`)).toBeLessThan(seen.indexOf(`COMPLETED ${runId}`))
+  })
+
+  it('shows what its thread is told while it waits', async () => {
+    // #given the channel is busy
+    const {discord, store, launch, mention, started, finishAll, finals} = await setup()
+    await launch('busy')
+    await started(1)
+
+    // #when
+    await mention('do it', discord.addThread())
+    await finishAll()
+    const runId = store.records()[1]?.run_id ?? ''
+
+    // #then
+    await vi.waitFor(() => expect(finals.get(runId)).toMatch(/^Queued[\s\S]*answer 2/))
+  })
+
+  it('is shown once when a web launch joins it while it waits', async () => {
+    // #given a mention waits in its thread
+    const {discord, store, launch, mention, started, finishAll, frames, seen} = await setup()
+    const thread = discord.addThread()
+    await launch('busy')
+    await started(1)
+    await mention('first thing', thread)
+    const runId = store.records()[1]?.run_id ?? ''
+
+    // #when
+    const joined = await launch('and this', thread.id)
+    await finishAll()
+    await vi.waitFor(() => expect(seen).toContain(`COMPLETED ${runId}`))
+
+    // #then the waiting turn's stream has everything, each part once
+    expect(joined.admission).toEqual({accepted: true, runId})
+    const own = frames.filter(frame => frame.runId === runId)
+    const deltas = own.filter(frame => !frame.final).map(frame => frame.text)
+    expect(own.filter(frame => frame.final)).toEqual([{runId, text: deltas.join(''), final: true}])
+    expect(deltas.join('').match(/Queued|answer 2/g)).toEqual(['Queued', 'answer 2'])
   })
 })
 

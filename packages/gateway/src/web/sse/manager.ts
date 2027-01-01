@@ -592,6 +592,13 @@ export function createRunObservationManager(deps: RunObservationManagerDeps): Ru
     unindexRun(runId)
   }
 
+  /** Release a finished run that gets no terminal replay, its output included. */
+  function dropFinishedRun(runId: string): void {
+    dropRunState(runId)
+    latestOutputCache.delete(runId)
+    outputSeqCounters.delete(runId)
+  }
+
   /** Overlay the live waiting state on a base status. Scope comes from the index; an unindexed run has no overlay. */
   function overlaidStatus(runId: string, base: OperatorRunStatus): OperatorRunStatus {
     const scopeId = scopeByRun.get(runId)
@@ -1286,7 +1293,7 @@ export function createRunObservationManager(deps: RunObservationManagerDeps): Ru
     } catch (error) {
       logger.warn({runId, err: String(error)}, 'manager: projectBase threw — dropping observation')
       if (isTerminalPhase === true) {
-        dropRunState(runId)
+        dropFinishedRun(runId)
       }
       return
     }
@@ -1298,7 +1305,11 @@ export function createRunObservationManager(deps: RunObservationManagerDeps): Ru
 
     // Denied/keyless repo: drop immediately, no cache, no emit; later gate events skip the run
     if (projection.kind === 'denied') {
-      dropRunState(runId)
+      if (isTerminalPhase === true) {
+        dropFinishedRun(runId)
+      } else {
+        dropRunState(runId)
+      }
       return
     }
 
@@ -1308,7 +1319,7 @@ export function createRunObservationManager(deps: RunObservationManagerDeps): Ru
     if (projection.kind === 'unavailable') {
       logger.warn({runId}, 'manager: binding store unavailable — observation not applied')
       if (isTerminalPhase === true) {
-        dropRunState(runId)
+        dropFinishedRun(runId)
       }
       return
     }
