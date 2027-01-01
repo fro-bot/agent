@@ -342,6 +342,7 @@ export {
   buildSandboxLaunch,
   buildSandboxViewChain,
   DEFAULT_OPENCODE_V2_TIMEOUTS,
+  ghCredentialHelperGitConfig,
   startOpenCodeV2Server,
 } from './server-v2.js'
 export type {

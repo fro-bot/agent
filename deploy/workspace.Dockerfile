@@ -147,11 +147,12 @@ FROM build-deps AS workspace-test
 # git: same package source as the runtime stage's `apk add git` below (Alpine
 # apk, not a separately curl-fetched binary), so the fixtures run against
 # Alpine's git rather than the CI runner's.
+# github-cli: the gh login tests run the real `gh`, as the runtime stage has it.
 # openssl: CLI binary the self-signed-cert fixtures shell out to
 # (generateSelfSignedCert in update-fixtures/helpers.ts). The runtime image has
 # no need for the openssl CLI (only its libs, transitively, for Node/OpenCode),
 # so this is confined to the test-only stage rather than added to runtime.
-RUN apk add --no-cache git git-daemon openssl
+RUN apk add --no-cache git git-daemon github-cli openssl
 
 # Vitest 5 does not walk up to find a config, so the suite (run with `--config ../../vitest.config.ts`) needs the
 # root config plus the local modules it imports (setup file, home-isolation helper, incomplete-run reporter).
@@ -244,6 +245,7 @@ ARG SYSTEMATIC_VERSION=3.48.0
 # build. The base image stays digest-pinned, so its own BusyBox and OpenSSL are
 # upgraded here to the branch's current builds: agent commands run in them.
 #   git            — clone.ts runs `git clone` via execFile
+#   github-cli     — `gh` for agent runs; it is also their git credential helper
 #   ca-certificates — entrypoint runs update-ca-certificates to trust the mitmproxy CA
 #   libgcc/libstdc++/ripgrep — required by the opencode musl binary (matches OpenCode's own image)
 #   curl           — the :9100 healthcheck probe (compose.yaml)
@@ -259,6 +261,7 @@ ARG SYSTEMATIC_VERSION=3.48.0
 #                    `--init`/`init: true` (validate-stack.sh rejects it).
 RUN apk add --no-cache \
       git \
+      github-cli \
       ca-certificates \
       libgcc \
       libstdc++ \
@@ -267,7 +270,9 @@ RUN apk add --no-cache \
       setpriv \
       tini \
     && apk upgrade --no-cache busybox busybox-binsh ssl_client libcrypto3 libssl3 \
-    && /sbin/tini --version
+    && /sbin/tini --version \
+    && GH_CONFIG_DIR=/tmp/gh GH_TELEMETRY=false gh --version \
+    && rm -rf /tmp/gh
 
 # Package managers for agent tasks: Bun (the binary `build-deps` verified) and npm 12. The base's bundled npm 11,
 # yarn and corepack are removed, because npm 11's own dependency tree carries HIGH CVEs that overrides can't reach

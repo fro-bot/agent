@@ -34,7 +34,7 @@ import {
 } from '@fro-bot/runtime/workspace-v2'
 import {afterEach, describe, expect, it, vi, type Mock} from 'vitest'
 
-import {prepareKeyFiles, spawnConfigFromMergedConfig} from './opencode-credentials-v2.js'
+import {prepareGithubLogin, prepareKeyFiles, spawnConfigFromMergedConfig} from './opencode-credentials-v2.js'
 import {
   buildOpencodeV2Env,
   clearRunLeftovers,
@@ -152,6 +152,18 @@ function scriptedStart(
 }
 
 describe('buildOpencodeV2Env', () => {
+  it('turns gh telemetry off and carries no GitHub token from the service environment', () => {
+    // #given
+    const parent: NodeJS.ProcessEnv = {FRO_BOT_PAT: 'ghp_fixture', GH_TOKEN: 'ghp_fixture', GH_TELEMETRY: 'true'}
+
+    // #when
+    const env = buildOpencodeV2Env(parent, '/tmp/run/opencode.db')
+
+    // #then
+    expect(env.GH_TELEMETRY).toBe('false')
+    expect(JSON.stringify(env)).not.toContain('ghp_fixture')
+  })
+
   it('never carries a launcher variable or an OTEL_ variable from the service environment', () => {
     // #given a service environment that names a tracing launcher and an OpenTelemetry collector
     const parent: NodeJS.ProcessEnv = {
@@ -548,6 +560,22 @@ describe('createOpencodeRunsV2', () => {
       return runs
     }
     return {options, capture, statusRef, startOptions, dbPaths, dbBase, keyBase, reposRoot, fake, boot, runDirectories}
+  }
+
+  /** `setup` with the real login writer, beside the key files, and no privilege to hand them to the agent uid. */
+  function withLogin(overrides: Parameters<typeof setup>[0] = {}) {
+    const context = setup(overrides)
+    context.options.deps = {
+      ...context.options.deps,
+      prepareGithubLogin: async login =>
+        prepareGithubLogin({
+          github: login,
+          baseDir: context.keyBase,
+          chown: async () => undefined,
+          logger: context.capture.logger,
+        }),
+    }
+    return context
   }
 
   const kindOf = (runs: OpencodeRunsV2, runId: string): string => runs.target(runId).kind
@@ -1044,6 +1072,112 @@ describe('createOpencodeRunsV2', () => {
       expect(fake.shutdown).toHaveBeenCalledTimes(1)
       expect(capture.serialized()).not.toContain('credential gate failed')
       expect(runDirectories()).toEqual([])
+    })
+  })
+
+  describe('a run with a GitHub login', () => {
+    const github = {token: 'ghp_holderFIXTUREnotARealToken', login: 'fro-bot', id: 4242}
+    const START: StartRunRequest = {...WIDGET, github}
+
+    it('gives the server a gh config directory and git settings, and keeps the token out of both and the log', async () => {
+      // #given
+      const {boot, startOptions, capture} = withLogin()
+      const runs = await boot()
+
+      // #when
+      const result = await runs.start(START)
+
+      // #then
+      expect(result).toEqual({ok: true})
+      const [start] = startOptions
+      const configDir = start?.env?.GH_CONFIG_DIR ?? ''
+      expect(readFileSync(path.join(configDir, 'hosts.yml'), 'utf8')).toContain(github.token)
+      expect(start?.gitConfig).toEqual([
+        {key: 'credential.https://github.com.helper', value: ''},
+        {key: 'credential.https://github.com.helper', value: '!gh auth git-credential'},
+        {key: 'user.name', value: 'fro-bot'},
+        {key: 'user.email', value: '4242+fro-bot@users.noreply.github.com'},
+      ])
+      const handedOver = JSON.stringify([start?.env, start?.gitConfig, start?.config])
+      expect(handedOver).not.toContain(github.token)
+      expect(capture.serialized()).not.toContain(github.token)
+    })
+
+    it('removes the login when the run is stopped', async () => {
+      // #given
+      const {boot, startOptions, runDirectories} = withLogin()
+      const runs = await boot()
+      await runs.start(START)
+      const configDir = startOptions[0]?.env?.GH_CONFIG_DIR ?? ''
+
+      // #when
+      await runs.stop(START.runId)
+
+      // #then
+      expect(existsSync(configDir)).toBe(false)
+      expect(runDirectories()).toEqual([])
+    })
+
+    it('removes the login when the server dies', async () => {
+      // #given
+      const {boot, startOptions, fake} = withLogin()
+      const runs = await boot()
+      await runs.start(START)
+      const configDir = startOptions[0]?.env?.GH_CONFIG_DIR ?? ''
+
+      // #when
+      fake.exit()
+
+      // #then
+      await vi.waitFor(() => expect(existsSync(configDir)).toBe(false))
+    })
+
+    it('removes at boot a login a killed service left behind', async () => {
+      // #given a run whose service went away without stopping it
+      const context = withLogin()
+      const runs = await context.boot()
+      await runs.start(START)
+      const configDir = context.startOptions[0]?.env?.GH_CONFIG_DIR ?? ''
+
+      // #when
+      await context.boot()
+
+      // #then
+      expect(existsSync(configDir)).toBe(false)
+    })
+
+    it('gives a run without a login neither', async () => {
+      // #given
+      const {boot, startOptions} = withLogin()
+      const runs = await boot()
+
+      // #when
+      await runs.start(WIDGET)
+
+      // #then
+      expect(startOptions[0]?.env?.GH_CONFIG_DIR).toBeUndefined()
+      expect(startOptions[0]?.gitConfig).toBeUndefined()
+    })
+
+    it('refuses the start, leaving no files, when the login cannot be written', async () => {
+      // #given
+      const context = setup()
+      context.options.deps = {
+        ...context.options.deps,
+        prepareGithubLogin: async () => ({
+          success: false,
+          error: {kind: 'credential-provision-failed', message: 'Could not write the gh login (EPERM)'},
+        }),
+      }
+      const runs = await context.boot()
+
+      // #when
+      const result = await runs.start(START)
+
+      // #then
+      expect(result).toEqual({ok: false, error: 'prepare-failed'})
+      expect(context.startOptions).toEqual([])
+      expect(context.runDirectories()).toEqual([])
     })
   })
 

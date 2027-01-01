@@ -66,7 +66,7 @@ import {
 import {afterAll, beforeAll, describe, expect, it, vi} from 'vitest'
 
 import {createDatabaseStore} from './database-store.js'
-import {prepareKeyFiles} from './opencode-credentials-v2.js'
+import {prepareGithubLogin, prepareKeyFiles} from './opencode-credentials-v2.js'
 import {createOpencodeProxyV2, RUN_ID_HEADER} from './opencode-proxy-v2.js'
 import {
   clearRunLeftovers,
@@ -367,6 +367,13 @@ function sandboxEnv(base: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   }
 }
 
+/** The workspace's fixed `PATH` names where the image puts `gh`; this machine may keep it elsewhere. */
+function withGhOnPath(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  if (env.GH_CONFIG_DIR === undefined) return env
+  const gh = execFileSync('which', ['gh'], {encoding: 'utf8'}).trim()
+  return {...env, PATH: `${env.PATH}:${path.dirname(gh)}`}
+}
+
 interface Server {
   readonly pid: number
   readonly url: string
@@ -433,6 +440,7 @@ async function startWorkspace(options: {readonly withCredential?: boolean} = {})
     deps: {
       // The real writer. This process cannot hand files to the agent uid, so they stay its own.
       prepareKeyFiles: async entries => prepareKeyFiles({entries, logger, baseDir: box.keyBase, uid, gid}),
+      prepareGithubLogin: async github => prepareGithubLogin({github, logger, baseDir: box.keyBase, uid, gid}),
       // The model comes from the merged config the sandbox wrote (installPlugins), as in production.
       readSpawnConfig: () => readSpawnConfigFromFile(path.join(box.home, '.config', 'opencode', 'opencode.json')),
       clearLeftovers: async () => clearRunLeftovers([box.dbBase, box.keyBase], logger),
@@ -449,7 +457,7 @@ async function startWorkspace(options: {readonly withCredential?: boolean} = {})
         stderrTail = ''
         const sandboxed: StartOpenCodeV2ServerOptions = {
           ...options,
-          env: sandboxEnv(options.env ?? {}),
+          env: withGhOnPath(sandboxEnv(options.env ?? {})),
           onStderr: chunk => {
             stderrTail = (stderrTail + chunk).slice(-4096)
           },
@@ -1279,6 +1287,51 @@ describe.skipIf(!hasBinary)('the workspace V2 servers against the real stock bin
       } finally {
         await workspace.stop()
         writeMergedConfig(box)
+      }
+    },
+  )
+
+  it(
+    'logs the model shell in with a given token, which is in neither its environment nor the saved database',
+    {timeout: RUNNER_TIMEOUT_MS},
+    async () => {
+      // #given a run started with a GitHub login
+      provider?.setHold(false)
+      const workspace = await startWorkspace()
+      try {
+        await workspace.runs.stop(workspace.runId)
+        const github = {token: 'ghp_integrationFIXTUREnotARealToken', login: 'fro-bot', id: 4242}
+        const run = {runId: `${workspace.runId}-github`, directory: box.repo}
+        expect(await workspace.runs.start({owner: 'acme', repo: 'widget', runId: run.runId, github})).toEqual({
+          ok: true,
+        })
+
+        // #when the model's shell asks gh and git who they are
+        const session = await createSession(workspace, run)
+        provider?.callTool('shell', {
+          command: [
+            'test -n "$(gh auth token)" && echo gh-logged-in',
+            'git config user.email',
+            'git config --get-all credential.https://github.com.helper',
+            'env | grep -q ghp_ && echo token-in-env || echo token-not-in-env',
+          ].join('; '),
+        })
+        const results = (await promptAndSettle(workspace, run, session, 'who are you on GitHub')).join('\n')
+
+        // #then
+        expect(results).toContain('gh-logged-in')
+        expect(results).toContain('4242+fro-bot@users.noreply.github.com')
+        expect(results).toContain('!gh auth git-credential')
+        expect(results).toContain('token-not-in-env')
+
+        // #and the database kept at the stop does not hold the token, and the login is gone
+        const bytes = await stopKeeping(workspace, run.runId)
+        expect(bytes.includes('gh-logged-in')).toBe(true)
+        expect(bytes.includes(github.token)).toBe(false)
+        expect(readdirSync(box.keyBase)).toEqual([])
+        expect(lines.join('\n')).not.toContain(github.token)
+      } finally {
+        await workspace.stop()
       }
     },
   )

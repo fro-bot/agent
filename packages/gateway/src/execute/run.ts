@@ -60,6 +60,7 @@ import {
   startSessionFromThread,
 } from '../discord/thread-history.js'
 import {createThreadTitler} from '../discord/thread-title.js'
+import {GITHUB_ACCESS_OFF_NOTICES, type GithubAccess} from '../github/login.js'
 import {
   OPERATOR_LAUNCH_PROMPT_MAX_LENGTH,
   OPERATOR_LAUNCH_PROMPT_TOO_LONG,
@@ -87,7 +88,7 @@ import {
   RECOVER_SUFFIX,
   withRecoveryNote,
 } from './preparation-reply.js'
-import {buildDiscordPrompt, EmptyPromptError, WORKSPACE_GUIDANCE} from './prompt.js'
+import {buildDiscordPrompt, EmptyPromptError, GITHUB_GUIDANCE, WORKSPACE_GUIDANCE} from './prompt.js'
 import {
   formatProvenanceForPrompt,
   formatProvenanceLine,
@@ -308,6 +309,8 @@ export interface RunMentionDeps {
    * Fail-closed: any error result or thrown exception → treat as not-ready.
    */
   readonly readyz: () => Promise<Result<ReadyzResponse, WorkspaceError>>
+  /** The GitHub login for the run's server, looked up per task. Absent when no `FRO_BOT_PAT` is configured. */
+  readonly githubAccess?: () => Promise<GithubAccess>
   /** Start the run's OpenCode server in the workspace; resolves once it is ready. Called under the repo lock. */
   readonly startOpencode: WorkspaceClient['startOpencode']
   /** Stop a run's server. A success confirms that no process of it is left; the repo lock is released only then. */
@@ -1758,11 +1761,22 @@ async function executeWorkOnHeldSlot(task: RunTask): Promise<void> {
         persona,
       })
 
+      // ── GitHub access ──────────────────────────────────────────────────────────────
+      // A token that cannot be used leaves the task without it: it can still answer, and the thread is told why.
+      const github = await deps.githubAccess?.()
+      if (github !== undefined && github.kind !== 'ready') {
+        await replySink.send('thread', {content: GITHUB_ACCESS_OFF_NOTICES[github.kind]}).catch((error: unknown) => {
+          logger.warn({repo, runId, err: toErrorMessage(error)}, 'run: could not post the GitHub access notice')
+        })
+      }
+      const githubLogin = github?.kind === 'ready' ? github.login : undefined
+      const guidance = githubLogin === undefined ? WORKSPACE_GUIDANCE : `${WORKSPACE_GUIDANCE}\n\n${GITHUB_GUIDANCE}`
+
       // ── Checkout provenance for the agent — engine-level insertion ─────────────────
       // Appended here, AFTER whichever prompt builder just ran (Discord's or a custom
       // one), so no builder can leave it out.
       // The workspace guidance goes in the same way, for the same reason.
-      const promptTextWithProvenance = `${promptText}\n\n${WORKSPACE_GUIDANCE}\n\n${formatProvenanceForPrompt(provenance)}`
+      const promptTextWithProvenance = `${promptText}\n\n${guidance}\n\n${formatProvenanceForPrompt(provenance)}`
 
       // ── Remaining budget — single origin for hard abort AND approval deadline ──
       //
@@ -1796,6 +1810,7 @@ async function executeWorkOnHeldSlot(task: RunTask): Promise<void> {
       runServer = createRunServer({
         calls: {start: deps.startOpencode, stop: deps.stopOpencode, stopKeeping: deps.stopOpencodeKeepingDatabase},
         database: session.data.uploaded,
+        github: githubLogin,
         owner: workspaceTarget.owner,
         repo: workspaceTarget.repo,
         runId,

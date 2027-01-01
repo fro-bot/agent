@@ -127,6 +127,11 @@ touch deploy/secrets/gateway-persona
 # openssl rand -hex 32 > deploy/secrets/gateway-webhook-secret
 # echo -n 'YOUR_PRESENCE_CHANNEL_ID' > deploy/secrets/gateway-presence-channel-id
 
+# Optional — fro-bot's GitHub token. Leave empty to give tasks no GitHub access
+# (see "GitHub access for tasks" below).
+touch deploy/secrets/fro-bot-pat
+# echo -n 'github_pat_...' > deploy/secrets/fro-bot-pat
+
 # GitHub App credentials (required — see "GitHub App" section below)
 echo -n 'YOUR_GITHUB_APP_ID'          > deploy/secrets/github-app-id
 cp ~/Downloads/your-app.private-key.pem deploy/secrets/github-app-private-key
@@ -299,8 +304,25 @@ The workspace container's OpenCode process — and every tool it spawns — now 
 | `deploy/secrets/gateway-binder-allowlist` | Discord user IDs (one per line) allowed to run `/add-project`. Empty refuses everyone. | Binding-creation gate; existing deployments must create this file **and list their binders** before upgrading, or `/add-project` refuses everyone |
 | `deploy/secrets/github-app-id` | GitHub App ID (required for repository access) | GitHub App auth; existing deployments must create this file on upgrade |
 | `deploy/secrets/github-app-private-key` | GitHub App private key PEM (required for repository access) | GitHub App auth; existing deployments must create this file on upgrade |
+| `deploy/secrets/fro-bot-pat` | `fro-bot`'s GitHub token, for `gh` and `git` in tasks. Empty leaves tasks without GitHub access. | GitHub access for tasks; existing deployments must `touch` this on upgrade |
 
 When a new optional secret is added to `compose.yaml` in the future, add a row here so operators know what to `touch` on their next upgrade.
+
+## GitHub access for tasks
+
+A task started from Discord or the dashboard can work on GitHub the way a dispatched Action run does: branch, commit, push, open and update pull requests, comment, and read issues and CI.
+
+**Turn it on.** Put the token a dispatch uses (`FRO_BOT_PAT`, the `fro-bot` account's) in `deploy/secrets/fro-bot-pat`, `chmod 0600` it, and run `docker compose up -d --build`. The file is read at gateway startup, so replace it and run `docker compose restart gateway` to rotate. Leave it empty to turn access off.
+
+**What it gives.** Everything the token can do, on every repository it reaches, not only the channel's: the gateway adds no narrowing and no approval step. A fine-grained or classic token with a collaborator's access (contents, pull requests and issues read and write, Actions read) covers the list above. Commits are authored as the token's account with its `users.noreply.github.com` address. The GitHub App below still does the cloning, updating and dispatching.
+
+**Who can read it.** The token is written to a file for each task's server and removed when the server stops; it is in no environment variable, log or saved session by our doing. But all tasks run as one user in the workspace container, so **any task can read the token, including one in another channel**, and so can any code a task runs. Anyone who can start a task can use the account.
+
+**If the token is refused.** The task still runs, without GitHub access, and its thread says that GitHub rejected `FRO_BOT_PAT`. A token revoked while the gateway is running is reported by the agent in its reply instead, until the gateway restarts. If GitHub cannot be reached to check the token, that task runs without access and the next one checks again.
+
+**Not reachable through the egress proxy:** CI log downloads (`gh run view --log`), which GitHub redirects to `productionresultssa<N>.blob.core.windows.net`. Run status, jobs and annotations come from `api.github.com` and work.
+
+**A commit in the shared checkout** blocks the channel's next task, because the checkout is then ahead of the default branch. The agent is told to commit only in clones under its scratch directory. If it happens anyway, run `/fro-bot recover-checkout`: it keeps the checkout as a backup and installs a fresh one.
 
 ## GitHub App
 
@@ -558,6 +580,8 @@ Neither runtime image keeps the npm, yarn and corepack that the `node:alpine` ba
 - **Workspace:** agent tasks (uid 10001) get **Bun** (`bun`, `bunx`), which is the binary the `build-deps` stage verified, and **npm 12** (`npm`, `npx`) at the exact `NPM_VERSION` build arg, which Renovate tracks.
 
 Both tools reach `registry.npmjs.org` through the existing egress allowlist.
+
+The workspace image also has `gh` (Alpine's `github-cli`), with its telemetry off in every task.
 
 #### Reuse guard and managed config
 

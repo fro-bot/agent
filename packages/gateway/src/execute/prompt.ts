@@ -6,7 +6,7 @@
  * formatting concerns.
  */
 
-import {WORKSPACE_SCRATCH_DIR} from '@fro-bot/runtime'
+import {GH_CREATE_BODY_DELIVERY, WORKSPACE_SCRATCH_DIR} from '@fro-bot/runtime'
 
 /**
  * Discord-mechanical guidance prepended to every mention prompt.
@@ -26,9 +26,17 @@ export const DISCORD_MECHANICAL_GUIDANCE = `You are responding in a Discord thre
 /** What a gateway run's agent needs to know about its sessions and its workspace. */
 export const WORKSPACE_GUIDANCE = `Working in this workspace:
 - Earlier work in this repository is in your other sessions: use session_list, session_search and session_read to find it.
-- Other threads share this checkout and later turns reuse it. Make changes that must outlive this turn, or that would collide with another thread, in a separate copy under ${WORKSPACE_SCRATCH_DIR}.
+- Other threads share this checkout and later turns reuse it. Do anything you will commit in a clone under ${WORKSPACE_SCRATCH_DIR}, and make other changes that must outlive this turn, or would collide with another thread, in a copy there.
+- Leave this checkout on its default branch and never commit in it: a commit here blocks this channel's next update.
 - Do not use \`git worktree add\` for that copy: the checkout check refuses it. Clone or copy the repository instead.
 - If files mentioned earlier in the conversation are gone, say so.`
+
+/** Added only when the run's server is given a GitHub login. */
+export const GITHUB_GUIDANCE = `GitHub access:
+- \`gh\` and \`git\` are logged in. When the request asks for a change to be delivered, clone from GitHub (\`gh repo clone\`), push a branch, open or update a pull request by the repository's own conventions, and link it in your reply.
+- Never push to the default branch, and never force-push someone else's branch.
+- Pass pull request and issue bodies to \`gh\` ${GH_CREATE_BODY_DELIVERY}
+- If GitHub rejects the login, say in your reply that the operator has to replace the gateway's \`FRO_BOT_PAT\`.`
 
 /** Parameters for building a Discord agent prompt. */
 export interface DiscordPromptParams {

@@ -56,10 +56,11 @@ export {withProviderKeyFiles, writeProviderKeyFilesV2} from './provider-key-file
 
 export type {ProviderKeyEntryV2} from './provider-key-files-v2.js'
 
-export {DEFAULT_OPENCODE_V2_TIMEOUTS, startOpenCodeV2Server} from './server-v2.js'
+export {DEFAULT_OPENCODE_V2_TIMEOUTS, ghCredentialHelperGitConfig, startOpenCodeV2Server} from './server-v2.js'
 
 export type {
   OpenCodeV2ExitInfo,
+  OpenCodeV2GitConfigEntry,
   OpenCodeV2ServerHandle,
   OpenCodeV2ShutdownOptions,
   OpenCodeV2ShutdownResult,
