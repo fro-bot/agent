@@ -1,7 +1,10 @@
 import type {RunState} from '@fro-bot/runtime'
+import type {RunTask} from './run.js'
 
 import {describe, expect, it, vi} from 'vitest'
 
+import {makeStoredRuns} from './stored-runs.fixture.js'
+import {closeDropped} from './waiting-line.js'
 import {admitMirror, createWebMirror, endRun, holdTerminal, mirrorNotice} from './web-mirror.js'
 
 function mirror() {
@@ -102,6 +105,38 @@ describe('endRun', () => {
     // #then
     await expect(ending).rejects.toThrow('no')
     expect(announce).toHaveBeenCalledOnce()
+  })
+})
+
+describe('a dropped turn whose record cannot be written', () => {
+  it('is let go of without a status', async () => {
+    // #given a mirrored turn whose record the store does not have
+    const published: string[] = []
+    admitMirror(
+      'run-unwritten',
+      createWebMirror(text => published.push(text)),
+    )
+    const observe = vi.fn(async () => {})
+    const task = {
+      runId: 'run-unwritten',
+      adoptionEtag: 'stale',
+      threadId: 'thread',
+      request: {binding: {owner: 'acme', repo: 'widget'}, replySink: {send: async () => undefined}},
+    } as unknown as RunTask
+    const logger = {debug: () => {}, info: () => {}, warn: () => {}, error: () => {}}
+
+    // #when
+    await closeDropped(
+      {coordinationConfig: makeStoredRuns().config, identity: 'gateway', logger, runObserver: {observe}},
+      [task],
+      'dropped',
+    )
+    const before = [...published]
+    mirrorNotice('run-unwritten', 'later')
+
+    // #then
+    expect(published).toEqual(before)
+    expect(observe).not.toHaveBeenCalled()
   })
 })
 

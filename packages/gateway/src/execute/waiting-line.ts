@@ -135,9 +135,11 @@ export async function closeDropped(
 ): Promise<void> {
   const {coordinationConfig, identity, logger} = deps
   const threads = new Map<string, RunTask>()
-  const records: {readonly task: RunTask; readonly state: RunState}[] = []
+  /** Every task, with the state its record was closed in; `undefined` when that could not be written. */
+  const records: {readonly task: RunTask; readonly state: RunState | undefined}[] = []
   for (const task of tasks) {
     const {owner, repo} = task.request.binding
+    let state: RunState | undefined
     try {
       const closed = await transitionRun(
         coordinationConfig,
@@ -148,11 +150,12 @@ export async function closeDropped(
         task.adoptionEtag,
         toRuntimeLogger(logger),
       )
-      if (closed.success) records.push({task, state: closed.data.state})
+      if (closed.success) state = closed.data.state
       else logger.warn({runId: task.runId, err: closed.error.message}, 'waiting-line: record not closed')
     } catch (error: unknown) {
       logger.warn({runId: task.runId, err: toErrorMessage(error)}, 'waiting-line: record not closed')
     }
+    records.push({task, state})
     if (task.threadId !== '') threads.set(task.threadId, task)
   }
   for (const task of notice === null ? [] : threads.values()) {
@@ -165,7 +168,8 @@ export async function closeDropped(
   // Told first: a run's web subscribers are closed by its terminal status.
   for (const {task, state} of records) {
     try {
-      await endRun(task.runId, async () => deps.runObserver?.observe(state))
+      // Its mirror ends either way; only a stored status is announced.
+      await endRun(task.runId, async () => (state === undefined ? undefined : deps.runObserver?.observe(state)))
     } catch (error: unknown) {
       logger.warn({runId: task.runId, err: toErrorMessage(error)}, 'waiting-line: record not observed')
     }

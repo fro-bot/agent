@@ -28,6 +28,7 @@ import {createChannelQueue} from './queue.js'
 import {UNRUN_NOTE} from './recovery.js'
 import {abortRegistry} from './abort-registry.js'
 import {makeStoredRuns} from './stored-runs.fixture.js'
+import {mirrorNotice} from './web-mirror.js'
 /* eslint-enable perfectionist/sort-imports */
 
 // ---------------------------------------------------------------------------
@@ -439,25 +440,51 @@ describe('what is published of a turn, by run id', () => {
     manager.shutdown()
   })
 
-  it('ends a run cancelled while it prepares with one final frame before its status', async () => {
+  it('ends a run cancelled while it prepares once: one final frame, one status, and both on replay', async () => {
     // #given a run on a slot, past admission and not yet streaming
     const checkout = Promise.withResolvers<never>()
     const update = vi.fn(async () => checkout.promise)
-    const {deps, discord, store, mention, frames, seen} = await setup({update})
+    const manager = makeManager()
+    const {deps, discord, store, mention, frames, seen} = await setup({update, manager})
     const mentioned = mention('do it', discord.addThread())
     await vi.waitFor(() => expect(update).toHaveBeenCalled())
     const runId = store.records()[0]?.run_id ?? ''
 
-    // #when
+    // #when its preparation fails after the cancel, and its own end finds the run cancelled
     await cancel(deps, runId)
     checkout.reject(new Error('stopped'))
     await mentioned
     await vi.waitFor(() => expect(deps.concurrency.activeCount()).toBe(0))
+    await vi.waitFor(() => expect(seen.filter(line => line === `CANCELLED ${runId}`)).toHaveLength(2))
 
     // #then
+    const replay = watch(manager, runId)
+    await vi.waitFor(() => expect(replay()).toContain('cancelled'))
+    expect(replay()).toEqual(['final', 'cancelled'])
+    manager.shutdown()
     expect(frames.filter(frame => frame.final)).toHaveLength(1)
     expect(publishedFor(seen, runId).indexOf('output')).toBeLessThan(publishedFor(seen, runId).indexOf('CANCELLED'))
     expect(runIdsOf(frames)).toEqual([runId])
+  })
+
+  it('lets go of a cancelled waiting turn whose record cannot be written', async () => {
+    // #given a turn waits, and the store takes no more writes
+    const {deps, discord, store, launch, mention, started, frames} = await setup()
+    await launch('busy')
+    await started(1)
+    await mention('do it', discord.addThread())
+    const waiting = store.records()[1]?.run_id ?? ''
+    mockRuntime.transitionRun.mockResolvedValue({success: false, error: new Error('store down')})
+
+    // #when
+    await cancel(deps, waiting)
+    const published = frames.length
+    mirrorNotice(waiting, 'later')
+
+    // #then
+    expect(frames).toHaveLength(published)
+    const actual = await vi.importActual<typeof import('@fro-bot/runtime')>('@fro-bot/runtime')
+    mockRuntime.transitionRun.mockImplementation(actual.transitionRun)
   })
 
   it.each([

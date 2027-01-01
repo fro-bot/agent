@@ -442,32 +442,37 @@ async function cancelRunOnce(
   if (channelId !== '') {
     const removed = deps.queue.removeBy(channelId, task => task.runId === runId)
     if (removed !== undefined) {
-      const coordLogger = toRuntimeLogger(logger)
-      const cancelledBy = makeCancelledBy(actor, deps.now)
-      const transitionResult = await transitionRun(
-        deps.coordinationConfig,
-        deps.identity,
-        repo,
-        runId,
-        'CANCELLED',
-        initialRead.etag,
-        coordLogger,
-        {detailsPatch: {cancelledBy}},
-      )
-      if (transitionResult.success === false) {
-        logger.error(
-          {repo, runId, err: transitionResult.error.message},
-          'cancelRun: transitionRun CANCELLED failed for a queued run',
+      try {
+        const coordLogger = toRuntimeLogger(logger)
+        const cancelledBy = makeCancelledBy(actor, deps.now)
+        const transitionResult = await transitionRun(
+          deps.coordinationConfig,
+          deps.identity,
+          repo,
+          runId,
+          'CANCELLED',
+          initialRead.etag,
+          coordLogger,
+          {detailsPatch: {cancelledBy}},
         )
-        // The run was already dequeued — it cannot be re-enqueued safely (order would
-        // be lost). Fall through to the rendezvous path: the run-state read there will
-        // reflect whatever won, and the caller gets an accurate outcome rather than a
-        // silent no-op.
-        return attemptRendezvousCancel(deps, repo, runId, actor, logger)
+        if (transitionResult.success === false) {
+          logger.error(
+            {repo, runId, err: transitionResult.error.message},
+            'cancelRun: transitionRun CANCELLED failed for a queued run',
+          )
+          // The run was already dequeued — it cannot be re-enqueued safely (order would
+          // be lost). Fall through to the rendezvous path: the run-state read there will
+          // reflect whatever won, and the caller gets an accurate outcome rather than a
+          // silent no-op.
+          return await attemptRendezvousCancel(deps, repo, runId, actor, logger)
+        }
+        tellCancelled(deps, transitionResult.data.state.thread_id, runId, actor)
+        await endRun(runId, () => notifyObserverBestEffort(deps, transitionResult.data.state, logger))
+        return {outcome: 'cancelled', wasQueued: true}
+      } finally {
+        // Out of the line, so no slot will end its mirror, whatever the writes did. A no-op once it has ended.
+        await endRun(runId, () => {})
       }
-      tellCancelled(deps, transitionResult.data.state.thread_id, runId, actor)
-      await endRun(runId, () => notifyObserverBestEffort(deps, transitionResult.data.state, logger))
-      return {outcome: 'cancelled', wasQueued: true}
     }
   }
 

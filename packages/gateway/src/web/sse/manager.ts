@@ -1364,6 +1364,12 @@ export function createRunObservationManager(deps: RunObservationManagerDeps): Ru
       return
     }
 
+    // A run ends once. A repeat would replace the replay entry with one whose final output has already left it.
+    if (terminalReplayCache.has(runId) === true) {
+      dropRunState(runId)
+      return
+    }
+
     // Build the status frame (closed DTO — only the contract fields)
     // The projection already returns a closed OperatorRunStatus; we wrap it in a frame.
     const frame: StatusFrame = {type: 'status', data: observed}
