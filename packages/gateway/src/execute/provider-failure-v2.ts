@@ -52,6 +52,8 @@ export interface ProviderFailure {
   readonly errorName: ProviderFailureErrorName
   /** The request is longer than the model's context: the conversation has outgrown it. */
   readonly conversationTooLong?: true
+  /** What the user is told for a used-up quota or spend limit. Fixed text and a time, nothing of the provider's. */
+  readonly reply?: string
 }
 
 function toReason(kind: ProviderFailureKind): ProviderFailureReason {
@@ -73,6 +75,15 @@ function toReason(kind: ProviderFailureKind): ProviderFailureReason {
 const V2_PROVIDER_AUTH_TYPE = 'provider.auth'
 const PROVIDER_AUTH_NAME = 'ProviderAuthError'
 
+/** V2 error types for a used-up quota, spend limit or subscription. A rate limit is retried and is not one. */
+const V2_QUOTA_TYPE = /^provider\.(?:quota|go-access|go-active|(?!rate-)[a-z-]+-limit)$/
+
+function quotaReply(retryAfterMs: number | null): string {
+  return retryAfterMs === null
+    ? 'The model provider refused the request because of its quota or billing. Check the account or switch models.'
+    : `The model's usage limit is reached. It resets <t:${Math.ceil((Date.now() + retryAfterMs) / 1000)}:R>.`
+}
+
 /** Label a V2 execution failure. Total: an unrecognized error still yields a fixed reason. */
 export function failureFromV2Error(error: V2ErrorInfo): ProviderFailure {
   const classification = classifyProviderFailure(
@@ -82,9 +93,11 @@ export function failureFromV2Error(error: V2ErrorInfo): ProviderFailure {
       ...(error.status === null ? {} : {status: error.status}),
     }),
   )
+  const kind = V2_QUOTA_TYPE.test(error.type) ? 'quota' : classification.kind
   return {
-    reason: toReason(classification.kind),
+    reason: toReason(kind),
     errorName: 'unknown',
+    ...(kind === 'quota' ? {reply: quotaReply(error.retryAfterMs)} : {}),
     ...(classification.kind === 'context-overflow' ? {conversationTooLong: true} : {}),
   }
 }

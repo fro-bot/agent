@@ -447,6 +447,7 @@ export async function runOpenCodeCoreV2(params: RunCoreV2Params): Promise<void> 
   // decides which owned shells the run is said to wait on, and which it may stop. The value is the command as the
   // thread shows it, or `null` when the thread shows none.
   const backgroundShells = new Map<string, string | null>()
+  let retryAnnounced = false
 
   // Before the root's first success the gate is not running, so it cannot say why the run is not done. Owned unsettled
   // background work (a child, or a shell confirmed as background) is a wait the operator should see from the moment it
@@ -606,6 +607,7 @@ export async function runOpenCodeCoreV2(params: RunCoreV2Params): Promise<void> 
       readonly providerFailureReason?: ProviderFailureReason
       readonly cause?: unknown
       readonly conversationTooLong?: true
+      readonly providerReply?: string
       readonly waitingFor?: string
     } = {},
   ): RunCoreError {
@@ -620,6 +622,7 @@ export async function runOpenCodeCoreV2(params: RunCoreV2Params): Promise<void> 
     reconciler.dispose()
     drain.dispose()
     return new RunCoreError(kind, message, options.providerFailureReason, options.cause, options.conversationTooLong, {
+      providerReply: options.providerReply,
       waitingFor: options.waitingFor,
     })
   }
@@ -636,6 +639,7 @@ export async function runOpenCodeCoreV2(params: RunCoreV2Params): Promise<void> 
     return failRun('session-error', `Provider failure: ${failure.reason}`, {
       providerFailureReason: failure.reason,
       conversationTooLong: failure.conversationTooLong,
+      providerReply: failure.reply,
     })
   }
 
@@ -1371,6 +1375,11 @@ export async function runOpenCodeCoreV2(params: RunCoreV2Params): Promise<void> 
               {sessionId: event.sessionId, attempt: event.attempt},
               'run-core: provider retry scheduled — waiting',
             )
+          }
+          // Said once, for the root only: `at` is when the next attempt starts.
+          if (event.sessionId === sessionId && !retryAnnounced) {
+            retryAnnounced = true
+            onNotice?.(`The model provider isn't answering. Trying again <t:${Math.ceil(event.at / 1000)}:R>.`)
           }
           break
         }

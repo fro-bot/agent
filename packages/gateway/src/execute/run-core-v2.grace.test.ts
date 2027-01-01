@@ -1,5 +1,6 @@
 /**
- * A drain that only background shells hold: they are stopped after `SHELL_GRACE_MS`, and the thread is told.
+ * What the thread hears while a run waits: background shells that are all that is left are stopped after
+ * `SHELL_GRACE_MS`, and a model provider that refuses or delays the work is reported.
  */
 
 import type {StartOptions} from './run-core-v2.fixture.js'
@@ -10,6 +11,7 @@ import {afterEach, describe, expect, it, vi} from 'vitest'
 import {CHILD, failure, frames, OTHER_SHELL, ROOT, SHELL, startWindowedRun, succeeded} from './run-core-v2.fixture.js'
 
 const MINUTE = 60_000
+const SECRET = 'SECRET-PROVIDER-TEXT'
 const STOPPED_LINE = 'Stopped `sleep 600`: it was the only thing left for 10 minutes.'
 
 type Run = ReturnType<typeof startWindowedRun>
@@ -280,5 +282,68 @@ describe('a run that only background shells still hold', () => {
     // #then
     expect(failure(run).kind).toBe('drain-timeout')
     expect(failure(run).waitingFor).toBe('a subagent')
+  })
+})
+
+describe('a model provider that delays or refuses the work', () => {
+  it('says once, for the root only, when the next attempt starts', async () => {
+    // #given
+    const onNotice = vi.fn()
+    const run = startWindowedRun({onNotice})
+    await vi.advanceTimersByTimeAsync(10)
+    run.coordinator.addOwnedSession(CHILD)
+
+    // #when — a child retries first, then the root twice
+    run.emit(frames.started(), frames.retry(CHILD))
+    await vi.advanceTimersByTimeAsync(10)
+    expect(onNotice).not.toHaveBeenCalled()
+    run.emit(frames.retry(), frames.retry())
+    await vi.advanceTimersByTimeAsync(10)
+
+    // #then
+    expect(onNotice.mock.calls).toEqual([["The model provider isn't answering. Trying again <t:1793206360:R>."]])
+    run.close()
+    await vi.advanceTimersByTimeAsync(MINUTE)
+  })
+
+  it.each([
+    [
+      {type: 'provider.go-limit', status: 429, retryAfterMs: 90_000},
+      (now: number) => `The model's usage limit is reached. It resets <t:${Math.ceil((now + 90_000) / 1000)}:R>.`,
+    ],
+    [
+      {type: 'provider.quota', status: 429, retryAfterMs: null},
+      () =>
+        'The model provider refused the request because of its quota or billing. Check the account or switch models.',
+    ],
+  ])('ends on a used-up quota (%o) with a reply that holds none of the provider’s text', async (error, reply) => {
+    // #given
+    const onNotice = vi.fn()
+    const run = startWindowedRun({onNotice})
+    await vi.advanceTimersByTimeAsync(10)
+
+    // #when
+    run.emit(frames.started(), frames.failed(ROOT, {...error, message: SECRET}))
+    await vi.advanceTimersByTimeAsync(10)
+
+    // #then
+    expect(failure(run).providerReply).toBe(reply(Date.now() - 10))
+    expect(failure(run).providerFailureReason).toBe('provider quota exceeded')
+    expect(JSON.stringify([onNotice.mock.calls, failure(run).providerReply, failure(run).message])).not.toContain(
+      SECRET,
+    )
+  })
+
+  it('has no such reply for a rate limit', async () => {
+    // #given
+    const run = startWindowedRun()
+    await vi.advanceTimersByTimeAsync(10)
+
+    // #when
+    run.emit(frames.started(), frames.failed(ROOT, {type: 'provider.rate-limit', status: 429}))
+    await vi.advanceTimersByTimeAsync(10)
+
+    // #then
+    expect(failure(run).providerReply).toBeUndefined()
   })
 })

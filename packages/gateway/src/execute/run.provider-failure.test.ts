@@ -370,6 +370,16 @@ describe('what the thread is told about why a run ended', () => {
     vi.clearAllMocks()
   })
 
+  it('posts the quota reply the run ended with', async () => {
+    // #given
+    const error = new RunCoreError('session-error', 'x', 'provider quota exceeded', undefined, undefined, {
+      providerReply: 'QUOTA-REPLY',
+    })
+
+    // #then
+    expect(await reply(error)).toContain('QUOTA-REPLY')
+  })
+
   it('names what a timed-out drain was still waiting for', async () => {
     // #given
     const error = new RunCoreError('drain-timeout', 'x', undefined, undefined, undefined, {waitingFor: 'a subagent'})

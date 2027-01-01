@@ -2423,13 +2423,15 @@ async function executeWorkOnHeldSlot(task: RunTask): Promise<void> {
               ? SESSIONS_UNREADABLE_REPLY
               : execError instanceof RunCoreError && execError.conversationTooLong === true
                 ? SESSION_TOO_LONG_REPLY
-                : startFailure === undefined
-                  ? serverStop.exited
-                    ? hasVisibleOutput === true
-                      ? SERVER_EXITED_AFTER_OUTPUT_REPLY
-                      : SERVER_EXITED_REPLY
-                    : undefined
-                  : formatStartFailureReply(startFailure)
+                : execError instanceof RunCoreError && execError.providerReply !== undefined
+                  ? execError.providerReply
+                  : startFailure === undefined
+                    ? serverStop.exited
+                      ? hasVisibleOutput === true
+                        ? SERVER_EXITED_AFTER_OUTPUT_REPLY
+                        : SERVER_EXITED_REPLY
+                      : undefined
+                    : formatStartFailureReply(startFailure)
           const userMessage = withProvenanceLine(
             serverMessage ??
               (isTimeout === true
