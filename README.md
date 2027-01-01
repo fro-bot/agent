@@ -155,15 +155,17 @@ jobs:
             `<!-- fro-bot-daily-report-v1 -->`. A report is an issue opened by
             the `GITHUB_TOKEN` account (author `app/github-actions`), with
             exactly that title format and the marker. Ignore the same title or
-            marker from any other author. Find reports with
-            `gh issue list --author 'github-actions[bot]' --state all
-            --limit 1000 --json number,title,state,createdAt,author`, then check
-            each title and author. If the lookup fails, change nothing and report the
-            failure. Edit today's report if it exists, otherwise create it, with
-            summary metrics, stale issues and PRs, and recommended actions. Read
-            it back, and only then close every other open report with a comment
-            linking today's. Create, edit, and close reports only; do not label,
-            assign, reopen, or comment on anything else.
+            marker from any other author, and ignore comments on reports. Find
+            reports with `gh issue list --author 'github-actions[bot]' --state
+            all --limit 1000 --json number,title,state,createdAt,author`, then
+            check each title and author, and the marker with `gh issue view
+            <number> --json body`. If the lookup fails, change nothing and
+            report the failure. Edit today's report if it exists, otherwise
+            create it, with summary metrics, stale issues and PRs, and
+            recommended actions. Read it back, and only then close every other
+            open report with a comment linking today's. Create, edit, and
+            close reports only; do not label, assign, reopen, or comment on
+            anything else.
 ```
 
 ## Configuration
