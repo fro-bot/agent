@@ -766,6 +766,33 @@ A single-question request that fits Discord's component limits is shown in the t
 
 A pending question is held in memory. A gateway restart loses it along with the run. If only the workspace restarts, OpenCode loses the pending question, and the gateway's deadline skip fails closed.
 
+## Scheduled tasks
+
+The gateway can run a task on a schedule, in a bound channel. `/fro-bot schedule new` opens a form for the task, when it runs and the time zone. `/fro-bot schedule list` shows the channel's schedules; picking one shows it in full, with buttons to run it now, pause or resume, edit and delete it. Whoever may start tasks by mention may do all of this. A channel can have 25 schedules. Used in a thread, both commands apply to the thread's channel.
+
+For a daily report, give `daily 08:00`, your zone, and a task such as "Report what changed in the open pull requests since your last report, and tell me what needs my decision."
+
+**When it runs.** The time is one of `daily 08:00`, `weekdays 08:00`, a weekday such as `monday 09:30`, `every 6 hours` (1 to 23, counted from midnight), or a five-field cron expression. The zone is an IANA name such as `UTC` or `Europe/Stockholm`, filled in with the one you saved last. A time the clock skips for daylight saving runs at the first valid one. A time that comes twice runs once, except with a wildcard or a step in the hours or minutes (`every 1 hour`), which runs through both.
+
+**Whose run it is.** A schedule runs in the name of its owner: the person who created it, or who last resumed it. Editing keeps the owner. Every run is a new thread and a new session, with the same access and limits as a mention. It is handed the answer of the last successful run and a list of the last five, whose sessions the agent can read, including what people said when they continued in a thread.
+
+**When the owner is notified.** Only the owner, and only when the agent says something needs them, a run fails or cannot be started, a run asks for an approval or asks a question, or the schedule pauses itself. A skipped or cancelled run notifies nobody. The owner has to be able to see the channel.
+
+**When things do not go to plan.**
+
+- Planned times missed while the gateway was down are made up by one run.
+- A planned time is skipped while the run before is still going or waiting. The list shows the skip.
+- A run that waits for a free slot, or behind another task in the channel, starts when there is room, also after a restart.
+- A run is checked again just before it starts. If its owner lost the role or the channel was bound to another repository in the meantime, it never starts, and the schedule pauses itself. When a run starts again in a new thread, messages sent in the earlier one are not carried over. If the check gets no answer, or something else holds the repository, it is tried again.
+- While the repository is held by a run that is not working, such as the lease a crashed gateway left behind (up to 15 minutes), a due run waits and no thread is opened.
+- A run that had begun when the gateway or the workspace restarted is not started again. It counts as failed.
+- A failed run is not retried. The next one runs at its time.
+- A schedule pauses itself when its owner may no longer start tasks, or its channel is no longer bound to the same repository. Whoever resumes it becomes the owner; in another repository the earlier runs are not carried over.
+- Run now does not move the planned times. Deleting a schedule lets a run that is going finish.
+- After a start, due runs wait up to five minutes for the workspace.
+
+Schedules are kept in the object store, so they survive a redeploy or a move to a new server. Run one gateway per object store.
+
 ## Working-state UX
 
 `GATEWAY_STATUS_MODE` controls what the gateway posts in the run thread while the agent is working:

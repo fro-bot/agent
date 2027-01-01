@@ -392,6 +392,35 @@ A run on OpenCode V2 (`execute/run-core-v2.ts`) has two separate questions. **Is
 
 - **Run-observation cache leak on failed transitions.** If a run's state transition fails after the PENDING observe is sent (so the run never reaches a terminal status), its latest-status cache entry in the run-observation manager is never cleared. A future subscriber for that run would receive the stale cached status rather than a reset frame. The entry is cleared on process restart. A future staleness/reconcile path will evict these entries proactively.
 
+## Scheduled tasks
+
+`src/schedule/` starts tasks on a schedule; `discord/commands/schedule.ts` and `discord/schedule-interactions.ts` are its commands, buttons and forms. Behavior for operators is in `deploy/README.md`.
+
+**The record.** One object per schedule at `{prefix}/{identity}/_schedules/schedules/{id}.json` (`schedule/store.ts`): definition, owner, state, next time, the claimed run, the last five runs, the last skip and the last successful answer. It is loaded once and held in memory with its ETag; every write is conditional, and a refused one reloads the record. This assumes one gateway per object store. `list` must be complete (`requireComplete`), so a cut listing is an error and not "no more schedules". Until a load succeeds, the commands say so.
+
+**Claim, then launch.** A planned run is written into the record (`claim`) before its thread is opened. The run's own record then decides what became of it. The scheduler keeps in memory which claimed runs this process launched; the live-run registry cannot say that, because a waiting run is not in it. Every launch, a second try included, checks that the schedule is active, its owner still allowed (read fresh, and only a confirmed refusal pauses) and the binding unchanged.
+
+| The run's record | Launched in this process | Not launched in this process |
+| --- | --- | --- |
+| none | the launch is under way: wait | launch it |
+| waiting (`PENDING`) | wait | it never began: launch it with a new id |
+| began (`ACKNOWLEDGED`, `EXECUTING`) | wait | save it as failed, tell the owner: with one gateway per store it is not running |
+| completed | save the outcome; the answer counts | the same |
+| failed or cancelled, marked `neverBegan` | launch it with a new id | the same |
+| failed | save the outcome, tell the owner | the same |
+| cancelled | save the outcome | the same |
+
+**Waiting and the repo lock.** `begin` reads the lock first: behind an unexpired lease of a run that is not working here, or that is in quarantine, the run stays due and no thread is opened. Every scheduled run asks `mayStillRun` before it takes the lock (active, owner read fresh, the binding it was launched with). A refusal, no answer, or a lock somebody else holds closes it as `neverBegan`, and the next tick decides. An expired lease nobody can vouch for, and an unreachable workspace, stay failures. Saving the answer is bounded to 15 s, the reads that decide whether a run may start to 10 s, and a tick goes on without a schedule or a listing after 60 s; a schedule whose step has not ended is not stepped again.
+
+A launch that failed, or a run that is over while its record still says waiting, is saved as failed. The answer is written into the claim before the run is recorded as completed, and becomes the last answer only when the record says completed.
+
+**Notifications.** `notifyUser` in `discord/io.ts` is the only send that can notify anybody: a new message, for exactly one user id. Every other send and edit keeps `SAFE_MENTIONS`. An outcome is saved first and told after, so it is told at most once; `recordOutcome` is the one place. Approval and question cards of a scheduled run go through `ReplySink.sendCard`.
+
+**Known limits.**
+
+- If closing a run that waited cannot be written, its schedule skips every planned time until the gateway restarts.
+- A notification that cannot be posted, or whose process stops between the save and the send, is lost.
+
 ## Build
 
 ```bash
