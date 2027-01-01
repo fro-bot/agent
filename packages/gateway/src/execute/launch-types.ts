@@ -382,7 +382,12 @@ export interface MessageExtras {
   readonly files: readonly TurnFile[]
   /** The message has nothing of its own: it asks with what it replies to, and without that asks nothing. */
   readonly replyIsRequest?: boolean
-  /** The message it replies to, read now; `null` when there is nothing to quote. Does not throw. */
+  /** The id of the message it replies to: known without reading it. */
+  readonly replyToId?: string
+  /**
+   * The message it replies to; `null` when there is nothing to quote. The first read that succeeds is kept, so what was
+   * accepted is what runs. Does not throw.
+   */
   readonly repliedTo?: (signal?: AbortSignal) => Promise<{
     readonly messageId: string
     readonly entry: string

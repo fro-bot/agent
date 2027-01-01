@@ -67,15 +67,23 @@ export function senderName(name: string): string {
   return name.replaceAll(/[\p{Cc}\p{Cf}]+/gu, ' ').slice(0, 80)
 }
 
-/** A message under its sender's name. No name: the text already carries its labels. */
-function labelled(sender: string | undefined, text: string): string {
-  return sender === undefined ? text : `${senderName(sender)}: ${text}`
+/**
+ * A message under its sender's name, with what it replies to and brought, which the turn otherwise holds for all of
+ * them together. No name: the text already carries its labels.
+ */
+function labelled({sender, promptText, extras}: LaunchWorkRequest): string {
+  if (sender === undefined) return promptText
+  const [own] = extras ?? []
+  const brought = [
+    ...(own?.replyToId === undefined ? [] : [`replies to message ${own.replyToId}`]),
+    ...(own === undefined || own.files.length === 0 ? [] : [`attached ${own.files.map(file => file.name).join(', ')}`]),
+  ]
+  return `${senderName(sender)}${brought.length === 0 ? '' : ` (${brought.join('; ')})`}: ${promptText}`
 }
 
 /** The prompt of `task` with `request` added, or `undefined` when that is too long for one turn. */
 function joinedPrompt(task: RunTask, request: LaunchWorkRequest): string | undefined {
-  const {sender, promptText} = task.request
-  const joined = `${labelled(sender, promptText)}\n\n${labelled(request.sender, request.promptText)}`
+  const joined = `${labelled(task.request)}\n\n${labelled(request)}`
   return joined.length > JOINED_PROMPT_MAX_LENGTH ? undefined : joined
 }
 

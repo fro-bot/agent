@@ -1941,7 +1941,12 @@ async function executeWorkOnHeldSlot(task: RunTask): Promise<void> {
           const turn =
             request.extras === undefined
               ? undefined
-              : await loadTurn(request.extras, {requestText: request.promptText, signal: effectiveSignal, logger})
+              : await loadTurn(request.extras, {
+                  requestText: request.promptText,
+                  joined: request.sender === undefined,
+                  signal: effectiveSignal,
+                  logger,
+                })
           await runOpenCodeCoreV2({
             client,
             forms: v2Forms,

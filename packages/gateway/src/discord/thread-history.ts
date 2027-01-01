@@ -116,7 +116,8 @@ async function readEarlier(thread: AnyThreadChannel, options: ThreadSessionOptio
   let starterUnreadable = false
   const starter = full
     ? null
-    : await thread.fetchStarterMessage().catch((error: unknown) => {
+    : // Forced: discord.js would answer from its cache, where an attachment's signed link may have expired.
+      await thread.fetchStarterMessage({force: true}).catch((error: unknown) => {
         // Only this answer means the thread was not opened on a message.
         if (error instanceof DiscordAPIError && error.code === RESTJSONErrorCodes.UnknownMessage) return null
         options.logger.warn({threadId: thread.id}, 'thread-history: could not read the thread’s starter message')
