@@ -30,10 +30,10 @@ function backgrounded(shellId: string, callId: string, command: string, session 
   ]
 }
 
-/** The server's answer to a DELETE: the owner is told the shell ended with an error, and answers. */
+/** The server's answer to a job cancel: the owner is told the shell was cancelled, and answers. */
 function wake(run: Run, shellId: string): void {
   run.emit(
-    frames.shellNotice(shellId, 'error', `msg_${shellId}`),
+    frames.shellNotice(shellId, 'cancelled', `msg_${shellId}`),
     frames.started(),
     frames.delivered(`msg_${shellId}`),
     frames.delta(' The command hung, so here is the answer.', ROOT, 0, 'msg_woken'),
@@ -49,7 +49,7 @@ async function hungShell(options: StartOptions & {readonly notice?: boolean; rea
     onNotice,
     shellServer: {
       shells: {[SHELL]: {status: 'running', owner: ROOT}},
-      onDelete: shellId => {
+      onCancel: shellId => {
         if (notice) wake(run, shellId)
       },
       ...shellServer,
@@ -71,14 +71,14 @@ describe('a run that only background shells still hold', () => {
     await vi.advanceTimersByTimeAsync(SHELL_GRACE_MS - 5_000)
 
     // #then
-    expect(run.shellServer.deleteShell).not.toHaveBeenCalled()
+    expect(run.shellServer.cancelJob).not.toHaveBeenCalled()
     expect(run.outcome()).toBeUndefined()
 
     // #when
     await vi.advanceTimersByTimeAsync(10_000)
 
     // #then
-    expect(run.shellServer.deleteShell).toHaveBeenCalledTimes(1)
+    expect(run.shellServer.cancelJob).toHaveBeenCalledTimes(1)
     expect(onNotice.mock.calls).toEqual([[STOPPED_LINE]])
     expect(succeeded(run)).toBe(true)
     expect(run.sink.text()).toContain('here is the answer')
@@ -139,9 +139,9 @@ describe('a run that only background shells still hold', () => {
     await vi.advanceTimersByTimeAsync(9 * MINUTE)
 
     // #then — fifteen minutes after the root finished, ten have not passed since
-    expect(run.shellServer.deleteShell).not.toHaveBeenCalled()
+    expect(run.shellServer.cancelJob).not.toHaveBeenCalled()
     await vi.advanceTimersByTimeAsync(2 * MINUTE)
-    expect(run.shellServer.deleteShell).toHaveBeenCalled()
+    expect(run.shellServer.cancelJob).toHaveBeenCalled()
   })
 
   it('does not count a reading the run changed under', async () => {
@@ -167,7 +167,7 @@ describe('a run that only background shells still hold', () => {
 
     // #then
     expect(spoke).toBe(true)
-    expect(run.shellServer.deleteShell).not.toHaveBeenCalled()
+    expect(run.shellServer.cancelJob).not.toHaveBeenCalled()
   })
 
   it('does not touch a subagent’s long foreground command', async () => {
@@ -186,16 +186,16 @@ describe('a run that only background shells still hold', () => {
     await vi.advanceTimersByTimeAsync(2 * SHELL_GRACE_MS)
 
     // #then
-    expect(run.shellServer.deleteShell).not.toHaveBeenCalled()
+    expect(run.shellServer.cancelJob).not.toHaveBeenCalled()
     expect(run.outcome()).toBeUndefined()
   })
 
   it('ends on the answer it has when no notice comes within thirty seconds', async () => {
-    // #given — the server deletes the shell and tells nobody
+    // #given — the server cancels the shell and tells nobody
     const ledger = createOwnershipLedger()
     const {run} = await hungShell({notice: false, ownershipLedger: ledger})
     await vi.advanceTimersByTimeAsync(SHELL_GRACE_MS + 1_000)
-    expect(run.shellServer.deleteShell).toHaveBeenCalledTimes(1)
+    expect(run.shellServer.cancelJob).toHaveBeenCalledTimes(1)
 
     // #when — another root turn ends, and its reconcile pass sees the shell gone, inside the wait for the notice
     run.emit(frames.started(), frames.succeeded())
@@ -213,21 +213,21 @@ describe('a run that only background shells still hold', () => {
     expect(run.sink.text()).toContain('Started it.')
   })
 
-  it('says nothing when the server refuses the delete, and tries again ten minutes later', async () => {
+  it('says nothing when the server refuses the cancel, and tries again ten minutes later', async () => {
     // #given
     const {run, onNotice} = await hungShell({
-      shellServer: {deleteFails: true, shells: {[SHELL]: {status: 'running', owner: ROOT}}},
+      shellServer: {cancelFails: true, shells: {[SHELL]: {status: 'running', owner: ROOT}}},
     })
 
     // #when
     await vi.advanceTimersByTimeAsync(2 * SHELL_GRACE_MS + MINUTE)
 
     // #then
-    expect(run.shellServer.deleteShell).toHaveBeenCalledTimes(2)
+    expect(run.shellServer.cancelJob).toHaveBeenCalledTimes(2)
     expect(onNotice).not.toHaveBeenCalled()
   })
 
-  it('deletes nothing on a reading still in flight when the event stream is lost', async () => {
+  it('stops nothing on a reading still in flight when the event stream is lost', async () => {
     // #given — the reading that would decide outlasts the stream
     const {run} = await hungShell()
     const startedAt = Date.now()
@@ -248,10 +248,10 @@ describe('a run that only background shells still hold', () => {
 
     // #then
     expect(failure(run).kind).toBe('stream-ended')
-    expect(run.shellServer.deleteShell).not.toHaveBeenCalled()
+    expect(run.shellServer.cancelJob).not.toHaveBeenCalled()
   })
 
-  it('deletes nothing once cancelled, and keeps what was already said', async () => {
+  it('stops nothing once cancelled, and keeps what was already said', async () => {
     // #given
     const controller = new AbortController()
     const {run} = await hungShell({controller})
@@ -262,7 +262,7 @@ describe('a run that only background shells still hold', () => {
     await vi.advanceTimersByTimeAsync(SHELL_GRACE_MS)
 
     // #then
-    expect(run.shellServer.deleteShell).not.toHaveBeenCalled()
+    expect(run.shellServer.cancelJob).not.toHaveBeenCalled()
     expect(run.sink.text()).toContain('Started it.')
     expect(failure(run).waitingFor).toBe('the background command `sleep 600`')
   })
@@ -285,36 +285,113 @@ describe('a run that only background shells still hold', () => {
   })
 })
 
-describe('a model provider that delays or refuses the work', () => {
-  it('says once, for the root only, when the next attempt starts', async () => {
-    // #given
-    const onNotice = vi.fn()
-    const run = startWindowedRun({onNotice})
-    await vi.advanceTimersByTimeAsync(10)
-    run.coordinator.addOwnedSession(CHILD)
+/** The root, or `session`, scheduling its next attempt `inMs` from now. */
+function retry(inMs: number, session = ROOT): object {
+  const frame = frames.retry(session) as {readonly data: object}
+  return {...frame, data: {...frame.data, at: Date.now() + inMs}}
+}
 
-    // #when — a child retries first, then the root twice
-    run.emit(frames.started(), frames.retry(CHILD))
-    await vi.advanceTimersByTimeAsync(10)
-    expect(onNotice).not.toHaveBeenCalled()
-    run.emit(frames.retry(), frames.retry())
-    await vi.advanceTimersByTimeAsync(10)
+const notTaking = (wait: string): string[] => [
+  `The model provider isn't taking requests right now. Trying again ${wait}.`,
+]
+
+async function running() {
+  const onNotice = vi.fn()
+  const run = startWindowedRun({onNotice})
+  await vi.advanceTimersByTimeAsync(10)
+  run.coordinator.addOwnedSession(CHILD)
+  run.emit(frames.started())
+  const send = async (inMs: number, ...events: readonly object[]): Promise<void> => {
+    run.emit(...events)
+    await vi.advanceTimersByTimeAsync(inMs)
+  }
+  return {run, onNotice, send}
+}
+
+async function end(run: Run): Promise<void> {
+  run.close()
+  await vi.advanceTimersByTimeAsync(MINUTE)
+}
+
+describe('a model provider that delays or refuses the work', () => {
+  it('says nothing about a retry that passes in two seconds', async () => {
+    // #given
+    const {run, onNotice, send} = await running()
+
+    // #when
+    await send(2_000, retry(2_000))
+    await send(2_000, frames.delta('Here you are.'), frames.succeeded())
 
     // #then
-    expect(onNotice.mock.calls).toEqual([["The model provider isn't answering. Trying again <t:1793206360:R>."]])
-    run.close()
-    await vi.advanceTimersByTimeAsync(MINUTE)
+    expect(succeeded(run)).toBe(true)
+    expect(onNotice).not.toHaveBeenCalled()
+  })
+
+  it('says a long wait at once, once per turn', async () => {
+    // #given
+    const {run, onNotice, send} = await running()
+
+    // #when
+    await send(10, retry(40_000))
+    expect(onNotice.mock.calls).toEqual([notTaking('in about 40 seconds')])
+    await send(10, frames.delta('Back.'))
+    await send(10, retry(12 * MINUTE))
+
+    // #then
+    expect(onNotice).toHaveBeenCalledTimes(1)
+    await end(run)
+  })
+
+  it('says a series of short retries once the next attempt is thirty seconds after the first failure', async () => {
+    // #given — three failures, the fourth attempt 14 s after the first
+    const {run, onNotice, send} = await running()
+    await send(2_000, retry(2_000))
+    await send(4_000, retry(4_000))
+    await send(8_000, retry(8_000))
+    expect(onNotice).not.toHaveBeenCalled()
+
+    // #when — a child makes progress, which is not the root's, and the root fails again: 30 s after the first
+    await send(10, frames.delta('Child work.', CHILD), retry(16_000))
+
+    // #then
+    expect(onNotice.mock.calls).toEqual([notTaking('in about 16 seconds')])
+    await end(run)
+  })
+
+  it('starts the series again once the root makes progress', async () => {
+    // #given
+    const {run, onNotice, send} = await running()
+    await send(2_000, retry(2_000))
+    await send(MINUTE, frames.delta('Got through.'))
+
+    // #when — a minute after the first failure, a new short retry
+    await send(10, retry(4_000))
+
+    // #then
+    expect(onNotice).not.toHaveBeenCalled()
+    await end(run)
+  })
+
+  it('says nothing about a subagent’s wait', async () => {
+    // #given
+    const {run, onNotice, send} = await running()
+
+    // #when
+    await send(10, retry(12 * MINUTE, CHILD))
+
+    // #then
+    expect(onNotice).not.toHaveBeenCalled()
+    await end(run)
   })
 
   it.each([
     [
       {type: 'provider.go-limit', status: 429, retryAfterMs: 90_000},
-      (now: number) => `The model's usage limit is reached. It resets <t:${Math.ceil((now + 90_000) / 1000)}:R>.`,
+      "The model's usage limit is reached. It resets in about 2 minutes.",
     ],
     [
       {type: 'provider.quota', status: 429, retryAfterMs: null},
-      () =>
-        'The model provider refused the request because of its quota or billing. Check the account or switch models.',
+      'The model provider refused the request because of its quota or billing. Check the account or switch models.',
     ],
   ])('ends on a used-up quota (%o) with a reply that holds none of the provider’s text', async (error, reply) => {
     // #given
@@ -327,7 +404,7 @@ describe('a model provider that delays or refuses the work', () => {
     await vi.advanceTimersByTimeAsync(10)
 
     // #then
-    expect(failure(run).providerReply).toBe(reply(Date.now() - 10))
+    expect(failure(run).providerReply).toBe(reply)
     expect(failure(run).providerFailureReason).toBe('provider quota exceeded')
     expect(JSON.stringify([onNotice.mock.calls, failure(run).providerReply, failure(run).message])).not.toContain(
       SECRET,

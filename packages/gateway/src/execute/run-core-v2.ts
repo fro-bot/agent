@@ -79,7 +79,7 @@ import {createDrainCompletionV2} from './drain-completion-v2.js'
 import {formatToolPart} from './format-part.js'
 import {reconcileLivePass} from './live-reconcile.js'
 import {synthesizeApprovalMetadata} from './permission-detail-v2.js'
-import {failureFromV2Error} from './provider-failure-v2.js'
+import {failureFromV2Error, inAbout} from './provider-failure-v2.js'
 import {createFormDirectoryV2} from './question-client-v2.js'
 import {
   awaitFirstEvent,
@@ -96,6 +96,9 @@ import {clearWaitReason, setWaitReason} from './wait-reason-registry.js'
 
 /** Which kind of request a human wait is held for. */
 type HumanWaitKind = 'approval' | 'question'
+
+/** A retry is worth a message once the next attempt is this long after the series' first failure. */
+const NOTICEABLE_RETRY_MS = 30_000
 
 /** Bound on a form cancel the loop fires and does not await. */
 const FORM_CANCEL_TIMEOUT_MS = 10_000
@@ -448,6 +451,8 @@ export async function runOpenCodeCoreV2(params: RunCoreV2Params): Promise<void> 
   // thread shows it, or `null` when the thread shows none.
   const backgroundShells = new Map<string, string | null>()
   let retryAnnounced = false
+  /** When the root's current run of retries began; its progress ends it. */
+  let retryingSince: number | null = null
 
   // Before the root's first success the gate is not running, so it cannot say why the run is not done. Owned unsettled
   // background work (a child, or a shell confirmed as background) is a wait the operator should see from the moment it
@@ -515,7 +520,6 @@ export async function runOpenCodeCoreV2(params: RunCoreV2Params): Promise<void> 
     },
     observe: observeDirectory,
     client,
-    directory,
     signal: AbortSignal.any([combinedSignal, streamController.signal]),
     logger,
     onNotice,
@@ -821,7 +825,9 @@ export async function runOpenCodeCoreV2(params: RunCoreV2Params): Promise<void> 
   /** Real run activity on an owned session: re-arms the watchdog, and invalidates the drain gate's idle evidence. */
   function noteActivity(eventSessionId: string): void {
     markActivity()
-    if (eventSessionId === sessionId) drain.noteRootActivity()
+    if (eventSessionId !== sessionId) return
+    retryingSince = null
+    drain.noteRootActivity()
   }
 
   function cancelUnanswerableForm(formId: string, formSessionId: string, message: string): void {
@@ -1376,10 +1382,13 @@ export async function runOpenCodeCoreV2(params: RunCoreV2Params): Promise<void> 
               'run-core: provider retry scheduled — waiting',
             )
           }
-          // Said once, for the root only: `at` is when the next attempt starts.
-          if (event.sessionId === sessionId && !retryAnnounced) {
+          // Said once, for the root only, and not for a hiccup that passes: `at` is when the next attempt starts.
+          if (event.sessionId !== sessionId) break
+          retryingSince ??= Date.now()
+          if (!retryAnnounced && event.at - retryingSince >= NOTICEABLE_RETRY_MS) {
             retryAnnounced = true
-            onNotice?.(`The model provider isn't answering. Trying again <t:${Math.ceil(event.at / 1000)}:R>.`)
+            const next = inAbout(event.at - Date.now())
+            onNotice?.(`The model provider isn't taking requests right now. Trying again ${next}.`)
           }
           break
         }

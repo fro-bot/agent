@@ -29,7 +29,7 @@ import type {GatewayLogger} from '../discord/client.js'
 
 import {Buffer} from 'node:buffer'
 import {execFileSync} from 'node:child_process'
-import {existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync} from 'node:fs'
+import {existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync} from 'node:fs'
 import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
@@ -509,16 +509,18 @@ describe.skipIf(!hasBinary)('runOpenCodeCoreV2 against the real OpenCode v2.2.0 
   }, 120_000)
 
   it.each(['root', 'subagent'] as const)(
-    'stops a %s’s hung background shell once it is all that is left, and the DELETE wakes its owner to answer',
+    'stops a %s’s hung background shell once it is all that is left, and the cancel wakes its owner to answer',
     async owner => {
-      // #given — the owner backgrounds a command that never ends; the server's notice of the DELETE wakes it again
+      // #given — the owner backgrounds a command that never ends; the server's notice of the cancel wakes it again
       const marker = 'HUNG-SHELL-CHILD'
+      const heard: string[] = []
+      let outputFile = ''
       const stock = await startStockServer(() => request => {
         const firstUser = request.messages.find(message => message.role === 'user')
         const isChild = JSON.stringify(firstUser?.content ?? '').includes(marker)
         const results = request.messages.filter(message => message.role === 'tool').length
         const last = JSON.stringify(request.messages.at(-1))
-        const hang = {tool: {name: 'shell', args: {command: 'sleep 600', background: true}}}
+        const hang = {tool: {name: 'shell', args: {command: 'printf before; sleep 600', background: true}}}
         if (owner === 'subagent' && !isChild) {
           if (results === 0) {
             const prompt = `${marker}: run sleep 600`
@@ -527,7 +529,12 @@ describe.skipIf(!hasBinary)('runOpenCodeCoreV2 against the real OpenCode v2.2.0 
           return {text: last.includes('CHILD WOKEN') ? SHELL_DONE_TEXT : SHELL_STARTED_TEXT}
         }
         if (results === 0) return hang
-        if (last.includes(String.raw`kind=\"shell`)) return {text: owner === 'root' ? SHELL_DONE_TEXT : 'CHILD WOKEN'}
+        if (last.includes(String.raw`kind=\"shell`)) {
+          heard.push(String(request.messages.at(-1)?.content))
+          return {text: owner === 'root' ? SHELL_DONE_TEXT : 'CHILD WOKEN'}
+        }
+        const started = /Output is streaming to: ([^\\"]+)/.exec(last)
+        if (started !== null) outputFile = started[1] as string
         return {text: SHELL_STARTED_TEXT}
       })
       const ledger = createOwnershipLedger()
@@ -549,7 +556,16 @@ describe.skipIf(!hasBinary)('runOpenCodeCoreV2 against the real OpenCode v2.2.0 
       })
 
       // #then
-      expect(onNotice.mock.calls).toEqual([['Stopped `sleep 600`: it was the only thing left for 10 minutes.']])
+      expect(onNotice.mock.calls).toEqual([
+        ['Stopped `printf before; sleep 600`: it was the only thing left for 10 minutes.'],
+      ])
+      // The owner is told it was cancelled, and what the command printed is still where it was told to look
+      expect(heard).toEqual([
+        expect.stringMatching(
+          /^<background-result kind="shell" id="sh_\w+" state="cancelled" command="printf before; sleep 600">\nCancelled\n<\/background-result>$/,
+        ),
+      ])
+      expect(readFileSync(outputFile, 'utf8')).toBe('before')
       expect(sink.text()).toContain(SHELL_DONE_TEXT)
       expect(ledger.snapshot().filter(entry => entry.state !== 'settled')).toEqual([])
       expect(await stock.client.listShells({directory: stock.repo})).toEqual({success: true, data: []})
