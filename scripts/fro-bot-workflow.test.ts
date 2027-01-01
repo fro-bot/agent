@@ -1074,7 +1074,7 @@ describe('fro-bot workflow — per-day report issue prompt', () => {
     // #then the title format and marker match the other fro-bot repos, and lookup is marker-based
     expect(prompt).toContain('Daily Fro Bot Report — YYYY-MM-DD (UTC)')
     expect(prompt).toContain(`The first line of every report body is this marker: ${MARKER}`)
-    expect(prompt).toContain('identify reports by the marker, never by a title search alone')
+    expect(prompt).toContain('whose body contains the marker. All three must hold.')
   })
 
   it('updates the same-day report instead of creating a duplicate', () => {
@@ -1134,19 +1134,21 @@ describe.each([
     // #given the schedule prompt
     const text = prompt()
 
-    // #then open reports come from a state=open paginated listing, not a bounded all-states list
-    expect(text).toContain("gh api --paginate 'repos/{owner}/{repo}/issues?state=open&per_page=100'")
-    expect(text).toContain('`--paginate` follows every page, so the open set is complete.')
+    // #then open reports come from an open-only listing of fro-bot's issues, not a bounded all-states list
+    expect(text).toContain(
+      'gh issue list --author fro-bot --state open --limit 1000 --json number,title,state,createdAt,author',
+    )
     expect(text).not.toContain('--limit 200')
   })
 
-  it('excludes pull requests from the open-issue listing by their pull_request key', () => {
-    // #given lookup a, the REST issues endpoint that returns pull requests alongside issues
-    const lookupA = lookupSection(prompt(), 'a. Open reports', 'b. ')
+  it('trusts only reports fro-bot opened, whatever the title or marker', () => {
+    // #given the schedule prompt
+    const text = prompt()
 
-    // #then entries carrying a pull_request key are dropped before reports are matched
-    expect(lookupA).toContain('state=open')
-    expect(lookupA).toContain('drop entries with a `pull_request` key')
+    // #then a stranger's issue with the same title or marker is never read, edited, or closed
+    expect(text).toContain(
+      'The same title or marker from any other author is not a report: never edit, reopen, read as a report, copy, link or close it.',
+    )
   })
 
   it('takes the star baseline from a state-independent lookup, not the open-only listing', () => {
@@ -1156,7 +1158,7 @@ describe.each([
     const lookupC = lookupSection(text, 'c. Previous report', '1. ')
 
     // #then lookup c searches all states and keeps closed reports, so a same-day rerun keeps its baseline
-    expect(lookupC).toContain('gh issue list --state all')
+    expect(lookupC).toContain('gh issue list --author fro-bot --state all')
     expect(lookupC).not.toContain('state=open')
     expect(lookupC).toContain('Closed reports count')
     expect(lookupC).toContain('older than today')
@@ -1180,11 +1182,11 @@ describe.each([
     // #given the schedule prompt
     const text = prompt()
 
-    // #then the same-day lookup is an exact-title search across all states
-    expect(text).toContain(
-      `gh issue list --state all --search '"Daily Fro Bot Report — YYYY-MM-DD (UTC)" in:title' --json number,title,state,url,body`,
+    // #then the same-day lookup lists fro-bot's issues across all states and matches the exact title
+    expect(lookupSection(text, "b. Today's report", 'c. Previous report')).toContain(
+      'gh issue list --author fro-bot --state all --limit 1000 --json number,title,state,createdAt,author',
     )
-    expect(text).toContain('then confirm the marker on its body')
+    expect(text).toContain("Keep the entry with today's exact title and `fro-bot` as author, then confirm the marker")
   })
 
   it('aborts every mutation when a discovery call fails', () => {
