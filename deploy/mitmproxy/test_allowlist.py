@@ -98,6 +98,15 @@ def test_is_allowed_wildcard_subdomain():
     assert mod._is_allowed("cdn.discord.com") is True
 
 
+def test_is_allowed_discord_file_host_only():
+    """The agent downloads what people attach to Discord messages from the file host, and from nothing beside it."""
+    mod = _load_allowlist()
+    assert mod._is_allowed("cdn.discordapp.com") is True
+    assert mod._is_allowed("media.discordapp.net") is False
+    assert mod._is_allowed("evil.cdn.discordapp.com") is False
+    assert mod._is_allowed("discordapp.com") is False
+
+
 def test_is_allowed_case_normalization():
     """Host matching must be case-insensitive."""
     mod = _load_allowlist()

@@ -864,6 +864,7 @@ The mitmproxy addon at `deploy/mitmproxy/allowlist.py` enforces a static allowli
 - GitHub Actions logs and artifacts, from the storage hosts GitHub publishes in `https://api.github.com/meta` (`domains.actions`). If a log download is refused with a 403, look the host up there before adding it to the list in `deploy/mitmproxy/allowlist.py`
 - npm registry
 - Discord API + gateway
+- Discord's file host (`cdn.discordapp.com`), for the files people attach to messages
 - LLM providers (Anthropic, OpenAI, Google)
 
 Any host not on the list receives a 403 and the connection is dropped. Both HTTPS CONNECT tunnels and plain HTTP requests are enforced.
