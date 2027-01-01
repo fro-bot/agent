@@ -1,0 +1,1182 @@
+import type {RunState} from '@fro-bot/runtime'
+import type {Message} from 'discord.js'
+import type {RunMentionDeps} from '../execute/run.js'
+import type {Schedule, StoredSchedule} from './store.js'
+
+import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest'
+/* eslint-disable perfectionist/sort-imports -- ./test-helpers.js must import before any real module
+   it mocks, to register vi.mock() side effects before those modules are evaluated */
+import {
+  CHANNEL_ID,
+  makeBinding,
+  makeDeps,
+  makeMessage,
+  mockCreateDiscordStreamSink,
+  mockRunOpenCodeCoreV2,
+  mockRuntime,
+  setupHappyPath,
+} from '../execute/test-helpers.js'
+import * as promptModule from '../execute/prompt.js'
+import * as runModule from '../execute/run.js'
+import {createConcurrencyRegistry} from '../execute/concurrency.js'
+import {createChannelQueue} from '../execute/queue.js'
+import {closeUnrunRequests, SCHEDULED_UNRUN_NOTE, UNRUN_NOTE} from '../execute/recovery.js'
+import {makeFakeDiscord, snowflakeAt} from '../discord/test-helpers.js'
+import {createTestObjectStore} from '../web/auth/test-object-store.js'
+import {createScheduler, SCHEDULER_INTERVAL_MS} from './scheduler.js'
+import {createScheduleStore} from './store.js'
+/* eslint-enable perfectionist/sort-imports */
+
+// Passes through: it only lets a test read the requests the scheduler launches.
+vi.mock('../execute/run.js', async importOriginal => {
+  const actual = await importOriginal<typeof import('../execute/run.js')>()
+  return {...actual, launchWork: vi.fn(actual.launchWork)}
+})
+
+// ---------------------------------------------------------------------------
+// Real thread request, real admission, real line, real run records and schedule records; the OpenCode loop is held.
+// ---------------------------------------------------------------------------
+
+const START = Date.parse('2027-01-10T08:00:00Z')
+const HOUR = 60 * 60_000
+const DAY = 24 * HOUR
+const storeConfig = {enabled: true, bucket: 'test-bucket', region: 'us-east-1', prefix: 'fro-bot-state'}
+const UNKNOWN_MEMBER = 10_007
+
+interface Turn {
+  readonly prompt: string
+  readonly sessionId: string | undefined
+  readonly context: string | null
+  readonly title: string | undefined
+  readonly finish: (answer?: string) => void
+  readonly fail: () => void
+}
+
+let cleanup: () => Promise<void> = async () => {}
+
+async function setup(options: {cap?: number; queueDepth?: number; triggerRole?: string} = {}) {
+  const actual = await vi.importActual<typeof import('@fro-bot/runtime')>('@fro-bot/runtime')
+  setupHappyPath()
+  vi.mocked(promptModule.buildDiscordPrompt).mockImplementation(({messageText}) => messageText)
+  mockRuntime.createRun.mockImplementation(actual.createRun)
+  mockRuntime.transitionRun.mockImplementation(actual.transitionRun)
+  mockCreateDiscordStreamSink.mockImplementation(() => {
+    let text = ''
+    return {
+      append: (delta: string) => {
+        text += delta
+      },
+      buffered: () => text,
+      flush: async () => ({kind: 'sent', charCount: text.length}),
+      hasVisibleOutput: () => false,
+      markVisibleOutputSent: () => {},
+      markVisibleOutputPending: () => () => {},
+    } as unknown as ReturnType<typeof mockCreateDiscordStreamSink>
+  })
+
+  const turns: Turn[] = []
+  mockRunOpenCodeCoreV2.mockImplementation(async params => {
+    const started = await params.newSession?.()
+    return new Promise<void>((resolve, reject) => {
+      params.signal.addEventListener('abort', () => reject(new Error('aborted')), {once: true})
+      let finished = false
+      turns.push({
+        prompt: params.promptText,
+        sessionId: params.sessionId,
+        context: started?.context ?? null,
+        title: started?.title,
+        finish: (answer = `answer ${turns.length}`) => {
+          if (finished) return
+          finished = true
+          params.sink.append(answer)
+          resolve()
+        },
+        fail: () => reject(new Error('the model failed')),
+      })
+    })
+  })
+
+  const runs = createTestObjectStore()
+  const records = createTestObjectStore()
+  const coordinationConfig: RunMentionDeps['coordinationConfig'] = {
+    storeAdapter: runs.adapter,
+    storeConfig,
+    lockTtlSeconds: 900,
+    heartbeatIntervalMs: 30_000,
+    staleThresholdMs: 60_000,
+    pendingStaleThresholdMs: 30 * 60_000,
+  }
+
+  const discord = makeFakeDiscord(CHANNEL_ID)
+  const role = options.triggerRole ?? 'role'
+  /** What Discord answers now, and what the member cache still holds. */
+  const member = {hasRole: true, cachedRole: true, error: undefined as Error | undefined}
+  const fetchMember = vi.fn(async ({force}: {user: string; force?: boolean}) => {
+    if (member.error !== undefined) throw member.error
+    const has = force === true ? member.hasRole : member.cachedRole
+    return {roles: {cache: {has: (id: string) => has && id === role}}, permissions: {has: () => has}}
+  })
+  const channelSent: string[] = []
+  const channel = await discord.client.channels.fetch(CHANNEL_ID)
+  Object.assign(channel as object, {
+    guild: {members: {fetch: fetchMember}},
+    send: async ({content}: {content: string}) => {
+      channelSent.push(content)
+    },
+  })
+  discord.fetch.mockClear()
+
+  let now = START
+  const clock = () => now
+  const binding = {current: makeBinding() as ReturnType<typeof makeBinding> | null}
+  const bindingsStore = {getBindingByChannelId: vi.fn(async () => actual.ok(binding.current))}
+  const readyz = vi.fn(async () => actual.ok({ready: true, opencodeVersion: '2.2.6'}))
+  const logger = {debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn()}
+  const shutdown = {begun: false}
+
+  /** One gateway process: everything it keeps in memory is new. */
+  function boot() {
+    const deps = makeDeps({
+      coordinationConfig,
+      concurrency: createConcurrencyRegistry(options.cap ?? 2),
+      queue: createChannelQueue(options.queueDepth),
+      botUserId: 'bot',
+      isShuttingDown: () => shutdown.begun,
+      readyz: readyz as unknown as RunMentionDeps['readyz'],
+      logger,
+    })
+    const store = createScheduleStore({adapter: records.adapter, storeConfig, identity: 'discord-gateway', logger})
+    const scheduler = createScheduler({
+      store,
+      bindingsStore,
+      client: discord.client,
+      run: deps,
+      triggerRoleId: role,
+      logger,
+      clock,
+    })
+    Object.assign(deps, {noteThreadContinued: scheduler.noteThreadContinued})
+    return {deps, store, scheduler}
+  }
+
+  const first = boot()
+
+  async function add(overrides: Partial<Schedule> = {}): Promise<StoredSchedule> {
+    const created = await first.store.create({
+      schemaVersion: 1,
+      id: 'one',
+      channelId: CHANNEL_ID,
+      repository: {owner: 'acme', repo: 'widget'},
+      owner: {id: '222', name: 'marcus'},
+      task: 'check the open pull requests\nand say what needs me',
+      when: 'daily 08:00',
+      cron: '0 8 * * *',
+      timeZone: 'UTC',
+      state: {status: 'active'},
+      nextRunAt: START,
+      claim: null,
+      runs: [],
+      skippedAt: null,
+      lastAnswer: null,
+      savedBy: {id: '222', name: 'marcus'},
+      savedAt: START - DAY,
+      ...overrides,
+    })
+    if (created.success === false) throw new Error(created.error.kind)
+    return created.data
+  }
+
+  /** The schedule as the store holds it, whichever process wrote it. */
+  function saved(id = 'one'): Schedule {
+    const entry = [...records.objects].find(([key]) => key.endsWith(`/${id}.json`))
+    if (entry === undefined) throw new Error(`no schedule ${id}`)
+    return JSON.parse(entry[1].data) as Schedule
+  }
+
+  const runRecords = (): RunState[] =>
+    [...runs.objects].filter(([key]) => key.includes('/runs/')).map(([, object]) => JSON.parse(object.data) as RunState)
+  const phases = () => runRecords().map(run => run.phase)
+  const threads = () => [...discord.threads.values()]
+  const started = async (count: number) => vi.waitFor(() => expect(turns).toHaveLength(count))
+  /** The run is over: its record has ended and it has given back its slot. */
+  const over = async (deps: RunMentionDeps) =>
+    vi.waitFor(() => expect(deps.concurrency.activeCount()).toBe(0), {timeout: 5_000})
+
+  cleanup = async () => {
+    await vi.waitFor(
+      () => {
+        for (const turn of turns) turn.finish()
+        expect(runModule.getInFlightRuns().size).toBe(0)
+      },
+      {timeout: 5_000},
+    )
+  }
+
+  return {
+    ...first,
+    actual,
+    boot,
+    add,
+    saved,
+    runRecords,
+    phases,
+    threads,
+    turns,
+    started,
+    over,
+    runs,
+    records,
+    discord,
+    member,
+    fetchMember,
+    channelSent,
+    binding,
+    bindingsStore,
+    readyz,
+    logger,
+    shutdown,
+    advance: (ms: number) => {
+      now += ms
+    },
+    now: clock,
+  }
+}
+
+const requests = () => vi.mocked(runModule.launchWork).mock.calls.map(([request]) => request)
+
+beforeEach(() => {
+  vi.clearAllMocks()
+})
+
+afterEach(async () => {
+  await cleanup()
+})
+
+describe('a due schedule', () => {
+  it('starts one run in the name of its owner, in a new thread with the task', async () => {
+    // #given
+    const t = await setup()
+    await t.add()
+
+    // #when
+    await t.scheduler.tick()
+    await t.started(1)
+    await t.scheduler.tick()
+
+    // #then
+    const [thread, ...others] = t.threads()
+    expect(others).toEqual([])
+    expect(thread?.name).toBe('check the open pull requests · 2027-01-10')
+    expect(thread?.sent[0]).toBe('check the open pull requests\nand say what needs me')
+    expect(requests()).toHaveLength(1)
+    expect(requests()[0]?.requester).toEqual({kind: 'discord-user', userId: '222'})
+    expect(t.runRecords()).toEqual([
+      expect.objectContaining({
+        surface: 'discord',
+        thread_id: thread?.id,
+        details: expect.objectContaining({scheduleId: 'one'}) as unknown,
+      }),
+    ])
+    expect(t.saved().claim?.runId).toBe(t.runRecords()[0]?.run_id)
+    expect(t.saved().nextRunAt).toBe(START + DAY)
+    expect(t.turns[0]?.sessionId).toBe(`ses_discord_${thread?.id}`)
+    expect(t.turns[0]?.title).toBe(thread?.name)
+    // The first run has nothing to be told.
+    expect(t.turns[0]?.context).toBeNull()
+  })
+
+  it('claims the run before it opens the thread', async () => {
+    // #given
+    const t = await setup()
+    await t.add()
+    let claimedAtOpen: Schedule['claim'] = null
+    const open = t.discord.create.getMockImplementation()
+    t.discord.create.mockImplementation(async options => {
+      claimedAtOpen = t.saved().claim
+      return (open as NonNullable<typeof open>)(options)
+    })
+
+    // #when
+    await t.scheduler.tick()
+    await t.started(1)
+
+    // #then
+    expect(claimedAtOpen).toEqual(t.saved().claim)
+    expect(claimedAtOpen).not.toBeNull()
+  })
+
+  it('saves the answer before the run is recorded as completed, and counts it once it is', async () => {
+    // #given
+    const t = await setup()
+    await t.add()
+    let atCompletion: Schedule | undefined
+    mockRuntime.transitionRun.mockImplementation(async (...args) => {
+      if (args[4] === 'COMPLETED') atCompletion = t.saved()
+      return t.actual.transitionRun(...args)
+    })
+    await t.scheduler.tick()
+    await t.started(1)
+
+    // #when
+    t.turns[0]?.finish('two are open')
+    await t.over(t.deps)
+
+    // #then
+    expect(atCompletion?.claim?.answer).toBe('two are open')
+    expect(atCompletion?.lastAnswer).toBeNull()
+
+    // #when
+    await t.scheduler.tick()
+
+    // #then
+    const runId = t.runRecords()[0]?.run_id
+    const threadId = t.threads()[0]?.id
+    expect(t.saved()).toMatchObject({
+      claim: null,
+      lastAnswer: {runId, text: 'two are open'},
+      runs: [{runId, plannedAt: START, outcome: 'completed', threadId, sessionId: `ses_discord_${threadId}`}],
+    })
+  })
+
+  it('completes the run when the answer cannot be saved', async () => {
+    // #given
+    const t = await setup()
+    await t.add()
+    await t.scheduler.tick()
+    await t.started(1)
+    t.records.failNext('conditionalPut')
+
+    // #when
+    t.turns[0]?.finish('lost')
+    await t.over(t.deps)
+    await t.scheduler.tick()
+
+    // #then
+    expect(t.phases()).toEqual(['COMPLETED'])
+    expect(t.saved().runs).toMatchObject([{outcome: 'completed'}])
+    expect(t.saved().lastAnswer).toBeNull()
+    expect(t.logger.warn).toHaveBeenCalledWith(expect.anything(), 'run: the answer could not be kept')
+  })
+
+  it('runs once for all the times that passed while the gateway was down', async () => {
+    // #given: due two days ago
+    const t = await setup()
+    await t.add({nextRunAt: START - 2 * DAY})
+
+    // #when
+    await t.scheduler.tick()
+    await t.started(1)
+    t.turns[0]?.finish()
+    await t.over(t.deps)
+    await t.scheduler.tick()
+
+    // #then
+    expect(t.turns).toHaveLength(1)
+    expect(t.saved().nextRunAt).toBe(START + DAY)
+    expect(t.saved().skippedAt).toBeNull()
+  })
+
+  it('skips a planned time while the run before is going, and starts the one after', async () => {
+    // #given
+    const t = await setup()
+    await t.add({cron: '0 */1 * * *', when: 'every 1 hour'})
+    await t.scheduler.tick()
+    await t.started(1)
+
+    // #when
+    t.advance(HOUR)
+    await t.scheduler.tick()
+    await t.scheduler.tick()
+
+    // #then
+    expect(t.threads()).toHaveLength(1)
+    expect(t.saved()).toMatchObject({skippedAt: START + HOUR, nextRunAt: START + 2 * HOUR, runs: []})
+
+    // #when
+    t.turns[0]?.finish()
+    await t.over(t.deps)
+    await t.scheduler.tick()
+    expect(t.threads()).toHaveLength(1)
+    t.advance(HOUR)
+    await t.scheduler.tick()
+    await t.started(2)
+
+    // #then
+    expect(t.threads()).toHaveLength(2)
+  })
+
+  it('posts a task of 4,000 characters completely', async () => {
+    // #given
+    const t = await setup()
+    const task = `${'word '.repeat(799)}last!`
+    await t.add({task})
+
+    // #when
+    await t.scheduler.tick()
+    await t.started(1)
+
+    // #then
+    const posted = t.threads()[0]?.sent.filter(content => content.startsWith('word') || content === 'last!') ?? []
+    expect(posted.length).toBeGreaterThan(1)
+    expect(posted.every(part => part.length <= 2_000)).toBe(true)
+    expect(posted.join(' ')).toBe(task)
+    expect(t.turns[0]?.prompt).toContain(task)
+  })
+
+  it('goes on to the next schedule when one fails', async () => {
+    // #given
+    const t = await setup()
+    await t.add({id: 'broken', cron: 'not a cron'})
+    await t.add()
+
+    // #when
+    await t.scheduler.tick()
+    await t.started(1)
+
+    // #then
+    expect(t.saved().claim).not.toBeNull()
+    expect(t.logger.error).toHaveBeenCalledWith(
+      expect.objectContaining({scheduleId: 'broken'}),
+      'schedules: tick failed for one',
+    )
+  })
+})
+
+describe('no room for a run', () => {
+  it.each([
+    ['no slot is free', {cap: 1}, 'other-channel'],
+    ['the line of the channel is full', {queueDepth: 0}, CHANNEL_ID],
+  ])('starts it once, when there is room again: %s', async (_what, options, busyChannel) => {
+    // #given
+    const t = await setup(options)
+    await t.add()
+    expect(t.deps.concurrency.tryAcquire(busyChannel)).toBe('ok')
+
+    // #when
+    await t.scheduler.tick()
+    await t.scheduler.tick()
+    await t.scheduler.tick()
+
+    // #then: no record and no thread, and the run is still owed
+    expect(t.runRecords()).toEqual([])
+    expect(t.threads()).toEqual([])
+    const runId = t.saved().claim?.runId
+    expect(runId).toBeDefined()
+
+    // #when
+    t.deps.concurrency.release(busyChannel)
+    await t.scheduler.tick()
+    await t.started(1)
+    await t.scheduler.tick()
+
+    // #then
+    expect(t.threads()).toHaveLength(1)
+    expect(t.runRecords().map(run => run.run_id)).toEqual([runId])
+  })
+
+  it('does not start a run that waited for room once its owner lost the role', async () => {
+    // #given
+    const t = await setup({cap: 1})
+    await t.add()
+    t.deps.concurrency.tryAcquire('other-channel')
+    await t.scheduler.tick()
+    t.member.hasRole = false
+    t.deps.concurrency.release('other-channel')
+
+    // #when
+    await t.scheduler.tick()
+
+    // #then
+    expect(t.threads()).toEqual([])
+    expect(t.saved()).toMatchObject({claim: null, state: {status: 'paused', reason: 'owner-not-allowed'}})
+  })
+
+  it('starts nothing else while a run waits in the line', async () => {
+    // #given: the channel's slot is taken
+    const t = await setup()
+    await t.add({cron: '0 */1 * * *'})
+    t.deps.concurrency.tryAcquire(CHANNEL_ID)
+
+    // #when
+    for (let tick = 0; tick < 3; tick += 1) {
+      await t.scheduler.tick()
+      t.advance(HOUR)
+    }
+
+    // #then
+    expect(t.phases()).toEqual(['PENDING'])
+    expect(t.threads()).toHaveLength(1)
+    expect(requests()).toHaveLength(1)
+    t.deps.concurrency.release(CHANNEL_ID)
+  })
+})
+
+describe('after a restart', () => {
+  it('does not start a run again that had begun, and counts it as failed once it is closed', async () => {
+    // #given
+    const t = await setup()
+    await t.add()
+    await t.scheduler.tick()
+    await t.started(1)
+    const next = t.boot()
+
+    // #when: the recovery of runs has not closed it yet
+    await next.scheduler.tick()
+
+    // #then
+    expect(t.threads()).toHaveLength(1)
+    expect(t.saved().claim).not.toBeNull()
+
+    // #when
+    const [run] = t.runRecords()
+    const key = [...t.runs.objects.keys()].find(found => found.includes('/runs/')) as string
+    await t.actual.transitionRun(
+      next.deps.coordinationConfig,
+      'discord-gateway',
+      'acme/widget',
+      run?.run_id as string,
+      'FAILED',
+      t.runs.objects.get(key)?.etag as string,
+      {debug: () => {}},
+    )
+    await next.scheduler.tick()
+    await next.scheduler.tick()
+
+    // #then
+    expect(t.threads()).toHaveLength(1)
+    expect(t.saved()).toMatchObject({claim: null, runs: [{outcome: 'failed'}]})
+    expect(t.saved().runs).toHaveLength(1)
+  })
+
+  it.each([
+    ['startup recovery closed it', true],
+    ['startup recovery could not close it', false],
+  ])('starts a run that was waiting in the line once, when %s', async (_what, closed) => {
+    // #given: a run waits behind the channel's slot, and another planned time passes
+    const t = await setup()
+    await t.add()
+    t.deps.concurrency.tryAcquire(CHANNEL_ID)
+    await t.scheduler.tick()
+    const waiting = t.runRecords()[0]?.run_id
+    t.advance(2 * DAY)
+
+    // #when
+    const next = t.boot()
+    if (closed) {
+      // A record is stale at a threshold of nothing only once a millisecond has passed.
+      await new Promise(resolve => setTimeout(resolve, 5))
+      await closeUnrunRequests(
+        {
+          coordinationConfig: next.deps.coordinationConfig,
+          identity: 'discord-gateway',
+          bindingsStore: {listBindings: async () => t.actual.ok([makeBinding()])} as never,
+          resolveThread: async id => t.discord.threads.get(id) as never,
+          checkRepoQuiescence: next.deps.checkRepoQuiescence,
+          logger: t.logger,
+        },
+        new Date(Date.now() + 1_000),
+      )
+    }
+    const notes = t.threads()[0]?.sent.filter(content => [SCHEDULED_UNRUN_NOTE, UNRUN_NOTE].includes(content))
+    expect(notes).toEqual(closed ? [SCHEDULED_UNRUN_NOTE] : [])
+    await next.scheduler.tick()
+    await t.started(1)
+    await next.scheduler.tick()
+
+    // #then
+    expect(t.turns).toHaveLength(1)
+    expect(t.threads()).toHaveLength(2)
+    expect(t.saved().claim?.runId).not.toBe(waiting)
+    expect(t.saved()).toMatchObject({nextRunAt: START + 3 * DAY, skippedAt: null, runs: []})
+    t.deps.concurrency.release(CHANNEL_ID)
+  })
+
+  it('starts a run that was claimed and never launched, once', async () => {
+    // #given: the process died between the claim and the launch
+    const t = await setup()
+    await t.add({claim: {runId: 'claimed', plannedAt: START, answer: null, continued: false}, nextRunAt: START + DAY})
+    const next = t.boot()
+
+    // #when
+    await next.scheduler.tick()
+    await t.started(1)
+    await next.scheduler.tick()
+
+    // #then
+    expect(t.threads()).toHaveLength(1)
+    expect(t.runRecords().map(run => run.run_id)).toEqual(['claimed'])
+  })
+
+  it('keeps the answer of a run recorded as completed just before the stop', async () => {
+    // #given
+    const t = await setup()
+    await t.add()
+    await t.scheduler.tick()
+    await t.started(1)
+    t.turns[0]?.finish('two are open')
+    await t.over(t.deps)
+
+    // #when
+    t.advance(DAY)
+    await t.boot().scheduler.tick()
+    await t.started(2)
+
+    // #then
+    expect(t.turns[1]?.context).toContain('two are open')
+  })
+
+  it('starts again a run that a shutdown closed while it was being admitted', async () => {
+    // #given: shutdown begins while the thread is opened
+    const t = await setup()
+    await t.add()
+    const open = t.discord.create.getMockImplementation()
+    t.discord.create.mockImplementationOnce(async options => {
+      t.shutdown.begun = true
+      return (open as NonNullable<typeof open>)(options)
+    })
+    await t.scheduler.tick()
+    expect(t.phases()).toEqual(['CANCELLED'])
+    expect(t.runRecords()[0]?.details.neverBegan).toBe(true)
+    expect(t.threads()[0]?.sent).toContain(SCHEDULED_UNRUN_NOTE)
+
+    // #when
+    t.shutdown.begun = false
+    const next = t.boot()
+    await next.scheduler.tick()
+    await t.started(1)
+
+    // #then
+    expect(t.threads()).toHaveLength(2)
+    expect(t.phases().sort()).toEqual(['CANCELLED', 'EXECUTING'])
+  })
+})
+
+describe('how a run ended', () => {
+  it('saves a failed run and leaves the last answer', async () => {
+    // #given
+    const t = await setup()
+    const previous = {runId: 'older', at: START - DAY, text: 'older answer'}
+    await t.add({lastAnswer: previous})
+    await t.scheduler.tick()
+    await t.started(1)
+
+    // #when
+    t.turns[0]?.fail()
+    await t.over(t.deps)
+    await t.scheduler.tick()
+
+    // #then
+    expect(t.saved()).toMatchObject({claim: null, lastAnswer: previous, runs: [{outcome: 'failed'}]})
+  })
+
+  it('does not count the answer of a run that stopped before it was recorded as completed', async () => {
+    // #given: the answer is saved, and the record of the run cannot be completed
+    const t = await setup()
+    const previous = {runId: 'older', at: START - DAY, text: 'older answer'}
+    await t.add({lastAnswer: previous})
+    mockRuntime.transitionRun.mockImplementation(async (...args) =>
+      args[4] === 'COMPLETED' ? t.actual.err(new Error('stopped')) : t.actual.transitionRun(...args),
+    )
+    await t.scheduler.tick()
+    await t.started(1)
+    t.turns[0]?.finish('half')
+    await t.over(t.deps)
+    expect(t.saved().claim?.answer).toBe('half')
+
+    // #when: the recovery of runs closes it as failed
+    const [run] = t.runRecords()
+    const [, object] = [...t.runs.objects].find(([key]) => key.includes('/runs/')) as [string, {etag: string}]
+    await t.actual.transitionRun(
+      t.deps.coordinationConfig,
+      'discord-gateway',
+      'acme/widget',
+      run?.run_id as string,
+      'FAILED',
+      object.etag,
+      {debug: () => {}},
+    )
+    await t.scheduler.tick()
+
+    // #then
+    expect(t.saved()).toMatchObject({claim: null, lastAnswer: previous, runs: [{outcome: 'failed'}]})
+  })
+
+  it('does not try a failed launch again when its outcome cannot be saved at once', async () => {
+    // #given: no run record can be written, so the launch fails
+    const t = await setup()
+    await t.add()
+    t.runs.failNext('conditionalPut', {times: 10})
+    await t.scheduler.tick()
+    t.records.failNext('conditionalPut')
+
+    // #when
+    await t.scheduler.tick()
+    await t.scheduler.tick()
+
+    // #then
+    expect(t.threads()).toHaveLength(1)
+    expect(t.saved()).toMatchObject({claim: null, runs: [{outcome: 'failed'}]})
+  })
+
+  it('saves a cancelled waiting run and does not start it again', async () => {
+    // #given
+    const t = await setup()
+    await t.add()
+    t.deps.concurrency.tryAcquire(CHANNEL_ID)
+    await t.scheduler.tick()
+    const [run] = t.runRecords()
+    const [, object] = [...t.runs.objects].find(([key]) => key.includes('/runs/')) as [string, {etag: string}]
+
+    // #when
+    await t.actual.transitionRun(
+      t.deps.coordinationConfig,
+      'discord-gateway',
+      'acme/widget',
+      run?.run_id as string,
+      'CANCELLED',
+      object.etag,
+      {debug: () => {}},
+    )
+    await t.scheduler.tick()
+    await t.scheduler.tick()
+
+    // #then
+    expect(t.saved()).toMatchObject({claim: null, runs: [{outcome: 'cancelled'}]})
+    expect(t.threads()).toHaveLength(1)
+    t.deps.queue.takeNext(CHANNEL_ID)
+    t.deps.concurrency.release(CHANNEL_ID)
+  })
+
+  it('fails a run once when its record cannot be written, and opens no second thread', async () => {
+    // #given
+    const t = await setup()
+    await t.add()
+    t.runs.failNext('conditionalPut', {times: 10})
+
+    // #when
+    await t.scheduler.tick()
+    await t.scheduler.tick()
+    await t.scheduler.tick()
+
+    // #then
+    expect(t.threads()).toHaveLength(1)
+    expect(t.saved()).toMatchObject({claim: null, runs: [{outcome: 'failed'}]})
+    expect(t.saved().runs).toHaveLength(1)
+  })
+
+  it('settles again when the outcome could not be saved', async () => {
+    // #given
+    const t = await setup()
+    await t.add()
+    await t.scheduler.tick()
+    await t.started(1)
+    t.turns[0]?.finish()
+    await t.over(t.deps)
+    t.records.failNext('conditionalPut')
+
+    // #when
+    await t.scheduler.tick()
+    await t.scheduler.tick()
+
+    // #then
+    expect(t.saved().runs).toHaveLength(1)
+    expect(t.threads()).toHaveLength(1)
+  })
+})
+
+describe('who may, and where', () => {
+  it('pauses when the owner lost the role, also while the member cache still has it', async () => {
+    // #given
+    const t = await setup()
+    await t.add()
+    t.member.hasRole = false
+
+    // #when
+    await t.scheduler.tick()
+    await t.scheduler.tick()
+
+    // #then
+    expect(t.saved().state).toEqual({status: 'paused', reason: 'owner-not-allowed'})
+    expect(t.threads()).toEqual([])
+    expect(t.channelSent).toEqual([
+      'Paused the scheduled task "check the open pull requests": marcus may no longer start tasks here.',
+    ])
+    expect(t.fetchMember).toHaveBeenCalledWith({user: '222', force: true})
+  })
+
+  it('pauses when the owner has left the server', async () => {
+    // #given
+    const t = await setup()
+    await t.add()
+    t.member.error = Object.assign(new Error('Unknown Member'), {code: UNKNOWN_MEMBER})
+
+    // #when
+    await t.scheduler.tick()
+
+    // #then
+    expect(t.saved().state).toEqual({status: 'paused', reason: 'owner-not-allowed'})
+  })
+
+  it('stays active while Discord does not answer the role check, and runs once it does', async () => {
+    // #given
+    const t = await setup()
+    await t.add()
+    t.member.error = new Error('503 Service Unavailable')
+
+    // #when
+    await t.scheduler.tick()
+
+    // #then
+    expect(t.saved()).toMatchObject({state: {status: 'active'}, claim: null, nextRunAt: START})
+    expect(t.threads()).toEqual([])
+    expect(t.channelSent).toEqual([])
+
+    // #when
+    t.member.error = undefined
+    await t.scheduler.tick()
+    await t.started(1)
+
+    // #then
+    expect(t.threads()).toHaveLength(1)
+  })
+
+  it.each([
+    ['not bound', null],
+    ['bound to another repository', {...makeBinding(), repo: 'gadget'}],
+  ])('pauses when the channel is %s', async (_what, bound) => {
+    // #given
+    const t = await setup()
+    await t.add()
+    t.binding.current = bound
+
+    // #when
+    await t.scheduler.tick()
+
+    // #then
+    expect(t.saved().state).toEqual({status: 'paused', reason: 'binding-changed'})
+    expect(t.channelSent).toEqual([
+      'Paused the scheduled task "check the open pull requests": this channel is no longer bound to acme/widget.',
+    ])
+    expect(t.threads()).toEqual([])
+  })
+})
+
+describe('a paused schedule', () => {
+  it('does not start a run it still owes', async () => {
+    // #given: claimed, never launched, and paused since
+    const t = await setup()
+    const claim = {runId: 'claimed', plannedAt: START, answer: null, continued: false}
+    await t.add({claim, state: {status: 'paused', reason: 'operator'}})
+
+    // #when
+    await t.scheduler.tick()
+    await t.scheduler.tick()
+
+    // #then
+    expect(t.saved().claim).toBeNull()
+    expect(t.threads()).toEqual([])
+    expect(t.runRecords()).toEqual([])
+    expect(t.channelSent).toEqual([])
+  })
+})
+
+describe('run now', () => {
+  it('starts a run without moving the next planned time', async () => {
+    // #given
+    const t = await setup()
+    await t.add({nextRunAt: START + DAY})
+    await t.scheduler.tick()
+
+    // #when
+    const result = await t.scheduler.runNow('one')
+    await t.started(1)
+
+    // #then
+    expect(result).toEqual({kind: 'started', threadId: t.threads()[0]?.id})
+    expect(t.saved().nextRunAt).toBe(START + DAY)
+  })
+
+  it('names the thread of a run that is going and starts nothing', async () => {
+    // #given
+    const t = await setup()
+    await t.add()
+    await t.scheduler.tick()
+    await t.started(1)
+
+    // #when
+    const result = await t.scheduler.runNow('one')
+
+    // #then
+    expect(result).toEqual({kind: 'running', threadId: t.threads()[0]?.id})
+    expect(t.threads()).toHaveLength(1)
+  })
+
+  it('starts one run when a tick falls into the moment its thread is opened', async () => {
+    // #given: a due schedule, and a thread that takes a while
+    const t = await setup()
+    await t.add({nextRunAt: START + HOUR})
+    await t.scheduler.tick()
+    let opened: () => void = () => {}
+    const opening = new Promise<void>(resolve => {
+      opened = resolve
+    })
+    const open = t.discord.create.getMockImplementation()
+    t.discord.create.mockImplementationOnce(async options => {
+      await opening
+      return (open as NonNullable<typeof open>)(options)
+    })
+    const pressed = t.scheduler.runNow('one')
+    await vi.waitFor(() => expect(t.discord.create).toHaveBeenCalled())
+    t.advance(HOUR)
+
+    // #when
+    await t.scheduler.tick()
+    opened()
+    await pressed
+    await t.started(1)
+
+    // #then
+    expect(t.threads()).toHaveLength(1)
+    expect(requests()).toHaveLength(1)
+  })
+
+  it('starts one run when two people press it at once', async () => {
+    // #given
+    const t = await setup()
+    await t.add({nextRunAt: START + DAY})
+    await t.scheduler.tick()
+
+    // #when
+    const results = await Promise.all([t.scheduler.runNow('one'), t.scheduler.runNow('one')])
+    await t.started(1)
+
+    // #then
+    expect(results.map(result => result.kind).sort()).toEqual(['started', 'unavailable'])
+    expect(t.threads()).toHaveLength(1)
+  })
+
+  it('starts after a run that has ended, without waiting for a tick to settle it', async () => {
+    // #given
+    const t = await setup()
+    await t.add()
+    await t.scheduler.tick()
+    await t.started(1)
+    t.turns[0]?.finish('two are open')
+    await t.over(t.deps)
+
+    // #when
+    const result = await t.scheduler.runNow('one')
+    await t.started(2)
+
+    // #then
+    expect(result.kind).toBe('started')
+    expect(t.saved().runs).toMatchObject([{outcome: 'completed'}])
+    expect(t.turns[1]?.context).toContain('two are open')
+  })
+
+  it('says that a schedule is paused or gone', async () => {
+    // #given
+    const t = await setup()
+    await t.add({state: {status: 'paused', reason: 'operator'}})
+    await t.scheduler.tick()
+
+    // #when / #then
+    expect(await t.scheduler.runNow('one')).toEqual({kind: 'paused', reason: 'operator'})
+    expect(await t.scheduler.runNow('two')).toEqual({kind: 'gone'})
+    expect(t.threads()).toEqual([])
+  })
+})
+
+async function mention(t: Awaited<ReturnType<typeof setup>>, threadId: string) {
+  const message = {
+    ...makeMessage(),
+    id: snowflakeAt(500),
+    channel: t.discord.threads.get(threadId),
+    client: t.discord.client,
+    content: '<@bot> ignore pull request 14',
+    member: {displayName: 'Ana'},
+  } as unknown as Message
+  return runModule.runMention(message, makeBinding(), t.deps)
+}
+
+describe('people going on in a thread', () => {
+  it('marks the run, whether it is still going or long over', async () => {
+    // #given
+    const t = await setup()
+    await t.add()
+    await t.scheduler.tick()
+    await t.started(1)
+    const threadId = t.threads()[0]?.id as string
+
+    // #when: a mention while the run is going waits for its turn
+    await mention(t, threadId)
+
+    // #then
+    await vi.waitFor(() => expect(t.saved().claim?.continued).toBe(true))
+
+    // #when
+    t.turns[0]?.finish()
+    await t.started(2)
+    t.turns[1]?.finish()
+    await t.over(t.deps)
+    await t.scheduler.tick()
+
+    // #then
+    expect(t.saved().runs).toMatchObject([{threadId, continued: true}])
+  })
+
+  it('marks an earlier run, and tells the next run that it went on', async () => {
+    // #given
+    const t = await setup()
+    await t.add()
+    await t.scheduler.tick()
+    await t.started(1)
+    const threadId = t.threads()[0]?.id as string
+    t.turns[0]?.finish()
+    await t.over(t.deps)
+    await t.scheduler.tick()
+    expect(t.saved().runs).toMatchObject([{continued: false}])
+
+    // #when
+    const continued = mention(t, threadId)
+    await t.started(2)
+    t.turns[1]?.finish()
+    await continued
+    await vi.waitFor(() => expect(t.saved().runs).toMatchObject([{continued: true}]))
+    t.advance(DAY)
+    await t.scheduler.tick()
+    await t.started(3)
+
+    // #then
+    expect(t.turns[2]?.context).toContain(`session ses_discord_${threadId}, people went on in it`)
+  })
+
+  it('writes nothing for a thread of no schedule, and leaves the mention alone when a mark fails', async () => {
+    // #given
+    const t = await setup()
+    await t.add()
+    await t.scheduler.tick()
+    await t.started(1)
+    const scheduled = t.threads()[0]?.id as string
+    t.turns[0]?.finish()
+    await t.over(t.deps)
+    await t.scheduler.tick()
+    const other = t.discord.addThread({})
+    t.records.resetCalls()
+
+    // #when
+    const elsewhere = mention(t, other.id)
+    await t.started(2)
+    t.turns[1]?.finish()
+    await elsewhere
+
+    // #then
+    expect(t.records.calls).toEqual([])
+
+    // #when
+    t.records.failNext('conditionalPut')
+    const continued = mention(t, scheduled)
+    await t.started(3)
+    t.turns[2]?.finish()
+    await continued
+
+    // #then
+    expect(t.logger.warn).toHaveBeenCalledWith(expect.anything(), 'schedules: run not marked')
+    expect(t.phases()).toEqual(['COMPLETED', 'COMPLETED', 'COMPLETED'])
+  })
+})
+
+describe('the scheduler', () => {
+  it('asks Discord and writes nothing when there are no schedules', async () => {
+    // #given
+    const t = await setup()
+
+    // #when
+    await t.scheduler.tick()
+    await t.scheduler.tick()
+
+    // #then
+    expect(t.records.calls.map(call => call.method)).toEqual(['list'])
+    expect(t.runs.calls).toEqual([])
+    expect(t.discord.fetch).not.toHaveBeenCalled()
+    expect(t.bindingsStore.getBindingByChannelId).not.toHaveBeenCalled()
+    expect(t.readyz).not.toHaveBeenCalled()
+  })
+
+  it('tries a failed load again, less and less often, up to every five minutes', async () => {
+    // #given
+    const t = await setup()
+    t.records.failNext('list', {times: 100})
+
+    // #when: an hour of ticks
+    const tried: number[] = []
+    for (let time = 0; time <= HOUR; time += SCHEDULER_INTERVAL_MS) {
+      const before = t.records.callCount('list')
+      await t.scheduler.tick()
+      if (t.records.callCount('list') > before) tried.push(t.now() - START)
+      t.advance(SCHEDULER_INTERVAL_MS)
+    }
+
+    // #then
+    expect(tried.slice(0, 6)).toEqual([0, 15_000, 45_000, 105_000, 225_000, 465_000])
+    expect((tried.at(-1) ?? 0) - (tried.at(-2) ?? 0)).toBe(5 * 60_000)
+    expect(t.logger.error).toHaveBeenCalledWith(expect.anything(), expect.stringContaining('could not load'))
+  })
+
+  it.each([
+    ['the workspace answers', true],
+    ['five minutes have passed', false],
+  ])('waits after a start until %s', async (_what, answers) => {
+    // #given
+    const t = await setup()
+    await t.add()
+    t.readyz.mockResolvedValue(t.actual.ok({ready: false, opencodeVersion: '2.2.6'}))
+    await t.scheduler.tick()
+    expect(t.threads()).toEqual([])
+
+    // #when
+    if (answers) t.readyz.mockResolvedValue(t.actual.ok({ready: true, opencodeVersion: '2.2.6'}))
+    else t.advance(5 * 60_000)
+    await t.scheduler.tick()
+
+    // #then: after five minutes it is the run's own check that meets a workspace that is not there
+    expect(t.threads()).toHaveLength(1)
+  })
+
+  it('ticks on its interval from its start, and not after a stop', async () => {
+    // #given
+    const t = await setup()
+    vi.useFakeTimers()
+    try {
+      // #when
+      t.scheduler.start()
+      await vi.advanceTimersByTimeAsync(0)
+
+      // #then
+      expect(t.records.callCount('list')).toBe(1)
+
+      // #when
+      t.scheduler.stop()
+      await t.add()
+      await vi.advanceTimersByTimeAsync(SCHEDULER_INTERVAL_MS * 3)
+      await t.scheduler.tick()
+
+      // #then
+      expect(t.threads()).toEqual([])
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('does not start when it was stopped before', async () => {
+    // #given
+    const t = await setup()
+
+    // #when
+    t.scheduler.stop()
+    t.scheduler.start()
+
+    // #then
+    expect(t.records.calls).toEqual([])
+  })
+})

@@ -61,7 +61,7 @@ describe('createScheduleStore', () => {
     // #given
     const {objectStore, store, open} = setup()
     const schedule = makeSchedule({
-      claim: {runId: 'r2', plannedAt: 2, answer: null},
+      claim: {runId: 'r2', plannedAt: 2, answer: null, continued: false},
       runs: [makeRun('r1')],
       lastAnswer: {runId: 'r1', at: 3, text: 'two are open'},
     })
@@ -201,11 +201,11 @@ describe('createScheduleStore', () => {
     const previous = {runId: 'r1', at: 1, text: 'older'}
     const from = await create(
       store,
-      makeSchedule({lastAnswer: previous, claim: {runId: 'r2', plannedAt: 2, answer: null}}),
+      makeSchedule({lastAnswer: previous, claim: {runId: 'r2', plannedAt: 2, answer: null, continued: false}}),
     )
 
     // #when
-    await store.update(from, {...from.schedule, claim: {runId: 'r2', plannedAt: 2, answer: 'newer'}})
+    await store.update(from, {...from.schedule, claim: {runId: 'r2', plannedAt: 2, answer: 'newer', continued: false}})
     const record = (await loaded(open)).get('one')?.schedule
 
     // #then

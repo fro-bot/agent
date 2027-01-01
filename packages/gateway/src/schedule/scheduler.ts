@@ -1,0 +1,485 @@
+/**
+ * Starts due scheduled tasks and settles what became of them.
+ *
+ * A planned run is claimed in its schedule's record before anything is started, and the run's own record decides what
+ * became of it, at every tick and after a restart. All this process adds is which claimed runs it launched itself.
+ */
+
+import type {Client, Message} from 'discord.js'
+import type {BindingsStore} from '../bindings/store.js'
+import type {GatewayLogger} from '../discord/client.js'
+import type {RunMentionDeps} from '../execute/run.js'
+import type {Schedule, ScheduleRun, ScheduleStore, StoredSchedule} from './store.js'
+
+import {getRunKey, parseRunState, toErrorMessage} from '@fro-bot/runtime'
+import {ChannelType, RESTJSONErrorCodes} from 'discord.js'
+
+import {sendMessage} from '../discord/io.js'
+import {checkTriggerRole} from '../discord/mentions.js'
+import {splitMessage} from '../discord/web-prompt.js'
+import {createThreadRequest, launchWork, threadSessionId} from '../execute/run.js'
+import {earlierRuns} from './earlier-runs.js'
+import {isMissing} from './store.js'
+import {nextTimes} from './when.js'
+
+export const SCHEDULER_INTERVAL_MS = 15_000
+/** After a start, how long due runs wait for the workspace to answer. */
+const WORKSPACE_WAIT_MS = 5 * 60_000
+const LOAD_RETRY_MAX_MS = 5 * 60_000
+const THREAD_NAME_MAX = 100
+const MESSAGE_MAX = 2_000
+
+export type PauseReason = Extract<Schedule['state'], {readonly status: 'paused'}>['reason']
+
+export type RunNowResult =
+  | {readonly kind: 'started' | 'running'; readonly threadId: string | null}
+  /** There is no room for it. It starts when there is. */
+  | {readonly kind: 'waiting'}
+  | {readonly kind: 'paused'; readonly reason: PauseReason}
+  /** `unavailable`: a check or a write got no answer, and nothing was started. */
+  | {readonly kind: 'failed' | 'unavailable' | 'gone'}
+
+export interface Scheduler {
+  readonly start: () => void
+  readonly stop: () => void
+  /** One pass over the schedules. Never overlaps itself. */
+  readonly tick: () => Promise<void>
+  /** Starts a run without moving the next planned time. */
+  readonly runNow: (scheduleId: string) => Promise<RunNowResult>
+  /** Somebody asked for more in a thread: mark the run it belongs to, if any. Never throws. */
+  readonly noteThreadContinued: (threadId: string) => void
+}
+
+export interface SchedulerDeps {
+  readonly store: ScheduleStore
+  readonly bindingsStore: Pick<BindingsStore, 'getBindingByChannelId'>
+  readonly client: Client
+  /** The deps mentions and web launches run with. */
+  readonly run: RunMentionDeps
+  readonly triggerRoleId: string | null
+  readonly logger: GatewayLogger
+  readonly clock?: () => number
+}
+
+type Claim = NonNullable<Schedule['claim']>
+
+interface RunRecord {
+  readonly phase: 'none' | 'waiting' | 'began' | 'never-began' | ScheduleRun['outcome']
+  readonly threadId: string | null
+  readonly startedAt: number
+}
+
+/**
+ * `launched`: its record has not ended. `ended`: the run is over, whatever the record says. `failed`: it could not be
+ * launched. `no-room`: it was refused and is to be tried again.
+ */
+type Launch = 'launched' | 'ended' | 'failed' | 'no-room'
+
+const isEnded = (phase: RunRecord['phase']): phase is ScheduleRun['outcome'] =>
+  phase === 'completed' || phase === 'failed' || phase === 'cancelled'
+
+const titleOf = (task: string): string => task.trim().split('\n', 1)[0]?.trim() ?? ''
+
+function threadName(task: string, at: number, timeZone: string): string {
+  const date = new Intl.DateTimeFormat('sv-SE', {timeZone, dateStyle: 'short'}).format(at)
+  return `${titleOf(task).slice(0, THREAD_NAME_MAX - date.length - 3)} · ${date}`
+}
+
+export function createScheduler(deps: SchedulerDeps): Scheduler {
+  const {store, bindingsStore, client, run, triggerRoleId, logger, clock = Date.now} = deps
+  const launches = new Map<string, Launch>()
+  /** Threads of runs started here, which a claim does not record. */
+  const threads = new Map<string, string>()
+  let timer: ReturnType<typeof setInterval> | undefined
+  let stopped = false
+  let ticking = false
+  let loaded = false
+  let loadAfter = 0
+  let loadRetry = SCHEDULER_INTERVAL_MS
+  let startedAt: number | undefined
+  let workspaceAnswered = false
+
+  const after = (schedule: Schedule, time: number): number =>
+    nextTimes(schedule.cron, schedule.timeZone, time, 1)[0] ?? Number.MAX_SAFE_INTEGER
+
+  function forget(runId: string): void {
+    launches.delete(runId)
+    threads.delete(runId)
+  }
+
+  /** `null` when the record could not be read, which says nothing about the run. */
+  async function readRun(schedule: Schedule, runId: string): Promise<RunRecord | null> {
+    const {storeAdapter} = run.coordinationConfig
+    const {owner, repo} = schedule.repository
+    const key = getRunKey(run.coordinationConfig, run.identity, `${owner}/${repo}`, runId)
+    if (!key.success || storeAdapter.getObject === undefined) return null
+    const object = await storeAdapter.getObject(key.data)
+    if (!object.success) return isMissing(object.error) ? {phase: 'none', threadId: null, startedAt: 0} : null
+    const parsed = parseRunState(object.data.data)
+    if (!parsed.success) return null
+
+    const {phase, details} = parsed.data
+    const found = {threadId: parsed.data.thread_id || null, startedAt: Date.parse(parsed.data.started_at)}
+    if (phase === 'PENDING') return {...found, phase: 'waiting'}
+    if (phase === 'ACKNOWLEDGED' || phase === 'EXECUTING') return {...found, phase: 'began'}
+    if (phase === 'COMPLETED') return {...found, phase: 'completed'}
+    if (details.neverBegan === true) return {...found, phase: 'never-began'}
+    return {...found, phase: phase === 'FAILED' ? 'failed' : 'cancelled'}
+  }
+
+  /** The one place a run's outcome is saved. `null` when it could not be: the next tick settles it again. */
+  async function recordOutcome(
+    stored: StoredSchedule,
+    claim: Claim,
+    outcome: ScheduleRun['outcome'],
+    {threadId, startedAt: at}: Pick<RunRecord, 'threadId' | 'startedAt'>,
+  ): Promise<StoredSchedule | null> {
+    const {schedule} = stored
+    const sessionId = threadId === null ? null : threadSessionId(threadId)
+    const {runId, plannedAt, continued, answer} = claim
+    const saved = await store.update(stored, {
+      ...schedule,
+      claim: null,
+      runs: [{runId, plannedAt, outcome, threadId, sessionId, continued}, ...schedule.runs],
+      lastAnswer: outcome === 'completed' && answer !== null ? {runId, at, text: answer} : schedule.lastAnswer,
+    })
+    if (!saved.success) return null
+    forget(runId)
+    return saved.data
+  }
+
+  async function noteSkip(stored: StoredSchedule): Promise<void> {
+    const {schedule} = stored
+    const now = clock()
+    if (schedule.state.status !== 'active' || schedule.nextRunAt > now) return
+    await store.update(stored, {...schedule, skippedAt: schedule.nextRunAt, nextRunAt: after(schedule, now)})
+  }
+
+  /** The settling table. Returns the schedule when its run has ended and is saved, so that it may be due again. */
+  async function settle(stored: StoredSchedule, claim: Claim): Promise<StoredSchedule | null> {
+    const record = await readRun(stored.schedule, claim.runId)
+    if (record === null) return null
+    const {phase} = record
+    if (isEnded(phase)) return recordOutcome(stored, claim, phase, record)
+
+    const launch = launches.get(claim.runId)
+    if ((launch === 'failed' && phase !== 'began') || (launch === 'ended' && phase === 'waiting')) {
+      const threadId = record.threadId ?? threads.get(claim.runId) ?? null
+      return recordOutcome(stored, claim, 'failed', {threadId, startedAt: record.startedAt})
+    }
+
+    const mine = launch === 'launched' || launch === 'ended'
+    if (phase === 'never-began' || (phase === 'waiting' && !mine)) {
+      await begin(stored, {runId: crypto.randomUUID(), plannedAt: claim.plannedAt})
+    } else if (phase === 'none' && !mine) {
+      await begin(stored, claim)
+    } else {
+      await noteSkip(stored)
+    }
+    return null
+  }
+
+  async function admissible(schedule: Schedule) {
+    const bound = await bindingsStore.getBindingByChannelId(schedule.channelId)
+    if (!bound.success) return {kind: 'unknown'} as const
+    const binding = bound.data
+    const {owner, repo} = schedule.repository
+    const changed = {kind: 'refused', reason: 'binding-changed'} as const
+    if (binding?.channelId !== schedule.channelId || binding.owner !== owner || binding.repo !== repo) return changed
+    if (!client.isReady()) return {kind: 'unknown'} as const
+
+    let channel
+    try {
+      channel = await client.channels.fetch(schedule.channelId)
+    } catch (error: unknown) {
+      const gone =
+        typeof error === 'object' &&
+        error !== null &&
+        'code' in error &&
+        error.code === RESTJSONErrorCodes.UnknownChannel
+      return gone ? changed : ({kind: 'unknown'} as const)
+    }
+    if (channel?.type !== ChannelType.GuildText && channel?.type !== ChannelType.GuildAnnouncement) {
+      return {kind: 'unknown'} as const
+    }
+
+    const member = await checkTriggerRole(channel.guild, schedule.owner.id, triggerRoleId, logger)
+    if (member === 'unknown') return {kind: 'unknown'} as const
+    if (member === 'not-allowed') return {kind: 'refused', reason: 'owner-not-allowed'} as const
+    return {kind: 'allowed', binding, channel, connected: client} as const
+  }
+
+  async function pause(stored: StoredSchedule, reason: PauseReason): Promise<void> {
+    const {schedule} = stored
+    const saved = await store.update(stored, {...schedule, state: {status: 'paused', reason}, claim: null})
+    if (!saved.success) return
+    if (schedule.claim !== null) forget(schedule.claim.runId)
+    const why =
+      reason === 'owner-not-allowed'
+        ? `${schedule.owner.name} may no longer start tasks here`
+        : `this channel is no longer bound to ${schedule.repository.owner}/${schedule.repository.repo}`
+    try {
+      const channel = await client.channels.fetch(schedule.channelId)
+      if (channel === null || !('send' in channel)) return
+      await sendMessage(channel, {content: `Paused the scheduled task "${titleOf(schedule.task)}": ${why}.`}, logger)
+    } catch (error: unknown) {
+      logger.warn({scheduleId: schedule.id, err: toErrorMessage(error)}, 'schedules: could not say a pause')
+    }
+  }
+
+  /**
+   * Checks that a run may start, claims it, and starts it. Every launch, a second try included, comes through here.
+   * The claim is written also when it does not change, so that a schedule changed since the check is not started.
+   */
+  async function begin(
+    stored: StoredSchedule,
+    {runId, plannedAt}: Pick<Claim, 'runId' | 'plannedAt'>,
+    keepNext = false,
+  ): Promise<RunNowResult> {
+    const {schedule} = stored
+    const previous = schedule.claim?.runId
+    if (schedule.state.status === 'paused') {
+      // A run that never began is dropped with the claim.
+      const dropped = await store.update(stored, {...schedule, claim: null})
+      if (dropped.success && previous !== undefined) forget(previous)
+      return {kind: 'paused', reason: schedule.state.reason}
+    }
+
+    const gate = await admissible(schedule)
+    if (gate.kind === 'refused') {
+      await pause(stored, gate.reason)
+      return {kind: 'paused', reason: gate.reason}
+    }
+    if (gate.kind === 'unknown' || stopped) return {kind: 'unavailable'}
+
+    const now = clock()
+    const due = !keepNext && schedule.nextRunAt <= now
+    const refusedBefore = launches.get(runId) === 'no-room'
+    // Marked before the claim is visible to anybody, so that nobody takes it for a run of an earlier process.
+    launches.set(runId, 'launched')
+    const claimed = await store.update(stored, {
+      ...schedule,
+      claim: {runId, plannedAt, answer: null, continued: false},
+      nextRunAt: due ? after(schedule, now) : schedule.nextRunAt,
+      skippedAt: due && refusedBefore ? schedule.nextRunAt : schedule.skippedAt,
+    })
+    if (!claimed.success) {
+      forget(runId)
+      return {kind: 'unavailable'}
+    }
+    if (previous !== undefined && previous !== runId) forget(previous)
+    return launch(claimed.data.schedule, runId, gate)
+  }
+
+  async function launch(
+    schedule: Schedule,
+    runId: string,
+    {binding, channel, connected}: Extract<Awaited<ReturnType<typeof admissible>>, {readonly kind: 'allowed'}>,
+  ): Promise<RunNowResult> {
+    const {id, task, owner, channelId} = schedule
+    const name = threadName(task, clock(), schedule.timeZone)
+    let source: Message | undefined
+    try {
+      const request = createThreadRequest(
+        {
+          binding,
+          channelId,
+          promptText: task,
+          surface: 'discord',
+          requester: {kind: 'discord-user', userId: owner.id},
+          sender: owner.name,
+          runId,
+          guildId: channel.guildId,
+          existingThread: null,
+          openThread: async () => {
+            // Without a starter message Discord makes a private thread unless told otherwise.
+            const thread =
+              channel.type === ChannelType.GuildText
+                ? await channel.threads.create({name, type: ChannelType.PublicThread})
+                : await channel.threads.create({name})
+            threads.set(runId, thread.id)
+            return thread
+          },
+          postRequest: async thread => {
+            for (const content of splitMessage(task, MESSAGE_MAX)) {
+              const sent = await sendMessage<Message>(thread, {content}, logger)
+              if (!sent.success) throw sent.error
+              source ??= sent.data
+            }
+          },
+          source: () => source,
+          messageIds: [],
+          client: () => connected,
+          // Read when the run starts: people may have gone on in an earlier thread while it waited.
+          startSession: async () => ({title: name, context: earlierRuns(store.get(id)?.schedule ?? schedule)}),
+        },
+        run,
+      )
+      const onAnswer = async (text: string): Promise<void> => saveAnswer(id, runId, text)
+      const admission = await launchWork({...request, scheduleId: id, onAnswer}, run)
+      if (admission.accepted) {
+        // `runPromise` never rejects. Only a run that took a slot at once has one.
+        // eslint-disable-next-line no-void
+        void admission.runPromise?.then(() => {
+          if (launches.has(runId)) launches.set(runId, 'ended')
+        })
+        return {kind: 'started', threadId: threads.get(runId) ?? null}
+      }
+      if (admission.reason === 'cap' || admission.reason === 'queue-full') {
+        launches.set(runId, 'no-room')
+        return {kind: 'waiting'}
+      }
+      if (admission.reason === 'shutting-down') {
+        forget(runId)
+        return {kind: 'unavailable'}
+      }
+      logger.warn({scheduleId: id, runId, reason: admission.reason}, 'schedules: the run was refused')
+    } catch (error: unknown) {
+      logger.error(
+        {scheduleId: id, runId, err: error instanceof Error ? error.name : typeof error},
+        'schedules: launch failed',
+      )
+    }
+    launches.set(runId, 'failed')
+    return {kind: 'failed'}
+  }
+
+  /** Writes `edit` to the schedule as it is now, again when another write got in between. `null`: nothing to do. */
+  async function change(id: string, edit: (schedule: Schedule) => Schedule | null): Promise<boolean> {
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const stored = store.get(id)
+      const next = stored === null ? null : edit(stored.schedule)
+      if (stored === null || next === null) return true
+      const written = await store.update(stored, next)
+      if (written.success) return true
+      if (written.error.kind === 'failed') return false
+    }
+    return false
+  }
+
+  async function saveAnswer(scheduleId: string, runId: string, text: string): Promise<void> {
+    const saved = await change(scheduleId, schedule =>
+      schedule.claim?.runId === runId ? {...schedule, claim: {...schedule.claim, answer: text}} : null,
+    )
+    if (!saved) throw new Error('the schedule record was not written')
+  }
+
+  function noteThreadContinued(threadId: string): void {
+    const mark = (schedule: Schedule): Schedule | null => {
+      const {claim, runs} = schedule
+      const claimed = claim !== null && !claim.continued && threads.get(claim.runId) === threadId
+      if (!claimed && !runs.some(entry => entry.threadId === threadId && !entry.continued)) return null
+      return {
+        ...schedule,
+        claim: claimed ? {...claim, continued: true} : claim,
+        runs: runs.map(entry => (entry.threadId === threadId ? {...entry, continued: true} : entry)),
+      }
+    }
+    const marked = store.list().find(({schedule}) => mark(schedule) !== null)
+    if (marked === undefined) return
+    const warn = (): void => logger.warn({scheduleId: marked.schedule.id, threadId}, 'schedules: run not marked')
+    change(marked.schedule.id, mark)
+      .then(saved => {
+        if (!saved) warn()
+      })
+      .catch(warn)
+  }
+
+  async function load(): Promise<boolean> {
+    if (loaded) return true
+    if (clock() < loadAfter) return false
+    const result = await store.load()
+    if (result.success) {
+      loaded = true
+      return true
+    }
+    logger.error(
+      {err: result.error.message, retryInMs: loadRetry},
+      'schedules: could not load them — no scheduled run starts until they are loaded',
+    )
+    loadAfter = clock() + loadRetry
+    loadRetry = Math.min(loadRetry * 2, LOAD_RETRY_MAX_MS)
+    return false
+  }
+
+  /** So that a run caught up after a restart does not fail because the workspace is still starting. */
+  async function workspaceReady(): Promise<boolean> {
+    startedAt ??= clock()
+    if (workspaceAnswered || store.list().length === 0 || clock() - startedAt >= WORKSPACE_WAIT_MS) return true
+    const ready = await run.readyz().catch(() => undefined)
+    workspaceAnswered = ready?.success === true && ready.data.ready === true
+    return workspaceAnswered
+  }
+
+  async function step(id: string): Promise<void> {
+    let stored = store.get(id)
+    if (stored === null) return
+    const {claim} = stored.schedule
+    if (claim !== null) stored = await settle(stored, claim)
+    if (stored === null) return
+    const {state, nextRunAt} = stored.schedule
+    if (state.status === 'active' && nextRunAt <= clock()) {
+      await begin(stored, {runId: crypto.randomUUID(), plannedAt: nextRunAt})
+    }
+  }
+
+  async function tick(): Promise<void> {
+    if (ticking || stopped) return
+    ticking = true
+    try {
+      if (!(await load()) || !(await workspaceReady())) return
+      for (const {schedule} of store.list()) {
+        if (stopped) return
+        try {
+          await step(schedule.id)
+        } catch (error: unknown) {
+          logger.error({scheduleId: schedule.id, err: toErrorMessage(error)}, 'schedules: tick failed for one')
+        }
+      }
+    } catch (error: unknown) {
+      logger.error({err: toErrorMessage(error)}, 'schedules: tick failed')
+    } finally {
+      ticking = false
+    }
+  }
+
+  async function runNow(scheduleId: string): Promise<RunNowResult> {
+    let stored = store.get(scheduleId)
+    if (stored === null) return {kind: 'gone'}
+    const {claim} = stored.schedule
+    if (claim !== null) {
+      // A run that has ended and is not yet settled does not hold this one back.
+      const record = await readRun(stored.schedule, claim.runId)
+      if (record === null) return {kind: 'unavailable'}
+      if (!isEnded(record.phase))
+        return {kind: 'running', threadId: record.threadId ?? threads.get(claim.runId) ?? null}
+      stored = await recordOutcome(stored, claim, record.phase, record)
+      if (stored === null) return {kind: 'unavailable'}
+    }
+    const {state} = stored.schedule
+    if (state.status === 'paused') return {kind: 'paused', reason: state.reason}
+    return begin(stored, {runId: crypto.randomUUID(), plannedAt: clock()}, true)
+  }
+
+  return {
+    start: () => {
+      // A stop that landed first (shutdown during startup) wins.
+      if (stopped || timer !== undefined) return
+      timer = setInterval(() => {
+        // eslint-disable-next-line no-void
+        void tick()
+      }, SCHEDULER_INTERVAL_MS)
+      timer.unref()
+      // eslint-disable-next-line no-void
+      void tick()
+    },
+    stop: () => {
+      stopped = true
+      if (timer !== undefined) clearInterval(timer)
+      timer = undefined
+    },
+    tick,
+    runNow,
+    noteThreadContinued,
+  }
+}

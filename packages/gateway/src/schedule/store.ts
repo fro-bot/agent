@@ -54,7 +54,12 @@ const ScheduleSchema = Schema.Struct({
    * for nothing until it is: whoever settles the run moves it to `lastAnswer` only then.
    */
   claim: Schema.NullOr(
-    Schema.Struct({runId: Schema.String, plannedAt: Schema.Number, answer: Schema.NullOr(Schema.String)}),
+    Schema.Struct({
+      runId: Schema.String,
+      plannedAt: Schema.Number,
+      answer: Schema.NullOr(Schema.String),
+      continued: Schema.Boolean,
+    }),
   ),
   runs: Schema.Array(ScheduleRunSchema),
   /** The planned time last skipped because the run before was still going. */
@@ -100,7 +105,8 @@ export interface ScheduleStoreDeps {
 
 const decodeSchedule = Schema.decodeUnknownEither(Schema.parseJson(ScheduleSchema))
 
-function isMissing(error: Error): boolean {
+/** Whether the store answered that there is no such object. */
+export function isMissing(error: Error): boolean {
   const {errorCode, errorName} = error as Partial<ObjectStoreOperationError>
   const code = errorCode ?? errorName
   return code === 'NoSuchKey' || code === 'NotFound'
