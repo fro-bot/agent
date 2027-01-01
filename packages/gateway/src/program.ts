@@ -824,7 +824,13 @@ export function makeGatewayProgram(deps: GatewayProgramDeps, config: GatewayConf
       approvalRegistry,
       questionRegistry,
       requestGate,
-      observeRunOutput: (runId, text, options) => runObservationManager.observeOutput(runId, text, options),
+      // Only the operator web surface has subscribers: without it a turn keeps no copy of its output.
+      ...(config.operatorWeb === undefined
+        ? {}
+        : {
+            observeRunOutput: (runId: string, text: string, options?: {readonly final?: boolean}) =>
+              runObservationManager.observeOutput(runId, text, options),
+          }),
       operatorOrigin: config.operatorWeb?.publicOrigin,
       // Every run's registered questions are announced on the run's SSE stream (open and settle
       // frames), whichever surface launched it: web operators may answer any run's question.
