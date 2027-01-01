@@ -398,6 +398,7 @@ export interface StartOptions {
   readonly findSessionResult?: () => ReturnType<RemoteOpenCodeV2Client['getSession']>
   readonly newSession?: () => Promise<{readonly title: string; readonly context: string | null}>
   readonly onCompacted?: () => void
+  readonly onNotice?: RunCoreV2Params['onNotice']
   readonly subscribeResult?: () => ReturnType<RemoteOpenCodeV2Client['subscribeEvents']>
   /** Sessions in the active list before any interrupt. Defaults to the root, so the interrupt has something to stop. */
   readonly active?: readonly string[]
@@ -571,6 +572,7 @@ export function startRun(options: StartOptions = {}): Run {
     ...(options.onSessionTitle === undefined ? {} : {onSessionTitle: options.onSessionTitle}),
     ...(options.newSession === undefined ? {} : {newSession: options.newSession}),
     ...(options.onCompacted === undefined ? {} : {onCompacted: options.onCompacted}),
+    ...(options.onNotice === undefined ? {} : {onNotice: options.onNotice}),
     directoryStability: options.directoryStability ?? FIXTURE_DIRECTORY_STABILITY,
   }).then(
     () => {

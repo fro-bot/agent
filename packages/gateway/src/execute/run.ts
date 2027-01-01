@@ -96,6 +96,7 @@ import {
   toCheckoutPreparation,
   toRemoteFreshnessFromUpdateReady,
 } from './provenance.js'
+import {formatTimeoutDuration} from './provider-failure-v2.js'
 import {createFormDirectoryV2, createQuestionEffectsV2} from './question-client-v2.js'
 import {UNRUN_NOTE} from './recovery.js'
 import {RunCoreError} from './run-core-shared.js'
@@ -373,29 +374,6 @@ export interface RunTask {
 // ---------------------------------------------------------------------------
 // Internal helpers
 // ---------------------------------------------------------------------------
-
-/**
- * Format a millisecond duration as a human-readable string for user-facing
- * timeout messages. Produces accurate compound minute+second strings for
- * non-integral minutes; falls back to seconds for sub-minute values.
- *
- * Examples:
- *   45_000  → "45 seconds"
- *   60_000  → "1 minute"
- *   90_000  → "1 minute 30 seconds"
- *   600_000 → "10 minutes"
- */
-export function formatTimeoutDuration(ms: number): string {
-  const totalSeconds = Math.round(ms / 1000)
-  const minutes = Math.floor(totalSeconds / 60)
-  const remainingSeconds = totalSeconds % 60
-  if (minutes >= 1) {
-    const minutePart = `${minutes} ${minutes === 1 ? 'minute' : 'minutes'}`
-    if (remainingSeconds === 0) return minutePart
-    return `${minutePart} ${remainingSeconds} ${remainingSeconds === 1 ? 'second' : 'seconds'}`
-  }
-  return `${totalSeconds} ${totalSeconds === 1 ? 'second' : 'seconds'}`
-}
 
 /**
  * `CloneErrorCode`s that are operator-side and will not resolve on their own:
@@ -1945,6 +1923,12 @@ async function executeWorkOnHeldSlot(task: RunTask): Promise<void> {
                 onRegistered: buildQuestionOnRegistered(),
               })
 
+        const postNotice = (content: string): void => {
+          replySink.send('thread', {content}).catch((error: unknown) => {
+            logger.warn({repo, runId, err: toErrorMessage(error)}, 'run: could not post a notice to the thread')
+          })
+        }
+
         const fetchNewSession = request.newSession
         try {
           await runOpenCodeCoreV2({
@@ -1973,11 +1957,8 @@ async function executeWorkOnHeldSlot(task: RunTask): Promise<void> {
             onSessionTitle: request.onSessionTitle,
             newSession:
               fetchNewSession === undefined ? undefined : async () => fetchNewSession(request.messageIds ?? []),
-            onCompacted: () => {
-              replySink.send('thread', {content: COMPACTED_NOTICE}).catch((error: unknown) => {
-                logger.warn({repo, runId, err: toErrorMessage(error)}, 'run: could not post the compaction notice')
-              })
-            },
+            onCompacted: () => postNotice(COMPACTED_NOTICE),
+            onNotice: postNotice,
             ownershipLedger,
             onOwnershipChange: persistOwnership,
           })
@@ -2409,6 +2390,10 @@ async function executeWorkOnHeldSlot(task: RunTask): Promise<void> {
           const timeoutDuration = formatTimeoutDuration(runTimeoutMs)
           const inactivityDuration = formatTimeoutDuration(runInactivityTimeoutMs)
           const hasVisibleOutput = replySink.hasVisibleOutput() === true
+          const stillWaiting =
+            execError instanceof RunCoreError && execError.waitingFor !== undefined
+              ? ` It was still waiting for ${execError.waitingFor}.`
+              : ''
           // What ended the server, or kept it from starting, explains the failure better than its error kind.
           const serverMessage = wasShutDown
             ? INTERRUPTED_BY_SHUTDOWN_REPLY
@@ -2416,13 +2401,15 @@ async function executeWorkOnHeldSlot(task: RunTask): Promise<void> {
               ? SESSIONS_UNREADABLE_REPLY
               : execError instanceof RunCoreError && execError.conversationTooLong === true
                 ? SESSION_TOO_LONG_REPLY
-                : startFailure === undefined
-                  ? serverStop.exited
-                    ? hasVisibleOutput === true
-                      ? SERVER_EXITED_AFTER_OUTPUT_REPLY
-                      : SERVER_EXITED_REPLY
-                    : undefined
-                  : formatStartFailureReply(startFailure)
+                : execError instanceof RunCoreError && execError.providerReply !== undefined
+                  ? execError.providerReply
+                  : startFailure === undefined
+                    ? serverStop.exited
+                      ? hasVisibleOutput === true
+                        ? SERVER_EXITED_AFTER_OUTPUT_REPLY
+                        : SERVER_EXITED_REPLY
+                      : undefined
+                    : formatStartFailureReply(startFailure)
           const userMessage = withProvenanceLine(
             serverMessage ??
               (isTimeout === true
@@ -2435,8 +2422,8 @@ async function executeWorkOnHeldSlot(task: RunTask): Promise<void> {
                     : `The task stopped producing output for ${inactivityDuration}. Please try again.`
                   : isDrainTimeout === true
                     ? hasVisibleOutput === true
-                      ? `The task's background work did not finish within the ${timeoutDuration} time limit and was cancelled. Start a new @fro-bot request with what to do next and include any needed context from the output above.`
-                      : `The task's background work did not finish within the ${timeoutDuration} time limit and was cancelled. Please try again.`
+                      ? `The task's background work did not finish within the ${timeoutDuration} time limit and was cancelled.${stillWaiting} Start a new @fro-bot request with what to do next and include any needed context from the output above.`
+                      : `The task's background work did not finish within the ${timeoutDuration} time limit and was cancelled.${stillWaiting} Please try again.`
                     : isCheckoutSubstituted === true
                       ? "The workspace checkout doesn't match this repository. An operator needs to look at it before this can continue."
                       : isWorkspaceUnavailable === true

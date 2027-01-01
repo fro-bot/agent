@@ -52,6 +52,8 @@ export interface ProviderFailure {
   readonly errorName: ProviderFailureErrorName
   /** The request is longer than the model's context: the conversation has outgrown it. */
   readonly conversationTooLong?: true
+  /** What the user is told for a used-up quota or spend limit. Fixed text and a wait, nothing of the provider's. */
+  readonly reply?: string
 }
 
 function toReason(kind: ProviderFailureKind): ProviderFailureReason {
@@ -73,6 +75,52 @@ function toReason(kind: ProviderFailureKind): ProviderFailureReason {
 const V2_PROVIDER_AUTH_TYPE = 'provider.auth'
 const PROVIDER_AUTH_NAME = 'ProviderAuthError'
 
+/** V2 error types for a used-up quota, spend limit or subscription. A rate limit is retried and is not one. */
+const V2_QUOTA_TYPE = /^provider\.(?:quota|go-access|go-active|(?!rate-)[a-z-]+-limit)$/
+
+/**
+ * Format a millisecond duration as a human-readable string for user-facing
+ * timeout messages. Produces accurate compound minute+second strings for
+ * non-integral minutes; falls back to seconds for sub-minute values.
+ *
+ * Examples:
+ *   45_000  → "45 seconds"
+ *   60_000  → "1 minute"
+ *   90_000  → "1 minute 30 seconds"
+ *   600_000 → "10 minutes"
+ */
+export function formatTimeoutDuration(ms: number): string {
+  const totalSeconds = Math.round(ms / 1000)
+  const minutes = Math.floor(totalSeconds / 60)
+  const remainingSeconds = totalSeconds % 60
+  if (minutes >= 1) {
+    const minutePart = `${minutes} ${minutes === 1 ? 'minute' : 'minutes'}`
+    if (remainingSeconds === 0) return minutePart
+    return `${minutePart} ${remainingSeconds} ${remainingSeconds === 1 ? 'second' : 'seconds'}`
+  }
+  return `${totalSeconds} ${totalSeconds === 1 ? 'second' : 'seconds'}`
+}
+
+/** A wait in plain words, such as "in about 3 hours": the thread's text is also shown where Discord's markup is not. */
+export function inAbout(ms: number): string {
+  const [size, unit] =
+    ms < 60_000
+      ? [1_000, 'second']
+      : ms < 3_600_000
+        ? [60_000, 'minute']
+        : ms < 86_400_000
+          ? [3_600_000, 'hour']
+          : [86_400_000, 'day']
+  const count = Math.max(1, Math.round(ms / size))
+  return `in about ${count} ${unit}${count === 1 ? '' : 's'}`
+}
+
+function quotaReply(retryAfterMs: number | null): string {
+  return retryAfterMs === null
+    ? 'The model provider refused the request because of its quota or billing. Check the account or switch models.'
+    : `The model's usage limit is reached. It resets ${inAbout(retryAfterMs)}.`
+}
+
 /** Label a V2 execution failure. Total: an unrecognized error still yields a fixed reason. */
 export function failureFromV2Error(error: V2ErrorInfo): ProviderFailure {
   const classification = classifyProviderFailure(
@@ -82,9 +130,11 @@ export function failureFromV2Error(error: V2ErrorInfo): ProviderFailure {
       ...(error.status === null ? {} : {status: error.status}),
     }),
   )
+  const kind = V2_QUOTA_TYPE.test(error.type) ? 'quota' : classification.kind
   return {
-    reason: toReason(classification.kind),
+    reason: toReason(kind),
     errorName: 'unknown',
+    ...(kind === 'quota' ? {reply: quotaReply(error.retryAfterMs)} : {}),
     ...(classification.kind === 'context-overflow' ? {conversationTooLong: true} : {}),
   }
 }

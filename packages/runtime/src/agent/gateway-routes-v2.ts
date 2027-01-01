@@ -32,6 +32,7 @@ export const V2_GATEWAY_ROUTES: readonly V2GatewayRoute[] = [
   {method: 'GET', path: '/api/shell'},
   {method: 'GET', path: '/api/shell/:shellId'},
   {method: 'DELETE', path: '/api/shell/:shellId'},
+  {method: 'POST', path: '/api/experimental/job/:jobId/cancel'},
 ]
 
 /** One identifier segment: what OpenCode ids are made of. Nothing that could be decoded, split or truncated by a router. */

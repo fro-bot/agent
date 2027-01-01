@@ -192,6 +192,8 @@ export type V2DomainEvent =
       readonly sessionId: string
       readonly attempt: number
       readonly at: number
+      /** When the server published the event, by the same clock as `at`. Absent when the frame carries no time. */
+      readonly createdAt?: number
       readonly error: V2ErrorInfo
     }
   /** A session changed location. Informational on its own; `mapV2EventStream` upgrades an owned move to `fatal`. */
@@ -533,7 +535,7 @@ function mapExecution(type: string, data: unknown): V2DomainEvent {
   }
 }
 
-function mapSessionError(type: string, data: unknown): V2DomainEvent {
+function mapSessionError(type: string, data: unknown, createdAt: number | null): V2DomainEvent {
   const sessionId = getStringProperty(data, 'sessionID')
   const error = readErrorInfo(getObjectProperty(data, 'error'))
   if (sessionId === null || error === null) return malformed(type, data, 'missing sessionID or error')
@@ -544,7 +546,7 @@ function mapSessionError(type: string, data: unknown): V2DomainEvent {
   const at = getNumberProperty(data, 'at')
   return attempt === null || at === null
     ? malformed(type, data, 'missing attempt or time')
-    : {kind: 'retry_scheduled', sessionId, attempt, at, error}
+    : {kind: 'retry_scheduled', sessionId, attempt, at, ...(createdAt === null ? {} : {createdAt}), error}
 }
 
 function mapNotice(
@@ -697,7 +699,7 @@ export function mapV2Event(frame: unknown): V2DomainEvent | null {
 
     case 'session.step.failed':
     case 'session.retry.scheduled':
-      return mapSessionError(type, data)
+      return mapSessionError(type, data, getNumberProperty(frame, 'created'))
 
     case 'session.moved': {
       const sessionId = getStringProperty(data, 'sessionID')

@@ -361,7 +361,7 @@ export type {
   StartOpenCodeV2ServerOptions,
 } from './server-v2.js'
 export type {SetupAdapter} from './setup-adapter.js'
-export {reconcileShellsOnce} from './shell-jobs-v2.js'
+export {reconcileShellsOnce, SHELL_CANCEL_NOTICE_MS, SHELL_GRACE_MS} from './shell-jobs-v2.js'
 export type {ReconcileShellsOptions, ShellApi, ShellReconcileObservation} from './shell-jobs-v2.js'
 export {
   classifyShellNotice,
