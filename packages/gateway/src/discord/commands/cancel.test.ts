@@ -96,6 +96,7 @@ function makeDeps(runs: readonly RunState[] = [makeRun()], overrides: Partial<Fr
       listRunsForRepo: vi.fn().mockResolvedValue(runs),
       readRun: vi.fn().mockImplementation(async (_repo: string, runId: string) => runs.find(r => r.run_id === runId)),
     },
+    schedules: {store: {} as never, runNow: vi.fn()},
     listLiveRuns: vi
       .fn()
       .mockReturnValue(

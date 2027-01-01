@@ -25,6 +25,8 @@ import {inArrivalOrder} from '../execute/waiting-line.js'
 import {markRunQuarantined} from '../execute/live-run-registry.js'
 import {closeUnrunRequests, SCHEDULED_NOT_STARTED_NOTE, SCHEDULED_UNRUN_NOTE, UNRUN_NOTE} from '../execute/recovery.js'
 import {makeFakeDiscord, snowflakeAt} from '../discord/test-helpers.js'
+import {makeFakeInteraction, type FakeInteractionInit} from '../discord/schedule-interactions.fixture.js'
+import {handleScheduleInteraction} from '../discord/schedule-interactions.js'
 import {createTestObjectStore} from '../web/auth/test-object-store.js'
 import {createScheduler, SCHEDULER_INTERVAL_MS} from './scheduler.js'
 import {createScheduleStore} from './store.js'
@@ -254,6 +256,7 @@ async function setup(
     readyz,
     logger,
     shutdown,
+    clock,
     advance: (ms: number) => {
       now += ms
     },
@@ -1824,5 +1827,105 @@ describe('telling the owner', () => {
 
     // #then
     expect(t.notifications()).toEqual([{content: '<@222>', users: ['222'], where: t.threads()[0]?.id}])
+  })
+})
+
+async function managed() {
+  const t = await setup()
+  await t.add()
+  const press = async (action: string, init: FakeInteractionInit = {}) => {
+    const fake = makeFakeInteraction({customId: `fb-sched:${action}:one`, channelId: CHANNEL_ID, ...init})
+    await handleScheduleInteraction(fake.interaction, {
+      schedules: {store: t.store, runNow: t.scheduler.runNow},
+      bindingsStore: t.bindingsStore as never,
+      triggerRoleId: 'role',
+      gatewayLogger: t.logger,
+      clock: t.clock,
+    })
+    return fake
+  }
+  await t.store.load()
+  return {...t, press}
+}
+
+describe('managing a schedule from Discord', () => {
+  it('starts nothing while paused, and runs again after resume at the next time', async () => {
+    // #given
+    const t = await managed()
+
+    // #when
+    await t.press('pause')
+    await t.scheduler.tick()
+
+    // #then
+    expect(t.threads()).toEqual([])
+    expect(t.saved().state).toEqual({status: 'paused', reason: 'operator'})
+
+    // #when
+    t.advance(2 * DAY + HOUR)
+    await t.press('resume')
+    await t.scheduler.tick()
+
+    // #then: the times missed while paused are not made up for
+    expect(t.threads()).toEqual([])
+
+    // #when
+    t.advance(DAY)
+    await t.scheduler.tick()
+
+    // #then
+    expect(t.threads()).toHaveLength(1)
+  })
+
+  it('links the running thread and starts nothing for run now during a run', async () => {
+    // #given
+    const t = await managed()
+    await t.press('run')
+    await t.started(1)
+
+    // #when
+    const again = await t.press('run')
+
+    // #then
+    expect(again.content()).toBe(`Nothing was started: a run is already going: <#${t.threads()[0]?.id}>`)
+    expect(t.threads()).toHaveLength(1)
+  })
+
+  it('lets a run finish after its schedule was deleted, and ignores its end', async () => {
+    // #given
+    const t = await managed()
+    await t.scheduler.tick()
+    await t.started(1)
+
+    // #when
+    const deleted = await t.press('confirm')
+    t.turns[0]?.finish('<@222> look')
+    await t.over(t.deps)
+    await t.scheduler.tick()
+
+    // #then
+    expect(deleted.content()).toContain('A run that is going finishes.')
+    expect(t.phases()).toEqual(['COMPLETED'])
+    expect(t.records.objects.size).toBe(0)
+    expect(t.notifications()).toEqual([])
+  })
+
+  it('runs in the name of whoever resumes a schedule that paused itself', async () => {
+    // #given
+    const t = await managed()
+    t.member.hasRole = false
+    await t.scheduler.tick()
+    expect(t.saved().state).toMatchObject({status: 'paused'})
+    t.member.hasRole = true
+
+    // #when
+    await t.press('resume', {userId: '333'})
+    t.advance(DAY)
+    await t.scheduler.tick()
+    await t.started(1)
+
+    // #then
+    expect(t.fetchMember).toHaveBeenLastCalledWith({user: '333', force: true})
+    expect(t.turns[0]?.context).toContain('Write <@333> in it only if')
   })
 })
