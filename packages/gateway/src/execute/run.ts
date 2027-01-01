@@ -1945,6 +1945,12 @@ async function executeWorkOnHeldSlot(task: RunTask): Promise<void> {
                 onRegistered: buildQuestionOnRegistered(),
               })
 
+        const postNotice = (content: string): void => {
+          replySink.send('thread', {content}).catch((error: unknown) => {
+            logger.warn({repo, runId, err: toErrorMessage(error)}, 'run: could not post a notice to the thread')
+          })
+        }
+
         const fetchNewSession = request.newSession
         try {
           await runOpenCodeCoreV2({
@@ -1973,11 +1979,8 @@ async function executeWorkOnHeldSlot(task: RunTask): Promise<void> {
             onSessionTitle: request.onSessionTitle,
             newSession:
               fetchNewSession === undefined ? undefined : async () => fetchNewSession(request.messageIds ?? []),
-            onCompacted: () => {
-              replySink.send('thread', {content: COMPACTED_NOTICE}).catch((error: unknown) => {
-                logger.warn({repo, runId, err: toErrorMessage(error)}, 'run: could not post the compaction notice')
-              })
-            },
+            onCompacted: () => postNotice(COMPACTED_NOTICE),
+            onNotice: postNotice,
             ownershipLedger,
             onOwnershipChange: persistOwnership,
           })
@@ -2409,6 +2412,10 @@ async function executeWorkOnHeldSlot(task: RunTask): Promise<void> {
           const timeoutDuration = formatTimeoutDuration(runTimeoutMs)
           const inactivityDuration = formatTimeoutDuration(runInactivityTimeoutMs)
           const hasVisibleOutput = replySink.hasVisibleOutput() === true
+          const stillWaiting =
+            execError instanceof RunCoreError && execError.waitingFor !== undefined
+              ? ` It was still waiting for ${execError.waitingFor}.`
+              : ''
           // What ended the server, or kept it from starting, explains the failure better than its error kind.
           const serverMessage = wasShutDown
             ? INTERRUPTED_BY_SHUTDOWN_REPLY
@@ -2435,8 +2442,8 @@ async function executeWorkOnHeldSlot(task: RunTask): Promise<void> {
                     : `The task stopped producing output for ${inactivityDuration}. Please try again.`
                   : isDrainTimeout === true
                     ? hasVisibleOutput === true
-                      ? `The task's background work did not finish within the ${timeoutDuration} time limit and was cancelled. Start a new @fro-bot request with what to do next and include any needed context from the output above.`
-                      : `The task's background work did not finish within the ${timeoutDuration} time limit and was cancelled. Please try again.`
+                      ? `The task's background work did not finish within the ${timeoutDuration} time limit and was cancelled.${stillWaiting} Start a new @fro-bot request with what to do next and include any needed context from the output above.`
+                      : `The task's background work did not finish within the ${timeoutDuration} time limit and was cancelled.${stillWaiting} Please try again.`
                     : isCheckoutSubstituted === true
                       ? "The workspace checkout doesn't match this repository. An operator needs to look at it before this can continue."
                       : isWorkspaceUnavailable === true

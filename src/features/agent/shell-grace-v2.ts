@@ -1,10 +1,9 @@
 import type {ActionOpenCodeV2Client} from '@fro-bot/runtime'
 import type {Logger} from '../../shared/logger.js'
+import {SHELL_CANCEL_NOTICE_MS, SHELL_GRACE_MS} from '@fro-bot/runtime'
 import {toErrorMessage} from '../../shared/errors.js'
 
-/** How long a wait that only background shells hold may last, in the completion poll and in the drain. */
-export const SHELL_GRACE_MS = 10 * 60_000
-export const SHELL_CANCEL_NOTICE_MS = 30_000
+export {SHELL_CANCEL_NOTICE_MS, SHELL_GRACE_MS}
 const SHELL_REQUEST_TIMEOUT_MS = 5_000
 
 export type ShellGraceV2 = ReturnType<typeof createShellGraceV2>
