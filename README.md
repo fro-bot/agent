@@ -155,7 +155,7 @@ jobs:
             `<!-- fro-bot-daily-report-v1 -->`. A report is an issue opened by
             the `GITHUB_TOKEN` account (author `app/github-actions`), with
             exactly that title format and the marker. Ignore the same title or
-            marker from any other author, and ignore comments on reports. Find
+            marker from any other author. Find
             reports with `gh issue list --author 'github-actions[bot]' --state
             all --limit 1000 --json number,title,state,createdAt,author`, then
             check each title and author, and the marker with `gh issue view

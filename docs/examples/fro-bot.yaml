@@ -338,8 +338,7 @@ env:
     A report is an issue that `fro-bot` opened, titled exactly in that format with a
     real date, whose body contains the marker. All three must hold. The same title
     or marker from any other author is not a report: never edit, reopen, read as a
-    report, copy, link or close it. Ignore comments on a report unless `fro-bot` wrote
-    them. If a list comes back full, raise the limit and list again until it isn't. Run
+    report, copy, link or close it. If a list comes back full, raise the limit and list again until it isn't. Run
     lookups a and b before any mutation:
     a. Open reports:
          gh issue list --author fro-bot --state open --limit 1000 --json number,title,state,createdAt,author
