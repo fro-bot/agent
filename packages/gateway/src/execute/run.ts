@@ -115,7 +115,7 @@ import {
   joinWaiting,
   QUEUED_REPLY,
 } from './waiting-line.js'
-import {createWebMirror, holdTerminal} from './web-mirror.js'
+import {admitMirror, createWebMirror, endRun, holdTerminal, mirrorNotice} from './web-mirror.js'
 
 // ---------------------------------------------------------------------------
 // Public interfaces
@@ -779,8 +779,7 @@ async function startRunOnHeldSlot(task: RunTask, failureMessage: string): Promis
     )
   })
   const runPromise = run.finally(async () => {
-    web?.finish()
-    await held?.release().catch((error: unknown) => {
+    await endRun(task.runId, async () => held?.release()).catch((error: unknown) => {
       task.deps.logger.warn({runId: task.runId, err: errorNameOf(error)}, 'run: runObserver.observe failed')
     })
   })
@@ -2714,6 +2713,8 @@ async function admit(
     if (deps.isShuttingDown?.() === true) return refuseForShutdown(request)
     const joinedRunId = joinWaiting(queue, channelId, request)
     if (joinedRunId !== undefined) {
+      // `request` never becomes a run: the waiting turn's subscribers are shown what it was told.
+      mirrorNotice(joinedRunId, JOINED_REPLY)
       await request.replySink.send('source', {content: JOINED_REPLY})
       return {accepted: true, runId: joinedRunId}
     }
@@ -2796,6 +2797,7 @@ async function admit(
   }
 
   const adoptionEtag = createResult.data.etag
+  admitMirror(runId, request.web)
 
   // Fail-closed: if register or notifyObserver throws after createRun succeeds,
   // terminalize the just-created run to FAILED so it is never orphaned as PENDING.
@@ -2814,7 +2816,7 @@ async function admit(
       {repo, runId, err: admissionError instanceof Error ? admissionError.name : typeof admissionError},
       'run: admission block threw after createRun — terminalizing to FAILED',
     )
-    await failAdmittedRun(deps, repo, runId, adoptionEtag)
+    await failAdmittedRun(deps, repo, runId, adoptionEtag, undefined, {})
     // Release the slot if we acquired it.
     if (slotResult === 'ok') {
       releaseSlot(deps, channelId)
@@ -2823,8 +2825,9 @@ async function admit(
   }
 
   if (threadId === null) {
-    await failAdmittedRun(deps, repo, runId, adoptionEtag)
-    await request.replySink.send('source', {content: 'Could not start the task — please try again.'})
+    await failAdmittedRun(deps, repo, runId, adoptionEtag, undefined, {
+      tell: async () => request.replySink.send('source', {content: 'Could not start the task — please try again.'}),
+    })
     if (slotResult === 'ok') {
       releaseSlot(deps, channelId)
     }
@@ -2871,9 +2874,11 @@ async function admit(
     // Queue is full — the just-admitted PENDING run-state is now orphaned.
     // Terminalize it to FAILED so the recovery sweep never sees it as a ghost.
     logger.warn({repo, runId, channelId}, 'run: queue full after admission — terminalizing PENDING to FAILED')
-    await failAdmittedRun(deps, repo, runId, adoptionEtag)
-    await request.replySink.send('source', {
-      content: 'The queue is full for this channel — please wait for pending tasks to complete.',
+    await failAdmittedRun(deps, repo, runId, adoptionEtag, undefined, {
+      tell: async () =>
+        request.replySink.send('source', {
+          content: 'The queue is full for this channel — please wait for pending tasks to complete.',
+        }),
     })
     return {accepted: false, reason: 'queue-full'}
   }
@@ -2976,6 +2981,9 @@ function notifyObserverBestEffort(deps: RunMentionDeps, state: RunState): void {
  * FAILED transition — used by the workspace-startup gates (clone/readyz) so
  * the operator projection can surface `workspace-unreachable`. Omitted for
  * all other pre-ACK failure paths (contention, transport, admission races).
+ *
+ * `end` is for a run that took no slot, which this ends: its thread is told, then its status announced. A run on a
+ * slot is ended by `startRunOnHeldSlot`, which holds the status until then.
  */
 async function failAdmittedRun(
   deps: RunMentionDeps,
@@ -2983,6 +2991,7 @@ async function failAdmittedRun(
   runId: string,
   currentEtag: string,
   failureKind?: string,
+  end?: {readonly tell?: () => Promise<unknown>},
 ): Promise<void> {
   const {coordinationConfig, identity, logger} = deps
   const coordLogger = toRuntimeLogger(logger)
@@ -2998,9 +3007,12 @@ async function failAdmittedRun(
   )
   if (failResult.success === false) {
     logger.error({repo, runId, err: failResult.error.message}, 'run: failAdmittedRun — transitionRun FAILED failed')
-  } else {
-    notifyObserverBestEffort(deps, failResult.data.state)
   }
+  const announce = (): void => {
+    if (failResult.success) notifyObserverBestEffort(deps, failResult.data.state)
+  }
+  if (end === undefined) announce()
+  else await endRun(runId, announce, end.tell)
 }
 
 // ---------------------------------------------------------------------------

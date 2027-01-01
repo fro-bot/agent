@@ -596,6 +596,7 @@ export function createRunObservationManager(deps: RunObservationManagerDeps): Ru
   function dropFinishedRun(runId: string): void {
     dropRunState(runId)
     latestOutputCache.delete(runId)
+    latestStatusCache.delete(runId)
     outputSeqCounters.delete(runId)
   }
 

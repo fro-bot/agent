@@ -12,6 +12,7 @@ import type {RunTask} from './run.js'
 import {toErrorMessage, transitionRun} from '@fro-bot/runtime'
 
 import {toRuntimeLogger} from './runtime-logger.js'
+import {endRun} from './web-mirror.js'
 
 export const QUEUED_REPLY = "Queued — I'll start this when it's its turn."
 export const JOINED_REPLY = 'Added to the request already waiting in this thread.'
@@ -163,9 +164,8 @@ export async function closeDropped(
   }
   // Told first: a run's web subscribers are closed by its terminal status.
   for (const {task, state} of records) {
-    task.request.web?.finish()
     try {
-      await deps.runObserver?.observe(state)
+      await endRun(task.runId, async () => deps.runObserver?.observe(state))
     } catch (error: unknown) {
       logger.warn({runId: task.runId, err: toErrorMessage(error)}, 'waiting-line: record not observed')
     }

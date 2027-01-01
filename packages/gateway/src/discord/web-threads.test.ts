@@ -152,6 +152,7 @@ describe('createWebThreads: openTurn', () => {
 
     // #when
     await request.replySink.send('thread', {content: 'Queued'})
+    request.web?.admit()
     request.web?.finish()
 
     // #then

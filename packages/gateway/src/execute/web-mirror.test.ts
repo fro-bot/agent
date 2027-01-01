@@ -2,11 +2,12 @@ import type {RunState} from '@fro-bot/runtime'
 
 import {describe, expect, it, vi} from 'vitest'
 
-import {createWebMirror, holdTerminal} from './web-mirror.js'
+import {admitMirror, createWebMirror, endRun, holdTerminal, mirrorNotice} from './web-mirror.js'
 
 function mirror() {
   const frames: {text: string; final: boolean}[] = []
   const web = createWebMirror((text, options) => frames.push({text, final: options?.final === true}))
+  web.admit()
   return {web, frames}
 }
 
@@ -33,11 +34,31 @@ describe('createWebMirror', () => {
     ])
   })
 
+  it('publishes nothing until its run is admitted, and then what came before, in order', () => {
+    // #given a turn with no record yet
+    const frames: string[] = []
+    const web = createWebMirror((text, options) => frames.push(options?.final === true ? `final: ${text}` : text))
+    web.notice('first')
+    web.append('second')
+    web.finish()
+    expect(frames).toEqual([])
+
+    // #when
+    web.admit()
+    web.append(' third')
+    web.finish()
+    web.append('too late')
+
+    // #then
+    expect(frames).toEqual(['first', '\n\nsecond', ' third', 'final: first\n\nsecond third'])
+  })
+
   it('never lets a failing observer reach the run', () => {
     // #given
     const web = createWebMirror(() => {
       throw new Error('boom')
     })
+    web.admit()
 
     // #then
     expect(() => {
@@ -45,6 +66,42 @@ describe('createWebMirror', () => {
       web.notice('y')
       web.finish()
     }).not.toThrow()
+  })
+})
+
+describe('endRun', () => {
+  it('tells the thread, sends the final frame, and only then announces the status, once', async () => {
+    // #given an admitted run
+    const events: string[] = []
+    admitMirror(
+      'run-end',
+      createWebMirror((text, options) => events.push(options?.final === true ? `final: ${text}` : text)),
+    )
+
+    // #when
+    await endRun(
+      'run-end',
+      () => {
+        events.push('status')
+      },
+      async () => mirrorNotice('run-end', 'notice'),
+    )
+    mirrorNotice('run-end', 'after the end')
+
+    // #then
+    expect(events).toEqual(['notice', 'final: notice', 'status'])
+  })
+
+  it('still ends the run when its thread cannot be told', async () => {
+    // #given
+    const announce = vi.fn()
+
+    // #when
+    const ending = endRun('run-untold', announce, async () => Promise.reject(new Error('no')))
+
+    // #then
+    await expect(ending).rejects.toThrow('no')
+    expect(announce).toHaveBeenCalledOnce()
   })
 })
 

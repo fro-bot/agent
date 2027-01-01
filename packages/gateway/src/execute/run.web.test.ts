@@ -1,6 +1,8 @@
 import type {RunState} from '@fro-bot/runtime'
 import type {Message} from 'discord.js'
 import type {WebTurnInput} from '../discord/web-threads.js'
+import type {RunStatusProjection} from '../redaction/surface-gate.js'
+import type {ObservationFrame, RunObservationManager} from '../web/sse/manager.js'
 import type {RunMentionDeps} from './run.js'
 
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest'
@@ -21,6 +23,7 @@ import * as promptModule from './prompt.js'
 import {makeFakeDiscord, snowflakeAt} from '../discord/test-helpers.js'
 import {NO_SAVED_SESSION_NOTICE, NOT_STARTED_REPLY} from '../discord/thread-history.js'
 import {createWebThreads} from '../discord/web-threads.js'
+import {createRunObservationManager} from '../web/sse/manager.js'
 import {createChannelQueue} from './queue.js'
 import {UNRUN_NOTE} from './recovery.js'
 import {abortRegistry} from './abort-registry.js'
@@ -33,7 +36,15 @@ import {makeStoredRuns} from './stored-runs.fixture.js'
 
 let drain: () => Promise<unknown> = async () => {}
 
-async function setup(options: {cap?: number; isShuttingDown?: () => boolean} = {}) {
+async function setup(
+  options: {
+    cap?: number
+    isShuttingDown?: () => boolean
+    /** Also told everything, in order. */
+    manager?: RunObservationManager
+    update?: RunMentionDeps['update']
+  } = {},
+) {
   const actual = await vi.importActual<typeof import('@fro-bot/runtime')>('@fro-bot/runtime')
   setupHappyPath()
   vi.mocked(promptModule.buildDiscordPrompt).mockImplementation(({messageText}) => messageText)
@@ -45,15 +56,17 @@ async function setup(options: {cap?: number; isShuttingDown?: () => boolean} = {
   const finals = new Map<string, string>()
   /** Every output frame, in order. */
   const frames: {runId: string; text: string; final: boolean}[] = []
-  const observeRunOutput = (runId: string, text: string, options?: {final?: boolean}) => {
-    frames.push({runId, text, final: options?.final === true})
-    if (options?.final !== true) return
+  const observeRunOutput = (runId: string, text: string, output?: {final?: boolean}) => {
+    frames.push({runId, text, final: output?.final === true})
+    options.manager?.observeOutput(runId, text, output)
+    if (output?.final !== true) return
     finals.set(runId, text)
     seen.push(`output ${runId}`)
   }
   const runObserver = {
     observe: async (state: RunState) => {
       seen.push(`${state.phase} ${state.run_id}`)
+      await options.manager?.observe(state)
     },
   }
 
@@ -82,6 +95,7 @@ async function setup(options: {cap?: number; isShuttingDown?: () => boolean} = {
     coordinationConfig: store.config,
     concurrency: createConcurrencyRegistry(options.cap ?? 2),
     ...(options.isShuttingDown === undefined ? {} : {isShuttingDown: options.isShuttingDown}),
+    ...(options.update === undefined ? {} : {update: options.update}),
     queue: createChannelQueue(),
     // The fake Discord's bot.
     botUserId: 'bot',
@@ -94,7 +108,7 @@ async function setup(options: {cap?: number; isShuttingDown?: () => boolean} = {
   const {launchWork, runMention} = await import('./run.js')
 
   /** A mention in one of the fake Discord's threads. Settles when its turn is admitted and, if started, over. */
-  const mention = async (content: string, thread: ReturnType<typeof discord.addThread>) => {
+  const mention = async (content: string, thread: ReturnType<typeof discord.addThread>, binding = makeBinding()) => {
     const message = {
       ...makeMessage(),
       id: snowflakeAt(100),
@@ -103,7 +117,7 @@ async function setup(options: {cap?: number; isShuttingDown?: () => boolean} = {
       content,
       member: {displayName: 'Ana'},
     } as unknown as Message
-    return runMention(message, makeBinding(), deps)
+    return runMention(message, binding, deps)
   }
 
   let launches = 0
@@ -307,7 +321,178 @@ describe('a turn asked for in Discord', () => {
     const own = frames.filter(frame => frame.runId === runId)
     const deltas = own.filter(frame => !frame.final).map(frame => frame.text)
     expect(own.filter(frame => frame.final)).toEqual([{runId, text: deltas.join(''), final: true}])
-    expect(deltas.join('').match(/Queued|answer 2/g)).toEqual(['Queued', 'answer 2'])
+    expect(deltas.join('').match(/Queued|Added to the request|answer 2/g)).toEqual([
+      'Queued',
+      'Added to the request',
+      'answer 2',
+    ])
+    expect(new Set(frames.map(frame => frame.runId))).toEqual(new Set(store.records().map(record => record.run_id)))
+  })
+})
+
+const runIdsOf = (frames: readonly {readonly runId: string}[]) => [...new Set(frames.map(frame => frame.runId))]
+
+/** Everything published for `runId`, in order: its output frames and its states. */
+const publishedFor = (seen: readonly string[], runId: string) =>
+  seen.filter(line => line.endsWith(runId)).map(line => line.slice(0, -runId.length - 1))
+
+function makeManager() {
+  return createRunObservationManager({
+    projectBase: async (state): Promise<RunStatusProjection> => ({
+      kind: 'projected',
+      repoKey: {databaseId: 1, nodeId: 'R_1'},
+      status: {
+        runId: state.run_id,
+        entityRef: state.entity_ref,
+        surface: state.surface,
+        phase: state.phase,
+        status: state.phase === 'CANCELLED' ? 'cancelled' : 'queued',
+        startedAt: state.started_at,
+        stale: false,
+      },
+    }),
+    waiting: {hasPendingApproval: () => false, hasPendingQuestion: () => false},
+    isRepoDenied: () => false,
+    logger: {debug: () => {}, info: () => {}, warn: () => {}, error: () => {}},
+    setInterval: (cb, ms) => setInterval(cb, ms),
+    clearInterval: id => clearInterval(id),
+    setTimeout: (cb, ms) => setTimeout(cb, ms),
+    clearTimeout: id => clearTimeout(id),
+    now: () => Date.now(),
+  })
+}
+
+function watch(manager: RunObservationManager, runId: string) {
+  const frames: ObservationFrame[] = []
+  manager.subscribe(runId, {
+    onEvent: frame => {
+      frames.push(frame)
+    },
+    onClose: () => {},
+  })
+  /** The final output frames and the statuses, in the order they arrived. */
+  return () =>
+    frames.flatMap(frame => {
+      if (frame.type === 'status') return [frame.data.status]
+      return frame.type === 'output' && frame.data.final ? ['final'] : []
+    })
+}
+
+describe('what is published of a turn, by run id', () => {
+  it('shows a second mention that joins on the waiting turn, and nothing under its own id', async () => {
+    // #given a mention waits in its thread
+    const {discord, store, launch, mention, started, finishAll, frames} = await setup()
+    const thread = discord.addThread()
+    await launch('busy')
+    await started(1)
+    await mention('first thing', thread)
+
+    // #when
+    await mention('and this', thread)
+    await finishAll()
+
+    // #then
+    const ids = store.records().map(record => record.run_id)
+    expect(ids).toHaveLength(2)
+    expect(new Set(runIdsOf(frames))).toEqual(new Set(ids))
+    const final = frames.find(frame => frame.runId === ids[1] && frame.final)
+    expect(final?.text.match(/Added to the request/g)).toHaveLength(1)
+  })
+
+  it('publishes nothing of a mention refused for capacity', async () => {
+    // #given the only slot is taken by another channel
+    const {discord, store, deps, mention, frames} = await setup({cap: 1})
+    deps.concurrency.tryAcquire('another-channel')
+    const thread = discord.addThread()
+
+    // #when
+    await mention('do it', thread)
+    deps.concurrency.release('another-channel')
+
+    // #then
+    expect(store.records()).toEqual([])
+    expect(frames).toEqual([])
+  })
+
+  it('ends a cancelled waiting turn with one final frame before its status, live and on replay', async () => {
+    // #given a turn waits behind another, with a subscriber
+    const manager = makeManager()
+    const {deps, discord, store, launch, mention, started, frames, seen} = await setup({manager})
+    await launch('busy')
+    await started(1)
+    await mention('do it', discord.addThread())
+    const waiting = store.records()[1]?.run_id
+    const live = watch(manager, waiting ?? '')
+    await vi.waitFor(() => expect(live()).toEqual(['queued']))
+
+    // #when
+    await cancel(deps, waiting ?? '')
+    await vi.waitFor(() => expect(live()).toContain('cancelled'))
+
+    // #then
+    expect(live()).toEqual(['queued', 'final', 'cancelled'])
+    const replay = watch(manager, waiting ?? '')
+    await vi.waitFor(() => expect(replay()).toEqual(['final', 'cancelled']))
+    expect(publishedFor(seen, waiting ?? '').slice(-2)).toEqual(['output', 'CANCELLED'])
+    expect(frames.find(frame => frame.final)?.text).toMatch(/^Queued[\s\S]*Run cancelled by <@u>/)
+    expect(runIdsOf(frames)).toEqual([waiting])
+    manager.shutdown()
+  })
+
+  it('ends a run cancelled while it prepares with one final frame before its status', async () => {
+    // #given a run on a slot, past admission and not yet streaming
+    const checkout = Promise.withResolvers<never>()
+    const update = vi.fn(async () => checkout.promise)
+    const {deps, discord, store, mention, frames, seen} = await setup({update})
+    const mentioned = mention('do it', discord.addThread())
+    await vi.waitFor(() => expect(update).toHaveBeenCalled())
+    const runId = store.records()[0]?.run_id ?? ''
+
+    // #when
+    await cancel(deps, runId)
+    checkout.reject(new Error('stopped'))
+    await mentioned
+    await vi.waitFor(() => expect(deps.concurrency.activeCount()).toBe(0))
+
+    // #then
+    expect(frames.filter(frame => frame.final)).toHaveLength(1)
+    expect(publishedFor(seen, runId).indexOf('output')).toBeLessThan(publishedFor(seen, runId).indexOf('CANCELLED'))
+    expect(runIdsOf(frames)).toEqual([runId])
+  })
+
+  it.each([
+    {failure: 'its thread cannot be opened', notice: /Could not start the task/},
+    {failure: 'the line is full once it has its record', notice: /The queue is full/},
+  ])('tells the stream of a run that failed because $failure, before the status', async ({notice}) => {
+    // #given
+    const {deps, store, launch, started, frames, seen} = await setup()
+    const queueFull = notice.source.includes('queue')
+    if (queueFull) {
+      await launch('busy')
+      await started(1)
+      vi.spyOn(deps.queue, 'enqueue').mockReturnValue('full')
+    }
+    const message = {
+      ...makeMessage(),
+      content: 'do it',
+      startThread: vi.fn(async () => {
+        if (queueFull) return {id: 'thread-x', send: vi.fn(), sendTyping: vi.fn()}
+        throw new Error('Missing Permissions')
+      }),
+    } as unknown as Message
+
+    // #when
+    const {runMention} = await import('./run.js')
+    await runMention(message, makeBinding(), deps)
+
+    // #then
+    const failed = store.records().find(record => record.phase === 'FAILED')?.run_id ?? ''
+    await vi.waitFor(() => expect(seen).toContain(`FAILED ${failed}`))
+    expect(publishedFor(seen, failed).slice(-2)).toEqual(['output', 'FAILED'])
+    expect(frames.filter(frame => frame.runId === failed && frame.final)).toEqual([
+      {runId: failed, text: expect.stringMatching(notice) as unknown, final: true},
+    ])
+    expect(runIdsOf(frames)).toEqual([failed])
   })
 })
 

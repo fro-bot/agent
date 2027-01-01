@@ -43,9 +43,11 @@ import type {RunIndex} from './run-index.js'
 import type {RunTask} from './run.js'
 
 import {getRunKey, parseRunState, toErrorMessage, transitionRun} from '@fro-bot/runtime'
+import {formatCancelNotice} from '../discord/cancel-notice.js'
 import {scopeIdFor} from '../web/sse/projection.js'
 import {toRuntimeLogger} from './runtime-logger.js'
 import {DROPPED_BY_CANCEL_NOTICE, dropThread} from './waiting-line.js'
+import {endRun, mirrorNotice} from './web-mirror.js'
 
 // ---------------------------------------------------------------------------
 // Public types
@@ -295,6 +297,13 @@ async function settlePendingApprovals(
   }
 }
 
+/** Tell the run's thread, and its web subscribers, who cancelled it. */
+function tellCancelled(deps: CancelRunDeps, threadId: string, runId: string, actor: CancelActorContext): void {
+  mirrorNotice(runId, formatCancelNotice(actor))
+  // eslint-disable-next-line no-void
+  void deps.postCancelNotice(threadId, runId, actor).catch(() => {})
+}
+
 // ---------------------------------------------------------------------------
 // Rendezvous: pre-ACK / pre-registration double-miss path
 // ---------------------------------------------------------------------------
@@ -346,9 +355,8 @@ async function attemptRendezvousCancel(
     })
 
     if (result.success === true) {
-      notifyObserverBestEffort(deps, result.data.state, logger)
-      // eslint-disable-next-line no-void
-      void deps.postCancelNotice(result.data.state.thread_id, runId, actor).catch(() => {})
+      tellCancelled(deps, result.data.state.thread_id, runId, actor)
+      await endRun(runId, () => notifyObserverBestEffort(deps, result.data.state, logger))
       return {outcome: 'cancelled', wasQueued: false}
     }
 
@@ -457,9 +465,8 @@ async function cancelRunOnce(
         // silent no-op.
         return attemptRendezvousCancel(deps, repo, runId, actor, logger)
       }
-      notifyObserverBestEffort(deps, transitionResult.data.state, logger)
-      // eslint-disable-next-line no-void
-      void deps.postCancelNotice(transitionResult.data.state.thread_id, runId, actor).catch(() => {})
+      tellCancelled(deps, transitionResult.data.state.thread_id, runId, actor)
+      await endRun(runId, () => notifyObserverBestEffort(deps, transitionResult.data.state, logger))
       return {outcome: 'cancelled', wasQueued: true}
     }
   }
@@ -513,8 +520,7 @@ async function cancelRunOnce(
     // the async settlement and defeat the point of firing eagerly.
     //
     // Only one operation per run is ever in flight (`inFlightCancels`), so this is the single notice for the cancel.
-    // eslint-disable-next-line no-void
-    void deps.postCancelNotice(initialRead.state.thread_id, runId, actor).catch(() => {})
+    tellCancelled(deps, initialRead.state.thread_id, runId, actor)
     return {outcome: 'cancelled', wasQueued: false}
   }
 
