@@ -221,7 +221,6 @@ describe('what the thread and the agent are told', () => {
     expect(started).toEqual({
       title: 'login bug',
       context: expect.stringContaining('@Bo: the login is broken') as unknown,
-      messageIds: ['2'],
     })
     expect(sentTo(channel)).toContain(NO_SAVED_SESSION_NOTICE)
   })

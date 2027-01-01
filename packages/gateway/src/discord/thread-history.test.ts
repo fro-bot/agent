@@ -339,7 +339,7 @@ describe('startSessionFromThread', () => {
     const started = await read(channel)
 
     // #then
-    expect(started).toEqual({title: 'login keeps failing', context: null, messageIds: []})
+    expect(started).toEqual({title: 'login keeps failing', context: null})
     expect(sent).toEqual([])
   })
 
@@ -359,7 +359,7 @@ describe('startSessionFromThread', () => {
     const started = await read(channel)
 
     // #then — one notice, true whether or not there was ever a session
-    expect(started).toEqual({title: 'login keeps failing', context: null, messageIds: []})
+    expect(started).toEqual({title: 'login keeps failing', context: null})
     expect(sent).toEqual([
       'I have no saved session for this thread and couldn’t read its earlier messages, so I’m starting without them.',
     ])

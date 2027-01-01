@@ -63,8 +63,6 @@ export interface NewThreadSession {
   readonly title: string
   /** The earlier messages, ready to put before the request. `null` when there are none to give. */
   readonly context: string | null
-  /** The messages `context` holds. */
-  readonly messageIds: readonly string[]
 }
 
 export interface ThreadSessionOptions {
@@ -129,7 +127,6 @@ async function readEarlier(thread: AnyThreadChannel, options: ThreadSessionOptio
 
   const ownRequest = new Set(options.requestMessageIds)
   const entries: string[] = []
-  const messageIds: string[] = []
   let size = 0
   let omitted = full
   let empty = 0
@@ -147,9 +144,8 @@ async function readEarlier(thread: AnyThreadChannel, options: ThreadSessionOptio
     }
     size += entry.length
     entries.unshift(entry)
-    messageIds.push(message.id)
   }
-  return {entries, messageIds, omitted, empty, starterUnreadable}
+  return {entries, omitted, empty, starterUnreadable}
 }
 
 function formatContext(entries: readonly string[], omitted: boolean): string | null {
@@ -183,8 +179,7 @@ export async function startSessionFromThread(
     const timedOut = new Promise<never>((_, reject) => {
       timer = setTimeout(() => reject(new Error('timed out')), HISTORY_TIMEOUT_MS)
     })
-    const history = await Promise.race([readEarlier(thread, options), timedOut])
-    const {entries, messageIds, omitted, empty, starterUnreadable} = history
+    const {entries, omitted, empty, starterUnreadable} = await Promise.race([readEarlier(thread, options), timedOut])
     if (thread.ownerId === botUserId) say(NO_SAVED_SESSION_NOTICE)
     if (starterUnreadable) say(STARTER_UNREADABLE_NOTICE)
     if (empty > 0) {
@@ -193,14 +188,14 @@ export async function startSessionFromThread(
         `${count} here came through empty, so I started without ${empty === 1 ? 'it' : 'them'}. An operator can turn on the Message Content intent.`,
       )
     }
-    return {title: thread.name, context: formatContext(entries, omitted), messageIds}
+    return {title: thread.name, context: formatContext(entries, omitted)}
   } catch (error: unknown) {
     logger.warn(
       {threadId: thread.id, err: error instanceof Error ? error.message : typeof error},
       'thread-history: could not read the thread’s messages',
     )
     say(HISTORY_UNREADABLE_NOTICE)
-    return {title: thread.name, context: null, messageIds: []}
+    return {title: thread.name, context: null}
   } finally {
     clearTimeout(timer)
   }

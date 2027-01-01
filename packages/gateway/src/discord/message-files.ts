@@ -32,9 +32,11 @@ const MODEL_TYPES: ReadonlySet<string> = new Set([
   'application/pdf',
 ])
 
-/** A Discord read that fails or hangs gives `undefined`. */
-const read = async <T>(work: Promise<T>): Promise<T | undefined> =>
-  unlessAborted(work, AbortSignal.timeout(DISCORD_TIMEOUT_MS)).catch(() => undefined)
+/** A Discord read that fails, hangs or is aborted gives `undefined`. */
+const read = async <T>(work: Promise<T>, signal: AbortSignal | undefined): Promise<T | undefined> => {
+  const timeout = AbortSignal.timeout(DISCORD_TIMEOUT_MS)
+  return unlessAborted(work, signal === undefined ? timeout : AbortSignal.any([signal, timeout])).catch(() => undefined)
+}
 
 /** Discord signs its file links: `ex` is when one stops working, in hex seconds. */
 function expired(url: string): boolean {
@@ -48,9 +50,9 @@ function filesOf(message: Message): readonly TurnFile[] {
     name: senderName(file.name),
     type: senderName(file.contentType ?? 'unknown type'),
     size: file.size,
-    link: async () => {
+    link: async signal => {
       if (!expired(file.url)) return file.url
-      const again = await read(message.fetch(true))
+      const again = await read(message.fetch(true), signal)
       return again?.attachments.get(file.id)?.url ?? file.url
     },
   }))
@@ -63,13 +65,9 @@ export function messageExtras(message: Message, botUserId: string): MessageExtra
   if (!replied) return files.length === 0 ? undefined : {files}
   return {
     files,
-    repliedTo: async () => {
-      const found = await read(message.fetchReference())
+    repliedTo: async signal => {
+      const found = await read(message.fetchReference(), signal)
       if (found === undefined) return null
-      // The session knows what the bot said in this thread.
-      if (found.author.id === botUserId && message.channel.isThread() && found.channelId === message.channel.id) {
-        return null
-      }
       const entry = toEntry(found, botUserId)
       return entry === null || entry === 'empty' ? null : {messageId: found.id, entry, files: filesOf(found)}
     },
@@ -107,14 +105,13 @@ async function download(url: string, limit: number, signal: AbortSignal): Promis
 }
 
 /**
- * The request's text with what its messages bring, and the files to send with it. `known` are the messages already in
- * the prompt: a reply to one of them quotes nothing, unless the reply is the whole request.
+ * The request's text with what its messages bring, and the files to send with it. A replied-to message is quoted also
+ * when the session already has it: it alone says which one the person means.
  */
 export async function loadTurn(
   extras: readonly MessageExtras[],
   options: {
     readonly requestText: string
-    readonly known: ReadonlySet<string>
     readonly signal: AbortSignal
     readonly logger: GatewayLogger
   },
@@ -122,11 +119,9 @@ export async function loadTurn(
   const quoted = new Set<string>()
   const quotes: string[] = []
   const replyFiles: TurnFile[] = []
-  for (const {repliedTo, replyIsRequest} of extras) {
-    const reply = (await repliedTo?.()) ?? null
+  for (const {repliedTo} of extras) {
+    const reply = (await repliedTo?.(options.signal)) ?? null
     if (reply === null || quoted.has(reply.messageId)) continue
-    // A reply that is the whole request quotes it even so: nothing else would say which message it means.
-    if (options.known.has(reply.messageId) && replyIsRequest !== true) continue
     quoted.add(reply.messageId)
     replyFiles.push(...reply.files)
     quotes.push(
@@ -147,7 +142,9 @@ export async function loadTurn(
   const sentLines: string[] = []
   let total = 0
   for (const file of all.values()) {
-    const link = await file.link()
+    const link = await file.link(options.signal)
+    // An aborted run sends nothing: no fetch, and the rest is not looked at.
+    if (options.signal.aborted) break
     const limit = Math.min(MAX_FILE_BYTES, MAX_TOTAL_BYTES - total)
     const wanted = files.length < MAX_FILES && file.size <= limit && MODEL_TYPES.has(file.type.split(';')[0] ?? '')
     const bytes = wanted ? await download(link, limit, options.signal).catch(() => null) : null

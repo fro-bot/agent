@@ -367,7 +367,7 @@ export interface TurnFile {
   readonly type: string
   readonly size: number
   /** Its link, from a fresh read of the message once the one it arrived with has expired. */
-  readonly link: () => Promise<string>
+  readonly link: (signal: AbortSignal) => Promise<string>
 }
 
 /** A turn's prompt with what its messages bring. */
@@ -383,7 +383,7 @@ export interface MessageExtras {
   /** The message has nothing of its own: it asks with what it replies to, and without that asks nothing. */
   readonly replyIsRequest?: boolean
   /** The message it replies to, read now; `null` when there is nothing to quote. Does not throw. */
-  readonly repliedTo?: () => Promise<{
+  readonly repliedTo?: (signal?: AbortSignal) => Promise<{
     readonly messageId: string
     readonly entry: string
     readonly files: readonly TurnFile[]

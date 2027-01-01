@@ -15,6 +15,7 @@ import {
   setupHappyPath,
 } from './test-helpers.js'
 import * as promptModule from './prompt.js'
+import {abortRegistry} from './abort-registry.js'
 import {createConcurrencyRegistry} from './concurrency.js'
 import {createChannelQueue} from './queue.js'
 import {makeStoredRuns} from './stored-runs.fixture.js'
@@ -104,9 +105,11 @@ interface Sent {
   readonly text: string
   readonly files: readonly {readonly uri: string; readonly name?: string}[]
   readonly context: string | null
+  /** The run's signal had aborted: the core sends nothing then. */
+  readonly aborted: boolean
 }
 
-async function setup(options: {readonly newSession?: boolean} = {}) {
+async function setup(options: {readonly newSession?: boolean; readonly runTimeoutMs?: number} = {}) {
   const actual = await vi.importActual<typeof import('@fro-bot/runtime')>('@fro-bot/runtime')
   const prompt = await vi.importActual<typeof import('./prompt.js')>('./prompt.js')
   setupHappyPath()
@@ -120,16 +123,17 @@ async function setup(options: {readonly newSession?: boolean} = {}) {
     concurrency: createConcurrencyRegistry(2),
     queue: createChannelQueue(),
     logger,
+    ...(options.runTimeoutMs === undefined ? {} : {runTimeoutMs: options.runTimeoutMs}),
   })
   const sent: Sent[] = []
-  // The core's part: ask for the session's starting context if it has none, then for the prompt.
+  // The core's part: ask for the session's starting context if it has none, and send what it was given.
   mockRunOpenCodeCoreV2.mockImplementation(async params => {
     const session = options.newSession === true ? await params.newSession?.() : undefined
-    const completed = await params.completePrompt?.(session?.messageIds ?? [])
     sent.push({
-      text: completed?.text ?? params.promptText,
-      files: completed?.files ?? [],
+      text: params.promptText,
+      files: params.attached?.files ?? [],
       context: session?.context ?? null,
+      aborted: params.signal.aborted,
     })
   })
   const {runMention} = await import('./run.js')
@@ -380,14 +384,14 @@ describe('a server that refuses a file', () => {
     const log = attachment('build.log', 'text/plain', Buffer.from('x'))
     let withoutFiles = ''
     mockRunOpenCodeCoreV2.mockImplementationOnce(async params => {
-      withoutFiles = (await params.completePrompt?.([]))?.textWithoutFiles ?? ''
+      withoutFiles = params.attached?.textWithoutFiles ?? ''
     })
 
     // #when
     await run(mention('look', [shot, log]))
 
     // #then
-    expect(requestOf({text: withoutFiles, files: [], context: null})).toBe(
+    expect(requestOf({text: withoutFiles, files: [], context: null, aborted: false})).toBe(
       `look\n\n${LISTING}\n- build.log (text/plain, 1 bytes): ${log.url}\n- shot.png (image/png, 16 bytes): ${shot.url}`,
     )
   })
@@ -415,7 +419,7 @@ describe('a mention that replies to a message', () => {
     expect(sent[0]?.files).toEqual([{uri: dataUri(shot), name: 'shot.png'}])
   })
 
-  it('leaves it out, and does not send its files, when the thread history of the prompt already has it', async () => {
+  it('quotes it although the thread history of the prompt has it too, with its files as the turn’s own', async () => {
     // #given a thread with no session yet, whose history holds the message replied to
     const {run, sent} = await setup({newSession: true})
     const image = attachment('shot.png', 'image/png', png())
@@ -428,29 +432,67 @@ describe('a mention that replies to a message', () => {
     // #when
     await run(message)
 
-    // #then it is in the history, listed there with its link, and nowhere else
+    // #then
     expect(sent[0]?.context).toContain(`@Bo: the button is off [attachment: shot.png ${image.url}]`)
-    expect(requestOf(sent[0])).toBe('fix this')
-    expect(sent[0]?.files).toEqual([])
-    expect(fileHost).not.toHaveBeenCalled()
+    expect(requestOf(sent[0])).toContain(`${HEAD}\n@Bo: the button is off [attachment: shot.png `)
+    expect(sent[0]?.files).toHaveLength(1)
   })
 
-  it.each([
-    [
-      'it is the bot’s own message in this thread',
-      (bot: string) => async () => said('done', [], {author: {id: bot, bot: true, displayName: 'fro-bot'}}),
-    ],
-    ['it cannot be read', () => async () => Promise.reject(new Error('Unknown Message'))],
-  ])('leaves it out and runs when %s', async (_why, read) => {
+  it('leaves it out and runs when it cannot be read', async () => {
     // #given
-    const {deps, run, sent} = await setup()
-    const message = mention('fix this', [], {channel: threadChannel(), ...replyingTo(read(deps.botUserId))})
+    const {run, sent} = await setup()
+    const message = mention('fix this', [], {
+      channel: threadChannel(),
+      ...replyingTo(async () => Promise.reject(new Error('Unknown Message'))),
+    })
 
     // #when
     await run(message)
 
     // #then
     expect(requestOf(sent[0])).toBe('fix this')
+  })
+
+  it('quotes the bot’s own answer in this thread, so a reply that is only the mention runs on it', async () => {
+    // #given
+    const {deps, run, sent} = await setup()
+    const answer = said('the build is red', [], {author: {id: deps.botUserId, bot: true, displayName: 'fro-bot'}})
+    const message = mention(`<@${deps.botUserId}>`, [], {channel: threadChannel(), ...replyingTo(async () => answer)})
+
+    // #when
+    await run(message)
+
+    // #then
+    expect(requestOf(sent[0])).toBe(
+      `${HEAD}\nfro-bot (you): the build is red\n--- End of that message ---\n\n${REPLY_ONLY}`,
+    )
+  })
+
+  it('quotes a message once for the joined replies to it', async () => {
+    // #given a turn running, so that the next two mentions of the thread wait as one
+    const {run, sent} = await setup()
+    let finish: () => void = () => {}
+    mockRunOpenCodeCoreV2.mockImplementationOnce(
+      async () =>
+        new Promise<void>(resolve => {
+          finish = resolve
+        }),
+    )
+    const channel = threadChannel()
+    const referenced = said('the build is red')
+    const first = run(mention('first', [], {channel}))
+    await vi.waitFor(() => expect(mockRunOpenCodeCoreV2).toHaveBeenCalledOnce())
+
+    // #when
+    await run(mention('why?', [], {channel, ...replyingTo(async () => referenced)}))
+    await run(mention('since when?', [], {channel, ...replyingTo(async () => referenced)}))
+    finish()
+    await first
+    await vi.waitFor(() => expect(sent).toHaveLength(1))
+
+    // #then
+    expect(sent[0]?.text.split(HEAD)).toHaveLength(2)
+    expect(sent[0]?.text).toContain('since when?')
   })
 
   it('runs a reply that is only the mention, with that message as its context', async () => {
@@ -470,32 +512,23 @@ describe('a mention that replies to a message', () => {
     expect(message.reply).not.toHaveBeenCalled()
   })
 
-  it('quotes it for such a reply although the thread history has it too, or nothing would say which it is', async () => {
-    // #given a thread with no session yet
-    const {deps, run, sent} = await setup({newSession: true})
-    const referenced = said('the build is red')
-
-    // #when
-    await run(
-      mention(`<@${deps.botUserId}>`, [], {
-        channel: threadChannel([referenced]),
-        ...replyingTo(async () => referenced),
-      }),
-    )
-
-    // #then
-    expect(sent[0]?.context).toContain('@Bo: the build is red')
-    expect(requestOf(sent[0])).toContain(`${HEAD}\n@Bo: the build is red\n`)
-  })
-
   it.each([
     ['the message cannot be read', true, async () => Promise.reject(new Error('Unknown Message'))],
     ['the message has nothing in it', true, async () => said('')],
+    [
+      'it is one of the bot’s status messages',
+      true,
+      async (bot: string) => said('⏳ Working', [], {author: {id: bot, bot: true, displayName: 'fro-bot'}}),
+    ],
     ['nothing was typed, not even the mention', false, async () => said('the build is red')],
   ])('says there is nothing to do, and makes no run, when %s', async (_why, mentioned, read) => {
     // #given
     const {deps, run, store} = await setup()
-    const message = mention(mentioned ? `<@${deps.botUserId}>` : '', [], replyingTo(read))
+    const message = mention(
+      mentioned ? `<@${deps.botUserId}>` : '',
+      [],
+      replyingTo(async () => read(deps.botUserId)),
+    )
 
     // #when
     await run(message)
@@ -537,25 +570,52 @@ describe('a mention that replies to a message', () => {
     // #then
     expect(sent.map(turn => turn.text.includes(REPLY_ONLY))).toEqual([true, false])
   })
+})
 
-  it('still quotes what the bot said somewhere else', async () => {
-    // #given a mention in the channel that replies to the bot's message there
-    const {deps, run, sent} = await setup()
-    const referenced = said('deploy finished', [], {
-      channelId: CHANNEL_ID,
-      author: {id: deps.botUserId, bot: true, displayName: 'fro-bot'},
-    })
+describe('a run that is cancelled or out of time while Discord is being read', () => {
+  const never = async (): Promise<never> => new Promise<never>(() => {})
+  const cancel = async (store: ReturnType<typeof makeStoredRuns>): Promise<void> => {
+    abortRegistry.abort(store.records()[0]?.run_id ?? '', 'operator cancel')
+  }
+
+  it.each([
+    ['cancelled', undefined, cancel],
+    ['out of time', 1_500, async () => {}],
+  ])('stops waiting for the replied-to message at once when it is %s', async (_why, runTimeoutMs, stop) => {
+    // #given a read that never answers, before a file of the turn's own
+    const {run, sent, store} = await setup({runTimeoutMs})
+    const read = vi.fn(never)
+    const message = mention('look', [attachment('shot.png', 'image/png', png())], replyingTo(read))
 
     // #when
-    await run(
-      mention(
-        'what changed?',
-        [],
-        replyingTo(async () => referenced),
-      ),
-    )
+    const done = run(message)
+    await vi.waitFor(() => expect(read).toHaveBeenCalled())
+    await stop(store)
+    await done
+
+    // #then the core is handed an aborted run, and no file was fetched for it
+    expect(sent.map(turn => turn.aborted)).toEqual([true])
+    expect(fileHost).not.toHaveBeenCalled()
+  })
+
+  it('stops waiting for an expired link, and looks at no further file', async () => {
+    // #given two expired links, and a read of the message that never answers
+    const {run, sent, store} = await setup()
+    const old = (name: string) => ({
+      ...attachment(name, 'image/png', png()),
+      url: `https://cdn.discordapp.com/attachments/1/old/${name}?ex=1`,
+    })
+    const read = vi.fn(never)
+
+    // #when
+    const done = run(mention('look', [old('a.png'), old('b.png')], {fetch: read}))
+    await vi.waitFor(() => expect(read).toHaveBeenCalled())
+    await cancel(store)
+    await done
 
     // #then
-    expect(requestOf(sent[0])).toContain('\nfro-bot (you): deploy finished\n')
+    expect(sent.map(turn => turn.aborted)).toEqual([true])
+    expect(read).toHaveBeenCalledOnce()
+    expect(fileHost).not.toHaveBeenCalled()
   })
 })

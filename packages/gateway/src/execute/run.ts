@@ -1936,30 +1936,21 @@ async function executeWorkOnHeldSlot(task: RunTask): Promise<void> {
         }
 
         const fetchNewSession = request.newSession
-        const {extras} = request
-        const completePrompt =
-          extras === undefined
-            ? undefined
-            : async (contextIds: readonly string[]) => {
-                const turn = await loadTurn(extras, {
-                  requestText: request.promptText,
-                  known: new Set([...contextIds, ...(request.messageIds ?? [])]),
-                  signal: effectiveSignal,
-                  logger,
-                })
-                return {
-                  text: inWorkspace(buildPrompt(turn.text)),
-                  files: turn.files,
-                  textWithoutFiles: inWorkspace(buildPrompt(turn.textWithoutFiles)),
-                }
-              }
         try {
+          // Read now that the turn starts, so that a waiting one holds no bytes.
+          const turn =
+            request.extras === undefined
+              ? undefined
+              : await loadTurn(request.extras, {requestText: request.promptText, signal: effectiveSignal, logger})
           await runOpenCodeCoreV2({
             client,
             forms: v2Forms,
             directory: sessionDirectory,
-            promptText: promptTextWithProvenance,
-            completePrompt,
+            promptText: turn === undefined ? promptTextWithProvenance : inWorkspace(buildPrompt(turn.text)),
+            attached: turn && {
+              files: turn.files,
+              textWithoutFiles: inWorkspace(buildPrompt(turn.textWithoutFiles)),
+            },
             sink: replySink,
             signal: effectiveSignal,
             logger,
