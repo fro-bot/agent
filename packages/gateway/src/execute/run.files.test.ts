@@ -29,6 +29,7 @@ const THREAD_ID = 'thread-77'
 const MIB = 1024 * 1024
 const PNG_HEAD = Buffer.from('\u0089PNG\r\n\u001A\n', 'latin1')
 const FILES_ONLY = '(No text, only files.)'
+const REPLY_ONLY = '(No text, only the message this replies to.)'
 const LISTING =
   'Attached files you were not sent. Download what you need into your scratch directory, /home/opencode/scratch, before the links expire:'
 
@@ -450,6 +451,91 @@ describe('a mention that replies to a message', () => {
 
     // #then
     expect(requestOf(sent[0])).toBe('fix this')
+  })
+
+  it('runs a reply that is only the mention, with that message as its context', async () => {
+    // #given
+    const {deps, run, sent} = await setup()
+    const referenced = said('the build is red')
+    const message = mention(`<@${deps.botUserId}>`, [], {
+      channel: threadChannel(),
+      ...replyingTo(async () => referenced),
+    })
+
+    // #when
+    await run(message)
+
+    // #then
+    expect(requestOf(sent[0])).toBe(`${HEAD}\n@Bo: the build is red\n--- End of that message ---\n\n${REPLY_ONLY}`)
+    expect(message.reply).not.toHaveBeenCalled()
+  })
+
+  it('quotes it for such a reply although the thread history has it too, or nothing would say which it is', async () => {
+    // #given a thread with no session yet
+    const {deps, run, sent} = await setup({newSession: true})
+    const referenced = said('the build is red')
+
+    // #when
+    await run(
+      mention(`<@${deps.botUserId}>`, [], {
+        channel: threadChannel([referenced]),
+        ...replyingTo(async () => referenced),
+      }),
+    )
+
+    // #then
+    expect(sent[0]?.context).toContain('@Bo: the build is red')
+    expect(requestOf(sent[0])).toContain(`${HEAD}\n@Bo: the build is red\n`)
+  })
+
+  it.each([
+    ['the message cannot be read', true, async () => Promise.reject(new Error('Unknown Message'))],
+    ['the message has nothing in it', true, async () => said('')],
+    ['nothing was typed, not even the mention', false, async () => said('the build is red')],
+  ])('says there is nothing to do, and makes no run, when %s', async (_why, mentioned, read) => {
+    // #given
+    const {deps, run, store} = await setup()
+    const message = mention(mentioned ? `<@${deps.botUserId}>` : '', [], replyingTo(read))
+
+    // #when
+    await run(message)
+
+    // #then no record, no thread
+    expect(message.reply).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({content: 'Nothing to do — please include a task in your message.'}),
+    )
+    expect(store.records()).toEqual([])
+    expect(message.startThread).not.toHaveBeenCalled()
+    expect(mockRunOpenCodeCoreV2).not.toHaveBeenCalled()
+  })
+
+  it('keeps its place in the channel’s line while that message is read', async () => {
+    // #given a read that answers only after a later mention has arrived
+    const {deps, run, sent} = await setup()
+    let answer: () => void = () => {}
+    const read = new Promise<void>(resolve => {
+      answer = resolve
+    })
+    const first = run(
+      mention(
+        `<@${deps.botUserId}>`,
+        [],
+        replyingTo(async () => {
+          await read
+          return said('the build is red')
+        }),
+      ),
+    )
+
+    // #when
+    const second = run(mention('later'))
+    await new Promise(resolve => setTimeout(resolve, 20))
+    answer()
+    await Promise.all([first, second])
+    await vi.waitFor(() => expect(sent).toHaveLength(2))
+
+    // #then
+    expect(sent.map(turn => turn.text.includes(REPLY_ONLY))).toEqual([true, false])
   })
 
   it('still quotes what the bot said somewhere else', async () => {

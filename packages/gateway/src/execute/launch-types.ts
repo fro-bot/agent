@@ -380,6 +380,8 @@ export interface CompletedPrompt {
 
 export interface MessageExtras {
   readonly files: readonly TurnFile[]
+  /** The message has nothing of its own: it asks with what it replies to, and without that asks nothing. */
+  readonly replyIsRequest?: boolean
   /** The message it replies to, read now; `null` when there is nothing to quote. Does not throw. */
   readonly repliedTo?: () => Promise<{
     readonly messageId: string

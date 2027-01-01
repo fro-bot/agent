@@ -108,7 +108,7 @@ async function download(url: string, limit: number, signal: AbortSignal): Promis
 
 /**
  * The request's text with what its messages bring, and the files to send with it. `known` are the messages already in
- * the prompt: a reply to one of them quotes nothing.
+ * the prompt: a reply to one of them quotes nothing, unless the reply is the whole request.
  */
 export async function loadTurn(
   extras: readonly MessageExtras[],
@@ -119,12 +119,14 @@ export async function loadTurn(
     readonly logger: GatewayLogger
   },
 ): Promise<CompletedPrompt> {
-  const quoted = new Set(options.known)
+  const quoted = new Set<string>()
   const quotes: string[] = []
   const replyFiles: TurnFile[] = []
-  for (const {repliedTo} of extras) {
+  for (const {repliedTo, replyIsRequest} of extras) {
     const reply = (await repliedTo?.()) ?? null
     if (reply === null || quoted.has(reply.messageId)) continue
+    // A reply that is the whole request quotes it even so: nothing else would say which message it means.
+    if (options.known.has(reply.messageId) && replyIsRequest !== true) continue
     quoted.add(reply.messageId)
     replyFiles.push(...reply.files)
     quotes.push(

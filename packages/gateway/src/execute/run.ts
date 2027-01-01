@@ -2611,6 +2611,7 @@ async function executeWorkOnHeldSlot(task: RunTask): Promise<void> {
   }
 }
 
+const NOTHING_TO_DO_REPLY = 'Nothing to do — please include a task in your message.'
 const AT_CAPACITY_REPLY = 'fro-bot is at capacity right now — please try again shortly.'
 
 // ---------------------------------------------------------------------------
@@ -2665,7 +2666,7 @@ export async function launchWork(request: LaunchWorkRequest, deps: RunMentionDep
   // leading mentions via botUserId and throws EmptyPromptError for the
   // non-leading-mention edge case. Both checks are intentional and complementary.
   if (request.promptText.trim().length === 0) {
-    await request.replySink.send('source', {content: 'Nothing to do — please include a task in your message.'})
+    await request.replySink.send('source', {content: NOTHING_TO_DO_REPLY})
     return {accepted: false, reason: 'empty-prompt'}
   }
 
@@ -2707,6 +2708,13 @@ async function admit(
   const binding = request.binding
   const repo = `${binding.owner}/${binding.repo}`
   const coordLogger = toRuntimeLogger(logger)
+
+  // Read here, in the channel's order of arrival: a reply with nothing of its own needs the message it replies to.
+  const own = request.extras?.[0]
+  if (own?.replyIsRequest === true && (await own.repliedTo?.()) === null) {
+    await request.replySink.send('source', {content: NOTHING_TO_DO_REPLY})
+    return {accepted: false, reason: 'empty-prompt'}
+  }
 
   // Once shutdown has begun nothing new is taken up, so the drain's one look at what is in flight misses nothing.
   if (deps.isShuttingDown?.() === true) return refuseForShutdown(request)
@@ -3250,8 +3258,9 @@ export function createThreadRequest(turn: ThreadTurn, deps: RunMentionDeps): Lau
   }
 }
 
-/** The request of a mention that is only files. */
+/** The request of a mention that is only files, and of a reply that is only the mention. */
 const FILES_ONLY_TEXT = '(No text, only files.)'
+const REPLY_ONLY_TEXT = '(No text, only the message this replies to.)'
 
 /**
  * Thin Discord adapter for mention-triggered runs.
@@ -3303,8 +3312,12 @@ export async function runMention(message: Message, binding: RepoBinding, deps: R
   // thread creation and lock acquisition) for the common bare-mention case.
   const mentionPattern = new RegExp(`<@!?${botUserId}>`, 'g')
   const strippedPrompt = message.content.replace(mentionPattern, '').trim()
-  if (strippedPrompt.length === 0 && message.attachments.size === 0) {
-    await sendMessage(message, {content: 'Nothing to do — please include a task in your message.'}, logger)
+  const extras = messageExtras(message, botUserId)
+  const noContent = strippedPrompt.length === 0 && message.attachments.size === 0
+  // A reply that is only the mention asks about the message it replies to; the engine sees that it can be read.
+  const replyOnly = noContent && message.content.trim() !== '' && extras?.repliedTo !== undefined
+  if (noContent && !replyOnly) {
+    await sendMessage(message, {content: NOTHING_TO_DO_REPLY}, logger)
     return
   }
 
@@ -3312,11 +3325,11 @@ export async function runMention(message: Message, binding: RepoBinding, deps: R
     {
       binding,
       channelId,
-      promptText: strippedPrompt === '' ? FILES_ONLY_TEXT : strippedPrompt,
+      promptText: strippedPrompt || (replyOnly ? REPLY_ONLY_TEXT : FILES_ONLY_TEXT),
       surface: 'discord',
       requester: {kind: 'discord-user', userId: message.author.id},
       sender: message.member?.displayName ?? message.author.displayName,
-      extras: messageExtras(message, botUserId),
+      extras: replyOnly ? {...extras, replyIsRequest: true} : extras,
       guildId: message.guild?.id,
       existingThread,
       openThread: async name => message.startThread({name}),
