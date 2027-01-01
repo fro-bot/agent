@@ -109,6 +109,22 @@ def test_is_allowed_non_match():
     assert mod._is_allowed("attacker.example.com") is False
 
 
+def test_actions_logs_come_from_the_published_hosts_only():
+    """Job logs, run logs and artifacts load; a look-alike storage account does not."""
+    mod = _load_allowlist()
+    assert mod._is_allowed("results-receiver.actions.githubusercontent.com") is True
+    for number in (0, 19, 30, 49, 100, 199):
+        assert mod._is_allowed(f"productionresultssa{number}.blob.core.windows.net") is True
+    for host in (
+        "productionresultssa20.blob.core.windows.net",
+        "productionresultssa200.blob.core.windows.net",
+        "example.blob.core.windows.net",
+        "blob.core.windows.net",
+        "x.productionresultssa1.blob.core.windows.net",
+    ):
+        assert mod._is_allowed(host) is False, host
+
+
 def test_is_allowed_empty_allowlist():
     """With an empty allowlist, nothing is allowed."""
     mod = _load_allowlist()
