@@ -14,7 +14,7 @@ on:
   issues:
     types: [opened, edited]
   schedule:
-    - cron: '30 15 * * *' # Daily DMR
+    - cron: '23 0 * * *' # Daily DMR
     - cron: '0 20 * * 0' # Weekly wiki update (must match PROMPT expression below)
   workflow_dispatch:
     inputs:
@@ -402,7 +402,7 @@ jobs:
       - name: 'Gather #1598 runtime-verification evidence'
         if: >-
           ${{
-            github.event_name == 'schedule' && github.event.schedule == '30 15 * * *'
+            github.event_name == 'schedule' && github.event.schedule == '23 0 * * *'
           }}
         continue-on-error: true
         env:

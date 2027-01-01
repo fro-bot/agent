@@ -527,7 +527,7 @@ const OUTPUT_MODE_ROUTES = [
   },
   {
     name: 'daily schedule',
-    input: scenario({eventName: 'schedule', schedule: '30 15 * * *'}),
+    input: scenario({eventName: 'schedule', schedule: '23 0 * * *'}),
     outputMode: 'working-dir',
   },
   {
@@ -763,7 +763,7 @@ const MODEL_TIER_CASES: readonly {name: string; input: RoutingScenario; tier: st
     input: scenario({eventName: 'workflow_dispatch', releaseTag: 'v1.2.3'}),
     tier: 'act',
   },
-  {name: 'daily schedule', input: scenario({eventName: 'schedule', schedule: '30 15 * * *'}), tier: 'act'},
+  {name: 'daily schedule', input: scenario({eventName: 'schedule', schedule: '23 0 * * *'}), tier: 'act'},
   {name: 'weekly wiki schedule', input: scenario({eventName: 'schedule', schedule: '0 20 * * 0'}), tier: 'act'},
   {name: 'manual dispatch', input: scenario({eventName: 'workflow_dispatch', prompt: 'do it'}), tier: 'act'},
   {
@@ -1415,7 +1415,7 @@ describe('fro-bot workflow — #1598 runtime-verification collector step', () =>
     // #then the step runs only on the daily cron, fails soft, and runs the checked-in collector script
     const ifExpression = expressionFrom(collector.if, 'collector if')
     expect(ifExpression).toContain("github.event_name == 'schedule'")
-    expect(ifExpression).toContain("github.event.schedule == '30 15 * * *'")
+    expect(ifExpression).toContain("github.event.schedule == '23 0 * * *'")
     expect(collector['continue-on-error']).toBe(true)
     expect(String(collector.run)).toContain(
       'node --experimental-strip-types scripts/dmr-runtime-verification.ts "$' +
