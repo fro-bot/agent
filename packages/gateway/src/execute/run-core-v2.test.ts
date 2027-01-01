@@ -5,6 +5,7 @@
  * v2.2.0 frames (see `run-core-v2.fixture.ts`). Root stop, drain and approvals have their own files.
  */
 
+import {err} from '@fro-bot/runtime'
 import {afterEach, describe, expect, it, vi} from 'vitest'
 
 import {EVENT_STREAM_CONNECT_TIMEOUT_MS} from './run-core-shared.js'
@@ -46,6 +47,57 @@ describe('runOpenCodeCoreV2: a plain turn', () => {
     )
     expect(run.coordinator.addOwnedSession).toHaveBeenCalledWith(ROOT)
     expect(run.interrupt).not.toHaveBeenCalled()
+  })
+
+  it('sends the completed prompt and its files once, after what the session starts with', async () => {
+    // #given a thread's session that has to be created from its earlier messages
+    const files = [{uri: 'data:image/png;base64,AAAA', name: 'shot.png'}]
+    const completePrompt = vi.fn(async () => ({text: 'the request, completed', files, textWithoutFiles: 'unused'}))
+    const run = startRun({
+      sessionId: ROOT,
+      findSessionResult: async () => err({kind: 'http', status: 404}),
+      newSession: async () => ({title: 'login bug', context: 'EARLIER', messageIds: ['7']}),
+      completePrompt,
+    })
+
+    // #when
+    await vi.advanceTimersByTimeAsync(10)
+    run.emit(frames.started(), frames.delta('done'), frames.succeeded())
+    await vi.advanceTimersByTimeAsync(10)
+
+    // #then
+    expect(succeeded(run)).toBe(true)
+    expect(completePrompt).toHaveBeenCalledExactlyOnceWith(['7'])
+    expect(run.prompt).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({text: 'EARLIER\n\nthe request, completed', files}),
+    )
+  })
+
+  it.each([
+    ['a damaged file', 400, ['with files', 'files listed'], true],
+    ['anything else', 500, ['with files'], false],
+  ])('sends a refused prompt again with its files listed, once, for %s only', async (_why, status, sent, ran) => {
+    // #given a server that refuses a prompt with files
+    let calls = 0
+    const files = [{uri: 'data:image/png;base64,AAAA', name: 'shot.png'}]
+    const run = startRun({
+      completePrompt: async () => ({text: 'with files', files, textWithoutFiles: 'files listed'}),
+      promptResult: async () => {
+        calls += 1
+        return calls === 1 ? err({kind: 'http', status}) : {success: true, data: undefined}
+      },
+    })
+
+    // #when
+    await vi.advanceTimersByTimeAsync(10)
+    run.emit(frames.started(), frames.delta('done'), frames.succeeded())
+    await vi.advanceTimersByTimeAsync(10)
+
+    // #then
+    const prompts = run.prompt.mock.calls.map(([input]) => input as {readonly text: string; readonly files?: unknown})
+    expect(prompts.map(input => input.text)).toEqual(sent)
+    expect(prompts.slice(1).map(input => input.files)).toEqual(sent.slice(1).map(() => undefined))
+    expect(succeeded(run)).toBe(ran)
   })
 
   it('subscribes before it prompts and holds the prompt until server.connected is read', async () => {

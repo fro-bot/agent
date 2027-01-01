@@ -396,7 +396,8 @@ export interface StartOptions {
   readonly sessionId?: string
   /** What the read of that session answers; absent, the session exists. */
   readonly findSessionResult?: () => ReturnType<RemoteOpenCodeV2Client['getSession']>
-  readonly newSession?: () => Promise<{readonly title: string; readonly context: string | null}>
+  readonly newSession?: RunCoreV2Params['newSession']
+  readonly completePrompt?: RunCoreV2Params['completePrompt']
   readonly onCompacted?: () => void
   readonly onNotice?: RunCoreV2Params['onNotice']
   readonly subscribeResult?: () => ReturnType<RemoteOpenCodeV2Client['subscribeEvents']>
@@ -571,6 +572,7 @@ export function startRun(options: StartOptions = {}): Run {
     ...(options.onHumanWaitTerminal === undefined ? {} : {onHumanWaitTerminal: options.onHumanWaitTerminal}),
     ...(options.onSessionTitle === undefined ? {} : {onSessionTitle: options.onSessionTitle}),
     ...(options.newSession === undefined ? {} : {newSession: options.newSession}),
+    ...(options.completePrompt === undefined ? {} : {completePrompt: options.completePrompt}),
     ...(options.onCompacted === undefined ? {} : {onCompacted: options.onCompacted}),
     ...(options.onNotice === undefined ? {} : {onNotice: options.onNotice}),
     directoryStability: options.directoryStability ?? FIXTURE_DIRECTORY_STABILITY,

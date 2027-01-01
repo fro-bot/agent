@@ -114,7 +114,8 @@ export function joinWaiting(
       const promptText = joinedPrompt(task, request)
       if (promptText === undefined) return undefined
       const messageIds = [...(waiting.messageIds ?? []), ...(request.messageIds ?? [])]
-      return {...task, request: {...waiting, promptText, messageIds}}
+      const extras = [...(waiting.extras ?? []), ...(request.extras ?? [])]
+      return {...task, request: {...waiting, promptText, messageIds, ...(extras.length === 0 ? {} : {extras})}}
     },
   )
   return joined?.runId

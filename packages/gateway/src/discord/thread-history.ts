@@ -63,6 +63,8 @@ export interface NewThreadSession {
   readonly title: string
   /** The earlier messages, ready to put before the request. `null` when there are none to give. */
   readonly context: string | null
+  /** The messages `context` holds. */
+  readonly messageIds: readonly string[]
 }
 
 export interface ThreadSessionOptions {
@@ -77,12 +79,12 @@ export interface ThreadSessionOptions {
 const byId = (a: {readonly id: string}, b: {readonly id: string}): number => Number(BigInt(a.id) - BigInt(b.id))
 
 /** One message as a history entry; `null` for one that is left out, `'empty'` for one that arrived with nothing. */
-function toEntry(message: Message, botUserId: string): string | null | 'empty' {
+export function toEntry(message: Message, botUserId: string): string | null | 'empty' {
   if (message.system) return null
   const own = message.author.id === botUserId
   const text = message.cleanContent.trim()
   if (own && (message.components.length > 0 || text.startsWith('⏳') || NOTICES.has(text))) return null
-  const files = [...message.attachments.values()].map(file => `[attachment: ${file.name}]`)
+  const files = [...message.attachments.values()].map(file => `[attachment: ${file.name} ${file.url}]`)
   const body = [text, ...files].filter(part => part !== '').join(' ')
   if (body === '') return message.author.bot || message.stickers.size > 0 ? null : 'empty'
   // A web launch's prompt is posted by the bot, in the operator's words.
@@ -127,6 +129,7 @@ async function readEarlier(thread: AnyThreadChannel, options: ThreadSessionOptio
 
   const ownRequest = new Set(options.requestMessageIds)
   const entries: string[] = []
+  const messageIds: string[] = []
   let size = 0
   let omitted = full
   let empty = 0
@@ -144,8 +147,9 @@ async function readEarlier(thread: AnyThreadChannel, options: ThreadSessionOptio
     }
     size += entry.length
     entries.unshift(entry)
+    messageIds.push(message.id)
   }
-  return {entries, omitted, empty, starterUnreadable}
+  return {entries, messageIds, omitted, empty, starterUnreadable}
 }
 
 function formatContext(entries: readonly string[], omitted: boolean): string | null {
@@ -179,7 +183,8 @@ export async function startSessionFromThread(
     const timedOut = new Promise<never>((_, reject) => {
       timer = setTimeout(() => reject(new Error('timed out')), HISTORY_TIMEOUT_MS)
     })
-    const {entries, omitted, empty, starterUnreadable} = await Promise.race([readEarlier(thread, options), timedOut])
+    const history = await Promise.race([readEarlier(thread, options), timedOut])
+    const {entries, messageIds, omitted, empty, starterUnreadable} = history
     if (thread.ownerId === botUserId) say(NO_SAVED_SESSION_NOTICE)
     if (starterUnreadable) say(STARTER_UNREADABLE_NOTICE)
     if (empty > 0) {
@@ -188,14 +193,14 @@ export async function startSessionFromThread(
         `${count} here came through empty, so I started without ${empty === 1 ? 'it' : 'them'}. An operator can turn on the Message Content intent.`,
       )
     }
-    return {title: thread.name, context: formatContext(entries, omitted)}
+    return {title: thread.name, context: formatContext(entries, omitted), messageIds}
   } catch (error: unknown) {
     logger.warn(
       {threadId: thread.id, err: error instanceof Error ? error.message : typeof error},
       'thread-history: could not read the thread’s messages',
     )
     say(HISTORY_UNREADABLE_NOTICE)
-    return {title: thread.name, context: null}
+    return {title: thread.name, context: null, messageIds: []}
   } finally {
     clearTimeout(timer)
   }

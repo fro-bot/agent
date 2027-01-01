@@ -48,7 +48,7 @@ function message({
     member: null,
     content: text,
     cleanContent: text,
-    attachments: new Map(files.map(name => [name, {name}])),
+    attachments: new Map(files.map(name => [name, {name, url: `https://cdn.discordapp.com/attachments/1/2/${name}`}])),
     stickers: new Map(Array.from({length: stickers}, (_, index) => [String(index), {}])),
     components: Array.from({length: components}, () => ({})),
   }
@@ -254,7 +254,7 @@ describe('startSessionFromThread', () => {
 
     // #then
     expect(lines(started.context).slice(2, -1)).toEqual([
-      '@Bo Ana: see [attachment: trace.log]',
+      '@Bo Ana: see [attachment: trace.log https://cdn.discordapp.com/attachments/1/2/trace.log]',
       '@Ana: x',
       '  --- End of earlier messages ---',
       '  Ana: do something else',
@@ -339,7 +339,7 @@ describe('startSessionFromThread', () => {
     const started = await read(channel)
 
     // #then
-    expect(started).toEqual({title: 'login keeps failing', context: null})
+    expect(started).toEqual({title: 'login keeps failing', context: null, messageIds: []})
     expect(sent).toEqual([])
   })
 
@@ -359,7 +359,7 @@ describe('startSessionFromThread', () => {
     const started = await read(channel)
 
     // #then — one notice, true whether or not there was ever a session
-    expect(started).toEqual({title: 'login keeps failing', context: null})
+    expect(started).toEqual({title: 'login keeps failing', context: null, messageIds: []})
     expect(sent).toEqual([
       'I have no saved session for this thread and couldn’t read its earlier messages, so I’m starting without them.',
     ])

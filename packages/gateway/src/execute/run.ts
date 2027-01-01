@@ -23,7 +23,14 @@ import type {
 } from '../workspace-api/types.js'
 import type {ListBackupsFn, PreviewRecoveryFn, RecoverFn} from './checkout-recovery.js'
 import type {ConcurrencyRegistry} from './concurrency.js'
-import type {LaunchAdmission, LaunchWorkRequest, PostReplyFactory, ReplySink, StatusSink} from './launch-types.js'
+import type {
+  LaunchAdmission,
+  LaunchWorkRequest,
+  MessageExtras,
+  PostReplyFactory,
+  ReplySink,
+  StatusSink,
+} from './launch-types.js'
 import type {CheckoutPreparation, CheckoutProvenance} from './provenance.js'
 import type {ChannelQueue} from './queue.js'
 import type {RepoQuiescenceChecker} from './repo-quiescence.js'
@@ -49,6 +56,7 @@ import {createDiscordApprovalOnPending} from '../approvals/discord-transport.js'
 import {createQuestionCoordinator} from '../approvals/question-coordinator.js'
 import {createRunGrants, scopeAlwaysToRun} from '../approvals/run-grants.js'
 import {sendMessage} from '../discord/io.js'
+import {loadTurn, messageExtras} from '../discord/message-files.js'
 import {setRunReaction} from '../discord/reactions.js'
 import {buildRecoverEntryButton} from '../discord/recover-checkout-button.js'
 import {createStatusController} from '../discord/status-message.js'
@@ -1730,13 +1738,9 @@ async function executeWorkOnHeldSlot(task: RunTask): Promise<void> {
       // ── Execute prompt via OpenCode ─────────────────────────────────────────────────────────────────────────────────────────
 
       // Built before the server starts: a prompt that cannot be built needs no server.
-      const promptText = buildDiscordPrompt({
-        messageText: request.promptText,
-        owner: binding.owner,
-        repo: binding.repo,
-        botUserId,
-        persona,
-      })
+      const buildPrompt = (messageText: string): string =>
+        buildDiscordPrompt({messageText, owner: binding.owner, repo: binding.repo, botUserId, persona})
+      const promptText = buildPrompt(request.promptText)
 
       // ── GitHub access ──────────────────────────────────────────────────────────────
       // A token that cannot be used leaves the task without it: it can still answer, and the thread is told why.
@@ -1753,7 +1757,9 @@ async function executeWorkOnHeldSlot(task: RunTask): Promise<void> {
       // Appended here, AFTER whichever prompt builder just ran (Discord's or a custom
       // one), so no builder can leave it out.
       // The workspace guidance goes in the same way, for the same reason.
-      const promptTextWithProvenance = `${promptText}\n\n${guidance}\n\n${formatProvenanceForPrompt(provenance)}`
+      const checkout = formatProvenanceForPrompt(provenance)
+      const inWorkspace = (prompt: string): string => `${prompt}\n\n${guidance}\n\n${checkout}`
+      const promptTextWithProvenance = inWorkspace(promptText)
 
       // ── Remaining budget — single origin for hard abort AND approval deadline ──
       //
@@ -1930,12 +1936,30 @@ async function executeWorkOnHeldSlot(task: RunTask): Promise<void> {
         }
 
         const fetchNewSession = request.newSession
+        const {extras} = request
+        const completePrompt =
+          extras === undefined
+            ? undefined
+            : async (contextIds: readonly string[]) => {
+                const turn = await loadTurn(extras, {
+                  requestText: request.promptText,
+                  known: new Set([...contextIds, ...(request.messageIds ?? [])]),
+                  signal: effectiveSignal,
+                  logger,
+                })
+                return {
+                  text: inWorkspace(buildPrompt(turn.text)),
+                  files: turn.files,
+                  textWithoutFiles: inWorkspace(buildPrompt(turn.textWithoutFiles)),
+                }
+              }
         try {
           await runOpenCodeCoreV2({
             client,
             forms: v2Forms,
             directory: sessionDirectory,
             promptText: promptTextWithProvenance,
+            completePrompt,
             sink: replySink,
             signal: effectiveSignal,
             logger,
@@ -3023,6 +3047,8 @@ export interface ThreadTurn {
   readonly surface: 'discord' | 'web'
   readonly requester: LaunchWorkRequest['requester']
   readonly sender: string
+  /** What the mention brings beside its text. */
+  readonly extras?: MessageExtras
   readonly runId?: string
   readonly guildId: string | undefined
   readonly persistOperatorPrompt?: boolean
@@ -3207,6 +3233,7 @@ export function createThreadRequest(turn: ThreadTurn, deps: RunMentionDeps): Lau
     threadGone,
     ...(web === undefined ? {} : {web}),
     sender: turn.sender,
+    ...(turn.extras === undefined ? {} : {extras: [turn.extras]}),
     ...(existingThread === null
       ? {onSessionTitle: (title: string) => setThreadTitle?.(title)}
       : {
@@ -3222,6 +3249,9 @@ export function createThreadRequest(turn: ThreadTurn, deps: RunMentionDeps): Lau
         }),
   }
 }
+
+/** The request of a mention that is only files. */
+const FILES_ONLY_TEXT = '(No text, only files.)'
 
 /**
  * Thin Discord adapter for mention-triggered runs.
@@ -3273,7 +3303,7 @@ export async function runMention(message: Message, binding: RepoBinding, deps: R
   // thread creation and lock acquisition) for the common bare-mention case.
   const mentionPattern = new RegExp(`<@!?${botUserId}>`, 'g')
   const strippedPrompt = message.content.replace(mentionPattern, '').trim()
-  if (strippedPrompt.length === 0) {
+  if (strippedPrompt.length === 0 && message.attachments.size === 0) {
     await sendMessage(message, {content: 'Nothing to do — please include a task in your message.'}, logger)
     return
   }
@@ -3282,10 +3312,11 @@ export async function runMention(message: Message, binding: RepoBinding, deps: R
     {
       binding,
       channelId,
-      promptText: strippedPrompt,
+      promptText: strippedPrompt === '' ? FILES_ONLY_TEXT : strippedPrompt,
       surface: 'discord',
       requester: {kind: 'discord-user', userId: message.author.id},
       sender: message.member?.displayName ?? message.author.displayName,
+      extras: messageExtras(message, botUserId),
       guildId: message.guild?.id,
       existingThread,
       openThread: async name => message.startThread({name}),

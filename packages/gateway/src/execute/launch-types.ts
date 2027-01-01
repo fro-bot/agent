@@ -27,7 +27,7 @@
  * transport-agnostic.
  */
 
-import type {Surface} from '@fro-bot/runtime'
+import type {Surface, V2PromptFile} from '@fro-bot/runtime'
 
 import type {PermissionReply} from '../approvals/coordinator.js'
 import type {RepoBinding} from '../bindings/types.js'
@@ -356,6 +356,39 @@ export type LaunchAdmission =
     }
 
 // ---------------------------------------------------------------------------
+// What a message brings beside its text
+// ---------------------------------------------------------------------------
+
+/** A file attached to a message. Its bytes are fetched only when the turn starts. */
+export interface TurnFile {
+  readonly id: string
+  readonly name: string
+  /** The content type Discord gives it. */
+  readonly type: string
+  readonly size: number
+  /** Its link, from a fresh read of the message once the one it arrived with has expired. */
+  readonly link: () => Promise<string>
+}
+
+/** A turn's prompt with what its messages bring. */
+export interface CompletedPrompt {
+  readonly text: string
+  readonly files: readonly V2PromptFile[]
+  /** The prompt with every file listed instead, for a server that refuses one. */
+  readonly textWithoutFiles: string
+}
+
+export interface MessageExtras {
+  readonly files: readonly TurnFile[]
+  /** The message it replies to, read now; `null` when there is nothing to quote. Does not throw. */
+  readonly repliedTo?: () => Promise<{
+    readonly messageId: string
+    readonly entry: string
+    readonly files: readonly TurnFile[]
+  } | null>
+}
+
+// ---------------------------------------------------------------------------
 // LaunchWorkRequest — transport-neutral engine input
 // ---------------------------------------------------------------------------
 
@@ -489,6 +522,9 @@ export interface LaunchWorkRequest {
   readonly newSession?: (
     requestMessageIds: readonly string[],
   ) => Promise<{readonly title: string; readonly context: string | null}>
+
+  /** What its messages bring beside their text, one entry per message that brings any. Read when the turn starts. */
+  readonly extras?: readonly MessageExtras[]
 
   /** Who sent `promptText`, to label it when later messages join it. Absent once labelled, and for web launches. */
   readonly sender?: string

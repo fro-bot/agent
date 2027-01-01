@@ -47,6 +47,7 @@ import type {TerminalListener} from '../approvals/request-gate.js'
 import type {GatewayLogger} from '../discord/client.js'
 import type {DrainCompletionV2} from './drain-completion-v2.js'
 import type {ExtractedToolPart} from './format-part.js'
+import type {CompletedPrompt} from './launch-types.js'
 import type {ProviderFailure, ProviderFailureReason} from './provider-failure-v2.js'
 import type {FormDirectoryV2} from './question-client-v2.js'
 import type {CoreStreamSink, RunCoreErrorKind} from './run-core-shared.js'
@@ -127,6 +128,11 @@ export interface RunCoreV2Params {
   readonly directory: string
   /** Pre-built prompt text. Must be non-empty — callers validate before calling. */
   readonly promptText: string
+  /**
+   * The prompt to send instead of `promptText`, with its files: asked once, just before it goes out, with the messages
+   * the session's starting context holds. Does not throw.
+   */
+  readonly completePrompt?: (contextIds: readonly string[]) => Promise<CompletedPrompt>
   /** Streaming sink that receives text deltas. The caller flushes it after this resolves. */
   readonly sink: CoreStreamSink
   /** Abort signal — aborts event iteration when signalled. */
@@ -166,7 +172,11 @@ export interface RunCoreV2Params {
    * Asked only when `sessionId` names no session yet, or one that never ran: the session's title, and what goes before
    * the prompt. Does not throw.
    */
-  readonly newSession?: () => Promise<{readonly title: string; readonly context: string | null}>
+  readonly newSession?: () => Promise<{
+    readonly title: string
+    readonly context: string | null
+    readonly messageIds?: readonly string[]
+  }>
   /** Called each time the root session's history has been compacted. */
   readonly onCompacted?: () => void
   /** Posts one line to the thread while the run is still going. Does not throw. */
@@ -271,14 +281,29 @@ async function openSession(
     readonly directory: string
     readonly signal: AbortSignal
   },
-): Promise<Result<{readonly id: string; readonly resumed: boolean; readonly context: string | null}, V2CallError>> {
+): Promise<
+  Result<
+    {
+      readonly id: string
+      readonly resumed: boolean
+      readonly context: string | null
+      readonly contextIds: readonly string[]
+    },
+    V2CallError
+  >
+> {
   const {sessionId, newSession, directory, signal} = input
   if (sessionId !== undefined) {
     const found = await client.getSession({sessionId, signal})
     if (found.success) {
       const neverRan = found.data.busy === null && found.data.outcome === null
       const unsent = neverRan ? await newSession?.() : undefined
-      return ok({id: found.data.id, resumed: true, context: unsent?.context ?? null})
+      return ok({
+        id: found.data.id,
+        resumed: true,
+        context: unsent?.context ?? null,
+        contextIds: unsent?.messageIds ?? [],
+      })
     }
     if (found.error.kind !== 'http' || found.error.status !== 404) return found
   }
@@ -290,7 +315,13 @@ async function openSession(
     directory,
     signal,
   })
-  return created.success ? ok({id: created.data.id, resumed: false, context: initial?.context ?? null}) : created
+  if (!created.success) return created
+  return ok({
+    id: created.data.id,
+    resumed: false,
+    context: initial?.context ?? null,
+    contextIds: initial?.messageIds ?? [],
+  })
 }
 
 // ---------------------------------------------------------------------------
@@ -382,6 +413,7 @@ export async function runOpenCodeCoreV2(params: RunCoreV2Params): Promise<void> 
   let sessionId: string
   /** What a new thread session starts from, put before the prompt. */
   let earlierContext: string | null = null
+  let contextIds: readonly string[] = []
   try {
     const created = await openSession(client, {
       sessionId: params.sessionId,
@@ -401,6 +433,7 @@ export async function runOpenCodeCoreV2(params: RunCoreV2Params): Promise<void> 
     }
     sessionId = created.data.id
     earlierContext = created.data.context
+    contextIds = created.data.contextIds
     // Ownership (root or an adopted descendant) is what event routing consults; an unowned session reaches no handler.
     coordinator.addOwnedSession(sessionId)
     logger.info({sessionId, resumed: created.data.resumed}, 'run-core: session open')
@@ -410,6 +443,9 @@ export async function runOpenCodeCoreV2(params: RunCoreV2Params): Promise<void> 
     logger.error({detail: message}, 'run-core: session create threw (server unreachable?)')
     throw new RunCoreError('unreachable', `Session create threw: ${message}`)
   }
+
+  // Read here, before the event stream is open: fetching the files takes a while.
+  const completed = await params.completePrompt?.(contextIds)
 
   // ── 1b. Post-create abort check ────────────────────────────────────────────
   if (combinedSignal.aborted) {
@@ -716,8 +752,17 @@ export async function runOpenCodeCoreV2(params: RunCoreV2Params): Promise<void> 
   // stop. (What holds once the prompt request has returned, the session listed running, is pinned in
   // `server-v2.integration.test.ts`; the in-flight window is not.)
   try {
-    const text = earlierContext === null ? promptText : `${earlierContext}\n\n${promptText}`
-    const prompted = await client.prompt({sessionId, text, directory, signal: combinedSignal})
+    const send = async (request: string, files?: CompletedPrompt['files']) => {
+      const text = earlierContext === null ? request : `${earlierContext}\n\n${request}`
+      return client.prompt({sessionId, text, files, directory, signal: combinedSignal})
+    }
+    let prompted = await send(completed?.text ?? promptText, completed?.files)
+    // A file the server cannot take, such as a damaged image, refuses the whole prompt before any of it is admitted.
+    const refused = !prompted.success && prompted.error.kind === 'http' && prompted.error.status === 400
+    if (refused && completed !== undefined && completed.files.length > 0) {
+      logger.warn({sessionId}, 'run-core: prompt refused with its files — sending it with them listed')
+      prompted = await send(completed.textWithoutFiles)
+    }
     if (!prompted.success) {
       const detail = describeCallError(prompted.error)
       if (prompted.error.kind === 'aborted' && combinedSignal.aborted) {

@@ -193,6 +193,7 @@ export function makeMessage(thread?: ReturnType<typeof makeThread>): Message & {
     startThread: vi.fn().mockResolvedValue(t),
     reply: vi.fn().mockResolvedValue(undefined),
     content: 'do the thing',
+    attachments: new Map(),
     _thread: t,
   } as unknown as Message & {
     startThread: ReturnType<typeof vi.fn>
