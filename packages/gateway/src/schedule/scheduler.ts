@@ -90,6 +90,8 @@ export function createScheduler(deps: SchedulerDeps): Scheduler {
   const launches = new Map<string, Launch>()
   /** Threads of runs started here, which a claim does not record. */
   const threads = new Map<string, string>()
+  /** Answers of runs that are not settled, for one the store did not take. */
+  const answers = new Map<string, string>()
   let timer: ReturnType<typeof setInterval> | undefined
   let stopped = false
   let ticking = false
@@ -105,6 +107,7 @@ export function createScheduler(deps: SchedulerDeps): Scheduler {
   function forget(runId: string): void {
     launches.delete(runId)
     threads.delete(runId)
+    answers.delete(runId)
   }
 
   /** `null` when the record could not be read, which says nothing about the run. */
@@ -136,7 +139,8 @@ export function createScheduler(deps: SchedulerDeps): Scheduler {
   ): Promise<StoredSchedule | null> {
     const {schedule} = stored
     const sessionId = threadId === null ? null : threadSessionId(threadId)
-    const {runId, plannedAt, continued, answer} = claim
+    const {runId, plannedAt, continued} = claim
+    const answer = claim.answer ?? answers.get(runId) ?? null
     const saved = await store.update(stored, {
       ...schedule,
       claim: null,
@@ -358,6 +362,7 @@ export function createScheduler(deps: SchedulerDeps): Scheduler {
   }
 
   async function saveAnswer(scheduleId: string, runId: string, text: string): Promise<void> {
+    answers.set(runId, text)
     const saved = await change(scheduleId, schedule =>
       schedule.claim?.runId === runId ? {...schedule, claim: {...schedule.claim, answer: text}} : null,
     )

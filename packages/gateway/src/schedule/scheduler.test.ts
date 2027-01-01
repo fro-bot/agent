@@ -338,7 +338,7 @@ describe('a due schedule', () => {
     })
   })
 
-  it('completes the run when the answer cannot be saved', async () => {
+  it('completes the run when the answer cannot be saved, and still hands it to the next run', async () => {
     // #given
     const t = await setup()
     await t.add()
@@ -347,15 +347,23 @@ describe('a due schedule', () => {
     t.records.failNext('conditionalPut')
 
     // #when
-    t.turns[0]?.finish('lost')
+    t.turns[0]?.finish('two are open')
     await t.over(t.deps)
     await t.scheduler.tick()
 
     // #then
     expect(t.phases()).toEqual(['COMPLETED'])
     expect(t.saved().runs).toMatchObject([{outcome: 'completed'}])
-    expect(t.saved().lastAnswer).toBeNull()
+    expect(t.saved().lastAnswer?.text).toBe('two are open')
     expect(t.logger.warn).toHaveBeenCalledWith(expect.anything(), 'run: the answer could not be kept')
+
+    // #when
+    t.advance(DAY)
+    await t.scheduler.tick()
+    await t.started(2)
+
+    // #then
+    expect(t.turns[1]?.context).toContain('two are open')
   })
 
   it('runs once for all the times that passed while the gateway was down', async () => {
