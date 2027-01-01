@@ -117,6 +117,7 @@ def test_actions_logs_come_from_the_published_hosts_only():
         assert mod._is_allowed(f"productionresultssa{number}.blob.core.windows.net") is True
     for host in (
         "productionresultssa20.blob.core.windows.net",
+        "productionresultssa50.blob.core.windows.net",
         "productionresultssa200.blob.core.windows.net",
         "example.blob.core.windows.net",
         "blob.core.windows.net",
