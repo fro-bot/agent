@@ -254,6 +254,10 @@ describe('mapV2Event: failures and retries', () => {
     })
   })
 
+  it('keeps when the server published a scheduled retry', () => {
+    expect(mapV2Event({...RETRY_SCHEDULED_FRAME, created: 1793206355000})).toMatchObject({createdAt: 1793206355000})
+  })
+
   it('flags a failure without an error object as malformed rather than inventing one', () => {
     expect(mapV2Event({type: 'session.execution.failed', data: {sessionID: 'ses_x'}})).toMatchObject({
       kind: 'malformed',

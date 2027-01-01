@@ -79,7 +79,7 @@ import {createDrainCompletionV2} from './drain-completion-v2.js'
 import {formatToolPart} from './format-part.js'
 import {reconcileLivePass} from './live-reconcile.js'
 import {synthesizeApprovalMetadata} from './permission-detail-v2.js'
-import {failureFromV2Error, inAbout} from './provider-failure-v2.js'
+import {failureFromV2Error, formatTimeoutDuration, inAbout} from './provider-failure-v2.js'
 import {createFormDirectoryV2} from './question-client-v2.js'
 import {
   awaitFirstEvent,
@@ -345,6 +345,7 @@ export async function runOpenCodeCoreV2(params: RunCoreV2Params): Promise<void> 
   // once. Paused while a human is waited on or while the run drains; see `resetInactivity`.
   const inactivityTimer = createInactivityTimer({timeoutMs: inactivityTimeoutMs ?? 0})
   const inactivityArmed = inactivityTimeoutMs !== undefined && inactivityTimeoutMs > 0
+  let inactivityResetAt = Date.now()
   inactivityTimer.pause()
 
   let draining = false
@@ -363,6 +364,7 @@ export async function runOpenCodeCoreV2(params: RunCoreV2Params): Promise<void> 
   function resetInactivity(): void {
     if (!inactivityArmed) return
     if (draining || outstandingHumanWaits.size > 0) return
+    inactivityResetAt = Date.now()
     inactivityTimer.reset()
   }
 
@@ -1384,11 +1386,18 @@ export async function runOpenCodeCoreV2(params: RunCoreV2Params): Promise<void> 
           }
           // Said once, for the root only, and not for a hiccup that passes: `at` is when the next attempt starts.
           if (event.sessionId !== sessionId) break
-          retryingSince ??= Date.now()
-          if (!retryAnnounced && event.at - retryingSince >= NOTICEABLE_RETRY_MS) {
+          // The server stamps the frame just after it computes `at`, so the difference is read in whole seconds.
+          retryingSince ??= event.createdAt ?? Date.now()
+          if (!retryAnnounced && Math.round((event.at - retryingSince) / 1000) * 1000 >= NOTICEABLE_RETRY_MS) {
             retryAnnounced = true
             const next = inAbout(event.at - Date.now())
-            onNotice?.(`The model provider isn't taking requests right now. Trying again ${next}.`)
+            // The inactivity limit, which a drain switches off, can end the run before the next attempt.
+            const limit = draining ? 0 : (inactivityTimeoutMs ?? 0)
+            onNotice?.(
+              limit > 0 && event.at - inactivityResetAt > limit
+                ? `The model provider isn't taking requests right now, and its next attempt is ${next}. This task ends after ${formatTimeoutDuration(limit)} without progress.`
+                : `The model provider isn't taking requests right now. Trying again ${next}.`,
+            )
           }
           break
         }

@@ -78,6 +78,29 @@ const PROVIDER_AUTH_NAME = 'ProviderAuthError'
 /** V2 error types for a used-up quota, spend limit or subscription. A rate limit is retried and is not one. */
 const V2_QUOTA_TYPE = /^provider\.(?:quota|go-access|go-active|(?!rate-)[a-z-]+-limit)$/
 
+/**
+ * Format a millisecond duration as a human-readable string for user-facing
+ * timeout messages. Produces accurate compound minute+second strings for
+ * non-integral minutes; falls back to seconds for sub-minute values.
+ *
+ * Examples:
+ *   45_000  → "45 seconds"
+ *   60_000  → "1 minute"
+ *   90_000  → "1 minute 30 seconds"
+ *   600_000 → "10 minutes"
+ */
+export function formatTimeoutDuration(ms: number): string {
+  const totalSeconds = Math.round(ms / 1000)
+  const minutes = Math.floor(totalSeconds / 60)
+  const remainingSeconds = totalSeconds % 60
+  if (minutes >= 1) {
+    const minutePart = `${minutes} ${minutes === 1 ? 'minute' : 'minutes'}`
+    if (remainingSeconds === 0) return minutePart
+    return `${minutePart} ${remainingSeconds} ${remainingSeconds === 1 ? 'second' : 'seconds'}`
+  }
+  return `${totalSeconds} ${totalSeconds === 1 ? 'second' : 'seconds'}`
+}
+
 /** A wait in plain words, such as "in about 3 hours": the thread's text is also shown where Discord's markup is not. */
 export function inAbout(ms: number): string {
   const [size, unit] =

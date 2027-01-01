@@ -29,7 +29,7 @@ import {
 import * as reactionsModule from '../discord/reactions.js'
 import {OWNERSHIP_RELEASE_BUDGET_MS} from './lock-release.js'
 import * as runCoreModule from './run-core-shared.js'
-import {formatTimeoutDuration} from './run.js'
+import {formatTimeoutDuration} from './provider-failure-v2.js'
 /* eslint-enable perfectionist/sort-imports */
 
 // ---------------------------------------------------------------------------

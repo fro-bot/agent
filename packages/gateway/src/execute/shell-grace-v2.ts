@@ -2,7 +2,8 @@
  * Bounds a drain that only background shells hold, by the Action's rule (`src/features/agent/shell-grace-v2.ts`). After
  * the grace with nothing else to wait for, their jobs are cancelled, and the server's `cancelled` notice wakes each
  * owner for one more turn. A shell whose notice does not come within `SHELL_CANCEL_NOTICE_MS` is settled, so the run
- * ends on the answer it has.
+ * ends on the answer it has. One whose cancel got no clear answer is only released, for reconciliation to decide: it
+ * may still be running.
  */
 
 import type {DirectoryObservation, OwnershipLedger, RemoteOpenCodeV2Client} from '@fro-bot/runtime'
@@ -28,7 +29,8 @@ export function createShellGraceV2(options: {
   readonly onNotice: ((content: string) => void) | undefined
 }) {
   const {graceMs, ledger, background, idleStamp, observe, client, signal, logger, onNotice} = options
-  const stoppedAt = new Map<string, number>()
+  /** When each shell was cancelled, and whether the server said it did it. */
+  const held = new Map<string, {readonly at: number; readonly confirmed: boolean}>()
   let since: number | null = null
   let sinceStamp: string | null = null
   let looking = false
@@ -43,13 +45,19 @@ export function createShellGraceV2(options: {
 
   async function stop(key: string): Promise<boolean> {
     // Held before the request: a reconcile pass can see the shell gone before the response arrives.
-    stoppedAt.set(key, Date.now())
+    const at = Date.now()
+    held.set(key, {at, confirmed: false})
     const shellId = shellIdFromLedgerKey(key)
     const bounded = AbortSignal.any([signal, AbortSignal.timeout(CANCEL_TIMEOUT_MS)])
     const cancelled = await client.cancelJob({jobId: shellId, signal: bounded})
-    if (cancelled.success) return true
-    logger.warn({shellId, error: cancelled.error.kind}, 'run-core: background shell cancel failed')
-    stoppedAt.delete(key)
+    if (cancelled.success) {
+      held.set(key, {at, confirmed: true})
+      return true
+    }
+    const {error} = cancelled
+    logger.warn({shellId, error: error.kind}, 'run-core: background shell cancel failed')
+    // Only a refusal proves nothing was cancelled. After a lost response, a timeout or a 5xx it may have been.
+    if (error.kind === 'auth' || (error.kind === 'http' && error.status < 500)) held.delete(key)
     return false
   }
 
@@ -62,23 +70,29 @@ export function createShellGraceV2(options: {
     // Taken before the read: the reading that decides starts after the grace.
     const due = Date.now() - since >= graceMs
     const seen = await observe(signal)
-    // An unreadable directory says nothing either way.
-    if (signal.aborted || seen.kind === 'unreadable') return
+    if (signal.aborted) return
     const shellIds = new Set(before.keys.map(shellIdFromLedgerKey))
-    const onlyShells =
-      seen.kind === 'active' &&
-      seen.activity.activeSessionIds.length === 0 &&
-      seen.activity.queuedInbox.length === 0 &&
-      seen.activity.runningShellIds.every(id => shellIds.has(id))
-    if (!onlyShells || waiting()?.stamp !== before.stamp) {
+    // A partial reading still shows what it did find.
+    const otherWork =
+      seen.kind !== 'quiescent' &&
+      (seen.activity.activeSessionIds.length > 0 ||
+        seen.activity.queuedInbox.length > 0 ||
+        seen.activity.runningShellIds.some(id => !shellIds.has(id)))
+    if (otherWork || seen.kind === 'quiescent' || waiting()?.stamp !== before.stamp) {
       since = null
       return
     }
-    if (!due) return
+    // An unreadable directory never stops anything.
+    if (seen.kind === 'unreadable' || !due) return
     since = null
-    logger.warn({shellIds: [...shellIds]}, 'run-core: stopping background shells that are all the run waits for')
+    // A shell that has already ended is reconciliation's to settle.
+    const running = before.keys.filter(key => seen.activity.runningShellIds.includes(shellIdFromLedgerKey(key)))
+    logger.warn(
+      {shellIds: seen.activity.runningShellIds},
+      'run-core: stopping background shells that are all the run waits for',
+    )
     await Promise.all(
-      before.keys.map(async key => {
+      running.map(async key => {
         if (!(await stop(key))) return
         const command = background.get(key) ?? 'a background command'
         onNotice?.(`Stopped ${command}: it was the only thing left for ${SHELL_GRACE_MS / 60_000} minutes.`)
@@ -88,13 +102,13 @@ export function createShellGraceV2(options: {
 
   return {
     /** Cancelled, and its notice is still awaited: reconciliation must not settle its entry. */
-    isAwaitingNotice: (key: string): boolean => Date.now() - (stoppedAt.get(key) ?? -Infinity) < SHELL_CANCEL_NOTICE_MS,
+    isAwaitingNotice: (key: string): boolean => Date.now() - (held.get(key)?.at ?? -Infinity) < SHELL_CANCEL_NOTICE_MS,
     /** One look, at most one at a time. */
     look: (): void => {
-      for (const [key, at] of stoppedAt) {
+      for (const [key, {at, confirmed}] of held) {
         if (Date.now() - at < SHELL_CANCEL_NOTICE_MS) continue
-        stoppedAt.delete(key)
-        ledger.settle(key)
+        held.delete(key)
+        if (confirmed) ledger.settle(key)
       }
       if (looking) return
       looking = true

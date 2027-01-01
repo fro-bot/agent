@@ -32,8 +32,10 @@ export interface ShellServerOptions {
   readonly deleteLosesResponse?: boolean
   /** Called when a job cancel stops a shell: the server queues the `cancelled` notice that wakes its owner. */
   readonly onCancel?: (shellId: string, shell: FakeShell) => void
-  /** Fail every job cancel before it reaches the server. */
-  readonly cancelFails?: boolean
+  /** Fail every job cancel with this error, stopping nothing. */
+  readonly cancelFails?: V2CallError
+  /** A cancel that commits and whose response is lost: the client sees a network error, and no notice yet. */
+  readonly cancelLosesResponse?: boolean
   /** Queued inbox items per session id. */
   readonly inbox?: Readonly<Record<string, number>>
   /** A DELETE never answers until its signal aborts. */
@@ -101,10 +103,11 @@ export function makeShellServer(options: ShellServerOptions = {}) {
   // A cancel stops the process and keeps the record, so the list drops the shell and a read still answers.
   const cancelJob = vi.fn(async ({jobId}: {readonly jobId: string}) => {
     log.push(`cancel:${jobId}`)
-    if (options.cancelFails === true) return err<V2CallError>({kind: 'network', message: 'down'})
+    if (options.cancelFails !== undefined) return err<V2CallError>(options.cancelFails)
     const shell = shells[jobId]
     if (shell !== undefined) {
       shell.status = 'killed'
+      if (options.cancelLosesResponse === true) return err<V2CallError>({kind: 'network', message: 'connection reset'})
       options.onCancel?.(jobId, shell)
     }
     return ok(undefined)

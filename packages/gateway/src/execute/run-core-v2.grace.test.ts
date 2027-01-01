@@ -3,9 +3,10 @@
  * `SHELL_GRACE_MS`, and a model provider that refuses or delays the work is reported.
  */
 
+import type {V2CallError} from '@fro-bot/runtime'
 import type {StartOptions} from './run-core-v2.fixture.js'
 
-import {createOwnershipLedger, SHELL_CANCEL_NOTICE_MS, SHELL_GRACE_MS} from '@fro-bot/runtime'
+import {createOwnershipLedger, err, SHELL_CANCEL_NOTICE_MS, SHELL_GRACE_MS} from '@fro-bot/runtime'
 import {afterEach, describe, expect, it, vi} from 'vitest'
 
 import {CHILD, failure, frames, OTHER_SHELL, ROOT, SHELL, startWindowedRun, succeeded} from './run-core-v2.fixture.js'
@@ -29,6 +30,8 @@ function backgrounded(shellId: string, callId: string, command: string, session 
     frames.shellBackgrounded(callId, shellId, session),
   ]
 }
+
+const unreadable = async () => err<V2CallError>({kind: 'network', message: 'down'})
 
 /** The server's answer to a job cancel: the owner is told the shell was cancelled, and answers. */
 function wake(run: Run, shellId: string): void {
@@ -213,10 +216,162 @@ describe('a run that only background shells still hold', () => {
     expect(run.sink.text()).toContain('Started it.')
   })
 
+  it.each([
+    ['a session running a turn', (run: Run) => run.activeSet.add(CHILD)],
+    [
+      'a shell that is not ours',
+      (run: Run) => (run.shellServer.shells[OTHER_SHELL] = {status: 'running', owner: null}),
+    ],
+    ['a queued message', (run: Run) => (run.shellServer.inbox[ROOT] = 1)],
+  ])('starts the ten minutes again on a partial reading that shows %s', async (_what, show) => {
+    // #given — seconds before the ten minutes are over, part of the directory cannot be read
+    const {run} = await hungShell({children: [CHILD]})
+    await vi.advanceTimersByTimeAsync(SHELL_GRACE_MS - 5_000)
+    const working = run.shellServer.listSessionInbox.getMockImplementation() as NonNullable<
+      ReturnType<Run['shellServer']['listSessionInbox']['getMockImplementation']>
+    >
+    const list = run.shellServer.listShells.getMockImplementation() as NonNullable<
+      ReturnType<Run['shellServer']['listShells']['getMockImplementation']>
+    >
+    if (_what === 'a queued message') run.shellServer.listShells.mockImplementation(unreadable)
+    else run.shellServer.listSessionInbox.mockImplementation(unreadable)
+
+    // #when — the rest of it shows other work, and then everything reads quiet again
+    show(run)
+    await vi.advanceTimersByTimeAsync(3_000)
+    run.activeSet.delete(CHILD)
+    delete run.shellServer.shells[OTHER_SHELL]
+    delete run.shellServer.inbox[ROOT]
+    run.shellServer.listShells.mockImplementation(list)
+    run.shellServer.listSessionInbox.mockImplementation(working)
+    await vi.advanceTimersByTimeAsync(5_000)
+
+    // #then
+    expect(run.shellServer.cancelJob).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(SHELL_GRACE_MS)
+    expect(run.shellServer.cancelJob).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps the ten minutes through a reading that shows nothing, and stops nothing on one', async () => {
+    // #given
+    const {run} = await hungShell()
+    await vi.advanceTimersByTimeAsync(SHELL_GRACE_MS - 5_000)
+    const list = run.shellServer.listShells.getMockImplementation() as NonNullable<
+      ReturnType<Run['shellServer']['listShells']['getMockImplementation']>
+    >
+    run.shellServer.listShells.mockImplementation(unreadable)
+
+    // #when — the shells cannot be listed until after the ten minutes are over
+    await vi.advanceTimersByTimeAsync(20_000)
+
+    // #then
+    expect(run.shellServer.cancelJob).not.toHaveBeenCalled()
+    run.shellServer.listShells.mockImplementation(list)
+    await vi.advanceTimersByTimeAsync(5_000)
+    expect(run.shellServer.cancelJob).toHaveBeenCalledTimes(1)
+  })
+
+  it('stops only the shells that are still running', async () => {
+    // #given — two background shells, one of which ended with nothing to show for it yet
+    const onNotice = vi.fn()
+    const run = startWindowedRun({
+      onNotice,
+      shellServer: {
+        shells: {[SHELL]: {status: 'running', owner: ROOT}, [OTHER_SHELL]: {status: 'running', owner: ROOT}},
+        getFails: {[OTHER_SHELL]: {kind: 'network', message: 'down'}},
+      },
+    })
+    await vi.advanceTimersByTimeAsync(10)
+    run.emit(
+      frames.started(),
+      ...backgrounded(SHELL, 'call_1', 'sleep 600'),
+      ...backgrounded(OTHER_SHELL, 'call_2', 'make docs'),
+      frames.succeeded(),
+    )
+    await vi.advanceTimersByTimeAsync(10)
+    run.shellServer.shells[OTHER_SHELL] = {status: 'exited', owner: ROOT}
+
+    // #when
+    await vi.advanceTimersByTimeAsync(SHELL_GRACE_MS + 5_000)
+
+    // #then
+    expect(run.shellServer.cancelJob.mock.calls.map(([input]) => input.jobId)).toEqual([SHELL])
+    expect(onNotice.mock.calls).toEqual([[STOPPED_LINE]])
+    run.close()
+    await vi.advanceTimersByTimeAsync(MINUTE)
+  })
+
+  it('waits for the notice of a cancel whose response was lost, and ends on the woken turn', async () => {
+    // #given — the shell is cancelled, but the answer to the request never arrives
+    const ledger = createOwnershipLedger()
+    const {run, onNotice} = await hungShell({
+      ownershipLedger: ledger,
+      shellServer: {cancelLosesResponse: true, shells: {[SHELL]: {status: 'running', owner: ROOT}}},
+    })
+    await vi.advanceTimersByTimeAsync(SHELL_GRACE_MS + 1_000)
+
+    // #when — a reconcile pass sees the shell gone before its notice arrives
+    run.emit(frames.started(), frames.succeeded())
+    await vi.advanceTimersByTimeAsync(10_000)
+
+    // #then
+    expect(run.outcome()).toBeUndefined()
+
+    // #when
+    wake(run, SHELL)
+    await vi.advanceTimersByTimeAsync(10_000)
+
+    // #then
+    expect(succeeded(run)).toBe(true)
+    expect(run.sink.text()).toContain('here is the answer')
+    expect(onNotice).not.toHaveBeenCalled()
+  })
+
+  it('does not settle a shell still running thirty seconds after a cancel with no clear answer', async () => {
+    // #given
+    const ledger = createOwnershipLedger()
+    const {run, onNotice} = await hungShell({
+      ownershipLedger: ledger,
+      shellServer: {
+        cancelFails: {kind: 'network', message: 'down'},
+        shells: {[SHELL]: {status: 'running', owner: ROOT}},
+      },
+    })
+
+    // #when
+    await vi.advanceTimersByTimeAsync(SHELL_GRACE_MS + SHELL_CANCEL_NOTICE_MS + 10_000)
+
+    // #then
+    expect(run.shellServer.cancelJob).toHaveBeenCalledTimes(1)
+    expect(ledger.snapshot().map(entry => entry.state)).not.toContain('settled')
+    expect(run.outcome()).toBeUndefined()
+    expect(onNotice).not.toHaveBeenCalled()
+    run.close()
+    await vi.advanceTimersByTimeAsync(MINUTE)
+  })
+
+  it('holds nothing back for a cancel the server refused', async () => {
+    // #given — an older proxy does not forward the route
+    const ledger = createOwnershipLedger()
+    const {run} = await hungShell({
+      ownershipLedger: ledger,
+      shellServer: {cancelFails: {kind: 'http', status: 404}, shells: {[SHELL]: {status: 'running', owner: ROOT}}},
+    })
+    await vi.advanceTimersByTimeAsync(SHELL_GRACE_MS + 1_000)
+
+    // #when — the shell ends by itself, and a reconcile pass sees it
+    delete run.shellServer.shells[SHELL]
+    run.emit(frames.started(), frames.succeeded())
+    await vi.advanceTimersByTimeAsync(10_000)
+
+    // #then
+    expect(succeeded(run)).toBe(true)
+  })
+
   it('says nothing when the server refuses the cancel, and tries again ten minutes later', async () => {
     // #given
     const {run, onNotice} = await hungShell({
-      shellServer: {cancelFails: true, shells: {[SHELL]: {status: 'running', owner: ROOT}}},
+      shellServer: {cancelFails: {kind: 'http', status: 404}, shells: {[SHELL]: {status: 'running', owner: ROOT}}},
     })
 
     // #when
@@ -285,19 +440,20 @@ describe('a run that only background shells still hold', () => {
   })
 })
 
-/** The root, or `session`, scheduling its next attempt `inMs` from now. */
-function retry(inMs: number, session = ROOT): object {
+/** The root, or `session`, scheduling its next attempt `inMs` from when the server published it, `agoMs` ago. */
+function retry(inMs: number, session = ROOT, agoMs = 0): object {
   const frame = frames.retry(session) as {readonly data: object}
-  return {...frame, data: {...frame.data, at: Date.now() + inMs}}
+  const created = Date.now() - agoMs
+  return {...frame, created, data: {...frame.data, at: created + inMs}}
 }
 
 const notTaking = (wait: string): string[] => [
   `The model provider isn't taking requests right now. Trying again ${wait}.`,
 ]
 
-async function running() {
+async function running(options: StartOptions = {}) {
   const onNotice = vi.fn()
-  const run = startWindowedRun({onNotice})
+  const run = startWindowedRun({...options, onNotice})
   await vi.advanceTimersByTimeAsync(10)
   run.coordinator.addOwnedSession(CHILD)
   run.emit(frames.started())
@@ -369,6 +525,37 @@ describe('a model provider that delays or refuses the work', () => {
 
     // #then
     expect(onNotice).not.toHaveBeenCalled()
+    await end(run)
+  })
+
+  it.each([50, 2_000])('says a wait of exactly thirty seconds that arrives %i ms late', async lateMs => {
+    // #given
+    const {run, onNotice, send} = await running()
+
+    // #when
+    await send(10, retry(30_000, ROOT, lateMs))
+
+    // #then
+    expect(onNotice).toHaveBeenCalledTimes(1)
+    await end(run)
+  })
+
+  it.each([
+    [
+      12 * MINUTE,
+      "The model provider isn't taking requests right now, and its next attempt is in about 12 minutes. This task ends after 5 minutes without progress.",
+    ],
+    [4 * MINUTE, "The model provider isn't taking requests right now. Trying again in about 4 minutes."],
+  ])('promises no retry the run will not live to see: %i ms with a 5 minute limit', async (inMs, line) => {
+    // #given
+    const {run, onNotice, send} = await running({inactivityTimeoutMs: 5 * MINUTE})
+
+    // #when
+    await send(10, retry(inMs))
+
+    // #then
+    expect(onNotice.mock.calls).toEqual([[line]])
+    expect(run.outcome()).toBeUndefined()
     await end(run)
   })
 
