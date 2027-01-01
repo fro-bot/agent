@@ -320,7 +320,7 @@ A task started from Discord or the dashboard can work on GitHub the way a dispat
 
 **If the token is refused.** The task still runs, without GitHub access, and its thread says that GitHub rejected `FRO_BOT_PAT`. A token revoked while the gateway is running is reported by the agent in its reply instead, until the gateway restarts. If GitHub cannot be reached to check the token, that task runs without access and the next one checks again.
 
-**Not reachable through the egress proxy:** CI log downloads (`gh run view --log`), which GitHub redirects to `productionresultssa<N>.blob.core.windows.net`. Run status, jobs and annotations come from `api.github.com` and work.
+**CI logs** (`gh run view --log`) and artifacts come from storage hosts that the [egress allowlist](#egress-allowlist) names one by one. Run status, jobs and annotations come from `api.github.com`.
 
 **A commit in the shared checkout** blocks the channel's next task, because the checkout is then ahead of the default branch. The agent is told to commit only in clones under its scratch directory. If it happens anyway, run `/fro-bot recover-checkout`: it keeps the checkout as a backup and installs a fresh one.
 
@@ -469,9 +469,9 @@ All privileged operator endpoints are under `/operator/` and require a valid ses
 | `POST` | `/operator/runs/:runId/questions/:requestId/decision` | Session + CSRF | Answer or skip an agent question (`{decision: 'skip'}` or `{decision: 'answer', answers}`; options by index, free text up to 4,000 characters; a refused body is `400 {error: 'bad request', reason, questionIndex}`) |
 | `GET` | `/operator/runs/:runId/questions` | Session | List pending agent-question requests for a run |
 
-Operator contract: v1.16.0. Unauthorized, redacted, and unknown resources all return the same generic not-found response — no existence oracle.
+Operator contract: v1.17.0. Unauthorized, redacted, and unknown resources all return the same generic not-found response — no existence oracle.
 
-**Repository access.** Every route that names a repository applies one rule, for reads and writes alike: the repository must be bound and not denylisted. The operator's own GitHub rights are not consulted, so write routes do not track them, and dispatch and launch act on GitHub as the Fro Bot GitHub App installation, not as the operator. A binding is the grant, and only the Discord users listed in `deploy/secrets/gateway-binder-allowlist` can create one (see [Current optional secrets](#current-optional-secrets)). The App installation's repository scope bounds what they can bind.
+**Repository access.** Every route that names a repository applies one rule, for reads and writes alike: the repository must be bound and not denylisted. The operator's own GitHub rights are not consulted, so write routes do not track them. A dispatch acts on GitHub as the Fro Bot GitHub App installation. A launched task acts as `fro-bot`, and can reach every repository that account's token can, not only the bound one (see [GitHub access for tasks](#github-access-for-tasks)). A binding is the grant, and only the Discord users listed in `deploy/secrets/gateway-binder-allowlist` can create one (see [Current optional secrets](#current-optional-secrets)). The App installation's repository scope bounds what they can bind.
 
 **Sessions.** A session lasts 7 days from login. There is no idle timeout, nothing extends it, and it survives a gateway restart. Each session is stored as a signed record under `operator-web/sessions/` in the gateway's object store, keyed by a hash of the session ID. The justification for the 7-day lifetime (ASVS V7.1.1): one allowlisted operator, an installed app that is awkward to re-authenticate, a durable logout, a new session ID at every login, and the revoke-all control below. Sign-in requests no OAuth scopes. The callback uses only the public `id` and `login` from `GET /user`, then discards the token; it is not stored. Operators who signed in before this change can revoke the app's authorization in GitHub settings to drop the earlier `read:user` grant.
 
