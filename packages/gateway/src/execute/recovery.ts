@@ -136,6 +136,17 @@ async function readFreshRun(
 
 export const UNRUN_NOTE = 'The bot restarted before your message was run. Please send it again.'
 
+/** The same for a scheduled run, which starts again from its saved task, so what joined it here is not carried over. */
+export const SCHEDULED_UNRUN_NOTE =
+  'The bot restarted before this scheduled task was run. It starts again in a new thread, without messages sent here.'
+
+/** For a scheduled run that may not start when its turn comes: nothing restarted, and it may never start. */
+export const SCHEDULED_NOT_STARTED_NOTE =
+  "This run didn't start. If the schedule is still active, it starts again in a new thread, without messages sent here."
+
+/** Marks the record of a scheduled run closed without having begun, so that the scheduler starts it again. */
+export const NEVER_BEGAN = {neverBegan: true}
+
 /** What the pass after `closeUnrunRequests` recovers at startup: `PENDING` records are that function's alone. */
 export const STARTUP_RECOVERY: RecoverStaleRunsOptions = {phases: new Set(['EXECUTING', 'ACKNOWLEDGED'])}
 
@@ -166,7 +177,7 @@ export async function closeUnrunRequests(deps: RecoverStaleRunsDeps, startedBefo
     return
   }
   /** Thread id to its unrun requests; `''` for those without a thread. */
-  const waiting = new Map<string, {readonly repo: string; readonly runId: string}[]>()
+  const waiting = new Map<string, {readonly repo: string; readonly runId: string; readonly scheduled: boolean}[]>()
   for (const binding of bindings.data) {
     const repo = `${binding.owner}/${binding.repo}`
     try {
@@ -183,7 +194,8 @@ export async function closeUnrunRequests(deps: RecoverStaleRunsDeps, startedBefo
       }
       for (const run of found.data) {
         if (run.phase !== 'PENDING' || Date.parse(run.started_at) >= startedBefore.getTime()) continue
-        waiting.set(run.thread_id, [...(waiting.get(run.thread_id) ?? []), {repo, runId: run.run_id}])
+        const unrun = {repo, runId: run.run_id, scheduled: typeof run.details.scheduleId === 'string'}
+        waiting.set(run.thread_id, [...(waiting.get(run.thread_id) ?? []), unrun])
       }
     } catch (error: unknown) {
       logger.warn({repo, err: toErrorMessage(error)}, 'recovery: listing waiting requests failed — continuing')
@@ -195,18 +207,20 @@ export async function closeUnrunRequests(deps: RecoverStaleRunsDeps, startedBefo
     if (threadId !== '') {
       try {
         const thread = await resolveThread(threadId)
-        await thread?.send({content: UNRUN_NOTE, allowedMentions: {parse: []}})
+        const content = runs.some(run => run.scheduled) ? SCHEDULED_UNRUN_NOTE : UNRUN_NOTE
+        await thread?.send({content, allowedMentions: {parse: []}})
       } catch (error: unknown) {
         logger.warn({threadId, err: toErrorMessage(error)}, 'recovery: could not tell a waiting thread')
         if ((error instanceof DiscordAPIError && error.status < 500) === false) continue
       }
     }
-    for (const {repo, runId} of runs) {
+    for (const {repo, runId, scheduled} of runs) {
       try {
         const key = getRunKey(coordinationConfig, identity, repo, runId)
         const fresh = key.success ? await readFreshRun(coordinationConfig, key.data, logger) : null
         if (fresh?.state.phase !== 'PENDING') continue
-        await transitionRun(coordinationConfig, identity, repo, runId, 'FAILED', fresh.etag, coordLogger)
+        const options = scheduled ? {detailsPatch: NEVER_BEGAN} : undefined
+        await transitionRun(coordinationConfig, identity, repo, runId, 'FAILED', fresh.etag, coordLogger, options)
       } catch (error: unknown) {
         logger.warn(
           {repo, runId, err: toErrorMessage(error)},

@@ -482,6 +482,24 @@ export interface LaunchWorkRequest {
   readonly runId?: string
 
   /**
+   * The schedule this run is one of. Its record carries the id, and a full line refuses it before it gets a record, so
+   * that the schedule can try again.
+   */
+  readonly scheduleId?: string
+
+  /**
+   * Asked before a scheduled run takes the repo lock. `false`, for a refusal and for a check that got no
+   * answer alike, closes it as never begun.
+   */
+  readonly mayStillRun?: () => Promise<boolean>
+
+  /**
+   * Given the full answer of a run that succeeded, before the run is recorded as completed. A failure is logged and
+   * the run completes all the same.
+   */
+  readonly onAnswer?: (answer: string) => Promise<void>
+
+  /**
    * Optional thread factory called by the engine after `readyz` passes, before
    * lock acquisition.
    *

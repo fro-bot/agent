@@ -2,7 +2,7 @@ import type {Result} from '../shared/types.js'
 
 export type {ObjectStoreConfig} from '../shared/types.js'
 
-export type ContentType = 'artifacts' | 'bindings' | 'locks' | 'metadata' | 'runs' | 'sessions-v2'
+export type ContentType = 'artifacts' | 'bindings' | 'locks' | 'metadata' | 'runs' | 'schedules' | 'sessions-v2'
 
 /** The precondition a file upload must meet to land: `ifMatch` an ETag the stored object still has, or `ifNoneMatch: '*'` that no object exists. */
 export interface UploadCondition {

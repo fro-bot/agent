@@ -19,14 +19,14 @@
  * - No internal detail (error messages, IDs, paths) is ever posted to Discord.
  */
 
-import type {Guild, Message} from 'discord.js'
+import type {Guild, GuildMember, Message} from 'discord.js'
 
 import type {BindingsStore} from '../bindings/store.js'
 import type {RepoBinding} from '../bindings/types.js'
 import type {RunMentionDeps} from '../execute/run.js'
 import type {GatewayLogger} from './client.js'
 import {toErrorMessage} from '@fro-bot/runtime'
-import {PermissionFlagsBits} from 'discord.js'
+import {PermissionFlagsBits, RESTJSONErrorCodes} from 'discord.js'
 import {Effect} from 'effect'
 import {runMention} from '../execute/run.js'
 import {unlessAborted} from '../execute/session-store.js'
@@ -64,6 +64,35 @@ const mentionOrder = {}
 // Authorization gate
 // ---------------------------------------------------------------------------
 
+/** The configured trigger role, or guild-level `ManageChannels` (no channel overwrites — mirrors add-project.ts). */
+function holdsTriggerRole(member: GuildMember, triggerRoleId: string | null): boolean {
+  return triggerRoleId === null
+    ? member.permissions.has(PermissionFlagsBits.ManageChannels)
+    : member.roles.cache.has(triggerRoleId)
+}
+
+/**
+ * Whether `userId` may start tasks now, for work nobody is waiting on. The member is read from Discord, never from the
+ * cache, which can still hold a role that was taken away. `unknown` is a lookup that got no answer, not a refusal.
+ */
+export async function checkTriggerRole(
+  guild: Guild,
+  userId: string,
+  triggerRoleId: string | null,
+  logger: GatewayLogger,
+): Promise<'allowed' | 'not-allowed' | 'unknown'> {
+  try {
+    const member = await guild.members.fetch({user: userId, force: true})
+    return holdsTriggerRole(member, triggerRoleId) ? 'allowed' : 'not-allowed'
+  } catch (error: unknown) {
+    const code = typeof error === 'object' && error !== null && 'code' in error ? error.code : undefined
+    // Discord saying there is no such member is an answer.
+    if (code === RESTJSONErrorCodes.UnknownMember || code === RESTJSONErrorCodes.UnknownUser) return 'not-allowed'
+    logger.warn({err: toErrorMessage(error)}, 'mention: member permission resolution failed')
+    return 'unknown'
+  }
+}
+
 /**
  * Resolve whether the invoking user is authorized to trigger an execution.
  *
@@ -83,13 +112,7 @@ export async function userIsAuthorized(
     // REST call — works without the privileged GuildMembers intent.
     // Do NOT use guild.members.cache.get() — returns undefined without the intent.
     const member = await guild.members.fetch(userId)
-
-    if (triggerRoleId !== null) {
-      return member.roles.cache.has(triggerRoleId)
-    }
-
-    // Fallback: guild-level ManageChannels (no channel overwrites — mirrors add-project.ts).
-    return member.permissions.has(PermissionFlagsBits.ManageChannels)
+    return holdsTriggerRole(member, triggerRoleId)
   } catch (error) {
     // Fail closed: if we cannot resolve member permissions, deny.
     logger.warn({err: toErrorMessage(error)}, 'mention: member permission resolution failed — denying')

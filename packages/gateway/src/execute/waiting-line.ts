@@ -157,6 +157,8 @@ export async function closeDropped(
   deps: DropWaitingDeps,
   tasks: readonly RunTask[],
   notice: string | null,
+  /** Merged into each closed record's details. */
+  detailsPatch?: Readonly<Record<string, unknown>>,
 ): Promise<void> {
   const {coordinationConfig, identity, logger} = deps
   const threads = new Map<string, RunTask>()
@@ -174,6 +176,7 @@ export async function closeDropped(
         'CANCELLED',
         task.adoptionEtag,
         toRuntimeLogger(logger),
+        detailsPatch === undefined ? undefined : {detailsPatch},
       )
       if (closed.success) state = closed.data.state
       else logger.warn({runId: task.runId, err: closed.error.message}, 'waiting-line: record not closed')
