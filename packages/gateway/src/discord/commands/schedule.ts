@@ -85,7 +85,12 @@ const whenText = ({when, cron, timeZone}: Schedule): string =>
 export const titleText = (schedule: Schedule): string => `"${escapeMarkdown(scheduleTitle(schedule.task))}"`
 
 export function savedText(schedule: Schedule, now: number): string {
-  return `Saved the scheduled task ${titleText(schedule)}.\nWhen: ${whenText(schedule)}\nNext runs:\n${nextRunLines(schedule, now)}`
+  // Paused can happen to a schedule while its form is open.
+  const next =
+    schedule.state.status === 'paused'
+      ? 'It is paused: nothing runs until it is resumed.'
+      : `Next runs:\n${nextRunLines(schedule, now)}`
+  return `Saved the scheduled task ${titleText(schedule)}.\nWhen: ${whenText(schedule)}\n${next}`
 }
 
 const PAUSED_BECAUSE = {

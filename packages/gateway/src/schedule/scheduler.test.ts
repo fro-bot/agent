@@ -706,6 +706,172 @@ async function waiting() {
   return {...t, release}
 }
 
+const never = async (): Promise<never> => new Promise<never>(() => {})
+
+describe('something else happening meanwhile', () => {
+  it.each([
+    ['paused', {state: {status: 'paused', reason: 'operator'}} as const],
+    ['edited', {task: 'only close stale issues'}],
+  ])('does not start a run whose schedule was %s while it was being checked', async (_what, change) => {
+    // #given: the role lookup just before the start is held
+    const t = await setup()
+    await t.add()
+    const answer = t.fetchMember.getMockImplementation() as typeof t.fetchMember
+    let release = () => {}
+    const held = new Promise<void>(resolve => {
+      release = resolve
+    })
+    t.fetchMember.mockImplementationOnce(answer).mockImplementationOnce(async member => {
+      await held
+      return answer(member)
+    })
+    await t.scheduler.tick()
+    await vi.waitFor(() => expect(t.fetchMember).toHaveBeenCalledTimes(2))
+
+    // #when
+    await t.store.change('one', current => ({...current, ...change}))
+    release()
+    await vi.waitFor(() => expect(t.phases()).toEqual(['CANCELLED']))
+    await t.over(t.deps)
+
+    // #then
+    expect(t.turns).toEqual([])
+  })
+
+  it('settles and tells of a failed run once when run now is pressed twice', async () => {
+    // #given: a failed run that has not been settled
+    const t = await setup()
+    await t.add()
+    await t.scheduler.tick()
+    await t.started(1)
+    t.turns[0]?.fail()
+    await t.over(t.deps)
+
+    // #when
+    const both = await Promise.all([t.scheduler.runNow('one'), t.scheduler.runNow('one')])
+    await t.started(2)
+
+    // #then
+    expect(both.map(result => result.kind)).toEqual(['started', 'running'])
+    expect(t.notifications()).toHaveLength(1)
+    expect(t.threads()).toHaveLength(2)
+  })
+
+  it('says unavailable for run now when the schedule stays busy', async () => {
+    // #given: a tick's claim is never answered
+    const spy = shorten(10_000)
+    const t = await setup()
+    await t.add()
+    t.records.onBefore('conditionalPut', never)
+    const tick = vi.spyOn(t.records.adapter, 'conditionalPut')
+    // Never ends: its claim is not answered.
+    // eslint-disable-next-line no-void
+    void t.scheduler.tick()
+    await vi.waitFor(() => expect(tick).toHaveBeenCalled())
+
+    // #when
+    const result = await t.scheduler.runNow('one')
+
+    // #then
+    spy.mockRestore()
+    expect(result).toEqual({kind: 'unavailable'})
+  })
+
+  it('does not take a run for a failed one whose record was read before it was closed', async () => {
+    // #given: the run is being checked before its start, and its owner has just lost the role
+    const t = await setup()
+    await t.add()
+    const answer = t.fetchMember.getMockImplementation() as typeof t.fetchMember
+    let decide = () => {}
+    const deciding = new Promise<void>(resolve => {
+      decide = resolve
+    })
+    t.fetchMember.mockImplementationOnce(answer).mockImplementationOnce(async member => {
+      await deciding
+      return answer(member)
+    })
+    await t.scheduler.tick()
+    await vi.waitFor(() => expect(t.fetchMember).toHaveBeenCalledTimes(2))
+    t.member.hasRole = false
+    // A tick reads the record now, and gets the answer only after the run has been closed as never begun.
+    const read = t.runs.adapter.getObject as NonNullable<typeof t.runs.adapter.getObject>
+    let arrive = () => {}
+    const arriving = new Promise<void>(resolve => {
+      arrive = resolve
+    })
+    const stale = vi.spyOn(t.runs.adapter, 'getObject').mockImplementationOnce(async (...args) => {
+      const result = await read(...args)
+      await arriving
+      return result
+    })
+    const tick = t.scheduler.tick()
+    await vi.waitFor(() => expect(stale).toHaveBeenCalled())
+
+    // #when
+    decide()
+    await vi.waitFor(() => expect(t.phases()).toEqual(['CANCELLED']))
+    await t.over(t.deps)
+    arrive()
+    await tick
+    await t.scheduler.tick()
+
+    // #then: paused for the lost role, not saved as a failed run
+    expect(t.saved()).toMatchObject({state: {status: 'paused', reason: 'owner-not-allowed'}, claim: null, runs: []})
+    expect(t.notifications().map(message => message.content)).toEqual([
+      expect.stringContaining('Paused the scheduled task'),
+    ])
+  })
+
+  it('keeps the mark of a run whose claim is being written while a tick runs', async () => {
+    // #given: run now has not written its claim yet
+    const t = await setup()
+    await t.add({nextRunAt: START + DAY})
+    let release = () => {}
+    const held = new Promise<void>(resolve => {
+      release = resolve
+    })
+    let writing = false
+    t.records.onBefore('conditionalPut', async () => {
+      if (writing) return
+      writing = true
+      await held
+    })
+    const pressed = t.scheduler.runNow('one')
+    await vi.waitFor(() => expect(writing).toBe(true))
+
+    // #when
+    await t.scheduler.tick()
+    release()
+    await pressed
+    await t.started(1)
+    await t.scheduler.tick()
+
+    // #then: still this process's run, neither failed nor started again
+    expect(t.threads()).toHaveLength(1)
+    expect(t.saved()).toMatchObject({runs: []})
+    expect(t.saved().claim).not.toBeNull()
+  })
+
+  it('forgets a run whose claim is gone', async () => {
+    // #given: deleted while its run works
+    const t = await setup()
+    await t.add()
+    await t.scheduler.tick()
+    await t.started(1)
+    const claimed = t.store.get('one') as StoredSchedule
+    await t.store.delete(claimed)
+
+    // #when
+    await t.scheduler.tick()
+    // The same claim back again shows what is still remembered about it: nothing, so it is not this process's run.
+    await t.store.create(claimed.schedule)
+    await t.scheduler.tick()
+
+    // #then
+    expect(t.saved()).toMatchObject({claim: null, runs: [{outcome: 'failed'}]})
+  })
+})
+
 describe('a run that has to wait', () => {
   it.each([
     ['its owner lost the role', 'owner-not-allowed'],
@@ -913,8 +1079,6 @@ function shorten(limit: number) {
   const timeout = AbortSignal.timeout.bind(AbortSignal)
   return vi.spyOn(AbortSignal, 'timeout').mockImplementation(ms => timeout(ms === limit ? 100 : ms))
 }
-
-const never = async (): Promise<never> => new Promise<never>(() => {})
 
 describe('a read that never answers', () => {
   it('leaves the run due and starts the other schedules', async () => {
@@ -1375,7 +1539,7 @@ describe('run now', () => {
     await t.started(1)
 
     // #then
-    expect(results.map(result => result.kind).sort()).toEqual(['started', 'unavailable'])
+    expect(results.map(result => result.kind).sort()).toEqual(['running', 'started'])
     expect(t.threads()).toHaveLength(1)
   })
 

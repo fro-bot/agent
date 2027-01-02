@@ -768,7 +768,7 @@ A pending question is held in memory. A gateway restart loses it along with the 
 
 ## Scheduled tasks
 
-The gateway can run a task on a schedule, in a bound channel. `/fro-bot schedule new` opens a form for the task, when it runs and the time zone. `/fro-bot schedule list` shows the channel's schedules; picking one shows it in full, with buttons to run it now, pause or resume, edit and delete it. Whoever may start tasks by mention may do all of this. A channel can have 25 schedules. Used in a thread, both commands apply to the thread's channel.
+The gateway can run a task on a schedule, in a bound channel. `/fro-bot schedule new` opens a form for the task, when it runs and the time zone. `/fro-bot schedule list` shows the channel's schedules; picking one shows it in full, with buttons to run it now, pause or resume, edit and delete it. Whoever may start tasks by mention may do all of this. A channel can have 25 schedules; a new one whose save the store did not confirm holds a place until its form is sent again or the gateway restarts. Used in a thread, both commands apply to the thread's channel.
 
 For a daily report, give `daily 08:00`, your zone, and a task such as "Report what changed in the open pull requests since your last report, and tell me what needs my decision."
 
@@ -788,7 +788,7 @@ For a daily report, give `daily 08:00`, your zone, and a task such as "Report wh
 - A run that had begun when the gateway or the workspace restarted is not started again. It counts as failed.
 - A failed run is not retried. The next one runs at its time.
 - A schedule pauses itself when its owner may no longer start tasks, or its channel is no longer bound to the same repository. Whoever resumes it becomes the owner; in another repository the earlier runs are not carried over.
-- Run now does not move the planned times.
+- Run now does not move the planned times. Pressed twice, it starts one run.
 - Pausing or deleting a schedule lets a run that is working finish. One that is still waiting does not start.
 - After a start, due runs wait up to five minutes for the workspace.
 

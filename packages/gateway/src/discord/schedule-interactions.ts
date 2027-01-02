@@ -44,8 +44,11 @@ const UNCONFIRMED_COPY =
 /** Input that was not saved, so that it can be put back in the form. In memory only. */
 const refused = new Map<string, {readonly values: ScheduleForm; readonly formId: string; readonly until: number}>()
 
-/** Places taken in a channel by new schedules whose write has not ended. */
-const creating = new Map<string, number>()
+/**
+ * New schedules of a store that are being written, or whose write nobody knows the outcome of, as id to channel. Each
+ * holds one of its channel's places until it is known to be stored, or known not to be. A restart reads everything.
+ */
+const unsettled = new WeakMap<ScheduleStore, Map<string, string>>()
 
 /** `new:<id>` is the form of `schedule new`, `save:<id>` that of an edit. */
 const formTitle = (formId: string): string =>
@@ -121,6 +124,9 @@ export async function handleScheduleInteraction(
     const nextRunAt = nextTimes(cron, timeZone, now, 1)[0] ?? now
     const saved = {task, when: typed, cron, timeZone, savedBy: person, savedAt: now}
 
+    const places = unsettled.get(store) ?? new Map<string, string>()
+    unsettled.set(store, places)
+
     // A new schedule, unless an earlier send of its form made it: then these values are saved into it, as an edit.
     if (find(id) === null) {
       const binding = await deps.bindingsStore.getBindingByChannelId(channelId)
@@ -128,32 +134,43 @@ export async function handleScheduleInteraction(
       if (binding.data === null) {
         return refuse('No repo is bound to this channel. Use `/fro-bot add-project` first.', values)
       }
-      const take = (places: number): unknown => creating.set(channelId, (creating.get(channelId) ?? 0) + places)
-      if (store.listForChannel(channelId).length + (creating.get(channelId) ?? 0) >= SCHEDULES_PER_CHANNEL) {
+      const taken = new Set(store.listForChannel(channelId).map(record => record.schedule.id))
+      for (const [other, channel] of places) {
+        if (channel === channelId) taken.add(other)
+      }
+      // Sending the same form again does not count twice.
+      taken.delete(id)
+      if (taken.size >= SCHEDULES_PER_CHANNEL) {
         const why = `This channel has ${SCHEDULES_PER_CHANNEL} scheduled tasks, the most it can have. Delete one first.`
         return refuse(why, values)
       }
-      take(1)
-      const created = await store
-        .create({
-          ...saved,
-          schemaVersion: 1,
-          id,
-          channelId,
-          repository: {owner: binding.data.owner, repo: binding.data.repo},
-          owner: person,
-          state: {status: 'active'},
-          nextRunAt,
-          claim: null,
-          runs: [],
-          skippedAt: null,
-          lastAnswer: null,
-        })
-        .finally(() => take(-1))
-      if (created.success) return confirm(created.data.schedule)
+      places.set(id, channelId)
+      const created = await store.create({
+        ...saved,
+        schemaVersion: 1,
+        id,
+        channelId,
+        repository: {owner: binding.data.owner, repo: binding.data.repo},
+        owner: person,
+        state: {status: 'active'},
+        nextRunAt,
+        claim: null,
+        runs: [],
+        skippedAt: null,
+        lastAnswer: null,
+      })
+      if (created.success) {
+        places.delete(id)
+        return confirm(created.data.schedule)
+      }
       // The store may hold it from an earlier send, which the refused write has just read.
-      if (find(id) === null) return offerAgain(UNCONFIRMED_COPY, values)
+      if (find(id) === null) {
+        // Refused with nothing there: it is not stored. Any other failure leaves that unknown.
+        if (created.error.kind === 'refused') places.delete(id)
+        return offerAgain(UNCONFIRMED_COPY, values)
+      }
     }
+    places.delete(id)
 
     // Only a new time moves the next run, so that editing the task cannot swallow a run that is due.
     const changed = await store.change(id, current => ({

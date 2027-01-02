@@ -257,17 +257,60 @@ describe('/fro-bot schedule new', () => {
     expect(both.filter(sent => sent.content().includes('25 scheduled tasks'))).toHaveLength(1)
   })
 
-  it('gives a place back when the write fails', async () => {
-    // #given
+  it('keeps the place of a write that was not confirmed, until the same form settles it', async () => {
+    // #given: the 25th write is made, and the answer is an error
     for (let i = 0; i < 24; i += 1) await t.send()
-    t.objects.failNext('conditionalPut')
+    const write = t.objects.adapter.conditionalPut as NonNullable<typeof t.objects.adapter.conditionalPut>
+    vi.spyOn(t.objects.adapter, 'conditionalPut').mockImplementationOnce(async (...args) => {
+      await write(...args)
+      return err(new Error('socket hang up'))
+    })
+    const unconfirmed = await t.send()
 
-    // #when
-    await t.send()
-    await t.send()
+    // #when: another form
+    const other = await t.send()
 
     // #then
+    expect(other.content()).toContain('25 scheduled tasks')
+    expect(t.objects.objects.size).toBe(25)
+
+    // #when: the same form again
+    const reopened = await t.press({customId: unconfirmed.offered()[0]})
+    const again = await t.press({kind: 'modal', customId: reopened.modals[0]?.custom_id, fields: FORM})
+
+    // #then
+    expect(again.content()).toBe('Saved.')
     expect(t.all()).toHaveLength(25)
+    expect(t.objects.objects.size).toBe(25)
+  })
+
+  it('counts a form sent again only once while nothing is known about it', async () => {
+    // #given: the 25th write was not made, and nobody knows
+    for (let i = 0; i < 24; i += 1) await t.send()
+    t.objects.failNext('conditionalPut')
+    const unconfirmed = await t.send()
+
+    // #when
+    const reopened = await t.press({customId: unconfirmed.offered()[0]})
+    const again = await t.press({kind: 'modal', customId: reopened.modals[0]?.custom_id, fields: FORM})
+
+    // #then
+    expect(again.content()).toBe('Saved.')
+    expect(t.all()).toHaveLength(25)
+  })
+
+  it('says that a paused schedule is paused, and not when it would run', async () => {
+    // #given: paused while its edit form was open
+    await t.send()
+    const {id} = t.only()
+    await t.store.change(id, current => ({...current, state: {status: 'paused', reason: 'operator'}}))
+
+    // #when
+    const sent = await t.press({kind: 'modal', customId: `fb-sched:save:${id}`, fields: FORM})
+
+    // #then
+    expect(sent.posted[0]).toContain('It is paused: nothing runs until it is resumed.')
+    expect(sent.posted[0]).not.toContain('Next runs')
   })
 
   it('refuses the 26th schedule of a channel', async () => {

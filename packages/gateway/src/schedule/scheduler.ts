@@ -99,8 +99,11 @@ export function createScheduler(deps: SchedulerDeps): Scheduler {
   let timer: ReturnType<typeof setInterval> | undefined
   let stopped = false
   let ticking = false
-  /** Schedules whose step has not ended, so that a tick that gave up on one never has two working on it. */
-  const stepping = new Set<string>()
+  /**
+   * The one operation under way on each schedule: a tick's step or a run now. Never two, so that a run cannot be
+   * settled, told of, paused or launched twice, also when a tick has given up waiting for a step.
+   */
+  const busy = new Map<string, Promise<unknown>>()
   let loaded = false
   let loadAfter = 0
   let loadRetry = SCHEDULER_INTERVAL_MS
@@ -198,12 +201,13 @@ export function createScheduler(deps: SchedulerDeps): Scheduler {
    * not running, whether or not its record can be closed. The repo lock keeps the next run from starting too early.
    */
   async function settle(stored: StoredSchedule, claim: Claim): Promise<StoredSchedule | null> {
+    // Read before the record: a run that ends while the record is on its way must not be judged by the older record.
+    const launch = launches.get(claim.runId)
     const record = await readRun(stored.schedule, claim.runId)
     if (record === null) return null
     const {phase} = record
     if (isEnded(phase)) return recordOutcome(stored, claim, phase, record)
 
-    const launch = launches.get(claim.runId)
     const over = (launch === 'failed' && phase !== 'began') || (launch === 'ended' && phase === 'waiting')
     if (over || (launch === undefined && phase === 'began')) {
       const threadId = record.threadId ?? threads.get(claim.runId) ?? null
@@ -393,13 +397,20 @@ export function createScheduler(deps: SchedulerDeps): Scheduler {
         const needsOwner = agentText.includes(`<@${owner.id}>`) || agentText.includes(`<@!${owner.id}>`)
         await saveAnswer(id, runId, {answer, needsOwner})
       }
-      // For a run that waited: still the same task for the same person, the role read again, and the binding it was
-      // launched with. Otherwise it is closed as never begun, and starts again with what the schedule says then.
-      const mayStillRun = async (): Promise<boolean> => {
+      // The schedule, while it still wants this run: the same task, for the same person.
+      const unchanged = (): Schedule | null => {
         const current = store.get(id)?.schedule
-        if (current?.claim?.runId !== runId || current.state.status !== 'active') return false
-        if (current.task !== task || current.owner.id !== owner.id) return false
-        return (await admissible({...current, repository: schedule.repository})).kind === 'allowed'
+        if (current?.claim?.runId !== runId || current.state.status !== 'active') return null
+        return current.task === task && current.owner.id === owner.id ? current : null
+      }
+      // Asked before the run takes the lock: unchanged, the role read again, and the binding it was launched with.
+      // Otherwise it is closed as never begun, and starts again with what the schedule says then.
+      const mayStillRun = async (): Promise<boolean> => {
+        const current = unchanged()
+        if (current === null) return false
+        const {kind} = await admissible({...current, repository: schedule.repository})
+        // Looked at again: the schedule can be changed while the lookups are on their way.
+        return kind === 'allowed' && unchanged() !== null
       }
       const admission = await launchWork({...request, scheduleId: id, onAnswer, mayStillRun}, run)
       if (admission.accepted) {
@@ -497,26 +508,40 @@ export function createScheduler(deps: SchedulerDeps): Scheduler {
     }
   }
 
+  /** The caller has seen that nothing else is under way on the schedule. */
+  async function alone<T>(id: string, work: () => Promise<T>): Promise<T> {
+    const running = work()
+    busy.set(
+      id,
+      running.catch(() => undefined),
+    )
+    try {
+      return await running
+    } finally {
+      busy.delete(id)
+    }
+  }
+
   async function tick(): Promise<void> {
     if (ticking || stopped) return
     ticking = true
     try {
       if (!(await load()) || !(await workspaceReady())) return
-      // An answer is kept for a claimed run; the claim of a deleted schedule is gone, and nobody will settle it.
-      const claimed = new Set(store.list().map(({schedule}) => schedule.claim?.runId))
-      for (const runId of answers.keys()) {
-        if (!claimed.has(runId)) answers.delete(runId)
+      // Nobody will settle a run whose claim is gone, as after a delete. Not while a schedule is being worked on: its
+      // claim may be on the way.
+      if (busy.size === 0) {
+        const claimed = new Set(store.list().map(({schedule}) => schedule.claim?.runId))
+        for (const runId of [...launches.keys(), ...threads.keys(), ...answers.keys()]) {
+          if (!claimed.has(runId)) forget(runId)
+        }
       }
       for (const {schedule} of store.list()) {
         if (stopped) return
         const {id} = schedule
-        if (stepping.has(id)) continue
-        stepping.add(id)
-        const work = step(id)
-          .catch((error: unknown) => {
-            logger.error({scheduleId: id, err: toErrorMessage(error)}, 'schedules: tick failed for one')
-          })
-          .finally(() => stepping.delete(id))
+        if (busy.has(id)) continue
+        const work = alone(id, async () => step(id)).catch((error: unknown) => {
+          logger.error({scheduleId: id, err: toErrorMessage(error)}, 'schedules: tick failed for one')
+        })
         await unlessAborted(work, AbortSignal.timeout(TICK_WAIT_MS))
       }
     } catch (error: unknown) {
@@ -527,6 +552,15 @@ export function createScheduler(deps: SchedulerDeps): Scheduler {
   }
 
   async function runNow(scheduleId: string): Promise<RunNowResult> {
+    const limit = AbortSignal.timeout(CHECK_LIMIT_MS)
+    for (let other = busy.get(scheduleId); other !== undefined; other = busy.get(scheduleId)) {
+      await unlessAborted(other, limit)
+      if (limit.aborted) return {kind: 'unavailable'}
+    }
+    return alone(scheduleId, async () => pressed(scheduleId))
+  }
+
+  async function pressed(scheduleId: string): Promise<RunNowResult> {
     let stored = store.get(scheduleId)
     if (stored === null) return {kind: 'gone'}
     const {claim} = stored.schedule
