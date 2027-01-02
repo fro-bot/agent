@@ -1864,6 +1864,12 @@ describe('example workflow concurrency', () => {
     expect(cancels(rerun)).toBe(false)
   })
 
+  it('keeps a re-run of a mention in its thread group', () => {
+    const rerun = {name: 'issue_comment', payload: {action: 'created', issue: {number: 7}}, runAttempt: '2'}
+
+    expect(groupFor(rerun)).toBe('fro-bot-7')
+  })
+
   // A run is cancelled only by a newer run of its own group that cancels. A push is the one run that cancels, so its
   // group must hold no other kind of run.
   it.each<[string, ConcurrencyEvent, string]>([
