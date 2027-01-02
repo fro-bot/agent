@@ -68,8 +68,13 @@
 #      - Docker:   build/pull any required service containers
 #
 # 3. CONCURRENCY
-#    The default group scopes to issue/PR/discussion number so parallel
-#    runs don't collide. Adjust if you want stricter or looser grouping.
+#    Mentions and issue events are grouped by issue/PR/discussion number so
+#    parallel runs don't collide, and nothing cancels them. pull_request
+#    reviews have their own group per pull request: a new commit cancels the
+#    outdated review, which would otherwise finish and then be refused because
+#    the head moved. A mention and a review of one pull request can therefore
+#    run at the same time. With `s3-backup`, add the job-level concurrency
+#    block from the README so one waits instead of being declined.
 #
 # 4. TIMEOUT
 #    The Action's `timeout` input (default 1800000ms / 30 minutes) governs
@@ -282,16 +287,23 @@ permissions:
 
 concurrency:
   # Scheduled and manual runs share one group so overlapping runs cannot both
-  # create today's report. Other triggers keep their per-thread groups.
+  # create today's report. pull_request reviews have their own group per pull
+  # request, apart from the thread groups that every other trigger keeps.
   group: >-
     fro-bot-${{
       (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && 'maintenance' ||
+      (github.event_name == 'pull_request' && format('review-{0}', github.event.pull_request.number)) ||
       github.event.issue.number ||
       github.event.pull_request.number ||
       github.event.discussion.number ||
       github.run_id
     }}
-  cancel-in-progress: false
+  # Only a new commit (`synchronize`) cancels, and only a review. The other
+  # pull_request actions name the commit a running review already covers, so they
+  # wait and the action's dedup window skips them. A re-run never cancels. If you
+  # add `queue: max`, note that GitHub rejects it together with cancelling.
+  cancel-in-progress: >-
+    ${{ github.event_name == 'pull_request' && github.event.action == 'synchronize' && github.run_attempt == '1' }}
 
 env:
   # CUSTOMIZE: Tailor these prompts to your project's conventions and tech stack.
