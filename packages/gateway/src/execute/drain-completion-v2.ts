@@ -101,6 +101,8 @@ export interface DrainCompletionV2Options {
   readonly onAdmitted: () => void
   /** Called with the code of every declined admission attempt, so the run can show why it has not finished. */
   readonly onNotAdmitted?: (code: DrainRejectCode) => void
+  /** Called on every interval of the drain, whether or not it can validate. */
+  readonly onTick?: () => void
   readonly validationIntervalMs?: number
   readonly requestTimeoutMs?: number
 }
@@ -128,6 +130,8 @@ export interface DrainCompletionV2 {
   readonly noteInboxDelivered: (inboxId: string) => void
   /** The root's execution succeeded: stamps the current revision, unless a notice is still queued. */
   readonly noteRootIdle: () => void
+  /** The revision the root's current idle evidence was stamped with; `null` while a turn is running or owed. */
+  readonly idleGeneration: () => number | null
   /** The run entered drain: validation passes may now run, retried on the interval. */
   readonly beginDrain: () => void
   /** Ask for a validation pass. Never completes anything itself; coalesced to one in flight. */
@@ -149,6 +153,7 @@ export function createDrainCompletionV2(options: DrainCompletionV2Options): Drai
     logger,
     onAdmitted,
     onNotAdmitted,
+    onTick,
     directoryGate,
     directorySpacingMs = DIRECTORY_QUIESCENCE_MIN_SPACING_MS,
     validationIntervalMs = DRAIN_VALIDATION_INTERVAL_MS,
@@ -368,7 +373,10 @@ export function createDrainCompletionV2(options: DrainCompletionV2Options): Drai
   function beginDrain(): void {
     if (closed || draining) return
     draining = true
-    retryTimer = setInterval(requestValidation, validationIntervalMs)
+    retryTimer = setInterval(() => {
+      requestValidation()
+      onTick?.()
+    }, validationIntervalMs)
   }
 
   function dispose(): void {
@@ -385,6 +393,7 @@ export function createDrainCompletionV2(options: DrainCompletionV2Options): Drai
     noteShellNotice,
     noteInboxDelivered,
     noteRootIdle,
+    idleGeneration: () => idleRevision,
     beginDrain,
     requestValidation,
     dispose,

@@ -17,8 +17,8 @@
  *
  * "Executing" is ACKNOWLEDGED or EXECUTING in the run's record. PENDING is queued work and is never targeted
  * (`/fro-bot clear-queue` owns that); a run is marked live slightly before its ACKNOWLEDGED write commits, so the
- * phase filter, not set membership, is what keeps a still-PENDING record out. Dashboard-launched runs (`surface:
- * 'web'`) are unreachable: they share the bound channel's id and line, and the surface check excludes them.
+ * phase filter, not set membership, is what keeps a still-PENDING record out. A dashboard-launched run is a turn in
+ * the channel's thread like any other, and is cancelled the same way.
  *
  * The capped scan is consulted only to choose the refusal copy in a thread when no live run matches (finished vs
  * not a run thread vs another channel). A scan that fails by THROWING is `lookup-failed`; one that fails by returning
@@ -77,7 +77,7 @@ function pickOne(candidates: readonly RunState[], repo: string, none: CancelRefu
 
 /** Why a thread with no matching live run cannot be cancelled, from the (capped) run scan. */
 function refusalForThread(scan: readonly RunState[], threadId: string, parentId: string): CancelRefusal {
-  const threadRuns = scan.filter(run => run.surface === 'discord' && run.thread_id === threadId)
+  const threadRuns = scan.filter(run => run.thread_id === threadId)
   if (threadRuns.length === 0) return 'not-a-run-thread'
   const ownRuns = threadRuns.filter(run => admittedFrom(run) === parentId)
   if (ownRuns.length === 0) return 'other-channel'
@@ -132,11 +132,8 @@ export async function resolveCancelTarget(input: CancelTargetInput, deps: Cancel
   if (bindingResult.data === null) return refuse('unbound-channel')
 
   const repo = `${bindingResult.data.owner}/${bindingResult.data.repo}`
-  const liveStates = await readLiveRuns(repo, deps)
-  if (liveStates === undefined) return refuse('lookup-failed')
-
-  // Discord-surface runs only: a dashboard-launched run is never reachable from here.
-  const live = liveStates.filter(run => run.surface === 'discord')
+  const live = await readLiveRuns(repo, deps)
+  if (live === undefined) return refuse('lookup-failed')
 
   if (input.parentId !== null) {
     return resolveInThread(live, input.channelId, input.parentId, repo, deps)

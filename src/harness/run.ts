@@ -864,21 +864,15 @@ async function runWithTrace(trace: RunTrace, startTime: number, bootstrapLogger:
         unknownCount: drainResult.unknownCount,
       })
     }
-    // Carries forward the overflow-recovery boundary's own unresolved ownership facts too
-    // (see ExecutePhaseResult.recoveryBoundaryUnresolved) -- the top-level drain above only
-    // ever observes the recovery session's own ledger, never the overflowed session's.
-    //
     // A drain that expired is incomplete whether or not the stop after it confirmed the directory quiet: the response
     // was produced while owned work was still running, so it may describe work that was then cut off.
-    ownershipUnresolved =
-      drainResult.unknownCount > 0 || execution.recoveryBoundaryUnresolved === true || drainResult.expired
+    ownershipUnresolved = drainResult.unknownCount > 0 || drainResult.expired
 
     // `true` when this invocation already knows, before publication, that its own execution
     // was not fully observed -- computed from exactly the two facts above, both genuinely
     // known at this point: `observationGap` (the event stream that watched execution closed
     // without an intentional shutdown or terminal signal) and `ownershipUnresolved` (drain
-    // ended with unsettled or unconfirmed background-dispatch ownership, including an
-    // unresolved context-overflow recovery boundary). Deliberately excludes the two teardown
+    // ended with unsettled or unconfirmed background-dispatch ownership). Deliberately excludes the two teardown
     // facts `InvocationVerificationFacts` also tracks -- server quiescence and coordination-
     // lease continuity: those are not knowable until `runCleanup` returns, which happens
     // after publication, so folding them in here would gate an irreversible write against a

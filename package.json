@@ -64,7 +64,7 @@
     "source-map-js": ">=1.2.2 <2.0.0",
     "tar": ">=7.5.21",
     "undici": ">=8.12.2",
-    "vite": "8.4.5",
+    "vite": "8.4.6",
     "yaml": ">=2.8.3"
   },
   "dependencies": {
@@ -87,7 +87,7 @@
     "@semantic-release/exec": "7.1.0",
     "@semantic-release/git": "11.0.1",
     "@types/node": "24.19.5",
-    "@vitest/eslint-plugin": "1.6.28",
+    "@vitest/eslint-plugin": "1.6.30",
     "conventional-changelog-conventionalcommits": "10.4.3",
     "eslint": "10.17.0",
     "eslint-config-prettier": "10.2.0",
@@ -98,7 +98,7 @@
     "read-package-up": "12.0.0",
     "semantic-release": "25.0.9",
     "simple-git-hooks": "2.14.0",
-    "tsdown": "0.23.11",
+    "tsdown": "0.23.13",
     "typescript": "6.0.3",
     "vitest": "5.1.2"
   },

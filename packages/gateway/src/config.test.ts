@@ -87,6 +87,8 @@ beforeEach(() => {
     'GATEWAY_STATUS_MODE_FILE',
     'GATEWAY_PERSONA',
     'GATEWAY_PERSONA_FILE',
+    'FRO_BOT_PAT',
+    'FRO_BOT_PAT_FILE',
     'GATEWAY_OPERATOR_BIND_HOST',
     'GATEWAY_OPERATOR_BIND_PORT',
     'GATEWAY_OPERATOR_PUBLIC_ORIGIN',
@@ -3907,7 +3909,7 @@ describe('operatorPush config', () => {
     const {OPERATOR_CONTRACT_VERSION} = await import('./operator-contract/index.js')
 
     // #when / #then
-    expect(OPERATOR_CONTRACT_VERSION).toBe('1.16.0')
+    expect(OPERATOR_CONTRACT_VERSION).toBe('1.17.0')
   })
 })
 
@@ -4000,5 +4002,27 @@ describe('loadGatewayConfig — blank _FILE never falls through to env for secur
 
     // #then
     expect(config.objectStore.credentials).toBeUndefined()
+  })
+})
+
+describe('loadGatewayConfig — FRO_BOT_PAT', () => {
+  it.each([
+    ['unset', undefined, null],
+    ['an empty file', '', null],
+    ['a file', 'ghp_configFIXTURE\n', 'ghp_configFIXTURE'],
+  ])('reads the GitHub token from %s', (_name, contents, expected) => {
+    // #given
+    setRequiredEnv()
+    if (contents !== undefined) {
+      const file = join(tmpDir, 'fro-bot-pat')
+      writeFileSync(file, contents, {mode: 0o600})
+      process.env.FRO_BOT_PAT_FILE = file
+    }
+
+    // #when
+    const config = loadGatewayConfig()
+
+    // #then
+    expect(config.githubToken).toBe(expected)
   })
 })

@@ -514,6 +514,13 @@ export type DeleteBackupResult =
     }
   | {readonly kind: 'failed'}
 
+/** The GitHub account a run's `gh` and `git` act as. The token is a secret: never log it or echo it. */
+export interface GithubLogin {
+  readonly token: string
+  readonly login: string
+  readonly id: number
+}
+
 /** POST /opencode/start body: start the OpenCode server of one run on one repository's checkout. */
 export interface StartRunRequest {
   readonly owner: string
@@ -521,6 +528,8 @@ export interface StartRunRequest {
   readonly runId: string
   /** A database was uploaded for this run: without it, do not start. */
   readonly database?: true
+  /** Log this run's `gh` and `git` in. Without it the run has no GitHub credential. */
+  readonly github?: GithubLogin
 }
 
 /** Why a stopped run has no database to download. */

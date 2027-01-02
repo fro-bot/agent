@@ -29,7 +29,7 @@ import {
 import * as reactionsModule from '../discord/reactions.js'
 import {OWNERSHIP_RELEASE_BUDGET_MS} from './lock-release.js'
 import * as runCoreModule from './run-core-shared.js'
-import {formatTimeoutDuration} from './run.js'
+import {formatTimeoutDuration} from './provider-failure-v2.js'
 /* eslint-enable perfectionist/sort-imports */
 
 // ---------------------------------------------------------------------------
@@ -1819,11 +1819,8 @@ describe('launchWork — in-memory sink tests', () => {
 
     // #then — task enqueued (FIFO gate)
     expect(queue.enqueue).toHaveBeenCalledOnce()
-    // #and — the disposition did not consult tryAcquire (pending work has priority): it is asked only once the task
-    // is queued, to start the oldest one if the channel has no run
-    expect(vi.mocked(queue.enqueue).mock.invocationCallOrder[0]).toBeLessThan(
-      tryAcquireFn.mock.invocationCallOrder[0] as number,
-    )
+    // #and — nothing asks for a slot: pending work has priority, and the queue names no channel waiting for one
+    expect(tryAcquireFn).not.toHaveBeenCalled()
   })
 
   // ── No Discord dependency ──────────────────────────────────────────────────
@@ -1960,6 +1957,9 @@ describe('threadFactory timeout path', () => {
     // #and the thread that arrives afterwards starts nothing
     late.resolve({ok: true, threadId: 'late-thread'})
     await vi.advanceTimersByTimeAsync(100)
+    expect(first._replySink._sends.at(-1)).toMatchObject({
+      content: expect.stringContaining('didn’t start this request') as unknown,
+    })
     expect(mockRunOpenCodeCoreV2).toHaveBeenCalledOnce()
     expect(mockRuntime.createRun).toHaveBeenCalledTimes(2)
   })

@@ -4353,7 +4353,7 @@ describe('waiting refresh — live status and replay', () => {
     harness.manager.shutdown()
   })
 
-  it('scopes a Discord run by its thread and a web run by its run id', async () => {
+  it('scopes a gateway run by its thread and a github run by its run id', async () => {
     // #given a Discord run in thread T and a github run, each observed
     const harness = makeWaitingHarness()
     const discord = collectFrames(harness.manager, 'run-d')
@@ -5099,6 +5099,29 @@ describe('waiting refresh — binding store unavailable', () => {
         // #then no running replay exists for the finished run
         const reconnect = collectFrames(harness.manager, 'run-A')
         await drain()
+        expect(reconnect.frames.map(frame => frame.type)).toEqual(['reset'])
+
+        harness.manager.shutdown()
+      },
+    )
+
+    it.each(['unavailable', 'denied', 'throws'] as const)(
+      'keeps no output or status of a run after a %s terminal projection',
+      async terminal => {
+        // #given a running run with a finished turn's output, whose terminal projection does not succeed
+        const held = makeHeldExecuting(terminal)
+        const harness = makeWaitingHarness({projectBase: held.projectBase})
+        const executingState = makeRunState({run_id: 'run-A', surface: 'discord'})
+        held.resolveExecuting(executingState)
+        await observeAndDrain(harness.manager, executingState)
+        harness.manager.observeOutput('run-A', 'the answer', {final: true})
+
+        // #when
+        await harness.manager.observe(makeRunState({run_id: 'run-A', surface: 'discord', phase: 'COMPLETED'}))
+        const reconnect = collectFrames(harness.manager, 'run-A')
+        await drain()
+
+        // #then
         expect(reconnect.frames.map(frame => frame.type)).toEqual(['reset'])
 
         harness.manager.shutdown()

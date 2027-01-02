@@ -652,6 +652,29 @@ describe('createPermissionCoordinator — run-local grants', () => {
     expect(JSON.stringify(vi.mocked(run.logger.info).mock.calls)).not.toContain('rm -rf /tmp/b')
   })
 
+  it('answers a later matching ask without asking, however long it is', async () => {
+    // #given the operator picked Always on a short `rm`
+    const run = makeRun()
+    await operatorAlways(run)
+    const command = `rm -rf /tmp/${'x'.repeat(2_000)}`
+
+    // #when a long one asks in the same run
+    const result = await run.coordinator.onPermissionAsked(
+      makeRequest({
+        requestID: 'per_2',
+        sessionID: 'ses_root',
+        ...RM_ASK,
+        patterns: [command],
+        command,
+        title: `Run command: ${command}`,
+      }),
+    )
+
+    // #then
+    expect(result).toBe('once')
+    expect(run.onPending).not.toHaveBeenCalled()
+  })
+
   it('covers a session the run owns through adoption (an owned child)', async () => {
     const run = makeRun()
     await operatorAlways(run)

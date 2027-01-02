@@ -25,7 +25,6 @@ import {createExecAdapter} from '../../services/setup/adapters.js'
 import {toErrorMessage} from '../../shared/errors.js'
 import {NOOP_SPAN, withSpan} from '../../shared/lifecycle-tracer.js'
 import {createLogger} from '../../shared/logger.js'
-import {htmlParagraph, htmlText} from '../../shared/summary-html.js'
 import {setActionOutputs, setDeliveryKindOutput, setUsageOutputs} from '../config/outputs.js'
 import {AGENT_ERROR_CHECK_RESULT, runDeliveryCheck} from './delivery-check.js'
 
@@ -355,11 +354,6 @@ export async function runFinalizeWithResult(
       }
     }
     setDeliveryKindOutput(deliveryKind)
-    if (execution.overflowRecovery?.recovered === true) {
-      core.summary.addRaw(
-        `${htmlParagraph(htmlText(`Recovered from context overflow (fresh review session; archived ${execution.overflowRecovery.archivedSessionId})`))}\n`,
-      )
-    }
     await writeJobSummary({...baseSummaryOptions, deliveryKind}, logger, execution.ownershipLedger)
     if (bootstrap.delivery === 'model-gh' && traceRoot != null && traceRoot !== NOOP_SPAN) {
       // Report-only: whatever this finds, the exit code and the outcome are the caller's.

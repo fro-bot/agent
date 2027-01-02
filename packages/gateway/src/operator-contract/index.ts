@@ -116,6 +116,15 @@ export type {
 export {toOperatorFailureKind, toOperatorRunStatus} from './run-status.js'
 export type {RunSummary, RunSummaryStatus} from './run-summary.js'
 export {toRunSummary} from './run-summary.js'
+export {OPERATOR_DISCORD_UNAVAILABLE, OPERATOR_THREAD_CLOSED} from './threads.js'
+export type {
+  OperatorLaunchRequest,
+  OperatorLaunchResponse,
+  OperatorThreadListResponse,
+  OperatorThreadMessage,
+  OperatorThreadMessagesResponse,
+  OperatorThreadSummary,
+} from './threads.js'
 export {OPERATOR_CONTRACT_VERSION} from './version.js'
 export type {OperatorWaitReason} from './wait-reason.js'
 export {isOperatorWaitReason, OPERATOR_WAIT_REASONS, toOperatorWaitReason} from './wait-reason.js'

@@ -6,6 +6,8 @@
  * traversal, shell injection, and URL manipulation attacks.
  */
 
+import type {GithubLogin} from './types.js'
+
 /** Allowlist pattern: GitHub owner/repo names. */
 const SAFE_SEGMENT_RE = /^[\w.-]+$/
 
@@ -61,4 +63,14 @@ export function validateTokenShape(raw: unknown): raw is string {
   // We keep this loose to avoid breaking on format changes, but we
   // do require the prefix as a basic sanity check.
   return raw.startsWith('ghs_') && raw.length >= 20
+}
+
+/** The `github` field of a start. Alphanumerics only, so nothing in it can reach beyond its own config value. */
+export function sanitizeGithubLogin(raw: unknown): GithubLogin | null {
+  if (typeof raw !== 'object' || raw === null) return null
+  const {token, login, id} = raw as Record<string, unknown>
+  if (typeof token !== 'string' || /^\w{1,255}$/.test(token) === false) return null
+  if (typeof login !== 'string' || /^[\w-]{1,100}(?:\[bot\])?$/.test(login) === false) return null
+  if (typeof id !== 'number' || Number.isSafeInteger(id) === false || id <= 0) return null
+  return {token, login, id}
 }

@@ -168,7 +168,7 @@ describe('toRunSummary — closed-DTO key set', () => {
     // #then the output has exactly the 4 declared keys
     assert(result !== null, 'expected a non-null summary')
     const keys = new Set(Object.keys(result))
-    expect(keys).toEqual(new Set(['runId', 'repo', 'status', 'createdAt']))
+    expect(keys).toEqual(new Set(['runId', 'repo', 'threadId', 'status', 'createdAt']))
   })
 
   it('output has exactly 5 keys (runId, repo, status, createdAt, updatedAt) when updatedAt is present', () => {
@@ -181,7 +181,7 @@ describe('toRunSummary — closed-DTO key set', () => {
     // #then the output has exactly the 5 declared keys
     assert(result !== null, 'expected a non-null summary')
     const keys = new Set(Object.keys(result))
-    expect(keys).toEqual(new Set(['runId', 'repo', 'status', 'createdAt', 'updatedAt']))
+    expect(keys).toEqual(new Set(['runId', 'repo', 'threadId', 'status', 'createdAt', 'updatedAt']))
   })
 
   it('output has exactly 6 keys (runId, repo, status, createdAt, updatedAt, failureKind) for a FAILED run with both a valid heartbeat and details.failureKind', () => {
@@ -198,9 +198,14 @@ describe('toRunSummary — closed-DTO key set', () => {
     // #then both optional fields are present, and no extra keys leak in
     assert(result !== null, 'expected a non-null summary')
     const keys = new Set(Object.keys(result))
-    expect(keys).toEqual(new Set(['runId', 'repo', 'status', 'createdAt', 'updatedAt', 'failureKind']))
+    expect(keys).toEqual(new Set(['runId', 'repo', 'threadId', 'status', 'createdAt', 'updatedAt', 'failureKind']))
     expect(result.updatedAt).toBe('2024-06-15T10:30:00.000Z')
     expect(result.failureKind).toBe('session-error')
+  })
+
+  it('carries the thread id, and leaves it out for a record that has none', () => {
+    expect(toRunSummary(makeRunState(), BINDING_A)?.threadId).toBe('thread-internal-001')
+    expect(toRunSummary(makeRunState({thread_id: ''}), BINDING_A)).not.toHaveProperty('threadId')
   })
 
   it('output has no entityRef, surface, phase, stale, thread_id, holder_id, or details keys', () => {
@@ -233,7 +238,7 @@ describe('toRunSummary — closed-DTO key set', () => {
     // #then failureKind is present, updatedAt is absent
     assert(result !== null, 'expected a non-null summary')
     const keys = new Set(Object.keys(result))
-    expect(keys).toEqual(new Set(['runId', 'repo', 'status', 'createdAt', 'failureKind']))
+    expect(keys).toEqual(new Set(['runId', 'repo', 'threadId', 'status', 'createdAt', 'failureKind']))
     expect(result.failureKind).toBe('session-error')
   })
 
@@ -247,7 +252,7 @@ describe('toRunSummary — closed-DTO key set', () => {
     // #then failureKind is absent — population is gated on FAILED phase
     assert(result !== null, 'expected a non-null summary')
     const keys = new Set(Object.keys(result))
-    expect(keys).toEqual(new Set(['runId', 'repo', 'status', 'createdAt']))
+    expect(keys).toEqual(new Set(['runId', 'repo', 'threadId', 'status', 'createdAt']))
     expect(Object.prototype.hasOwnProperty.call(result, 'failureKind')).toBe(false)
   })
 
@@ -528,9 +533,11 @@ describe('toRunSummary — providerFailureReason (1.12.0)', () => {
     // #then the summary does not carry a prompt yet, and only FAILED carries the reason
     assert(failed !== null && running !== null)
     expect(Object.keys(failed).sort()).toEqual(
-      ['createdAt', 'failureKind', 'providerFailureReason', 'repo', 'runId', 'status', 'updatedAt'].sort(),
+      ['createdAt', 'failureKind', 'providerFailureReason', 'repo', 'runId', 'status', 'threadId', 'updatedAt'].sort(),
     )
-    expect(Object.keys(running).sort()).toEqual(['createdAt', 'repo', 'runId', 'status', 'updatedAt'].sort())
+    expect(Object.keys(running).sort()).toEqual(
+      ['createdAt', 'repo', 'runId', 'status', 'threadId', 'updatedAt'].sort(),
+    )
   })
 
   it('projects a 1.11-shaped FAILED record (no reason) without the field', () => {
@@ -618,6 +625,8 @@ describe('toRunSummary — prompt (1.12.0)', () => {
 
     // #then
     assert(result !== null)
-    expect(Object.keys(result).sort()).toEqual(['createdAt', 'prompt', 'repo', 'runId', 'status', 'updatedAt'].sort())
+    expect(Object.keys(result).sort()).toEqual(
+      ['createdAt', 'prompt', 'repo', 'runId', 'status', 'threadId', 'updatedAt'].sort(),
+    )
   })
 })

@@ -312,7 +312,7 @@ describe('the thread of a waiting mention', () => {
     // #then
     expect(waiting.message.startThread).toHaveBeenCalledOnce()
     expect(store.records().map(record => [record.phase, record.thread_id])).toContainEqual(['PENDING', waiting.id])
-    expect(said(waiting.thread.send)).toEqual(["Queued — I'll start this when the current task finishes."])
+    expect(said(waiting.thread.send)).toEqual(["Queued — I'll start this when it's its turn."])
     expect(waiting.message.reply).not.toHaveBeenCalled()
   })
 
@@ -722,6 +722,31 @@ describe('a request still being admitted when shutdown begins', () => {
     expect(phases(store)).toEqual(['CANCELLED'])
     expect(held.turns).toHaveLength(0)
     expect(deps.concurrency.activeCount()).toBe(0)
+  })
+
+  it('cancels a second request behind a busy channel rather than queueing it, and the first run keeps its slot', async () => {
+    // #given a run in the channel, and a second request whose record is being written
+    let shuttingDown = false
+    const {deps, store, mention, held} = await setup({isShuttingDown: () => shuttingDown})
+    const first = inThread('t-1', 'first')
+    start(mention(first.message))
+    await vi.waitFor(() => expect(held.turns).toHaveLength(1))
+    const release = holdRecord()
+    const second = inThread('t-2', 'second')
+    start(mention(second.message))
+    await vi.waitFor(() => expect(mockRuntime.createRun).toHaveBeenCalledTimes(2))
+
+    // #when
+    shuttingDown = true
+    release()
+    await vi.waitFor(() => expect(said(second.send)).toEqual([UNRUN_NOTE]))
+
+    // #then
+    expect(phases(store)).toContain('CANCELLED')
+    expect(phases(store)).not.toContain('PENDING')
+    expect(deps.queue.pendingCount(CHANNEL_ID)).toBe(0)
+    expect(deps.concurrency.activeCount()).toBe(1)
+    expect(held.turns).toHaveLength(1)
   })
 
   it('takes up nothing that arrives afterwards, so there is nothing to wait for', async () => {

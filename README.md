@@ -107,12 +107,14 @@ The agent supports seven event types:
 
 - **`issue_comment`** / **`pull_request_review_comment`** / **`discussion_comment`** — respond to `@fro-bot` mentions in comments and review or discussion threads.
 - **`issues`** — auto-triage on open; respond to `@fro-bot` on edit.
-- **`pull_request`** — AI code review on open, sync, reopen, ready-for-review, and review-requested (an AI review, not CI).
+- **`pull_request`** — AI code review on open, sync, reopen, ready-for-review, and review-requested (an AI review, not CI). A review of a commit that is no longer the head is refused, so the example workflow cancels it when a new commit arrives.
 - **`schedule`** / **`workflow_dispatch`** — run a supplied `prompt` on a cron schedule or manual dispatch.
 
 Comment and issue triggers are gated by author association — only `OWNER`, `MEMBER`, and `COLLABORATOR` are processed. On a pull request, an authorized `@fro-bot` mention can deliver a real PR review, including `APPROVE` where existing review guards allow it, when its response includes a verdict; GitHub reviews can satisfy branch protection. When no verdict is included, the mention posts a comment. Bot accounts are ignored to prevent loops, and fork pull requests are skipped. The full guard expressions, per-trigger behavior, and minimum permissions live in [`docs/examples/fro-bot.yaml`](docs/examples/fro-bot.yaml).
 
 Trusted same-repository, non-fork PR mentions on `issue_comment` from `OWNER`, `MEMBER`, or `COLLABORATOR` can broker a fix commit directly to the PR head branch. Brokered pushes are limited to allowlisted product, docs, and test paths; config, scripts, and CI files are excluded. Use `brokered-push-extra-paths` to opt into additional comma-separated relative path prefixes when a consumer repository keeps product code elsewhere. The default is empty. Protected surfaces remain hard-denied at parse and enforcement time; do not include secrets or execution surfaces such as CI, scripts, manifests, lockfiles, Dockerfiles, or `.git/`. Keep checkout `persist-credentials: false` as shown in the example.
+
+**Concurrency.** The example workflow puts `pull_request` reviews in their own group per pull request, apart from the groups for mentions, issues, schedules and dispatches. A new commit (`synchronize`) cancels the running and waiting review of the old one and never anything else. The other `pull_request` actions cancel no running work, but GitHub keeps only one waiting run per group, so a later one can replace a review that has not started. A re-run gets a group of its own: it cancels and replaces nothing, and a new commit does not cancel it. A re-run of a review can therefore overlap another review of the same commit, so wait for an active review of that commit to finish before re-running. If your workflow predates this, copy the `concurrency` block from [`docs/examples/fro-bot.yaml`](docs/examples/fro-bot.yaml). A cancelled run shows as `cancelled` on the old commit, which does not affect the new head's required check. With `isolate-agent: true` a cancelled run saves no session state. Without it, the post step saves the unfinished session to the Actions cache, where a later run can restore it. If you have a job under `if: always()` that reads outputs of the agent job, decide what it does when those are empty because the run was cancelled.
 
 **Credential limits.** On every trigger except `schedule`, `workflow_dispatch` and the events you list in `credential-events` the action keeps `github-token` out of the agent's environment and `gh` config. On every trigger except `schedule` and `workflow_dispatch` it posts the agent's reply itself, as a comment or a review depending on the event. Withholding alone isn't an OS boundary: on Linux runners the agent runs as the same user as the action and can read the token from the action's `/proc` environment. Set `isolate-agent: true` on a GitHub-hosted Linux runner, with a published `fro-bot/agent@<ref>`, to run the agent as a separate local user. It stays off by default because a workflow has to meet its requirements first. Then the agent can't read the action's environment, `$GITHUB_ENV`/`$GITHUB_OUTPUT`, private `RUNNER_TEMP` directories or the rest of the runner's home, and has no `sudo` or Docker socket. It can't read the provider key either: the key stays in a key proxy that the Action runs as a separate process, and the agent only holds a per-run placeholder that works on the proxy's loopback port. It still reads the server password, anything the trigger deliberately provisions (such as the `gh` config in provision mode, or a checkout that persisted credentials in `.git/config`), the checkout, and the network. It isn't a VM boundary. The agent runs in a read-only view of the filesystem: it can write only to the checkout, its response, session and `gh` config directories, its own home and a private temp directory, so it can't change `/usr/local/bin`, `/opt`, the tool cache or any other directory the job runs programs from afterwards. The agent's `PATH` is the runner's, so tools that earlier steps installed in the tool cache (`setup-node`, `setup-uv`) work for it; `bun` and `pnpm` work too: their install roots (`~/.bun/bin`, `~/.bun/install/global`, `~/setup-pnpm`) are readable and executable for it, and nothing else in the runner's home is, including bun's download cache (`~/.bun/install/cache`). The checkout stays writable, and the network is shared. The run fails before setup if `actions/checkout` persisted credentials in `.git/config`, so set `persist-credentials: false`. Without it, pass the agent job a token you'd accept it holding, and publish writes from a separate job when that matters. See [Withholding is not an OS boundary](docs/wiki/Setup%20and%20Configuration.md#withholding-is-not-an-os-boundary).
 
@@ -152,15 +154,20 @@ jobs:
             Perform daily repository maintenance and publish one report issue
             per UTC day, titled "Daily Fro Bot Report — YYYY-MM-DD (UTC)". The
             first line of the body is the marker
-            `<!-- fro-bot-daily-report-v1 -->`; identify reports by that marker.
-            List open issues (`gh api --paginate
-            'repos/{owner}/{repo}/issues?state=open&per_page=100'`) and look up
-            today's report by exact title in any state. If either lookup fails,
-            change nothing and report the failure. Edit today's report if it
-            exists, otherwise create it, with summary metrics, stale issues and
-            PRs, and recommended actions. Then close every other open report
-            with a comment linking today's. Create, edit, and close reports
-            only; do not label, assign, reopen, or comment on anything else.
+            `<!-- fro-bot-daily-report-v1 -->`. A report is an issue opened by
+            the `GITHUB_TOKEN` account (author `app/github-actions`), with
+            exactly that title format and the marker. Ignore the same title or
+            marker from any other author. Find
+            reports with `gh issue list --author 'github-actions[bot]' --state
+            all --limit 1000 --json number,title,state,createdAt,author`, then
+            check each title and author, and the marker with `gh issue view
+            <number> --json body`. If the lookup fails, change nothing and
+            report the failure. Edit today's report if it exists, otherwise
+            create it, with summary metrics, stale issues and PRs, and
+            recommended actions. Read it back, and only then close every other
+            open report with a comment linking today's. Create, edit, and
+            close reports only; do not label, assign, reopen, or comment on
+            anything else.
 ```
 
 ## Configuration
@@ -237,7 +244,7 @@ A few inputs most workflows touch:
 | `cost-usd` | USD cost of this invocation as a plain decimal, including delegated subagents. Empty when any contributing cost is unknown, never `0` for a missing one; `0` is what OpenCode reported |
 | `duration` | Run duration in milliseconds |
 
-The usage outputs cover this invocation only, not the session's earlier runs, and are read after background work settles. A figure is published only when it is complete: tokens and cost are empty when a subagent's usage, the server's list of this invocation's subagent sessions, the continued session's starting point, or an overflow restart's first attempt cannot be read within a 5 s budget, and `cost-usd` is also empty when any cost is unknown (`model` is kept). A failed run publishes what it can read after its work stopped. The run also logs one plain line, `fro-bot usage: model=… tokens-input=… tokens-output=… tokens-cache-read=… tokens-cache-write=… cost-usd=… scope=invocation` (find it with `gh run view --log | grep 'fro-bot usage:'`). Usage that was not read logs no line.
+The usage outputs cover this invocation only, not the session's earlier runs, and are read after background work settles. A figure is published only when it is complete: tokens and cost are empty when a subagent's usage, the server's list of this invocation's subagent sessions, or the continued session's starting point cannot be read within a 5 s budget, and `cost-usd` is also empty when any cost is unknown (`model` is kept). A failed run publishes what it can read after its work stopped. The run also logs one plain line, `fro-bot usage: model=… tokens-input=… tokens-output=… tokens-cache-read=… tokens-cache-write=… cost-usd=… scope=invocation` (find it with `gh run view --log | grep 'fro-bot usage:'`). Usage that was not read logs no line.
 
 `brokered-push-allowlist` is empty (`''`) when a run exits before finalize; treat empty or absent as “not resolved,” never as an empty allowlist. In `defaultPaths`, `*` means exactly one path segment (matching enforcement’s `[^/]+`), not unbounded depth for consumer glob libraries.
 
@@ -261,7 +268,7 @@ GitHub Actions cache is the default backend when S3 is disabled. Set `s3-backup:
     AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
 ```
 
-With `s3-backup` enabled, the Action coordinates writers through a lease on the session store, and a run that finds the lease held is declined (`agent: blocked`). If your workflow runs for several issues or pull requests at once, add a job-level `concurrency` block so those runs queue (FIFO, up to 100 pending) instead of being skipped. `cancel-in-progress` must stay `false` or unset when using `queue: max`.
+With `s3-backup` enabled, the Action coordinates writers through a lease on the session store, and a run that finds the lease held is declined (`agent: blocked`). If your workflow runs for several issues or pull requests at once, add a job-level `concurrency` block so those runs queue (FIFO, up to 100 pending) instead of being skipped. The same block keeps a mention and a review of one pull request from running at once. `cancel-in-progress` must stay `false` or unset when using `queue: max`.
 
 ```yaml
 jobs:

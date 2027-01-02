@@ -27,6 +27,7 @@ import {
   clearHeldClaims,
   filterAgentEnv,
   FRO_BOT_PLUGIN_ID,
+  ghCredentialHelperGitConfig,
   KEY_PROXY_MCP_PATH_PREFIX,
   modelProviderId,
   resolveSystematicSkillsDirsV2,
@@ -903,9 +904,8 @@ export async function startActionOpenCodeV2(
  *
  * `gh auth git-credential` answers git from the `gh` token in the run-scoped `GH_CONFIG_DIR` that setup gave the child (the
  * same token `gh pr create` uses), so nothing new is written to disk and `.git/config` is not involved. The helper is scoped
- * to the server's own host (`GITHUB_SERVER_URL`: github.com, or a GHES host). The empty value first drops any helper an outer
- * config named for that host, so `gh` is the only one asked. The isolated launch does the same in the sandbox user's global
- * gitconfig (`writeSandboxGitConfig`).
+ * to the server's own host (`GITHUB_SERVER_URL`: github.com, or a GHES host). The isolated launch does the same in the
+ * sandbox user's global gitconfig (`writeSandboxGitConfig`).
  */
 function provisionedGitConfig(
   options: StartActionOpenCodeV2Options,
@@ -919,11 +919,7 @@ function provisionedGitConfig(
     )
     return []
   }
-  const key = `credential.${origin}.helper`
-  return [
-    {key, value: ''},
-    {key, value: '!gh auth git-credential'},
-  ]
+  return ghCredentialHelperGitConfig(origin)
 }
 
 /**

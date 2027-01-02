@@ -46,8 +46,8 @@ export type RunSummaryStatus =
  * Operator-safe projection of a run's summary.
  *
  * Carries only the fields safe to expose to an operator web client.
- * Internal coordination fields (holder_id, thread_id, details, surface,
- * phase, entity_ref) are excluded by construction.
+ * Internal coordination fields (holder_id, details, surface, phase,
+ * entity_ref) are excluded by construction.
  *
  * updatedAt is optional — it is omitted when last_heartbeat is absent or
  * not a parseable ISO date string.
@@ -55,6 +55,8 @@ export type RunSummaryStatus =
 export interface RunSummary {
   readonly runId: string
   readonly repo: string
+  /** The Discord thread the run is a turn in (contract 1.17.0). Absent on records that have none. */
+  readonly threadId?: string
   readonly status: RunSummaryStatus
   readonly createdAt: string
   readonly updatedAt?: string
@@ -147,6 +149,7 @@ export function toRunSummary(
   const summary: RunSummary = {
     runId: runState.run_id,
     repo: `${binding.owner}/${binding.repo}`,
+    ...(runState.thread_id === '' ? {} : {threadId: runState.thread_id}),
     status,
     createdAt: runState.started_at,
     ...(hasValidHeartbeat ? {updatedAt: runState.last_heartbeat} : {}),

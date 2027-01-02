@@ -354,3 +354,37 @@ describe('provider failure reason — racing an operator cancel (real RunCoreErr
     abortRegistry.delete(RUN_ID)
   })
 })
+
+/** Every message a run that ended with `error` posted in its thread. */
+async function reply(error: unknown): Promise<string> {
+  const {runMention} = await import('./run.js')
+  setupHappyPath()
+  mockRunOpenCodeCoreV2.mockRejectedValue(error)
+  const message = makeMessage()
+  await runMention(message, makeBinding(), makeDeps())
+  return JSON.stringify(message._thread.send.mock.calls)
+}
+
+describe('what the thread is told about why a run ended', () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+  })
+
+  it('posts the quota reply the run ended with', async () => {
+    // #given
+    const error = new RunCoreError('session-error', 'x', 'provider quota exceeded', undefined, undefined, {
+      providerReply: 'QUOTA-REPLY',
+    })
+
+    // #then
+    expect(await reply(error)).toContain('QUOTA-REPLY')
+  })
+
+  it('names what a timed-out drain was still waiting for', async () => {
+    // #given
+    const error = new RunCoreError('drain-timeout', 'x', undefined, undefined, undefined, {waitingFor: 'a subagent'})
+
+    // #then
+    expect(await reply(error)).toContain('and was cancelled. It was still waiting for a subagent.')
+  })
+})

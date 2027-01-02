@@ -1,6 +1,7 @@
 ---
 title: File existence is not deliverable existence, and an unknown status must fail closed
 date: 2026-08-08
+last_updated: 2026-12-31
 category: logic-errors
 module: response-delivery
 problem_type: logic_error
@@ -21,6 +22,8 @@ tags:
 ---
 
 ## Problem
+
+The gate described here guarded the Action's context-overflow restart. Both have [since been removed](../best-practices/overflow-recovery-architecture-2026-08-03.md), with `inspectResponseFile` and its three states. The rule stands for any gate that asks whether something was already delivered.
 
 A recovery gate needed to know whether the agent had already produced a response, so that recovery would not duplicate a delivery. It asked the filesystem:
 
@@ -76,7 +79,7 @@ if (responseFileStatus !== "absent") break
 
 The first version of this fix read the primary file, ran `parseResponseFile` on it, and called the gate and delivery agreed. They were not ([#2795](https://github.com/fro-bot/agent/issues/2795)). Delivery did more around the parser than the gate did: it read fallback paths when the primary was missing, and it posted the text of a response whose verdict it had to drop. In both cases the gate said `absent` over an answer that delivery would post, so the run could be replayed, and the replay deleted the primary file first.
 
-The gate and delivery now call one function, `readResponseFile` in `response-file.ts`, which covers everything that decides the question: which paths are read, the workspace boundary on the fallbacks, the parse and both verdict recoveries. It logs nothing and returns what it found; each caller maps that:
+The fix had the gate and delivery call one function, `readResponseFile` in `response-file.ts`, which covers everything that decides the question: which paths are read, the workspace boundary on the fallbacks, the parse and both verdict recoveries. It logs nothing and returns what it found, and each caller mapped that:
 
 | Read                                          | Gate      | Delivery           |
 | --------------------------------------------- | --------- | ------------------ |
@@ -88,7 +91,7 @@ The gate and delivery now call one function, `readResponseFile` in `response-fil
 
 The `missing-verdict` row came later still: delivery refused a review without a verdict after the shared read had accepted it, so the gate said `present` and the one retry was lost. A rule about what is in the file belongs in the read, wherever delivery would otherwise apply it.
 
-One table of inputs runs through the gate and through `runResponsePost` in `response-file.test.ts`, so a rule added to one side only fails a test.
+`readResponseFile` is still delivery's read, and a table of inputs in `response-file.test.ts` runs through `runResponsePost`.
 
 ## Why This Works
 

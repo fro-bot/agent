@@ -201,19 +201,17 @@ describe('createActionOpenCodeV2Client', () => {
     expect(requests).toEqual(['POST http://w/api/experimental/job/sh_a%2Fb%3Fc/cancel'])
   })
 
-  it('updates the title or archives a session with a PATCH', async () => {
+  it('updates the title of a session with a PATCH', async () => {
     // #given
     const {fetch, requests} = makeFetch(() => new Response(null, {status: 204}))
     const client = createActionOpenCodeV2Client({baseUrl: 'http://w', fetch})
 
     // #when
     await client.updateSession({sessionId: 'ses_1', title: 'T'})
-    await client.updateSession({sessionId: 'ses_1', archived: true})
 
     // #then
     expect(requests.map(request => [request.method, request.url, request.body])).toEqual([
       ['PATCH', 'http://w/api/session/ses_1', {title: 'T'}],
-      ['PATCH', 'http://w/api/session/ses_1', {archived: true}],
     ])
   })
 })

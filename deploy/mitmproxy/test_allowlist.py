@@ -98,6 +98,15 @@ def test_is_allowed_wildcard_subdomain():
     assert mod._is_allowed("cdn.discord.com") is True
 
 
+def test_is_allowed_discord_file_host_only():
+    """The agent downloads what people attach to Discord messages from the file host, and from nothing beside it."""
+    mod = _load_allowlist()
+    assert mod._is_allowed("cdn.discordapp.com") is True
+    assert mod._is_allowed("media.discordapp.net") is False
+    assert mod._is_allowed("evil.cdn.discordapp.com") is False
+    assert mod._is_allowed("discordapp.com") is False
+
+
 def test_is_allowed_case_normalization():
     """Host matching must be case-insensitive."""
     mod = _load_allowlist()
@@ -107,6 +116,23 @@ def test_is_allowed_case_normalization():
 def test_is_allowed_non_match():
     mod = _load_allowlist()
     assert mod._is_allowed("attacker.example.com") is False
+
+
+def test_actions_logs_come_from_the_published_hosts_only():
+    """Job logs, run logs and artifacts load; a look-alike storage account does not."""
+    mod = _load_allowlist()
+    assert mod._is_allowed("results-receiver.actions.githubusercontent.com") is True
+    for number in (0, 19, 30, 49, 100, 199):
+        assert mod._is_allowed(f"productionresultssa{number}.blob.core.windows.net") is True
+    for host in (
+        "productionresultssa20.blob.core.windows.net",
+        "productionresultssa50.blob.core.windows.net",
+        "productionresultssa200.blob.core.windows.net",
+        "example.blob.core.windows.net",
+        "blob.core.windows.net",
+        "x.productionresultssa1.blob.core.windows.net",
+    ):
+        assert mod._is_allowed(host) is False, host
 
 
 def test_is_allowed_empty_allowlist():

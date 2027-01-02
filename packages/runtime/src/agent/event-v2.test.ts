@@ -240,7 +240,7 @@ describe('mapV2Event: failures and retries', () => {
     expect(mapV2Event(STEP_FAILED_FRAME)).toEqual({
       kind: 'step_failed',
       sessionId: TEXT_SESSION_ID,
-      error: {type: 'context_overflow', message: 'too long', status: null, retryAfterMs: null},
+      error: {type: 'provider.invalid-request', message: 'too long', status: null, retryAfterMs: null},
     })
   })
 
@@ -252,6 +252,10 @@ describe('mapV2Event: failures and retries', () => {
       at: 1793206360000,
       error: {type: 'provider.rate_limit', message: 'slow down', status: 429, retryAfterMs: 5000},
     })
+  })
+
+  it('keeps when the server published a scheduled retry', () => {
+    expect(mapV2Event({...RETRY_SCHEDULED_FRAME, created: 1793206355000})).toMatchObject({createdAt: 1793206355000})
   })
 
   it('flags a failure without an error object as malformed rather than inventing one', () => {

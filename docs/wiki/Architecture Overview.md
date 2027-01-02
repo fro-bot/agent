@@ -1,6 +1,6 @@
 ---
 type: architecture
-last-updated: "2026-12-27"
+last-updated: "2026-12-31"
 updated-by: "ses_d462d3dfbffeFQ6vQWzC4R4BfV"
 sources:
   - src/harness/phases/sandbox-lifecycle.ts
@@ -11,7 +11,6 @@ sources:
   - packages/runtime/src/session/generation.ts
   - packages/runtime/src/agent/server-v2.ts
   - packages/runtime/src/agent/directory-quiescence-v2.ts
-  - src/harness/phases/execute-v2.ts
   - src/features/agent/execution-deadline.ts
   - packages/gateway/src/execute/run-core-shared.ts
   - src/harness/phases/release-v2.ts
@@ -116,7 +115,7 @@ All layers may also import from `@fro-bot/runtime`, which is treated as a peer d
 
 ### OpenCode generation boundary
 
-The Action, the gateway and the workspace image run OpenCode V2 only. The Action's input parser rejects a V1 `opencode-version` before setup (`parseOpenCodeVersion`), and the execution backend is the `ExecutionBackend` contract in `src/harness/phases/execute-v2.ts`. The Action's only version is the digest-verified stock V2 pin. The gateway admits a run only when the workspace reports a major-2-or-higher `opencodeVersion`, and the workspace image refuses to build or start on anything else. To keep running V1, pin the Action to its last pre-cut release (`fro-bot/agent@v0.137.0`) and redeploy the previous image pair from GHCR.
+The Action, the gateway and the workspace image run OpenCode V2 only. The Action's input parser rejects a V1 `opencode-version` before setup (`parseOpenCodeVersion`), and `runExecute` (`src/harness/phases/execute.ts`) runs the prompt through `executeOpenCodeV2`. The Action's only version is the digest-verified stock V2 pin. The gateway admits a run only when the workspace reports a major-2-or-higher `opencodeVersion`, and the workspace image refuses to build or start on anything else. To keep running V1, pin the Action to its last pre-cut release (`fro-bot/agent@v0.137.0`) and redeploy the previous image pair from GHCR.
 
 V2 uses authenticated `/api/` routes, its event envelope, active sessions, forms, shell jobs, and queued session inboxes. The shared V2 primitives normalize these into the harness's activity and ownership vocabulary. In particular, V2 release requires a stable, quiet directory, rather than an empty ownership ledger alone; see [[Background Subagents and Ownership]].
 

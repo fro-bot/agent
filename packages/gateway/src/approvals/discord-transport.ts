@@ -57,7 +57,7 @@ import {editMessage} from '../discord/io.js'
 /**
  * Re-export `PostReplyFactory` from `launch-types.ts` for backwards compatibility.
  *
- * The canonical definition lives in `launch-types.ts` so `ApprovalTransportContext`
+ * The canonical definition lives in `launch-types.ts` so the launch types
  * can reference it without creating a circular import with this module.
  */
 export type {PostReplyFactory}
@@ -99,6 +99,8 @@ export interface DiscordApprovalTransportDeps {
    * Called once per `onPending` invocation with the request's `sessionID`.
    */
   readonly postReplyFactory: PostReplyFactory
+  /** The operator web address, named on a card too long to approve here. Absent when no dashboard is configured. */
+  readonly operatorOrigin?: string | undefined
   readonly logger: GatewayLogger
 }
 
@@ -207,6 +209,7 @@ export function createDiscordApprovalOnPending(
     approvalDeadlineMs,
     onDeadlineSettled,
     postReplyFactory,
+    operatorOrigin,
     logger,
   } = deps
 
@@ -310,8 +313,8 @@ export function createDiscordApprovalOnPending(
     // the dangling-timer leak from the old Promise.race approach.
     const postReplyForRequest = postReplyFactory(sessionID)
 
-    // A card that clamps the Action cannot show the whole request: it offers Deny only, and the registry refuses an
-    // approve that reaches it another way (a stale or forged button id).
+    // A card that clamps the Action cannot show the whole request: it offers Deny only. The registry decides for
+    // itself who may approve, so an approve that reaches it another way (a stale or forged button id) is refused.
     const rejectOnly = approvalCardRejectOnly(req)
 
     // register-before-send: register the entry in the shared registry
@@ -332,7 +335,6 @@ export function createDiscordApprovalOnPending(
       effects: {postReply: postReplyForRequest},
       deadlineMs: approvalDeadlineMs,
       onDeadlineSettled,
-      rejectOnly,
     })
 
     // Announce to the run's operator stream. After register (a decision can settle even if the frame is dropped)
@@ -427,7 +429,10 @@ export function createDiscordApprovalOnPending(
     const settleEmbed = replySink.markVisibleOutputPending()
     // eslint-disable-next-line no-void
     void replySink
-      .send('thread', {embeds: [buildApprovalEmbed(req)], components: [buildApprovalButtons(requestID, rejectOnly)]})
+      .send('thread', {
+        embeds: [buildApprovalEmbed(req, operatorOrigin)],
+        components: [buildApprovalButtons(requestID, rejectOnly)],
+      })
       .then(result => {
         const r = result as Result<Message, Error> | undefined
         if (r?.success === true) {

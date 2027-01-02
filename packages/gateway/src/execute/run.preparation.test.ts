@@ -291,7 +291,7 @@ describe('checkout preparation: refusal diagnostics (#1889)', () => {
   })
 })
 
-describe('checkout preparation: the Recover button (Discord only)', () => {
+describe('checkout preparation: the Recover button', () => {
   beforeEach(() => {
     vi.clearAllMocks()
   })
@@ -319,7 +319,7 @@ describe('checkout preparation: the Recover button (Discord only)', () => {
     expect(parseRecoverEntryCustomId(customId ?? '')).toEqual({channelId: CHANNEL_ID})
   })
 
-  it('a web-launched refusal persists checkoutPreparation but never attaches a button', async () => {
+  it('a web-launched refusal persists checkoutPreparation, and its thread gets the button too', async () => {
     const {launchWork} = await import('./run.js')
     setupHappyPath()
     const update = vi.fn().mockResolvedValue({success: true, data: {kind: 'refused', reason: 'detached'}})
@@ -330,7 +330,7 @@ describe('checkout preparation: the Recover button (Discord only)', () => {
 
     const sendMock = request._replySink.send as unknown as ReturnType<typeof vi.fn>
     const options = sendMock.mock.calls[0]?.[1] as {components?: unknown}
-    expect(options?.components).toBeUndefined()
+    expect(options?.components).toBeDefined()
     const failedCall = mockRuntime.transitionRun.mock.calls.find((c: unknown[]) => c[4] === 'FAILED')
     const detailsOptions = failedCall?.[7] as {detailsPatch?: {checkoutPreparation?: unknown}}
     expect(detailsOptions?.detailsPatch?.checkoutPreparation).toEqual({outcome: 'refused', reason: 'detached'})

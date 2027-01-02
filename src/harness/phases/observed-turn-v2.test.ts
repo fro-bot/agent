@@ -28,7 +28,6 @@ function execution(overrides: Partial<ExecutePhaseResult> = {}): ExecutePhaseRes
     resolvedOutputMode: 'working-dir',
     outputModeMigration: {requested: 'omitted', resolved: 'working-dir'},
     observationGap: false,
-    recoveryBoundaryUnresolved: false,
     executionDurationMs: 10,
     ...overrides,
   }

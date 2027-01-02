@@ -47,6 +47,7 @@ import type {TerminalListener} from '../approvals/request-gate.js'
 import type {GatewayLogger} from '../discord/client.js'
 import type {DrainCompletionV2} from './drain-completion-v2.js'
 import type {ExtractedToolPart} from './format-part.js'
+import type {CompletedPrompt} from './launch-types.js'
 import type {ProviderFailure, ProviderFailureReason} from './provider-failure-v2.js'
 import type {FormDirectoryV2} from './question-client-v2.js'
 import type {CoreStreamSink, RunCoreErrorKind} from './run-core-shared.js'
@@ -69,6 +70,7 @@ import {
   reconcileShellsOnce,
   settleLedgerFromShellNotice,
   settleLedgerFromSubagentNotice,
+  SHELL_GRACE_MS,
   shellLedgerKey,
   toErrorMessage,
 } from '@fro-bot/runtime'
@@ -78,7 +80,7 @@ import {createDrainCompletionV2} from './drain-completion-v2.js'
 import {formatToolPart} from './format-part.js'
 import {reconcileLivePass} from './live-reconcile.js'
 import {synthesizeApprovalMetadata} from './permission-detail-v2.js'
-import {failureFromV2Error} from './provider-failure-v2.js'
+import {failureFromV2Error, formatTimeoutDuration, inAbout} from './provider-failure-v2.js'
 import {createFormDirectoryV2} from './question-client-v2.js'
 import {
   awaitFirstEvent,
@@ -89,11 +91,15 @@ import {
   wrapLedgerWithHooks,
 } from './run-core-shared.js'
 import {toRuntimeLogger} from './runtime-logger.js'
+import {createShellGraceV2} from './shell-grace-v2.js'
 import {createTextBoundaryTracker} from './text-boundary.js'
 import {clearWaitReason, setWaitReason} from './wait-reason-registry.js'
 
 /** Which kind of request a human wait is held for. */
 type HumanWaitKind = 'approval' | 'question'
+
+/** A retry is worth a message once the next attempt is this long after the series' first failure. */
+const NOTICEABLE_RETRY_MS = 30_000
 
 /** Bound on a form cancel the loop fires and does not await. */
 const FORM_CANCEL_TIMEOUT_MS = 10_000
@@ -122,6 +128,8 @@ export interface RunCoreV2Params {
   readonly directory: string
   /** Pre-built prompt text. Must be non-empty — callers validate before calling. */
   readonly promptText: string
+  /** The files that go with `promptText`, and the prompt to send instead when the server refuses them. */
+  readonly attached?: Omit<CompletedPrompt, 'text'>
   /** Streaming sink that receives text deltas. The caller flushes it after this resolves. */
   readonly sink: CoreStreamSink
   /** Abort signal — aborts event iteration when signalled. */
@@ -164,6 +172,10 @@ export interface RunCoreV2Params {
   readonly newSession?: () => Promise<{readonly title: string; readonly context: string | null}>
   /** Called each time the root session's history has been compacted. */
   readonly onCompacted?: () => void
+  /** Posts one line to the thread while the run is still going. Does not throw. */
+  readonly onNotice?: (content: string) => void
+  /** Overrides how long a drain held only by background shells waits before it stops them — for tests only. */
+  readonly shellGraceMs?: number
   /**
    * Called with the root session's title: from the stream, or, when the run ends without one, from a single read of
    * the session that the run does not wait for. Never a subagent's. Absent: nothing is read.
@@ -293,6 +305,7 @@ export async function runOpenCodeCoreV2(params: RunCoreV2Params): Promise<void> 
     client,
     directory,
     promptText,
+    attached,
     sink,
     signal,
     logger,
@@ -306,6 +319,8 @@ export async function runOpenCodeCoreV2(params: RunCoreV2Params): Promise<void> 
     onSessionTitle,
     newSession,
     onCompacted,
+    onNotice,
+    shellGraceMs = SHELL_GRACE_MS,
     inactivityTimeoutMs,
     streamSilenceTimeoutMs,
     ownershipLedger: providedLedger,
@@ -334,6 +349,7 @@ export async function runOpenCodeCoreV2(params: RunCoreV2Params): Promise<void> 
   // once. Paused while a human is waited on or while the run drains; see `resetInactivity`.
   const inactivityTimer = createInactivityTimer({timeoutMs: inactivityTimeoutMs ?? 0})
   const inactivityArmed = inactivityTimeoutMs !== undefined && inactivityTimeoutMs > 0
+  let inactivityResetAt = Date.now()
   inactivityTimer.pause()
 
   let draining = false
@@ -352,6 +368,7 @@ export async function runOpenCodeCoreV2(params: RunCoreV2Params): Promise<void> 
   function resetInactivity(): void {
     if (!inactivityArmed) return
     if (draining || outstandingHumanWaits.size > 0) return
+    inactivityResetAt = Date.now()
     inactivityTimer.reset()
   }
 
@@ -435,9 +452,13 @@ export async function runOpenCodeCoreV2(params: RunCoreV2Params): Promise<void> 
   const scriptChildIds = new Set<string>()
   // Shells the server has confirmed as background: their tool call returned `running`. The ledger owns every shell an
   // owned session creates (a foreground one too, until its call ends), because `shell.created` carries nothing that tells
-  // them apart and the server publishes no event when a job is backgrounded. Ownership is the ledger's business; this set
-  // only decides which owned shells the operator is told the run is waiting on.
-  const confirmedBackgroundShellKeys = new Set<string>()
+  // them apart and the server publishes no event when a job is backgrounded. Ownership is the ledger's business; this map
+  // decides which owned shells the run is said to wait on, and which it may stop. The value is the command as the
+  // thread shows it, or `null` when the thread shows none.
+  const backgroundShells = new Map<string, string | null>()
+  let retryAnnounced = false
+  /** When the root's current run of retries began; its progress ends it. */
+  let retryingSince: number | null = null
 
   // Before the root's first success the gate is not running, so it cannot say why the run is not done. Owned unsettled
   // background work (a child, or a shell confirmed as background) is a wait the operator should see from the moment it
@@ -449,8 +470,7 @@ export async function runOpenCodeCoreV2(params: RunCoreV2Params): Promise<void> 
       .snapshot()
       .some(
         entry =>
-          entry.state !== 'settled' &&
-          (!isShellLedgerKey(entry.sessionId) || confirmedBackgroundShellKeys.has(entry.sessionId)),
+          entry.state !== 'settled' && (!isShellLedgerKey(entry.sessionId) || backgroundShells.has(entry.sessionId)),
       )
     if (waitingOnBackgroundWork) setWaitReason(runId, 'ledger-not-drained')
     else clearWaitReason(runId)
@@ -471,6 +491,46 @@ export async function runOpenCodeCoreV2(params: RunCoreV2Params): Promise<void> 
     },
   )
 
+  // Observability counters (#1101): disambiguate a genuine workspace hang (zero events) from an event-routing gap
+  // (events arrived but none reset the inactivity timer).
+  let totalEvents = 0
+  let activityEvents = 0
+  let serverConnectedCount = 0
+  let lastEventType: string | undefined
+
+  // Info lines for a drain that waits: a change of what the directory shows, and a heartbeat. The drain gate's own
+  // per-reading line stays at debug. `lastBlocking` names the blocker on the deadline line below.
+  const drainProgress = createDrainProgress({emit: (message, fields) => logger.info({sessionId, ...fields}, message)})
+
+  const observeDirectory = async (observeSignal: AbortSignal) => {
+    const observation = await observeDirectoryV2({
+      client,
+      directory,
+      signal: observeSignal,
+      inbox: {runStartedAt, ownedSessionIds: () => ownedSessionIdsOf(sessionId, ledger)},
+    })
+    drainProgress.observe(observation)
+    return observation
+  }
+
+  // Aborted on every exit of the run, and with it the event connection.
+  const streamController = new AbortController()
+
+  const shellGrace = createShellGraceV2({
+    graceMs: shellGraceMs,
+    ledger,
+    background: backgroundShells,
+    idleStamp: () => {
+      const idle = drainCompletion?.idleGeneration() ?? null
+      return idle === null ? null : `${idle}:${activityEvents}`
+    },
+    observe: observeDirectory,
+    client,
+    signal: AbortSignal.any([combinedSignal, streamController.signal]),
+    logger,
+    onNotice,
+  })
+
   const reconcileAdapter = createV2LedgerReconcileAdapter(client.session)
   const runtimeLogger = toRuntimeLogger(logger)
   // Live reconcile passes (the periodic tick and the one-shot on root idle) are bounded and write through a guarded
@@ -485,8 +545,14 @@ export async function runOpenCodeCoreV2(params: RunCoreV2Params): Promise<void> 
   // The shell entries get their own pass: sessions are asked about through the session API, shells through the shell
   // routes, and a failing or slow one must not hold the other back.
   async function reconcileShellPass(passOptions: ReconcileLedgerOptions): Promise<unknown> {
+    const guarded = passOptions.ledger
     return reconcileShellsOnce({
-      ledger: passOptions.ledger,
+      ledger: {
+        ...guarded,
+        settle: key => {
+          if (!shellGrace.isAwaitingNotice(key)) guarded.settle(key)
+        },
+      },
       api: client,
       directory,
       logger: passOptions.logger,
@@ -506,10 +572,6 @@ export async function runOpenCodeCoreV2(params: RunCoreV2Params): Promise<void> 
     runPass: async () => runLivePasses(liveReconcileOptions),
   })
 
-  // Info lines for a drain that waits: a change of what the directory shows, and a heartbeat. The drain gate's own
-  // per-reading line stays at debug. `lastBlocking` names the blocker on the deadline line below.
-  const drainProgress = createDrainProgress({emit: (message, fields) => logger.info({sessionId, ...fields}, message)})
-
   const drain = createDrainCompletionV2({
     rootSessionId: sessionId,
     ledger,
@@ -518,17 +580,9 @@ export async function runOpenCodeCoreV2(params: RunCoreV2Params): Promise<void> 
     // holds.
     directoryGate: createDirectoryStabilityGate({
       ...directoryStability,
-      observe: async signal => {
-        const observation = await observeDirectoryV2({
-          client,
-          directory,
-          signal,
-          inbox: {runStartedAt, ownedSessionIds: () => ownedSessionIdsOf(sessionId, ledger)},
-        })
-        drainProgress.observe(observation)
-        return observation
-      },
+      observe: observeDirectory,
     }),
+    onTick: () => shellGrace.look(),
     ...(directoryStability?.minSpacingMs === undefined ? {} : {directorySpacingMs: directoryStability.minSpacingMs}),
     signal: combinedSignal,
     logger,
@@ -544,11 +598,18 @@ export async function runOpenCodeCoreV2(params: RunCoreV2Params): Promise<void> 
   })
   drainCompletion = drain
 
+  /** What a drain that ran out of time was still waiting for, when the ledger knows. */
+  function waitingFor(): string | undefined {
+    const open = ledger.snapshot().filter(entry => entry.state !== 'settled')
+    const shell = open.find(entry => backgroundShells.has(entry.sessionId))
+    if (shell === undefined) return open.some(entry => !isShellLedgerKey(entry.sessionId)) ? 'a subagent' : undefined
+    const command = backgroundShells.get(shell.sessionId) ?? null
+    return command === null ? 'a background command' : `the background command ${command}`
+  }
+
   // ── 1d. Failure ────────────────────────────────────────────────────────────
   // Every RunCoreError thrown once the session exists goes through `failRun`. It does not stop the run's work: the
   // caller stops the run's server, which ends every session and shell of it.
-  const streamController = new AbortController()
-
   function failRun(
     kind: RunCoreErrorKind,
     message: string,
@@ -556,6 +617,8 @@ export async function runOpenCodeCoreV2(params: RunCoreV2Params): Promise<void> 
       readonly providerFailureReason?: ProviderFailureReason
       readonly cause?: unknown
       readonly conversationTooLong?: true
+      readonly providerReply?: string
+      readonly waitingFor?: string
     } = {},
   ): RunCoreError {
     tearingDown = true
@@ -568,7 +631,10 @@ export async function runOpenCodeCoreV2(params: RunCoreV2Params): Promise<void> 
     liveReconcileClosed = true
     reconciler.dispose()
     drain.dispose()
-    return new RunCoreError(kind, message, options.providerFailureReason, options.cause, options.conversationTooLong)
+    return new RunCoreError(kind, message, options.providerFailureReason, options.cause, options.conversationTooLong, {
+      providerReply: options.providerReply,
+      waitingFor: options.waitingFor,
+    })
   }
 
   // Fails the run on a provider rejection the server will not recover from (#1836). Reuses `session-error`: a new
@@ -583,6 +649,7 @@ export async function runOpenCodeCoreV2(params: RunCoreV2Params): Promise<void> 
     return failRun('session-error', `Provider failure: ${failure.reason}`, {
       providerFailureReason: failure.reason,
       conversationTooLong: failure.conversationTooLong,
+      providerReply: failure.reply,
     })
   }
 
@@ -653,8 +720,17 @@ export async function runOpenCodeCoreV2(params: RunCoreV2Params): Promise<void> 
   // stop. (What holds once the prompt request has returned, the session listed running, is pinned in
   // `server-v2.integration.test.ts`; the in-flight window is not.)
   try {
-    const text = earlierContext === null ? promptText : `${earlierContext}\n\n${promptText}`
-    const prompted = await client.prompt({sessionId, text, directory, signal: combinedSignal})
+    const send = async (request: string, files?: CompletedPrompt['files']) => {
+      const text = earlierContext === null ? request : `${earlierContext}\n\n${request}`
+      return client.prompt({sessionId, text, files, directory, signal: combinedSignal})
+    }
+    let prompted = await send(promptText, attached?.files)
+    // A file the server cannot take, such as a damaged image, refuses the whole prompt before any of it is admitted.
+    const refused = !prompted.success && prompted.error.kind === 'http' && prompted.error.status === 400
+    if (refused && attached !== undefined && attached.files.length > 0) {
+      logger.warn({sessionId}, 'run-core: prompt refused with its files — sending it with them listed')
+      prompted = await send(attached.textWithoutFiles)
+    }
     if (!prompted.success) {
       const detail = describeCallError(prompted.error)
       if (prompted.error.kind === 'aborted' && combinedSignal.aborted) {
@@ -723,13 +799,6 @@ export async function runOpenCodeCoreV2(params: RunCoreV2Params): Promise<void> 
     if (emit.length > 0) sink.append(emit)
   }
 
-  // Observability counters (#1101): disambiguate a genuine workspace hang (zero events) from an event-routing gap
-  // (events arrived but none reset the inactivity timer).
-  let totalEvents = 0
-  let activityEvents = 0
-  let serverConnectedCount = 0
-  let lastEventType: string | undefined
-
   function markActivity(): void {
     activityEvents += 1
     resetInactivity()
@@ -771,7 +840,9 @@ export async function runOpenCodeCoreV2(params: RunCoreV2Params): Promise<void> 
   /** Real run activity on an owned session: re-arms the watchdog, and invalidates the drain gate's idle evidence. */
   function noteActivity(eventSessionId: string): void {
     markActivity()
-    if (eventSessionId === sessionId) drain.noteRootActivity()
+    if (eventSessionId !== sessionId) return
+    retryingSince = null
+    drain.noteRootActivity()
   }
 
   function cancelUnanswerableForm(formId: string, formSessionId: string, message: string): void {
@@ -801,13 +872,21 @@ export async function runOpenCodeCoreV2(params: RunCoreV2Params): Promise<void> 
 
   /**
    * Adopt a background shell into the ledger. Idempotent by shell id: a shell is seen at creation, and again when its
-   * tool call returns `running`. A notice that preceded the adoption settles it at once.
+   * tool call returns `running`, with that call's input. A notice that preceded the adoption settles it at once.
    */
-  function adoptShell(shellId: string, source: 'shell-created' | 'tool-result'): void {
+  function adoptShell(
+    shellId: string,
+    source: 'shell-created' | 'tool-result',
+    input: Readonly<Record<string, unknown>> | null = null,
+  ): void {
     const key = shellLedgerKey(shellId)
     const fresh = !ledger.isTracked(key)
     // Only a call that returned `running` is known to be background; the creation frame is not that signal.
-    if (source === 'tool-result') confirmedBackgroundShellKeys.add(key)
+    if (source === 'tool-result') {
+      const summary = formatToolPart({tool: 'bash', state: {input: {...input}, status: 'completed'}})
+      // `bash` is the formatter's answer for a command it cannot show.
+      backgroundShells.set(key, summary === 'bash' ? null : summary)
+    }
     // The command is model-controlled text and stays out of the ledger label and the logs.
     ledger.adopt(key, 'background shell')
     if (noticedShellIds.has(shellId)) ledger.settle(key)
@@ -1010,7 +1089,7 @@ export async function runOpenCodeCoreV2(params: RunCoreV2Params): Promise<void> 
               // way ran in the foreground and is over, so its entry would wait for a notice that never comes.
               const shellDispatch = readBackgroundShellDispatch(name, event)
               if (shellDispatch !== null) {
-                adoptShell(shellDispatch.shellId, 'tool-result')
+                adoptShell(shellDispatch.shellId, 'tool-result', info?.input)
               } else if (callShellId !== null) {
                 ledger.release(shellLedgerKey(callShellId))
               }
@@ -1318,6 +1397,21 @@ export async function runOpenCodeCoreV2(params: RunCoreV2Params): Promise<void> 
               'run-core: provider retry scheduled — waiting',
             )
           }
+          // Said once, for the root only, and not for a hiccup that passes: `at` is when the next attempt starts.
+          if (event.sessionId !== sessionId) break
+          // The server stamps the frame just after it computes `at`, so the difference is read in whole seconds.
+          retryingSince ??= event.createdAt ?? Date.now()
+          if (!retryAnnounced && Math.round((event.at - retryingSince) / 1000) * 1000 >= NOTICEABLE_RETRY_MS) {
+            retryAnnounced = true
+            const next = inAbout(event.at - Date.now())
+            // The inactivity limit, which a drain switches off, can end the run before the next attempt.
+            const limit = draining ? 0 : (inactivityTimeoutMs ?? 0)
+            onNotice?.(
+              limit > 0 && event.at - inactivityResetAt > limit
+                ? `The model provider isn't taking requests right now, and its next attempt is ${next}. This task ends after ${formatTimeoutDuration(limit)} without progress.`
+                : `The model provider isn't taking requests right now. Trying again ${next}.`,
+            )
+          }
           break
         }
 
@@ -1472,7 +1566,9 @@ export async function runOpenCodeCoreV2(params: RunCoreV2Params): Promise<void> 
         },
         'run-core: drain deadline expired — cancelling unsettled owned work, run reports incomplete',
       )
-      throw failRun('drain-timeout', 'Run timed out while draining outstanding owned work')
+      throw failRun('drain-timeout', 'Run timed out while draining outstanding owned work', {
+        waitingFor: waitingFor(),
+      })
     }
 
     // Inactivity is the tighter bound (always < hard ceiling), so on the rare both-aborted tick we attribute to it.

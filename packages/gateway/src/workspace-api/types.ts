@@ -214,6 +214,13 @@ export type ListBackupsWorkspaceError = WorkspaceTransportError
 /** Errors `WorkspaceClient.deleteBackup()` can return. */
 export type DeleteBackupWorkspaceError = WorkspaceTransportError
 
+/** The GitHub account a run's `gh` and `git` act as. Mirrors the workspace's `GithubLogin`; the token is a secret. */
+export interface GithubLogin {
+  readonly token: string
+  readonly login: string
+  readonly id: number
+}
+
 /** POST /opencode/start body: start the OpenCode server of one run on one repository's checkout. */
 export interface StartOpencodeRequest {
   readonly owner: string
@@ -221,6 +228,8 @@ export interface StartOpencodeRequest {
   readonly runId: string
   /** A database was uploaded for this run: the workspace refuses the start if it has none. */
   readonly database?: true
+  /** Log the run's `gh` and `git` in. */
+  readonly github?: GithubLogin
 }
 
 /** The workspace's start refusals, other than `repository-busy`. Mirrors the workspace's `StartRunResult`. */

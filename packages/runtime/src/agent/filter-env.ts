@@ -38,6 +38,8 @@ const EXACT_ALLOW_KEYS: ReadonlySet<string> = new Set([
   'LANG',
   'TERM',
   'GH_CONFIG_DIR',
+  // Non-secret off switch for gh's telemetry, which is on by default.
+  'GH_TELEMETRY',
   'TZ',
   // Loopback URL of the harness-bootstrapped OpenCode server, consumed by the
   // bundled session-tools file tool inside the child. Non-secret: always

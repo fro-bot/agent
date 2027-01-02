@@ -127,11 +127,8 @@ describe('runMention', () => {
 
       // #then — task enqueued (not started immediately)
       expect(queue.enqueue).toHaveBeenCalledOnce()
-      // #and — the disposition did not consult tryAcquire (pending work has priority): it is asked only once the task
-      // is queued, to start the oldest one if the channel has no run
-      expect(vi.mocked(queue.enqueue).mock.invocationCallOrder[0]).toBeLessThan(
-        tryAcquireFn.mock.invocationCallOrder[0] as number,
-      )
+      // #and — nothing asks for a slot: pending work has priority, and the queue names no channel waiting for one
+      expect(tryAcquireFn).not.toHaveBeenCalled()
       // #and — startRun pipeline NOT invoked
       expect(mockRunOpenCodeCoreV2).not.toHaveBeenCalled()
       // #and — queued ack sent in the thread opened for the mention

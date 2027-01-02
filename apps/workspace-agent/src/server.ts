@@ -45,7 +45,7 @@ import {deleteBackup, isValidRunId, listBackups} from './backups.js'
 import {executeClone, scrubCredentials} from './clone.js'
 import {inspectCheckout} from './inspect.js'
 import {executeRecovery, previewRecovery} from './recover.js'
-import {sanitizeOwner, sanitizeRepo, validateTokenShape} from './sanitize.js'
+import {sanitizeGithubLogin, sanitizeOwner, sanitizeRepo, validateTokenShape} from './sanitize.js'
 import {executeUpdate} from './update.js'
 
 /** Maximum allowed request body size in bytes. */
@@ -819,7 +819,9 @@ export function createApp(deps: ServerDeps): Hono {
       const {runId, database} = read.raw
       if (!isValidRunId(runId)) return c.json(invalid('invalid-run-id'), 400)
       if (database !== undefined && database !== true) return c.json(invalid('malformed-body'), 400)
-      const result = await opencodeRuns.start({owner, repo, runId, database})
+      const github = read.raw.github === undefined ? undefined : sanitizeGithubLogin(read.raw.github)
+      if (github === null) return c.json(invalid('malformed-body'), 400)
+      const result = await opencodeRuns.start({owner, repo, runId, database, github})
       return c.json(result, statusForStartRunResult(result))
     })
 

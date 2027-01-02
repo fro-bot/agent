@@ -79,6 +79,14 @@ ALLOWLIST: list[str] = [
     "uploads.github.com",
     "raw.githubusercontent.com",
     "github.com",
+    # GitHub Actions logs and artifacts: the hosts GitHub publishes under `domains.actions` in
+    # https://api.github.com/meta. Listed by number, not by pattern, because anyone can create a storage account
+    # under blob.core.windows.net.
+    "results-receiver.actions.githubusercontent.com",
+    *(
+        f"productionresultssa{n}.blob.core.windows.net"
+        for n in (*range(0, 20), *range(30, 50), *range(100, 200))
+    ),
     # npm registry
     "registry.npmjs.org",
     # NOTE: S3/R2 wildcards removed — use OBJECT_STORE_HOSTS env var to scope
@@ -88,6 +96,8 @@ ALLOWLIST: list[str] = [
     "gateway.discord.gg",
     "*.discord.com",
     "*.discord.gg",
+    # Files people attach to Discord messages, which the agent downloads from the links in its prompt.
+    "cdn.discordapp.com",
     # LLM providers
     "api.anthropic.com",
     "api.openai.com",
