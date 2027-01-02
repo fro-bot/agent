@@ -21,6 +21,7 @@ import * as promptModule from '../execute/prompt.js'
 import * as runModule from '../execute/run.js'
 import {createConcurrencyRegistry} from '../execute/concurrency.js'
 import {createChannelQueue} from '../execute/queue.js'
+import {inArrivalOrder} from '../execute/waiting-line.js'
 import {markRunQuarantined} from '../execute/live-run-registry.js'
 import {closeUnrunRequests, SCHEDULED_NOT_STARTED_NOTE, SCHEDULED_UNRUN_NOTE, UNRUN_NOTE} from '../execute/recovery.js'
 import {makeFakeDiscord, snowflakeAt} from '../discord/test-helpers.js'
@@ -801,6 +802,36 @@ describe('a run that has to wait', () => {
     expect(t.saved()).toMatchObject({claim: null, runs: [{outcome: 'failed'}]})
   })
 
+  it('does not run it when the role is lost while an earlier request is being admitted', async () => {
+    // #given: an admission of the channel is under way, and a slot is free
+    const t = await setup()
+    await t.add()
+    let admitted = () => {}
+    const earlier = inArrivalOrder(
+      t.deps.queue,
+      CHANNEL_ID,
+      async () =>
+        new Promise<void>(resolve => {
+          admitted = resolve
+        }),
+    )
+    const tick = t.scheduler.tick()
+    await vi.waitFor(() => expect(t.fetchMember).toHaveBeenCalled())
+    await vi.waitFor(() => expect(t.saved().claim).not.toBeNull())
+
+    // #when
+    t.member.hasRole = false
+    admitted()
+    await Promise.all([earlier, tick])
+    await vi.waitFor(() => expect(t.phases()).toEqual(['CANCELLED']))
+    await t.over(t.deps)
+    await t.scheduler.tick()
+
+    // #then
+    expect(t.turns).toEqual([])
+    expect(t.saved()).toMatchObject({state: {status: 'paused', reason: 'owner-not-allowed'}, claim: null, runs: []})
+  })
+
   it('opens no thread behind a run in quarantine', async () => {
     // #given: a run works here and holds the repo
     const t = await setup()
@@ -851,6 +882,109 @@ describe('a run that has to wait', () => {
 
     // #then: the old one is saved as failed and the due one starts
     expect(t.saved().runs).toMatchObject([{runId: 'old', outcome: 'failed'}])
+    expect(t.threads()).toHaveLength(1)
+  })
+})
+
+/** Shortens one of the scheduler's limits, so that a read that never answers runs into it. */
+function shorten(limit: number) {
+  const timeout = AbortSignal.timeout.bind(AbortSignal)
+  return vi.spyOn(AbortSignal, 'timeout').mockImplementation(ms => timeout(ms === limit ? 100 : ms))
+}
+
+const never = async (): Promise<never> => new Promise<never>(() => {})
+
+describe('a read that never answers', () => {
+  it('leaves the run due and starts the other schedules', async () => {
+    // #given: the binding of the first is never read
+    const spy = shorten(10_000)
+    const t = await setup()
+    await t.add()
+    await t.add({id: 'two'})
+    t.bindingsStore.getBindingByChannelId.mockImplementationOnce(never)
+
+    // #when
+    await t.scheduler.tick()
+    await t.started(1)
+
+    // #then
+    spy.mockRestore()
+    expect(t.threads()).toHaveLength(1)
+    expect(t.saved()).toMatchObject({claim: null, nextRunAt: START})
+    expect(t.saved('two').claim).not.toBeNull()
+  })
+
+  it('gives the slot back and keeps the run due when it happens as the run starts', async () => {
+    // #given: the binding is read for the claim, and then not again
+    const spy = shorten(10_000)
+    const t = await setup()
+    await t.add()
+    const bound = t.bindingsStore.getBindingByChannelId.getMockImplementation() as () => Promise<never>
+    t.bindingsStore.getBindingByChannelId.mockImplementationOnce(bound).mockImplementationOnce(never)
+
+    // #when
+    await t.scheduler.tick()
+    await vi.waitFor(() => expect(t.phases()).toEqual(['CANCELLED']))
+    await t.over(t.deps)
+
+    // #then
+    expect(t.turns).toEqual([])
+    expect(t.saved()).toMatchObject({claim: {plannedAt: START}, runs: []})
+
+    // #when
+    await t.scheduler.tick()
+    await t.started(1)
+
+    // #then
+    spy.mockRestore()
+    expect(t.turns).toHaveLength(1)
+  })
+
+  it('holds up one schedule only, whatever was being read, and is not asked again meanwhile', async () => {
+    // #given: the run record of the first cannot be read
+    const spy = shorten(60_000)
+    const t = await setup()
+    await t.add({claim: {runId: 'stuck', plannedAt: START, answer: null, continued: false}})
+    await t.add({id: 'two'})
+    const asked: string[] = []
+    t.runs.onBefore('getObject', async key => {
+      if (!key.endsWith('stuck.json')) return
+      asked.push(key)
+      await never()
+    })
+
+    // #when
+    await t.scheduler.tick()
+    await t.scheduler.tick()
+    await t.started(1)
+
+    // #then
+    spy.mockRestore()
+    expect(asked).toHaveLength(1)
+    expect(t.threads()).toHaveLength(1)
+  })
+
+  it('gives up on a listing and lists again later', async () => {
+    // #given
+    const spy = shorten(60_000)
+    const t = await setup()
+    await t.add()
+    const next = t.boot()
+    let stalled = false
+    t.records.onBefore('list', async () => {
+      if (stalled) return
+      stalled = true
+      await never()
+    })
+
+    // #when
+    await next.scheduler.tick()
+    t.advance(HOUR)
+    await next.scheduler.tick()
+    await t.started(1)
+
+    // #then
+    spy.mockRestore()
     expect(t.threads()).toHaveLength(1)
   })
 })

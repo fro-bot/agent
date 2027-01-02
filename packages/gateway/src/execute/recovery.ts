@@ -136,13 +136,13 @@ async function readFreshRun(
 
 export const UNRUN_NOTE = 'The bot restarted before your message was run. Please send it again.'
 
-/** The same for a scheduled run, which nobody has to send again. */
+/** The same for a scheduled run, which starts again from its saved task, so what joined it here is not carried over. */
 export const SCHEDULED_UNRUN_NOTE =
-  'The bot restarted before this scheduled task was run. It starts again in a new thread.'
+  'The bot restarted before this scheduled task was run. It starts again in a new thread, without messages sent here.'
 
 /** For a scheduled run that may not start when its turn comes: nothing restarted, and it may never start. */
 export const SCHEDULED_NOT_STARTED_NOTE =
-  "This run didn't start. If the schedule is still active, it starts again in a new thread."
+  "This run didn't start. If the schedule is still active, it starts again in a new thread, without messages sent here."
 
 /** Marks the record of a scheduled run closed without having begun, so that the scheduler starts it again. */
 export const NEVER_BEGAN = {neverBegan: true}

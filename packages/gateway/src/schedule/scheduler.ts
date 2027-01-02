@@ -19,6 +19,7 @@ import {checkTriggerRole} from '../discord/mentions.js'
 import {splitMessage} from '../discord/web-prompt.js'
 import {isRunLive, isRunQuarantined} from '../execute/live-run-registry.js'
 import {createThreadRequest, launchWork, threadSessionId} from '../execute/run.js'
+import {unlessAborted} from '../execute/session-store.js'
 import {earlierRuns} from './earlier-runs.js'
 import {isMissing} from './store.js'
 import {nextTimes} from './when.js'
@@ -27,6 +28,10 @@ export const SCHEDULER_INTERVAL_MS = 15_000
 /** After a start, how long due runs wait for the workspace to answer. */
 const WORKSPACE_WAIT_MS = 5 * 60_000
 const LOAD_RETRY_MAX_MS = 5 * 60_000
+/** For the reads that decide whether a run may start. A run holds a slot while they are made. */
+const CHECK_LIMIT_MS = 10_000
+/** How long a tick waits for one schedule, or for the listing, before it goes on without it. */
+const TICK_WAIT_MS = 60_000
 const THREAD_NAME_MAX = 100
 const MESSAGE_MAX = 2_000
 
@@ -96,6 +101,8 @@ export function createScheduler(deps: SchedulerDeps): Scheduler {
   let timer: ReturnType<typeof setInterval> | undefined
   let stopped = false
   let ticking = false
+  /** Schedules whose step has not ended, so that a tick that gave up on one never has two working on it. */
+  const stepping = new Set<string>()
   let loaded = false
   let loadAfter = 0
   let loadRetry = SCHEDULER_INTERVAL_MS
@@ -189,7 +196,13 @@ export function createScheduler(deps: SchedulerDeps): Scheduler {
     return null
   }
 
+  /** A check that got no answer in time is `unknown`, like one that failed. */
   async function admissible(schedule: Schedule) {
+    const answer = await unlessAborted(check(schedule), AbortSignal.timeout(CHECK_LIMIT_MS))
+    return answer ?? ({kind: 'unknown'} as const)
+  }
+
+  async function check(schedule: Schedule) {
     const bound = await bindingsStore.getBindingByChannelId(schedule.channelId)
     if (!bound.success) return {kind: 'unknown'} as const
     const binding = bound.data
@@ -224,7 +237,8 @@ export function createScheduler(deps: SchedulerDeps): Scheduler {
    * quarantine. A run working here is waited for in the line. `null` when the lock could not be read.
    */
   async function repoHeld({repository: {owner, repo}}: Schedule): Promise<boolean | null> {
-    const lock = await readLock(run.coordinationConfig, `${owner}/${repo}`)
+    const limit = AbortSignal.timeout(CHECK_LIMIT_MS)
+    const lock = await readLock(run.coordinationConfig, `${owner}/${repo}`, 'repo', limit)
     if (!lock.success) return null
     if (lock.data === null) return false
     const {run_id: holder, acquired_at: since, ttl_seconds: ttl} = lock.data.record
@@ -425,13 +439,13 @@ export function createScheduler(deps: SchedulerDeps): Scheduler {
   async function load(): Promise<boolean> {
     if (loaded) return true
     if (clock() < loadAfter) return false
-    const result = await store.load()
-    if (result.success) {
+    const result = await unlessAborted(store.load(), AbortSignal.timeout(TICK_WAIT_MS))
+    if (result?.success === true) {
       loaded = true
       return true
     }
     logger.error(
-      {err: result.error.message, retryInMs: loadRetry},
+      {err: result?.error.message ?? 'no answer', retryInMs: loadRetry},
       'schedules: could not load them — no scheduled run starts until they are loaded',
     )
     loadAfter = clock() + loadRetry
@@ -467,11 +481,15 @@ export function createScheduler(deps: SchedulerDeps): Scheduler {
       if (!(await load()) || !(await workspaceReady())) return
       for (const {schedule} of store.list()) {
         if (stopped) return
-        try {
-          await step(schedule.id)
-        } catch (error: unknown) {
-          logger.error({scheduleId: schedule.id, err: toErrorMessage(error)}, 'schedules: tick failed for one')
-        }
+        const {id} = schedule
+        if (stepping.has(id)) continue
+        stepping.add(id)
+        const work = step(id)
+          .catch((error: unknown) => {
+            logger.error({scheduleId: id, err: toErrorMessage(error)}, 'schedules: tick failed for one')
+          })
+          .finally(() => stepping.delete(id))
+        await unlessAborted(work, AbortSignal.timeout(TICK_WAIT_MS))
       }
     } catch (error: unknown) {
       logger.error({err: toErrorMessage(error)}, 'schedules: tick failed')

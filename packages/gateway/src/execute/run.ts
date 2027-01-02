@@ -1078,8 +1078,9 @@ async function executeWorkOnHeldSlot(task: RunTask): Promise<void> {
     // A scheduled run that cannot start is closed as never begun, and the scheduler decides what becomes of it.
     const closeAsNeverBegun = async (): Promise<void> =>
       closeDropped(deps, [task], SCHEDULED_NOT_STARTED_NOTE, NEVER_BEGAN)
-    if (task.waited === true && (await request.mayStillRun?.()) === false) {
-      logger.info({repo, runId}, 'run: a waiting scheduled run may not start now')
+    // Asked however the run got its slot: it may have waited behind an earlier admission of its channel.
+    if ((await request.mayStillRun?.()) === false) {
+      logger.info({repo, runId}, 'run: a scheduled run may not start now')
       await closeAsNeverBegun()
       return
     }

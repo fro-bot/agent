@@ -488,7 +488,7 @@ export interface LaunchWorkRequest {
   readonly scheduleId?: string
 
   /**
-   * Asked before a scheduled run that waited takes the repo lock. `false`, for a refusal and for a check that got no
+   * Asked before a scheduled run takes the repo lock. `false`, for a refusal and for a check that got no
    * answer alike, closes it as never begun.
    */
   readonly mayStillRun?: () => Promise<boolean>
