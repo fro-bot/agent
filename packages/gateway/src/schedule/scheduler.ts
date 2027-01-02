@@ -28,7 +28,7 @@ export const SCHEDULER_INTERVAL_MS = 15_000
 /** After a start, how long due runs wait for the workspace to answer. */
 const WORKSPACE_WAIT_MS = 5 * 60_000
 const LOAD_RETRY_MAX_MS = 5 * 60_000
-/** For the reads that decide whether a run may start. A run holds a slot while they are made. */
+/** For the reads that decide whether a run may start, and for reading what became of one. */
 const CHECK_LIMIT_MS = 10_000
 /** How long a tick waits for one schedule, or for the listing, before it goes on without it. */
 const TICK_WAIT_MS = 60_000
@@ -122,7 +122,10 @@ export function createScheduler(deps: SchedulerDeps): Scheduler {
     const {owner, repo} = schedule.repository
     const key = getRunKey(run.coordinationConfig, run.identity, `${owner}/${repo}`, runId)
     if (!key.success || storeAdapter.getObject === undefined) return null
-    const object = await storeAdapter.getObject(key.data)
+    // The signal aborts the request; the race is for an adapter that does not answer it.
+    const limit = AbortSignal.timeout(CHECK_LIMIT_MS)
+    const object = await unlessAborted(storeAdapter.getObject(key.data, {signal: limit}), limit)
+    if (object === undefined) return null
     if (!object.success) return isMissing(object.error) ? {phase: 'none', threadId: null, startedAt: 0} : null
     const parsed = parseRunState(object.data.data)
     if (!parsed.success) return null

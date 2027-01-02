@@ -410,7 +410,9 @@ A run on OpenCode V2 (`execute/run-core-v2.ts`) has two separate questions. **Is
 | failed | save the outcome, tell the owner | the same |
 | cancelled | save the outcome | the same |
 
-**Waiting and the repo lock.** `begin` reads the lock first: behind an unexpired lease of a run that is not working here, or that is in quarantine, the run stays due and no thread is opened. Every scheduled run asks `mayStillRun` before it takes the lock (active, owner read fresh, the binding it was launched with). A refusal, no answer, or a lock somebody else holds closes it as `neverBegan`, and the next tick decides. An expired lease nobody can vouch for, and an unreachable workspace, stay failures. Saving the answer is bounded to 15 s, the reads that decide whether a run may start to 10 s, and a tick goes on without a schedule or a listing after 60 s; a schedule whose step has not ended is not stepped again.
+A run that was refused for want of room, or because the repository was held, counts as not launched: it is tried again.
+
+**Waiting and the repo lock.** `begin` reads the lock first: behind an unexpired lease of a run that is not working here, or that is in quarantine, the run stays due and no thread is opened. Every scheduled run asks `mayStillRun` before it takes the lock (active, owner read fresh, the binding it was launched with). A refusal, no answer, or a lock somebody else holds closes it as `neverBegan`, and the next tick decides. An expired lease nobody can vouch for, and an unreachable workspace, stay failures. Saving the answer is bounded to 15 s, the reads that decide whether a run may start and the read of a run's record to 10 s (a record not read says nothing about the run), and a tick goes on without a schedule or a listing after 60 s; a schedule whose step has not ended is not stepped again.
 
 A launch that failed, or a run that is over while its record still says waiting, is saved as failed. The answer is written into the claim before the run is recorded as completed, and becomes the last answer only when the record says completed.
 

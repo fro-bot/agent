@@ -958,16 +958,50 @@ describe('a read that never answers', () => {
     expect(t.turns).toHaveLength(1)
   })
 
-  it('holds up one schedule only, whatever was being read, and is not asked again meanwhile', async () => {
-    // #given: the run record of the first cannot be read
+  it('reads a run record again at a later tick, and settles the run once', async () => {
+    // #given: a run that has ended, whose record is not answered the first time
+    const spy = shorten(10_000)
+    const t = await setup()
+    await t.add()
+    await t.scheduler.tick()
+    await t.started(1)
+    t.turns[0]?.finish('two are open')
+    await t.over(t.deps)
+    let reads = 0
+    t.runs.onBefore('getObject', async key => {
+      if (!key.includes('/runs/')) return
+      reads += 1
+      if (reads === 1) await never()
+    })
+
+    // #when
+    await t.scheduler.tick()
+
+    // #then: unreadable, which says nothing about the run
+    expect(t.saved().claim).not.toBeNull()
+
+    // #when
+    await t.scheduler.tick()
+    await t.scheduler.tick()
+
+    // #then
+    spy.mockRestore()
+    expect(t.saved()).toMatchObject({claim: null, runs: [{outcome: 'completed'}], lastAnswer: {text: 'two are open'}})
+    expect(t.saved().runs).toHaveLength(1)
+    expect(t.threads()).toHaveLength(1)
+    expect(t.turns).toHaveLength(1)
+  })
+
+  it('holds up one schedule only when its step does not end, and does not step it again meanwhile', async () => {
+    // #given: the claim of the first is never answered
     const spy = shorten(60_000)
     const t = await setup()
-    await t.add({claim: {runId: 'stuck', plannedAt: START, answer: null, needsOwner: false, continued: false}})
+    await t.add()
     await t.add({id: 'two'})
-    const asked: string[] = []
-    t.runs.onBefore('getObject', async key => {
-      if (!key.endsWith('stuck.json')) return
-      asked.push(key)
+    const writes: string[] = []
+    t.records.onBefore('conditionalPut', async key => {
+      if (!key.endsWith('/one.json')) return
+      writes.push(key)
       await never()
     })
 
@@ -978,7 +1012,7 @@ describe('a read that never answers', () => {
 
     // #then
     spy.mockRestore()
-    expect(asked).toHaveLength(1)
+    expect(writes).toHaveLength(1)
     expect(t.threads()).toHaveLength(1)
   })
 

@@ -783,12 +783,13 @@ For a daily report, give `daily 08:00`, your zone, and a task such as "Report wh
 - Planned times missed while the gateway was down are made up by one run.
 - A planned time is skipped while the run before is still going or waiting. The list shows the skip.
 - A run that waits for a free slot, or behind another task in the channel, starts when there is room, also after a restart.
-- A run is checked again just before it starts. If its owner lost the role or the channel was bound to another repository in the meantime, it never starts, and the schedule pauses itself. When a run starts again in a new thread, messages sent in the earlier one are not carried over. If the check gets no answer, or something else holds the repository, it is tried again.
-- While the repository is held by a run that is not working, such as the lease a crashed gateway left behind (up to 15 minutes), a due run waits and no thread is opened.
+- A run is checked again just before it starts. If its owner lost the role or the channel was bound to another repository in the meantime, it never starts, and the schedule pauses itself. If the check gets no answer, or something else holds the repository, it is tried again. When a run starts again in a new thread, messages sent in the earlier one are not carried over.
+- While the repository is held by a run that is not working, such as the lock a crashed gateway left behind, a due run waits until that lock has ended (up to 15 minutes) and no thread is opened. If the gateway then cannot confirm that nothing is still running there, the run fails.
 - A run that had begun when the gateway or the workspace restarted is not started again. It counts as failed.
 - A failed run is not retried. The next one runs at its time.
 - A schedule pauses itself when its owner may no longer start tasks, or its channel is no longer bound to the same repository. Whoever resumes it becomes the owner; in another repository the earlier runs are not carried over.
-- Run now does not move the planned times. Deleting a schedule lets a run that is going finish.
+- Run now does not move the planned times.
+- Pausing or deleting a schedule lets a run that is working finish. One that is still waiting does not start.
 - After a start, due runs wait up to five minutes for the workspace.
 
 Schedules are kept in the object store, so they survive a redeploy or a move to a new server. Run one gateway per object store.
