@@ -316,7 +316,7 @@ describe('buttons and the menu', () => {
   it.each([
     [{kind: 'started', threadId: '5'}, 'Started: <#5>'],
     [{kind: 'running', threadId: '5'}, 'Nothing was started: a run is already going: <#5>'],
-    [{kind: 'waiting'}, 'There is no free slot. The run starts as soon as there is one.'],
+    [{kind: 'waiting'}, "The run can't start right now. It starts by itself as soon as it can."],
     [{kind: 'paused', reason: 'operator'}, 'Nothing was started: the task is paused. Resume it first.'],
     [{kind: 'failed'}, 'The run could not be started.'],
     [{kind: 'unavailable'}, 'Could not check or save just now, and nothing was started. Try again.'],

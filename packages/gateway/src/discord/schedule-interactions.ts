@@ -200,7 +200,7 @@ export async function handleScheduleInteraction(
     const replies: Record<typeof result.kind, string> = {
       started: `Started${thread}`,
       running: `Nothing was started: a run is already going${thread}`,
-      waiting: 'There is no free slot. The run starts as soon as there is one.',
+      waiting: "The run can't start right now. It starts by itself as soon as it can.",
       paused: 'Nothing was started: the task is paused. Resume it first.',
       failed: 'The run could not be started.',
       unavailable: 'Could not check or save just now, and nothing was started. Try again.',
