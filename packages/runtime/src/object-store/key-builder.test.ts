@@ -33,6 +33,12 @@ describe('buildObjectStoreKey', () => {
     expect(result.success && result.data).toBe('fro-bot-state/github/owner/repo/sessions-v2/')
   })
 
+  it('builds the key of a schedule under a single component in place of the repository', () => {
+    const result = buildObjectStoreKey(config, 'discord-gateway', '_schedules', 'schedules', 'abc.json')
+
+    expect(result.success && result.data).toBe('fro-bot-state/discord-gateway/_schedules/schedules/abc.json')
+  })
+
   it('rejects key components that contain traversal markers', () => {
     const suffix = '../secrets.txt'
 

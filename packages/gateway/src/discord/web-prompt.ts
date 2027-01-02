@@ -21,9 +21,13 @@ const HEADER_PATTERN = /^\*\*([\w-]{1,39})\*\* \(web\):\n/
 /** `prompt` under the operator's login, in as many messages as it needs. Each one carries the login. */
 export function formatWebPrompt(login: string, prompt: string): readonly string[] {
   const head = header(login)
-  const limit = DISCORD_MESSAGE_LIMIT - head.length
+  return splitMessage(prompt, DISCORD_MESSAGE_LIMIT - head.length).map(part => head + part)
+}
+
+/** `text` in parts of at most `limit`, cut at a line break or a space where there is a useful one. */
+export function splitMessage(text: string, limit: number): readonly string[] {
   const parts: string[] = []
-  let rest = prompt
+  let rest = text
   while (rest.length > limit) {
     // At the last line break that leaves a useful part, else the last space, else mid-word. A line break first, so
     // that no line's indentation is split off. Only the break itself is dropped.
@@ -37,7 +41,7 @@ export function formatWebPrompt(login: string, prompt: string): readonly string[
     rest = rest.slice(useful(breakAt) ? end + 1 : end)
   }
   parts.push(rest)
-  return parts.map(part => head + part)
+  return parts
 }
 
 /**

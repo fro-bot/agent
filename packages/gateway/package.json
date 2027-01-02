@@ -13,8 +13,9 @@
   },
   "dependencies": {
     "@fro-bot/runtime": "workspace:*",
-    "@hono/node-server": "2.1.13",
+    "@hono/node-server": "2.2.0",
     "@octokit/core": "7.0.8",
+    "croner": "11.2.1",
     "discord.js": "14.29.0",
     "effect": "3.22.6",
     "hono": "5.0.6",
