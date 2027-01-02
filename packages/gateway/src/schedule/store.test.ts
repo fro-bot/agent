@@ -61,7 +61,7 @@ describe('createScheduleStore', () => {
     // #given
     const {objectStore, store, open} = setup()
     const schedule = makeSchedule({
-      claim: {runId: 'r2', plannedAt: 2, answer: null, needsOwner: false, continued: false},
+      claim: {runId: 'r2', plannedAt: 2, answer: null, needsOwner: false, ownerId: null, continued: false},
       runs: [makeRun('r1')],
       lastAnswer: {runId: 'r1', at: 3, text: 'two are open'},
     })
@@ -108,6 +108,38 @@ describe('createScheduleStore', () => {
     // #then
     expect(second.list()).toHaveLength(2)
     expect(second.listForChannel('333').map(record => record.schedule.id)).toEqual(['two'])
+  })
+
+  it.each(['create', 'update'] as const)('counts a %s that was already made as saved', async operation => {
+    // #given: the store made the write, and refuses the retry of it
+    const {objectStore, store} = setup()
+    const from = operation === 'update' ? await create(store) : null
+    const write = objectStore.adapter.conditionalPut as NonNullable<typeof objectStore.adapter.conditionalPut>
+    vi.spyOn(objectStore.adapter, 'conditionalPut').mockImplementationOnce(async (...args) => {
+      await write(...args)
+      return write(...args)
+    })
+    const next = makeSchedule({task: 'new'})
+
+    // #when
+    const result = from === null ? await store.create(next) : await store.update(from, next)
+
+    // #then
+    expect(result.success && result.data.schedule).toEqual(next)
+    expect(store.get('one')?.schedule).toEqual(next)
+  })
+
+  it('reads a claim written before it had an owner or a mention mark', async () => {
+    // #given
+    const {objectStore, open} = setup()
+    const claim = {runId: 'r', plannedAt: 1, answer: null, continued: false}
+    objectStore.seed(keyOf('one'), JSON.stringify({...makeSchedule(), claim}))
+
+    // #when
+    const store = await loaded(open)
+
+    // #then
+    expect(store.get('one')?.schedule.claim).toEqual({...claim, needsOwner: false, ownerId: null})
   })
 
   it('creates only when absent', async () => {
@@ -203,14 +235,14 @@ describe('createScheduleStore', () => {
       store,
       makeSchedule({
         lastAnswer: previous,
-        claim: {runId: 'r2', plannedAt: 2, answer: null, needsOwner: false, continued: false},
+        claim: {runId: 'r2', plannedAt: 2, answer: null, needsOwner: false, ownerId: null, continued: false},
       }),
     )
 
     // #when
     await store.update(from, {
       ...from.schedule,
-      claim: {runId: 'r2', plannedAt: 2, answer: 'newer', needsOwner: false, continued: false},
+      claim: {runId: 'r2', plannedAt: 2, answer: 'newer', needsOwner: false, ownerId: null, continued: false},
     })
     const record = (await loaded(open)).get('one')?.schedule
 

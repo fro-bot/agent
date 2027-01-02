@@ -499,10 +499,10 @@ export interface LaunchWorkRequest {
   readonly mayStillRun?: () => Promise<boolean>
 
   /**
-   * Given the full answer of a run that succeeded, before the run is recorded as completed. A failure is logged and
-   * the run completes all the same.
+   * Given the full answer of a run that succeeded, and the text the agent wrote in it, before the run is recorded as
+   * completed. A failure is logged and the run completes all the same.
    */
-  readonly onAnswer?: (answer: string) => Promise<void>
+  readonly onAnswer?: (answer: string, agentText: string) => Promise<void>
 
   /**
    * Optional thread factory called by the engine after `readyz` passes, before

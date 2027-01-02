@@ -77,6 +77,15 @@ export function makeFakeInteraction(init: FakeInteractionInit = {}) {
     },
     user: {id: init.userId ?? '222', displayName: `user ${init.userId ?? '222'}`},
     guild: init.inGuild === false ? null : {members: {fetch: fetchMember}},
+    /** What Discord sends along with the press: the presser's roles as they are now. */
+    member:
+      init.inGuild === false
+        ? null
+        : {
+            displayName: `user ${init.userId ?? '222'}`,
+            roles: {cache: {has: (id: string) => init.allowed !== false && id === ROLE}},
+            permissions: {has: () => false},
+          },
     values: init.values ?? [],
     fields: {getTextInputValue: (id: string) => init.fields?.[id] ?? ''},
     options: {getSubcommand: () => init.subcommand ?? 'list', getSubcommandGroup: () => 'schedule'},

@@ -26,7 +26,7 @@ import {
   titleText,
 } from './commands/schedule.js'
 import {editInteractionAsync, replyInteractionAsync, sendMessage} from './io.js'
-import {userIsAuthorized} from './mentions.js'
+import {memberIsAuthorized, userIsAuthorized} from './mentions.js'
 
 export type ScheduleInteraction = ButtonInteraction | StringSelectMenuInteraction | ModalSubmitInteraction
 
@@ -38,18 +38,18 @@ export interface ScheduleInteractionDeps extends Pick<FroBotDeps, 'bindingsStore
 const GONE_COPY = 'That scheduled task is gone.'
 const NOT_SAVED_COPY = 'Could not save the scheduled task. Try again.'
 const INPUT_KEPT_MS = 15 * 60_000
+const UNCONFIRMED_COPY =
+  "The store did not confirm that this was saved. Open the form again and send it once more; it can't be saved twice."
 
 /** Input that was not saved, so that it can be put back in the form. In memory only. */
-const refused = new Map<
-  string,
-  {readonly values: ScheduleForm; readonly scheduleId: string | null; readonly until: number}
->()
+const refused = new Map<string, {readonly values: ScheduleForm; readonly formId: string; readonly until: number}>()
 
-const saveId = (scheduleId: string | null): string =>
-  `${SCHEDULE_ID_PREFIX}${scheduleId === null ? 'save' : `save:${scheduleId}`}`
+/** Places taken in a channel by new schedules whose write has not ended. */
+const creating = new Map<string, number>()
 
-const formTitle = (scheduleId: string | null): string =>
-  scheduleId === null ? 'Schedule a task' : 'Edit scheduled task'
+/** `new:<id>` is the form of `schedule new`, `save:<id>` that of an edit. */
+const formTitle = (formId: string): string =>
+  formId.startsWith(`${SCHEDULE_ID_PREFIX}new:`) ? 'Schedule a task' : 'Edit scheduled task'
 
 export async function handleScheduleInteraction(
   interaction: ScheduleInteraction,
@@ -80,19 +80,22 @@ export async function handleScheduleInteraction(
   const lookUp = (id: string | null): StoredSchedule | string =>
     store.loaded() ? (find(id) ?? GONE_COPY) : NOT_LOADED_COPY
 
-  /** Says why nothing was saved, and offers the form again with everything in it. */
-  const refuse = async (why: string, values: ScheduleForm, scheduleId: string | null): Promise<void> => {
+  /** Says what became of a form that was sent, and offers it again with everything in it. */
+  const offerAgain = async (content: string, values: ScheduleForm): Promise<void> => {
     for (const [token, entry] of refused) {
       if (entry.until <= clock()) refused.delete(token)
     }
     const token = randomUUID()
-    refused.set(token, {values, scheduleId, until: clock() + INPUT_KEPT_MS})
+    refused.set(token, {values, formId: interaction.customId, until: clock() + INPUT_KEPT_MS})
     const retry = new ButtonBuilder()
       .setCustomId(`${SCHEDULE_ID_PREFIX}retry:${token}`)
       .setLabel('Open the form again')
       .setStyle(ButtonStyle.Primary)
-    await show(`Nothing was saved. ${why}`, {components: [new ActionRowBuilder<ButtonBuilder>().addComponents(retry)]})
+    await show(content, {components: [new ActionRowBuilder<ButtonBuilder>().addComponents(retry)]})
   }
+
+  const refuse = async (why: string, values: ScheduleForm): Promise<void> =>
+    offerAgain(`Nothing was saved. ${why}`, values)
 
   /** The confirmation is for the channel to see; the reply stands in for it when it cannot be posted there. */
   const confirm = async (schedule: Schedule): Promise<void> => {
@@ -102,82 +105,90 @@ export async function handleScheduleInteraction(
     await show(posted ? 'Saved.' : text)
   }
 
-  async function submit(values: ScheduleForm, scheduleId: string | null): Promise<void> {
+  async function submit(values: ScheduleForm, id: string): Promise<void> {
     await interaction.deferReply({ephemeral: true})
     if (!(await authorized())) return show(DENIED_COPY)
-    if (!store.loaded()) return refuse(NOT_LOADED_COPY, values, scheduleId)
-    const existing = find(scheduleId)
-    if (scheduleId !== null && existing === null) return show(GONE_COPY)
+    if (!store.loaded()) return refuse(NOT_LOADED_COPY, values)
+    if (action !== 'new' && find(id) === null) return show(GONE_COPY)
 
     const task = values.task.trim()
-    if (task.length === 0) return refuse('Enter the task.', values, scheduleId)
+    if (task.length === 0) return refuse('Enter the task.', values)
     const now = clock()
     const parsed = parseWhen(values.when, values.zone, now)
-    if (!parsed.success) return refuse(parsed.error, values, scheduleId)
+    if (!parsed.success) return refuse(parsed.error, values)
     const {cron, timeZone} = parsed.data
     const typed = values.when.trim()
     const nextRunAt = nextTimes(cron, timeZone, now, 1)[0] ?? now
     const saved = {task, when: typed, cron, timeZone, savedBy: person, savedAt: now}
 
-    if (scheduleId !== null) {
-      // Only a new time moves the next run, so that editing the task cannot swallow a run that is due.
-      const changed = await store.change(scheduleId, current => ({
-        ...current,
-        ...saved,
-        nextRunAt: current.cron === cron && current.timeZone === timeZone ? current.nextRunAt : nextRunAt,
-      }))
-      const stored = find(scheduleId)
-      if (stored === null) return show(GONE_COPY)
-      return changed === 'saved' ? confirm(stored.schedule) : refuse(NOT_SAVED_COPY, values, scheduleId)
+    // A new schedule, unless an earlier send of its form made it: then these values are saved into it, as an edit.
+    if (find(id) === null) {
+      const binding = await deps.bindingsStore.getBindingByChannelId(channelId)
+      if (!binding.success) return refuse('Could not look up this channel. Try again.', values)
+      if (binding.data === null) {
+        return refuse('No repo is bound to this channel. Use `/fro-bot add-project` first.', values)
+      }
+      const take = (places: number): unknown => creating.set(channelId, (creating.get(channelId) ?? 0) + places)
+      if (store.listForChannel(channelId).length + (creating.get(channelId) ?? 0) >= SCHEDULES_PER_CHANNEL) {
+        const why = `This channel has ${SCHEDULES_PER_CHANNEL} scheduled tasks, the most it can have. Delete one first.`
+        return refuse(why, values)
+      }
+      take(1)
+      const created = await store
+        .create({
+          ...saved,
+          schemaVersion: 1,
+          id,
+          channelId,
+          repository: {owner: binding.data.owner, repo: binding.data.repo},
+          owner: person,
+          state: {status: 'active'},
+          nextRunAt,
+          claim: null,
+          runs: [],
+          skippedAt: null,
+          lastAnswer: null,
+        })
+        .finally(() => take(-1))
+      if (created.success) return confirm(created.data.schedule)
+      // The store may hold it from an earlier send, which the refused write has just read.
+      if (find(id) === null) return offerAgain(UNCONFIRMED_COPY, values)
     }
 
-    const binding = await deps.bindingsStore.getBindingByChannelId(channelId)
-    if (!binding.success) return refuse('Could not look up this channel. Try again.', values, null)
-    if (binding.data === null) {
-      return refuse('No repo is bound to this channel. Use `/fro-bot add-project` first.', values, null)
-    }
-    if (store.listForChannel(channelId).length >= SCHEDULES_PER_CHANNEL) {
-      const why = `This channel has ${SCHEDULES_PER_CHANNEL} scheduled tasks, the most it can have. Delete one first.`
-      return refuse(why, values, null)
-    }
-    const created = await store.create({
+    // Only a new time moves the next run, so that editing the task cannot swallow a run that is due.
+    const changed = await store.change(id, current => ({
+      ...current,
       ...saved,
-      schemaVersion: 1,
-      id: randomUUID(),
-      channelId,
-      repository: {owner: binding.data.owner, repo: binding.data.repo},
-      owner: person,
-      state: {status: 'active'},
-      nextRunAt,
-      claim: null,
-      runs: [],
-      skippedAt: null,
-      lastAnswer: null,
-    })
-    return created.success ? confirm(created.data.schedule) : refuse(NOT_SAVED_COPY, values, null)
+      nextRunAt: current.cron === cron && current.timeZone === timeZone ? current.nextRunAt : nextRunAt,
+    }))
+    const stored = find(id)
+    if (stored === null) return show(GONE_COPY)
+    return changed === 'saved' ? confirm(stored.schedule) : offerAgain(UNCONFIRMED_COPY, values)
   }
 
   if (interaction.isModalSubmit()) {
     const field = (id: string): string => interaction.fields.getTextInputValue(id)
-    return submit({task: field('task'), when: field('when'), zone: field('zone')}, arg)
+    return submit({task: field('task'), when: field('when'), zone: field('zone')}, arg ?? '')
   }
 
   // These two answer with the form, which has to be the first response, within three seconds: no role lookup first.
-  // The form is checked when it is sent, and only the person who pressed can see the message with the button.
+  // The input a retry puts back is the presser's own. An edit shows the saved task, so the roles that came with the
+  // press are checked. Either form is checked again when it is sent.
   if (action === 'retry') {
     const entry = arg === null ? undefined : refused.get(arg)
     if (entry === undefined || entry.until <= clock() || !interaction.isButton()) {
       return show('That input is gone. Start again with `/fro-bot schedule new` or `/fro-bot schedule list`.')
     }
-    await interaction.showModal(scheduleForm(saveId(entry.scheduleId), formTitle(entry.scheduleId), entry.values))
+    await interaction.showModal(scheduleForm(entry.formId, formTitle(entry.formId), entry.values))
     return
   }
   if (action === 'edit' && interaction.isButton()) {
-    const stored = lookUp(arg)
+    const stored = memberIsAuthorized(interaction.member, deps.triggerRoleId) ? lookUp(arg) : DENIED_COPY
     if (typeof stored === 'string') return show(stored)
     const {task, when, timeZone} = stored.schedule
     const values = {task, when, zone: timeZone}
-    await interaction.showModal(scheduleForm(saveId(stored.schedule.id), formTitle(arg), values))
+    const formId = `${SCHEDULE_ID_PREFIX}save:${stored.schedule.id}`
+    await interaction.showModal(scheduleForm(formId, formTitle(formId), values))
     return
   }
 

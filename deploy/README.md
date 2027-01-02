@@ -776,14 +776,14 @@ For a daily report, give `daily 08:00`, your zone, and a task such as "Report wh
 
 **Whose run it is.** A schedule runs in the name of its owner: the person who created it, or who last resumed it. Editing keeps the owner. Every run is a new thread and a new session, with the same access and limits as a mention. It is handed the answer of the last successful run and a list of the last five, whose sessions the agent can read, including what people said when they continued in a thread.
 
-**When the owner is notified.** Only the owner, and only when the agent says something needs them, a run fails or cannot be started, a run asks for an approval or asks a question, or the schedule pauses itself. A skipped or cancelled run notifies nobody. The owner has to be able to see the channel.
+**When the owner is notified.** Only the person in whose name the run is (also if somebody else has resumed the schedule since), and only when the agent says something needs them, a run fails or cannot be started, a run asks for an approval or asks a question, or the schedule pauses itself. A skipped or cancelled run notifies nobody. After a delete, nobody is told how a run that was working ended; an approval or a question it asks still mentions them. The owner has to be able to see the channel.
 
 **When things do not go to plan.**
 
 - Planned times missed while the gateway was down are made up by one run.
 - A planned time is skipped while the run before is still going or waiting. The list shows the skip.
 - A run that waits for a free slot, or behind another task in the channel, starts when there is room, also after a restart.
-- A run is checked again just before it starts. If its owner lost the role or the channel was bound to another repository in the meantime, it never starts, and the schedule pauses itself. If the check gets no answer, or something else holds the repository, it is tried again. When a run starts again in a new thread, messages sent in the earlier one are not carried over.
+- A run is checked again just before it starts. If its owner lost the role or the channel was bound to another repository in the meantime, it never starts, and the schedule pauses itself. If the task or the owner changed, it starts again with the current ones. If the check gets no answer, or something else holds the repository, it is tried again. When a run starts again in a new thread, messages sent in the earlier one are not carried over.
 - While the repository is held by a run that is not working, such as the lock a crashed gateway left behind, a due run waits until that lock has ended (up to 15 minutes) and no thread is opened. If the gateway then cannot confirm that nothing is still running there, the run fails.
 - A run that had begun when the gateway or the workspace restarted is not started again. It counts as failed.
 - A failed run is not retried. The next one runs at its time.

@@ -374,6 +374,7 @@ export interface StartOptions {
   /** Sessions of earlier runs stored under the directory: last updated an hour before the test starts. */
   readonly oldSessions?: readonly string[]
   readonly controller?: AbortController
+  readonly onText?: (text: string) => void
   readonly ownershipLedger?: OwnershipLedger
   readonly inactivityTimeoutMs?: number
   readonly streamSilenceTimeoutMs?: number
@@ -566,6 +567,7 @@ export function startRun(options: StartOptions = {}): Run {
     ...(options.ownershipLedger === undefined ? {} : {ownershipLedger: options.ownershipLedger}),
     ...(options.inactivityTimeoutMs === undefined ? {} : {inactivityTimeoutMs: options.inactivityTimeoutMs}),
     ...(options.streamSilenceTimeoutMs === undefined ? {} : {streamSilenceTimeoutMs: options.streamSilenceTimeoutMs}),
+    ...(options.onText === undefined ? {} : {onText: options.onText}),
     ...(options.onActivity === undefined ? {} : {onActivity: options.onActivity}),
     ...(options.onBusy === undefined ? {} : {onBusy: options.onBusy}),
     ...(options.onOwnershipChange === undefined ? {} : {onOwnershipChange: options.onOwnershipChange}),

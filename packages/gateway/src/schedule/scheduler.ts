@@ -140,11 +140,11 @@ export function createScheduler(deps: SchedulerDeps): Scheduler {
   }
 
   /** Posts in the run's thread, or in the channel when there is none, and notifies the owner. Never throws. */
-  async function tell(schedule: Schedule, threadId: string | null, content: string): Promise<void> {
+  async function tell(schedule: Schedule, userId: string, threadId: string | null, content: string): Promise<void> {
     for (const id of threadId === null ? [schedule.channelId] : [threadId, schedule.channelId]) {
       const channel = await client.channels.fetch(id).catch(() => null)
       if (channel?.isSendable() !== true) continue
-      const sent = await notifyUser(channel, schedule.owner.id, {content}, logger)
+      const sent = await notifyUser(channel, userId, {content}, logger)
       // Only a refusal goes on to the channel: after any other failure the message may have been posted.
       if (sent.success || !(sent.error instanceof DiscordAPIError)) return
     }
@@ -174,11 +174,13 @@ export function createScheduler(deps: SchedulerDeps): Scheduler {
     if (!saved.success) return null
     forget(runId)
     const name = `scheduled task "${scheduleTitle(schedule.task)}"`
+    // The person the run was for, who may not be the owner by now.
+    const userId = claim.ownerId ?? schedule.owner.id
     if (outcome === 'failed') {
       const what = threadId === null ? `Could not start the ${name}.` : `This run of the ${name} failed.`
-      await tell(schedule, threadId, what)
+      await tell(schedule, userId, threadId, what)
     } else if (outcome === 'completed' && needsOwner) {
-      await tell(schedule, threadId, `The ${name} needs you.`)
+      await tell(schedule, userId, threadId, `The ${name} needs you.`)
     }
     return saved.data
   }
@@ -279,7 +281,12 @@ export function createScheduler(deps: SchedulerDeps): Scheduler {
       reason === 'owner-not-allowed'
         ? `${schedule.owner.name} may no longer start tasks here`
         : `this channel is no longer bound to ${schedule.repository.owner}/${schedule.repository.repo}`
-    await tell(schedule, null, `Paused the scheduled task "${scheduleTitle(schedule.task)}": ${why}.`)
+    await tell(
+      schedule,
+      schedule.owner.id,
+      null,
+      `Paused the scheduled task "${scheduleTitle(schedule.task)}": ${why}.`,
+    )
     return true
   }
 
@@ -315,7 +322,7 @@ export function createScheduler(deps: SchedulerDeps): Scheduler {
     launches.set(runId, 'launched')
     const claimed = await store.update(stored, {
       ...schedule,
-      claim: {runId, plannedAt, answer: null, needsOwner: false, continued: false},
+      claim: {runId, plannedAt, answer: null, needsOwner: false, ownerId: schedule.owner.id, continued: false},
       nextRunAt: due ? after(schedule, now) : schedule.nextRunAt,
       skippedAt: due && refusedBefore ? schedule.nextRunAt : schedule.skippedAt,
     })
@@ -381,15 +388,18 @@ export function createScheduler(deps: SchedulerDeps): Scheduler {
         },
         run,
       )
-      const onAnswer = async (answer: string): Promise<void> => {
-        const needsOwner = answer.includes(`<@${owner.id}>`) || answer.includes(`<@!${owner.id}>`)
+      // The mention is looked for in what the agent wrote only: a tool line can hold a command with it.
+      const onAnswer = async (answer: string, agentText: string): Promise<void> => {
+        const needsOwner = agentText.includes(`<@${owner.id}>`) || agentText.includes(`<@!${owner.id}>`)
         await saveAnswer(id, runId, {answer, needsOwner})
       }
-      // For a run that waited: the role read again, and the binding it was launched with.
+      // For a run that waited: still the same task for the same person, the role read again, and the binding it was
+      // launched with. Otherwise it is closed as never begun, and starts again with what the schedule says then.
       const mayStillRun = async (): Promise<boolean> => {
         const current = store.get(id)?.schedule
         if (current?.claim?.runId !== runId || current.state.status !== 'active') return false
-        return (await admissible({...current, owner, repository: schedule.repository})).kind === 'allowed'
+        if (current.task !== task || current.owner.id !== owner.id) return false
+        return (await admissible({...current, repository: schedule.repository})).kind === 'allowed'
       }
       const admission = await launchWork({...request, scheduleId: id, onAnswer, mayStillRun}, run)
       if (admission.accepted) {
@@ -492,6 +502,11 @@ export function createScheduler(deps: SchedulerDeps): Scheduler {
     ticking = true
     try {
       if (!(await load()) || !(await workspaceReady())) return
+      // An answer is kept for a claimed run; the claim of a deleted schedule is gone, and nobody will settle it.
+      const claimed = new Set(store.list().map(({schedule}) => schedule.claim?.runId))
+      for (const runId of answers.keys()) {
+        if (!claimed.has(runId)) answers.delete(runId)
+      }
       for (const {schedule} of store.list()) {
         if (stopped) return
         const {id} = schedule

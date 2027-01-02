@@ -1,7 +1,8 @@
 import type {Schedule} from '../schedule/store.js'
 import type {FakeInteractionInit} from './schedule-interactions.fixture.js'
 
-import {ok} from '@fro-bot/runtime'
+import {randomUUID} from 'node:crypto'
+import {err, ok} from '@fro-bot/runtime'
 import {Effect} from 'effect'
 import {beforeEach, describe, expect, it, vi} from 'vitest'
 import {createScheduleStore} from '../schedule/store.js'
@@ -39,8 +40,9 @@ async function setup() {
     await handleScheduleInteraction(fake.interaction, deps)
     return fake
   }
+  /** A new form each time, as `schedule new` opens it. */
   const send = async (fields: Record<string, string> = FORM, init: FakeInteractionInit = {}) =>
-    press({kind: 'modal', customId: 'fb-sched:save', fields, ...init})
+    press({kind: 'modal', customId: `fb-sched:new:${randomUUID()}`, fields, ...init})
   async function command(init: FakeInteractionInit) {
     const fake = makeFakeInteraction(init)
     await Effect.runPromise(createScheduleCommand(deps)(fake.interaction))
@@ -83,7 +85,7 @@ describe('/fro-bot schedule new', () => {
 
     // #then
     expect(first.calls).toEqual(['showModal'])
-    expect(first.modals[0]?.custom_id).toBe('fb-sched:save')
+    expect(first.modals[0]?.custom_id).toMatch(/^fb-sched:new:[\da-f-]{36}$/)
     expect(first.form()).toEqual({task: '', when: '', zone: 'UTC'})
 
     // #when
@@ -91,7 +93,8 @@ describe('/fro-bot schedule new', () => {
     const again = await t.command({subcommand: 'new'})
     const other = await t.command({subcommand: 'new', userId: '333'})
 
-    // #then
+    // #then: each form makes its own schedule
+    expect(again.modals[0]?.custom_id).not.toBe(first.modals[0]?.custom_id)
     expect(again.form().zone).toBe('Europe/Stockholm')
     expect(other.form().zone).toBe('UTC')
   })
@@ -146,7 +149,7 @@ describe('/fro-bot schedule new', () => {
     expect(refused.content()).toContain('Nothing was saved. Enter `daily 08:00`')
     expect(reopened.calls).toEqual(['showModal'])
     expect(reopened.form()).toEqual({task, when: 'daly 8', zone: 'UTC'})
-    expect(reopened.modals[0]?.custom_id).toBe('fb-sched:save')
+    expect(reopened.modals[0]?.custom_id).toMatch(/^fb-sched:new:/)
   })
 
   it('opens refused input again at once, without asking Discord who is pressing', async () => {
@@ -176,7 +179,7 @@ describe('/fro-bot schedule new', () => {
 
   it.each([
     ['the channel is unbound', 'No repo is bound to this channel.'],
-    ['the store refuses the write', 'Could not save the scheduled task.'],
+    ['the store refuses the write', 'The store did not confirm that this was saved.'],
     ['the schedules are not loaded', 'not loaded yet'],
   ])('saves nothing and keeps the input when %s', async (what, says) => {
     // #given
@@ -192,6 +195,79 @@ describe('/fro-bot schedule new', () => {
     expect(sent.posted).toEqual([])
     expect(sent.content()).toContain(says)
     expect(sent.offered()[0]).toMatch(/^fb-sched:retry:/)
+  })
+
+  it('saves once when the store refuses a retry of a create that had succeeded', async () => {
+    // #given: the answer to the write was lost, and the client sent it again
+    const write = t.objects.adapter.conditionalPut as NonNullable<typeof t.objects.adapter.conditionalPut>
+    vi.spyOn(t.objects.adapter, 'conditionalPut').mockImplementationOnce(async (...args) => {
+      await write(...args)
+      return write(...args)
+    })
+
+    // #when
+    const sent = await t.send()
+
+    // #then
+    expect(sent.content()).toBe('Saved.')
+    expect(t.all()).toHaveLength(1)
+    expect(t.objects.objects.size).toBe(1)
+  })
+
+  it('cannot save twice when the store did not confirm a write that it made', async () => {
+    // #given: the write is made, and the answer is an error
+    const write = t.objects.adapter.conditionalPut as NonNullable<typeof t.objects.adapter.conditionalPut>
+    vi.spyOn(t.objects.adapter, 'conditionalPut').mockImplementationOnce(async (...args) => {
+      await write(...args)
+      return err(new Error('socket hang up'))
+    })
+
+    // #when
+    const sent = await t.send()
+
+    // #then
+    expect(sent.content()).toBe(
+      "The store did not confirm that this was saved. Open the form again and send it once more; it can't be saved twice.",
+    )
+
+    // #when: sent again later, with a change
+    t.advance(60_000)
+    const reopened = await t.press({customId: sent.offered()[0]})
+    const again = await t.press({
+      kind: 'modal',
+      customId: reopened.modals[0]?.custom_id,
+      fields: {...FORM, task: 'second try'},
+    })
+
+    // #then
+    expect(again.content()).toBe('Saved.')
+    expect(t.only().task).toBe('second try')
+    expect(t.objects.objects.size).toBe(1)
+  })
+
+  it('lets only one of two forms sent at once take the 25th place', async () => {
+    // #given
+    for (let i = 0; i < 24; i += 1) await t.send()
+
+    // #when
+    const both = await Promise.all([t.send(), t.send()])
+
+    // #then
+    expect(t.all()).toHaveLength(25)
+    expect(both.filter(sent => sent.content().includes('25 scheduled tasks'))).toHaveLength(1)
+  })
+
+  it('gives a place back when the write fails', async () => {
+    // #given
+    for (let i = 0; i < 24; i += 1) await t.send()
+    t.objects.failNext('conditionalPut')
+
+    // #when
+    await t.send()
+    await t.send()
+
+    // #then
+    expect(t.all()).toHaveLength(25)
   })
 
   it('refuses the 26th schedule of a channel', async () => {
@@ -228,6 +304,7 @@ describe('buttons and the menu', () => {
     'fb-sched:run:ID',
     'fb-sched:pause:ID',
     'fb-sched:resume:ID',
+    'fb-sched:edit:ID',
     'fb-sched:save:ID',
     'fb-sched:delete:ID',
     'fb-sched:confirm:ID',
@@ -282,6 +359,20 @@ describe('buttons and the menu', () => {
     // #then
     expect(pressed.calls).toEqual(['showModal'])
     expect(pressed.fetchMember).not.toHaveBeenCalled()
+  })
+
+  it('shows nobody the task whose member the interaction does not carry in full', async () => {
+    // #given
+    const {id} = await saved()
+    const fake = makeFakeInteraction({customId: `fb-sched:edit:${id}`})
+    Object.assign(fake.interaction, {member: {roles: [ROLE], permissions: '8'}})
+
+    // #when
+    await handleScheduleInteraction(fake.interaction, t.deps)
+
+    // #then
+    expect(fake.modals).toEqual([])
+    expect(fake.content()).toBe('You are not authorized to schedule tasks here.')
   })
 
   it('does not act on the schedule of another channel', async () => {
@@ -408,7 +499,7 @@ describe('buttons and the menu', () => {
     await t.store.change(id, current => ({
       ...current,
       state: {status: 'paused', reason: 'binding-changed'},
-      claim: {runId: 'r2', plannedAt: 2, answer: null, needsOwner: false, continued: false},
+      claim: {runId: 'r2', plannedAt: 2, answer: null, needsOwner: false, ownerId: null, continued: false},
       runs: [{runId: 'r1', plannedAt: 1, outcome: 'completed', threadId: 't', sessionId: 's', continued: false}],
       lastAnswer: {runId: 'r1', at: 1, text: 'old'},
       skippedAt: 1,

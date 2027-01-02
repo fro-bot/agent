@@ -7,6 +7,7 @@ import type {ChatInputCommandInteraction, Interaction} from 'discord.js'
 import type {Schedule, ScheduleStore} from '../../schedule/store.js'
 import type {FroBotDeps} from './fro-bot.js'
 
+import {randomUUID} from 'node:crypto'
 import {
   ActionRowBuilder,
   ButtonBuilder,
@@ -200,7 +201,8 @@ export function createScheduleCommand(
       .filter(schedule => schedule.savedBy.id === interaction.user.id)
       .sort((a, b) => b.savedAt - a.savedAt)[0]
     // The form has to be the first response, within three seconds, so the checks are made when it is sent.
-    const form = scheduleForm(`${SCHEDULE_ID_PREFIX}save`, 'Schedule a task', {
+    // The new schedule's id is made here, so that sending the form again cannot make a second one.
+    const form = scheduleForm(`${SCHEDULE_ID_PREFIX}new:${randomUUID()}`, 'Schedule a task', {
       task: '',
       when: '',
       zone: last?.timeZone ?? 'UTC',

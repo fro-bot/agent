@@ -19,7 +19,7 @@
  * - No internal detail (error messages, IDs, paths) is ever posted to Discord.
  */
 
-import type {Guild, GuildMember, Message} from 'discord.js'
+import type {Guild, GuildMember, Interaction, Message} from 'discord.js'
 
 import type {BindingsStore} from '../bindings/store.js'
 import type {RepoBinding} from '../bindings/types.js'
@@ -69,6 +69,14 @@ function holdsTriggerRole(member: GuildMember, triggerRoleId: string | null): bo
   return triggerRoleId === null
     ? member.permissions.has(PermissionFlagsBits.ManageChannels)
     : member.roles.cache.has(triggerRoleId)
+}
+
+/**
+ * The same rule on the member Discord sends with an interaction, which holds their roles as they are now, for an answer
+ * that cannot wait for a lookup. Anything but a full member is refused.
+ */
+export function memberIsAuthorized(member: Interaction['member'], triggerRoleId: string | null): boolean {
+  return member !== null && 'displayName' in member && holdsTriggerRole(member, triggerRoleId)
 }
 
 /**

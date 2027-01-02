@@ -54,6 +54,7 @@ interface Turn {
   readonly sessionId: string | undefined
   readonly context: string | null
   readonly title: string | undefined
+  readonly toolLine: (line: string) => void
   readonly finish: (answer?: string) => void
   readonly fail: () => void
 }
@@ -97,10 +98,13 @@ async function setup(
         sessionId: params.sessionId,
         context: started?.context ?? null,
         title: started?.title,
+        /** A line about a tool call: it reaches the thread and is not the agent's text. */
+        toolLine: (line: string) => params.sink.append(line),
         finish: (answer = `answer ${turns.length}`) => {
           if (finished) return
           finished = true
           params.sink.append(answer)
+          params.onText?.(answer)
           resolve()
         },
         fail: () => reject(new Error('the model failed')),
@@ -609,7 +613,7 @@ describe('after a restart', () => {
     // #given: the process died between the claim and the launch
     const t = await setup()
     await t.add({
-      claim: {runId: 'claimed', plannedAt: START, answer: null, needsOwner: false, continued: false},
+      claim: {runId: 'claimed', plannedAt: START, answer: null, needsOwner: false, ownerId: null, continued: false},
       nextRunAt: START + DAY,
     })
     const next = t.boot()
@@ -871,7 +875,7 @@ describe('a run that has to wait', () => {
     // #given: a record that says the run is working, which nothing will close
     const t = await setup()
     await t.add({
-      claim: {runId: 'old', plannedAt: START - DAY, answer: null, needsOwner: false, continued: false},
+      claim: {runId: 'old', plannedAt: START - DAY, answer: null, needsOwner: false, ownerId: null, continued: false},
       nextRunAt: START,
     })
     const stale = new Date(Date.now() - 2 * HOUR).toISOString()
@@ -1285,7 +1289,7 @@ describe('a paused schedule', () => {
   it('does not start a run it still owes', async () => {
     // #given: claimed, never launched, and paused since
     const t = await setup()
-    const claim = {runId: 'claimed', plannedAt: START, answer: null, needsOwner: false, continued: false}
+    const claim = {runId: 'claimed', plannedAt: START, answer: null, needsOwner: false, ownerId: null, continued: false}
     await t.add({claim, state: {status: 'paused', reason: 'operator'}})
 
     // #when
@@ -1678,6 +1682,69 @@ describe('telling the owner', () => {
     expect(t.notifications()).toEqual([])
   })
 
+  it('notifies nobody for a mention that only a tool line holds', async () => {
+    // #given
+    const t = await setup()
+    await t.add()
+    await t.scheduler.tick()
+    await t.started(1)
+
+    // #when
+    t.turns[0]?.toolLine('\n`gh pr comment 14 --body "<@222> done"`\n')
+    t.turns[0]?.finish('there is nothing to do')
+    await t.over(t.deps)
+    await t.scheduler.tick()
+
+    // #then
+    expect(t.saved().runs).toMatchObject([{outcome: 'completed'}])
+    expect(t.notifications()).toEqual([])
+  })
+
+  it.each([
+    ['needs them', false],
+    ['failed, after a restart', true],
+  ])('tells the one a run was for when it %s, whoever owns the schedule by then', async (_what, restart) => {
+    // #given: somebody else takes the schedule over while the run works
+    const t = await setup()
+    await t.add()
+    await t.scheduler.tick()
+    await t.started(1)
+    await t.store.change('one', current => ({...current, owner: {id: '333', name: 'ana'}}))
+
+    // #when
+    if (restart) {
+      await t.boot().scheduler.tick()
+    } else {
+      t.turns[0]?.finish(NEEDS)
+      await t.over(t.deps)
+      await t.scheduler.tick()
+    }
+
+    // #then
+    expect(t.notifications()).toMatchObject([{users: ['222']}])
+  })
+
+  it('does not keep the answer of a run whose schedule was deleted', async () => {
+    // #given
+    const t = await setup()
+    await t.add()
+    await t.scheduler.tick()
+    await t.started(1)
+    const claimed = t.store.get('one') as StoredSchedule
+    await t.store.delete(claimed)
+
+    // #when
+    t.turns[0]?.finish('two are open')
+    await t.over(t.deps)
+    await t.scheduler.tick()
+    // The same claim back again shows what is still remembered about it.
+    await t.store.create(claimed.schedule)
+    await t.scheduler.tick()
+
+    // #then
+    expect(t.saved()).toMatchObject({runs: [{outcome: 'completed'}], lastAnswer: null})
+  })
+
   it('notifies for a mention in an earlier message of the run than the last', async () => {
     // #given: the report, then a short closing line
     const t = await ran(`${NEEDS}\n\nThat is all for today.`)
@@ -1781,7 +1848,7 @@ describe('telling the owner', () => {
     expect(cancelled.success).toBe(true)
     await t.add({
       id: 'three',
-      claim: {runId: 'gone', plannedAt: START, answer: null, needsOwner: false, continued: false},
+      claim: {runId: 'gone', plannedAt: START, answer: null, needsOwner: false, ownerId: null, continued: false},
       nextRunAt: START + 9 * DAY,
     })
 
@@ -1830,22 +1897,45 @@ describe('telling the owner', () => {
     expect(t.notifications().filter(message => message.where === 'channel')).toHaveLength(inChannel)
   })
 
-  it('tells a run that waited to mention the owner it was launched for', async () => {
-    // #given: a run waits in the line while somebody else becomes the owner
-    const t = await setup()
-    await t.add()
-    await t.add({id: 'two'})
-    await t.scheduler.tick()
-    await t.started(1)
-    await t.store.change('two', current => ({...current, owner: {id: '333', name: 'ana'}}))
+  it.each([
+    ['its task was edited', {task: 'only close stale issues'}, 'only close stale issues'],
+    ['somebody else took it over', {owner: {id: '333', name: 'ana'}}, '<@333>'],
+  ])('starts it again with the current ones when %s while it waited', async (_what, change, expected) => {
+    // #given
+    const t = await waiting()
+    await t.store.change('two', current => ({...current, ...change}))
 
-    // #when: the line moves on
-    t.turns[0]?.finish()
+    // #when
+    await t.release()
+
+    // #then
+    expect(t.turns).toHaveLength(1)
+
+    // #when
+    await t.scheduler.tick()
     await t.started(2)
 
     // #then
-    expect(t.turns[1]?.context).toContain('Write <@222> in it only if marcus')
-    expect(t.turns[1]?.context).not.toContain('<@333>')
+    expect(`${t.turns[1]?.prompt}\n${t.turns[1]?.context}`).toContain(expected)
+  })
+
+  it('does not run the old task after it was paused, edited and resumed while it waited', async () => {
+    // #given
+    const t = await waiting()
+    const press = await presser(t, 'two')
+
+    // #when
+    await press('pause')
+    const fields = {task: 'only close stale issues', when: 'daily 08:00', zone: 'UTC'}
+    await press('save', {kind: 'modal', fields})
+    await press('resume')
+    await t.release()
+    await t.scheduler.tick()
+    await t.started(2)
+
+    // #then
+    expect(t.turns).toHaveLength(2)
+    expect(t.turns[1]?.prompt).toContain('only close stale issues')
   })
 
   it("posts a scheduled run's approval and question cards so that the owner is notified", async () => {
@@ -1864,11 +1954,11 @@ describe('telling the owner', () => {
   })
 })
 
-async function managed() {
-  const t = await setup()
-  await t.add()
-  const press = async (action: string, init: FakeInteractionInit = {}) => {
-    const fake = makeFakeInteraction({customId: `fb-sched:${action}:one`, channelId: CHANNEL_ID, ...init})
+/** Presses the buttons of one schedule through the real handler. */
+async function presser(t: Awaited<ReturnType<typeof setup>>, id: string) {
+  await t.store.load()
+  return async (action: string, init: FakeInteractionInit = {}) => {
+    const fake = makeFakeInteraction({customId: `fb-sched:${action}:${id}`, channelId: CHANNEL_ID, ...init})
     await handleScheduleInteraction(fake.interaction, {
       schedules: {store: t.store, runNow: t.scheduler.runNow},
       bindingsStore: t.bindingsStore as never,
@@ -1878,7 +1968,12 @@ async function managed() {
     })
     return fake
   }
-  await t.store.load()
+}
+
+async function managed() {
+  const t = await setup()
+  await t.add()
+  const press = await presser(t, 'one')
   return {...t, press}
 }
 

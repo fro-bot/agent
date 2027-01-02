@@ -7,6 +7,7 @@
 import type {ObjectStoreAdapter, ObjectStoreConfig, ObjectStoreOperationError, Result} from '@fro-bot/runtime'
 import type {GatewayLogger} from '../discord/client.js'
 
+import {isDeepStrictEqual} from 'node:util'
 import {buildObjectStoreKey, err, isPreconditionFailedError, ok} from '@fro-bot/runtime'
 import {Either, Schema} from 'effect'
 
@@ -59,7 +60,9 @@ const ScheduleSchema = Schema.Struct({
       plannedAt: Schema.Number,
       answer: Schema.NullOr(Schema.String),
       /** The answer mentioned the owner, who is told when the run is settled. */
-      needsOwner: Schema.Boolean,
+      needsOwner: Schema.optionalWith(Schema.Boolean, {default: () => false}),
+      /** Who the run was launched for, and who is told of it. Null in a claim written before this was kept. */
+      ownerId: Schema.optionalWith(Schema.NullOr(Schema.String), {default: () => null}),
       continued: Schema.Boolean,
     }),
   ),
@@ -199,7 +202,11 @@ export function createScheduleStore({adapter, storeConfig, identity, logger}: Sc
     const written = await adapter.conditionalPut(key.data, JSON.stringify(saved), condition)
     if (written.success === false) {
       const refused = isPreconditionFailedError(written.error) || isMissing(written.error)
-      return refused ? reloadAfterRefusal(key.data, saved.id) : failed(written.error)
+      if (!refused) return failed(written.error)
+      const reloaded = await reloadAfterRefusal(key.data, saved.id)
+      // Already as asked: the write was made, its answer was lost, and the retry of it was refused.
+      const current = !reloaded.success && reloaded.error.kind === 'refused' ? reloaded.error.current : null
+      return current !== null && isDeepStrictEqual(current.schedule, saved) ? ok(current) : reloaded
     }
 
     const stored = {schedule: saved, etag: written.data.etag}

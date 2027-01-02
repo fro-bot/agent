@@ -1405,6 +1405,8 @@ async function executeWorkOnHeldSlot(task: RunTask): Promise<void> {
     // Confirmed until one is asked for: a run that never started a server has nothing to stop.
     let runServer: RunServer | undefined
     let serverStop: RunServerStop = {confirmed: true, exited: false, restarting: false}
+    /** What the agent wrote, without the tool lines the reply also holds. */
+    let agentText = ''
     let startFailure: Exclude<RunServerStartFailure, {readonly kind: 'cancelled'}> | undefined
     let sessionsUnreadable = false
     /** Set once a server runs on the channel's database: what the restore found, and so the condition of the save. */
@@ -1968,6 +1970,9 @@ async function executeWorkOnHeldSlot(task: RunTask): Promise<void> {
                   logger,
                 })
           await runOpenCodeCoreV2({
+            onText: text => {
+              agentText += text
+            },
             client,
             forms: v2Forms,
             directory: sessionDirectory,
@@ -2032,7 +2037,7 @@ async function executeWorkOnHeldSlot(task: RunTask): Promise<void> {
         try {
           // Bounded: the repo and the slot are held. A caller that did not finish keeps what it was given.
           const limit = AbortSignal.timeout(ANSWER_SAVE_LIMIT_MS)
-          await unlessAborted(request.onAnswer(replySink.buffered()), limit)
+          await unlessAborted(request.onAnswer(replySink.buffered(), agentText), limit)
           if (limit.aborted) logger.warn({repo, runId}, 'run: the answer could not be kept in time')
         } catch (error: unknown) {
           logger.warn({repo, runId, err: errorNameOf(error)}, 'run: the answer could not be kept')
