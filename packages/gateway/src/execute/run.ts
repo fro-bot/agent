@@ -106,12 +106,12 @@ import {
 } from './provenance.js'
 import {formatTimeoutDuration} from './provider-failure-v2.js'
 import {createFormDirectoryV2, createQuestionEffectsV2} from './question-client-v2.js'
-import {UNRUN_NOTE} from './recovery.js'
+import {NEVER_BEGAN, SCHEDULED_NOT_STARTED_NOTE, SCHEDULED_UNRUN_NOTE, UNRUN_NOTE} from './recovery.js'
 import {RunCoreError} from './run-core-shared.js'
 import {runOpenCodeCoreV2} from './run-core-v2.js'
 import {createRunServer, formatStartFailureReply, needsOperator} from './run-server.js'
 import {toRuntimeLogger} from './runtime-logger.js'
-import {SESSION_NOT_SAVED_REPLY, SESSIONS_UNREADABLE_REPLY, type SessionStore} from './session-store.js'
+import {SESSION_NOT_SAVED_REPLY, SESSIONS_UNREADABLE_REPLY, unlessAborted, type SessionStore} from './session-store.js'
 import {TERMINAL_WRITE_RETRY, transitionRetryingStaleEtag} from './stale-etag-transition.js'
 import {isRunOwnedByThisProcess} from './stranded-run-sweep.js'
 import {
@@ -234,6 +234,8 @@ export interface RunMentionDeps {
    * proceeds as normal.
    */
   readonly isShuttingDown?: () => boolean
+  /** Told when a request for a thread that was already there is admitted. Must not throw or block. */
+  readonly noteThreadContinued?: (threadId: string) => void
   /**
    * Server-owned run index for `runId → {repo, surface}` resolution.
    *
@@ -931,6 +933,9 @@ function scheduleQuarantineRelease(opts: ScheduleQuarantineReleaseOpts): void {
 // executeWorkOnHeldSlot — the private slot-holding execution pipeline
 // ---------------------------------------------------------------------------
 
+/** How long a run waits for its caller to keep the answer. */
+const ANSWER_SAVE_LIMIT_MS = 15_000
+
 /**
  * Execute the post-acquire pipeline for a task.
  *
@@ -1070,6 +1075,16 @@ async function executeWorkOnHeldSlot(task: RunTask): Promise<void> {
 
     const {threadId} = task
 
+    // A scheduled run that cannot start is closed as never begun, and the scheduler decides what becomes of it.
+    const closeAsNeverBegun = async (): Promise<void> =>
+      closeDropped(deps, [task], SCHEDULED_NOT_STARTED_NOTE, NEVER_BEGAN)
+    // Asked however the run got its slot: it may have waited behind an earlier admission of its channel.
+    if ((await request.mayStillRun?.()) === false) {
+      logger.info({repo, runId}, 'run: a scheduled run may not start now')
+      await closeAsNeverBegun()
+      return
+    }
+
     // ── Acquire repo lock ─────────────────────────────────────────────────────────────────────────
 
     const lockResult = await acquireLock(coordinationConfig, repo, identity, request.surface, runId, coordLogger, {
@@ -1092,6 +1107,11 @@ async function executeWorkOnHeldSlot(task: RunTask): Promise<void> {
         {repo, runId, outcome: lockResult.data.outcome, holder: lockResult.data.holder?.holder_id ?? 'unknown'},
         blocked ? 'run: expired lease not corroborated — not taking over' : 'run: lock held by another',
       )
+      // Not for an expired lease nobody can vouch for: an operator has to look at that, so it stays a failure.
+      if (request.scheduleId !== undefined && !blocked) {
+        await closeAsNeverBegun()
+        return
+      }
       // Gate 3 (lock not acquired) failure: terminalize the admitted run to FAILED before replying.
       await failAdmittedRun(deps, repo, runId, task.adoptionEtag)
       await request.replySink.send('thread', {
@@ -1973,7 +1993,7 @@ async function executeWorkOnHeldSlot(task: RunTask): Promise<void> {
               statusSink.setBusy(busy)
             },
             // A thread and its session share an identity. Web runs have no thread and create their own session.
-            sessionId: threadId === '' ? undefined : `ses_discord_${threadId}`,
+            sessionId: threadId === '' ? undefined : threadSessionId(threadId),
             onSessionTitle: request.onSessionTitle,
             newSession:
               fetchNewSession === undefined ? undefined : async () => fetchNewSession(request.messageIds ?? []),
@@ -2006,6 +2026,18 @@ async function executeWorkOnHeldSlot(task: RunTask): Promise<void> {
       // ── Succeeded reaction — best-effort, fire-and-forget ────────────────────────────────────
       // Replaces the working/awaiting reaction with the succeeded cue.
       statusSink.setReaction('succeeded')
+
+      // Before COMPLETED is written, so that a restart in between cannot lose it, and before anything is added to it.
+      if (request.onAnswer !== undefined) {
+        try {
+          // Bounded: the repo and the slot are held. A caller that did not finish keeps what it was given.
+          const limit = AbortSignal.timeout(ANSWER_SAVE_LIMIT_MS)
+          await unlessAborted(request.onAnswer(replySink.buffered()), limit)
+          if (limit.aborted) logger.warn({repo, runId}, 'run: the answer could not be kept in time')
+        } catch (error: unknown) {
+          logger.warn({repo, runId, err: errorNameOf(error)}, 'run: the answer could not be kept')
+        }
+      }
 
       // ── session.idle received — transition to COMPLETED ──────────────────────────────────────
 
@@ -2676,7 +2708,10 @@ export async function launchWork(request: LaunchWorkRequest, deps: RunMentionDep
 
   const admission = inArrivalOrder(deps.queue, request.channelId, async droppedBy => admit(request, deps, droppedBy))
   const settled: Promise<void> = admission.then(
-    () => {},
+    ({accepted}) => {
+      // A thread that was already there: people are going on in it.
+      if (accepted && request.threadId !== undefined) deps.noteThreadContinued?.(request.threadId)
+    },
     () => {},
   )
   inFlightRuns.add(settled)
@@ -2765,6 +2800,8 @@ async function admit(
   // The thread before the record, so the record holds its id from the start and a waiting request has a place for
   // notices. None for a request the full line is about to refuse.
   const willBeRefused = slotResult !== 'ok' && queue.isFull(channelId)
+  // A scheduled run is tried again, so a refused one gets no record, as with no slot.
+  if (willBeRefused && request.scheduleId !== undefined) return {accepted: false, reason: 'queue-full'}
   const threadId = willBeRefused ? '' : await openThread(request, repo, logger)
   // A web launch that cannot have its thread is refused, and leaves no record.
   if (threadId === null && request.surface === 'web') {
@@ -2792,6 +2829,7 @@ async function admit(
       repo: binding.repo,
       // The operator's text exactly as submitted — never the built prompt or the provenance-wrapped text.
       ...(request.persistOperatorPrompt === true ? {[OPERATOR_PROMPT_DETAILS_KEY]: request.promptText} : {}),
+      ...(request.scheduleId === undefined ? {} : {scheduleId: request.scheduleId}),
     },
   }
 
@@ -2866,7 +2904,8 @@ async function admit(
   // Shutdown began while it was being admitted: its run is not started. Nothing is awaited between this look and it.
   if (willBeRefused === false && deps.isShuttingDown?.() === true) {
     if (slotResult === 'ok') releaseSlot(deps, channelId)
-    await closeDropped(deps, [task], UNRUN_NOTE)
+    if (request.scheduleId === undefined) await closeDropped(deps, [task], UNRUN_NOTE)
+    else await closeDropped(deps, [task], SCHEDULED_UNRUN_NOTE, NEVER_BEGAN)
     return {accepted: false, reason: 'shutting-down'}
   }
 
@@ -3066,6 +3105,8 @@ export interface ThreadTurn {
   readonly postRequest?: (thread: AnyThreadChannel) => Promise<void>
   /** The message the turn is about, which reactions and replies go to. A web launch's new thread has none until opened. */
   readonly source: () => Message | undefined
+  /** What the session of a new thread starts with. Absent, the session names the thread. */
+  readonly startSession?: () => Promise<{readonly title: string; readonly context: string | null}>
   /** The request's own messages in an existing thread: not part of its history. `postRequest` may add to it. */
   readonly messageIds: readonly string[]
   readonly client: () => Message['client']
@@ -3239,7 +3280,9 @@ export function createThreadRequest(turn: ThreadTurn, deps: RunMentionDeps): Lau
     sender: turn.sender,
     ...(turn.extras === undefined ? {} : {extras: [turn.extras]}),
     ...(existingThread === null
-      ? {onSessionTitle: (title: string) => setThreadTitle?.(title)}
+      ? turn.startSession === undefined
+        ? {onSessionTitle: (title: string) => setThreadTitle?.(title)}
+        : {newSession: turn.startSession}
       : {
           threadId: existingThread.id,
           messageIds: turn.messageIds,
@@ -3252,6 +3295,11 @@ export function createThreadRequest(turn: ThreadTurn, deps: RunMentionDeps): Lau
             }),
         }),
   }
+}
+
+/** A Discord thread and its session share an identity. */
+export function threadSessionId(threadId: string): string {
+  return `ses_discord_${threadId}`
 }
 
 /** The request of a mention that is only files, and of a reply that is only the mention. */

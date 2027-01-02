@@ -8,6 +8,7 @@ import type {ObservationFrame, RunObservationManager, ScopeRefresher} from './we
 import {GatewayIntentBits} from 'discord.js'
 import {Effect} from 'effect'
 import {afterEach, beforeAll, beforeEach, describe, expect, it, vi} from 'vitest'
+import {SCHEDULER_INTERVAL_MS} from './schedule/scheduler.js'
 import {__resetShuttingDownForTests} from './shutdown.js'
 import {makeTrustedProxyIngressPolicy} from './web/ingress/policy.js'
 import {parseTrustedProxyAddress} from './web/ingress/trusted-proxy-address.js'
@@ -3685,7 +3686,7 @@ describe('durable operator sessions — program wiring', () => {
 })
 
 // ---------------------------------------------------------------------------
-// Stranded-run sweep — program wiring
+// Stranded-run sweep and scheduler — program wiring
 // ---------------------------------------------------------------------------
 
 describe('stranded-run sweep wiring', () => {
@@ -3746,6 +3747,26 @@ describe('stranded-run sweep wiring', () => {
   it('clears the timer when the shutdown drain runs', async () => {
     // #given
     const {handle} = await bootPlain()
+    const {installShutdownHandlers} = await import('./shutdown.js')
+    const drain = vi.mocked(installShutdownHandlers).mock.calls.at(-1)?.[4]
+    if (drain === undefined) throw new Error('expected the program to pass a drain callback')
+    const clearSpy = vi.spyOn(globalThis, 'clearInterval')
+
+    // #when
+    await drain().catch(() => {})
+
+    // #then
+    expect(clearSpy).toHaveBeenCalledWith(handle)
+  })
+
+  it('starts the scheduler after startup recovery, and stops it in the shutdown drain', async () => {
+    // #given
+    const {intervalSpy} = await bootPlain()
+    const index = intervalSpy.mock.calls.findLastIndex(([, ms]) => ms === SCHEDULER_INTERVAL_MS)
+    const handle = intervalSpy.mock.results[index]?.value as ReturnType<typeof setInterval> | undefined
+    const {recoverStaleRuns} = await import('./execute/recovery.js')
+    const recovered = vi.mocked(recoverStaleRuns).mock.invocationCallOrder.at(-1) ?? Number.POSITIVE_INFINITY
+    expect(intervalSpy.mock.invocationCallOrder[index]).toBeGreaterThan(recovered)
     const {installShutdownHandlers} = await import('./shutdown.js')
     const drain = vi.mocked(installShutdownHandlers).mock.calls.at(-1)?.[4]
     if (drain === undefined) throw new Error('expected the program to pass a drain callback')

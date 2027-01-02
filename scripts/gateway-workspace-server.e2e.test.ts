@@ -14,7 +14,7 @@
 
 import type {AddressInfo} from 'node:net'
 import type {CoordinationConfig, RunState} from '@fro-bot/runtime'
-import type {Message} from 'discord.js'
+import type {Client, Message} from 'discord.js'
 import type {SupervisedStatusRef} from '../apps/workspace-agent/src/opencode-server-v2.js'
 import type {BindingsStore} from '../packages/gateway/src/bindings/store.js'
 import type {RepoBinding} from '../packages/gateway/src/bindings/types.js'
@@ -34,6 +34,7 @@ import path from 'node:path'
 import process from 'node:process'
 import {createRun, err, getLockKey, ok, startOpenCodeV2Server, verifyPermissionRules} from '@fro-bot/runtime'
 import {serve} from '@hono/node-server'
+import {ChannelType} from 'discord.js'
 import {afterAll, beforeAll, describe, expect, it, vi} from 'vitest'
 
 import {createDatabaseStore} from '../apps/workspace-agent/src/database-store.js'
@@ -54,6 +55,8 @@ import {launchWork, runMention} from '../packages/gateway/src/execute/run.js'
 import {toRuntimeLogger} from '../packages/gateway/src/execute/runtime-logger.js'
 import {createSessionStore} from '../packages/gateway/src/execute/session-store.js'
 import {isRunOwnedByThisProcess} from '../packages/gateway/src/execute/stranded-run-sweep.js'
+import {createScheduler} from '../packages/gateway/src/schedule/scheduler.js'
+import {createScheduleStore} from '../packages/gateway/src/schedule/store.js'
 import {createWorkspaceClient} from '../packages/gateway/src/workspace-api/client.js'
 
 // The gateway places every checkout under /workspace/repos, which a test cannot create: point it at a temporary root.
@@ -825,6 +828,93 @@ describe.skipIf(!hasBinary)('one server per run: the gateway against the real wo
     // #then its server has the old session
     expect(old.status).toBe(200)
     expect((await storedSessions(store)).map(session => session.id).sort()).toEqual(['ses_discord_thread-next', id])
+  }, 120_000)
+
+  it('gives a scheduled run the answer of the run before, and its session after a save and a restore', async () => {
+    // #given a schedule, and a Discord channel it opens its threads in
+    const {deps, store} = makeGateway(service)
+    let opened = 0
+    const channel = {
+      type: ChannelType.GuildText,
+      guildId: 'guild-1',
+      guild: {members: {fetch: async () => ({roles: {cache: {has: () => true}}})}},
+      send: async () => {},
+      threads: {
+        create: async () => makeDiscordMentions('widget', `thread-scheduled-${(opened += 1)}`).inThread('').channel,
+      },
+    }
+    const client = {isReady: () => true, channels: {fetch: async () => channel}} as unknown as Client
+    const schedules = createScheduleStore({
+      adapter: store.config.storeAdapter,
+      storeConfig: store.config.storeConfig,
+      identity: 'discord-gateway',
+      logger: silentLogger,
+    })
+    let now = Date.parse('2027-01-10T08:00:00Z')
+    const binding = {owner: 'acme', repo: 'widget', channelId: 'channel-widget'} as RepoBinding
+    const scheduler = createScheduler({
+      store: schedules,
+      bindingsStore: {getBindingByChannelId: async () => ok(binding)},
+      client,
+      run: deps,
+      triggerRoleId: 'role',
+      logger: silentLogger,
+      clock: () => now,
+    })
+    const created = await schedules.create({
+      schemaVersion: 1,
+      id: 'report',
+      channelId: 'channel-widget',
+      repository: {owner: 'acme', repo: 'widget'},
+      owner: {id: 'user-1', name: 'marcus'},
+      task: `report on the open work ${HOLD_TEXT}`,
+      when: 'daily 08:00',
+      cron: '0 8 * * *',
+      timeZone: 'UTC',
+      state: {status: 'active'},
+      nextRunAt: now,
+      claim: null,
+      runs: [],
+      skippedAt: null,
+      lastAnswer: null,
+      savedBy: {id: 'user-1', name: 'marcus'},
+      savedAt: now,
+    })
+    expect(created.success).toBe(true)
+    /** Ticks, and holds the run it starts at the model while `during` looks. */
+    const scheduledRun = async (during: () => Promise<void> = async () => {}): Promise<void> => {
+      const requests = service.provider.requests()
+      await scheduler.tick()
+      await until(() => service.provider.requests() > requests, 'the model request')
+      await during()
+      service.provider.answerHeld()
+      await until(() => deps.concurrency.activeCount() === 0, 'the end of the run')
+    }
+    await scheduledRun()
+
+    // #when the next day's run starts
+    now += 24 * 60 * 60_000
+    const first = 'ses_discord_thread-scheduled-1'
+    let asked = ''
+    let found = 0
+    await scheduledRun(async () => {
+      asked = service.provider.lastTurn().messages
+      const running = store.runRecords().find(record => record.phase === 'EXECUTING')
+      const response = await fetch(`${service.proxyUrl}/api/session/${first}`, {
+        headers: {Authorization: `Bearer ${GATEWAY_BEARER}`, 'x-fro-bot-run-id': running?.run_id ?? ''},
+      })
+      found = response.status
+    })
+
+    // #then it was told what the first one answered, and its server has the first one's session
+    expect(asked).toContain(ANSWER)
+    expect(asked).toContain(`completed, session ${first}`)
+    expect(found).toBe(200)
+    expect((await storedSessions(store)).map(session => session.title)).toEqual([
+      `report on the open work ${HOLD_TEXT} · 2027-01-10`,
+      `report on the open work ${HOLD_TEXT} · 2027-01-11`,
+    ])
+    expect(schedules.get('report')?.schedule.lastAnswer?.text).toContain(ANSWER)
   }, 120_000)
 
   it('takes the next mention in a thread normally after a cancelled turn and after a dead server', async () => {

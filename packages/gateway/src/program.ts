@@ -71,6 +71,8 @@ import {createDenylistCache} from './redaction/denylist.js'
 import {createAppClientMetadataReader} from './redaction/reader-app-client.js'
 import {projectRunStatusWithKey} from './redaction/surface-gate.js'
 import {forceReleaseStaleLockEffect} from './runtime-effect.js'
+import {createScheduler} from './schedule/scheduler.js'
+import {createScheduleStore} from './schedule/store.js'
 import {DEFAULT_DRAIN_MS, installShutdownHandlers, isShuttingDown, SHUTDOWN_STOP_RUNS_AFTER_MS} from './shutdown.js'
 import {emitAudit} from './web/audit.js'
 import {buildGitHubOAuthDeps} from './web/auth/github.js'
@@ -801,6 +803,9 @@ export function makeGatewayProgram(deps: GatewayProgramDeps, config: GatewayConf
     // for the rest of program startup and for any deployment with push disabled.
     let operatorPushDispatcher: PushDispatcher | undefined
 
+    // Created from the run deps below, which already need to tell it about threads people go on in.
+    let scheduler: ReturnType<typeof createScheduler> | undefined
+
     // Aborted during shutdown, so runs still working stop their servers while there is time to say so.
     const runShutdown = new AbortController()
 
@@ -911,6 +916,7 @@ export function makeGatewayProgram(deps: GatewayProgramDeps, config: GatewayConf
       runIndex,
       // Feeds the run-observation manager at each lifecycle transition.
       runObserver: runObservationManager,
+      noteThreadContinued: threadId => scheduler?.noteThreadContinued(threadId),
       // Lazy getter: operatorPushDispatcher is assigned later, inside the
       // operator-web startup block, only when push is enabled. Undefined here
       // (and for every read before that block runs) keeps push fully inert.
@@ -918,6 +924,21 @@ export function makeGatewayProgram(deps: GatewayProgramDeps, config: GatewayConf
         return operatorPushDispatcher
       },
     }
+
+    // Created here, so that a shutdown during startup recovery stops it before it has started.
+    scheduler = createScheduler({
+      store: createScheduleStore({
+        adapter: s3Adapter,
+        storeConfig: config.objectStore,
+        identity: config.identity,
+        logger,
+      }),
+      bindingsStore,
+      client,
+      run: runEngineDeps,
+      triggerRoleId: config.triggerRoleId,
+      logger,
+    })
 
     // Requests admitted before this instant were waiting in an earlier process's line.
     const bootedAt = new Date()
@@ -1233,6 +1254,7 @@ export function makeGatewayProgram(deps: GatewayProgramDeps, config: GatewayConf
         clearInterval(sessionMaintenanceInterval)
       }
       strandedRunSweep?.stop()
+      scheduler?.stop()
 
       // Stop refreshing status from gate events, then shut down the run-observation manager —
       // closes all SSE subscriptions and clears timers.
@@ -1320,6 +1342,9 @@ export function makeGatewayProgram(deps: GatewayProgramDeps, config: GatewayConf
       logger,
     })
     strandedRunSweep.start()
+
+    // j3. Scheduled tasks. After startup recovery, which closes what an earlier process left behind.
+    scheduler.start()
 
     // k. Log startup
     logger.info({applicationId: config.discordApplicationId}, 'gateway started')
