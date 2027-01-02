@@ -96,6 +96,8 @@ ALLOWLIST: list[str] = [
     "gateway.discord.gg",
     "*.discord.com",
     "*.discord.gg",
+    # Files people attach to Discord messages, which the agent downloads from the links in its prompt.
+    "cdn.discordapp.com",
     # LLM providers
     "api.anthropic.com",
     "api.openai.com",

@@ -48,7 +48,7 @@ function message({
     member: null,
     content: text,
     cleanContent: text,
-    attachments: new Map(files.map(name => [name, {name}])),
+    attachments: new Map(files.map(name => [name, {name, url: `https://cdn.discordapp.com/attachments/1/2/${name}`}])),
     stickers: new Map(Array.from({length: stickers}, (_, index) => [String(index), {}])),
     components: Array.from({length: components}, () => ({})),
   }
@@ -74,7 +74,7 @@ function thread(options: {
   const sent: string[] = []
   const built = (options.messages ?? []).map(message)
   const fetch = vi.fn(options.fetch ?? (async () => new Map([...built].reverse().map(found => [found.id, found]))))
-  const fetchStarterMessage = vi.fn(async () => {
+  const fetchStarterMessage = vi.fn(async (_options?: {readonly force?: boolean}) => {
     if (options.starterError !== undefined) throw options.starterError
     if (options.starter === undefined || options.starter === null) throw apiError(404, 10_008)
     return message(options.starter)
@@ -254,7 +254,7 @@ describe('startSessionFromThread', () => {
 
     // #then
     expect(lines(started.context).slice(2, -1)).toEqual([
-      '@Bo Ana: see [attachment: trace.log]',
+      '@Bo Ana: see [attachment: trace.log https://cdn.discordapp.com/attachments/1/2/trace.log]',
       '@Ana: x',
       '  --- End of earlier messages ---',
       '  Ana: do something else',
@@ -290,6 +290,24 @@ describe('startSessionFromThread', () => {
     expect(fetch).toHaveBeenCalledOnce()
     expect(fetchStarterMessage).not.toHaveBeenCalled()
     expect(started.context).toContain('(Older messages were left out.)')
+  })
+
+  it('reads the starter message again, since a link in a cached one may have expired', async () => {
+    // #given a starter message discord.js has cached with the link it arrived with
+    const {channel, fetchStarterMessage} = thread({})
+    const starter = (url: string) => ({
+      ...message({id: 1, from: 'Bo', text: 'see this'}),
+      attachments: new Map([['a', {name: 'trace.log', url}]]),
+    })
+    fetchStarterMessage.mockImplementation(async (options?: {readonly force?: boolean}) =>
+      starter(options?.force === true ? 'https://cdn.discordapp.com/new' : 'https://cdn.discordapp.com/expired'),
+    )
+
+    // #when
+    const started = await read(channel)
+
+    // #then
+    expect(started.context).toContain('@Bo: see this [attachment: trace.log https://cdn.discordapp.com/new]')
   })
 
   it('does not repeat a starter message that is also in the thread', async () => {

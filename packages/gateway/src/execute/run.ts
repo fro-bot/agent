@@ -23,7 +23,14 @@ import type {
 } from '../workspace-api/types.js'
 import type {ListBackupsFn, PreviewRecoveryFn, RecoverFn} from './checkout-recovery.js'
 import type {ConcurrencyRegistry} from './concurrency.js'
-import type {LaunchAdmission, LaunchWorkRequest, PostReplyFactory, ReplySink, StatusSink} from './launch-types.js'
+import type {
+  LaunchAdmission,
+  LaunchWorkRequest,
+  MessageExtras,
+  PostReplyFactory,
+  ReplySink,
+  StatusSink,
+} from './launch-types.js'
 import type {CheckoutPreparation, CheckoutProvenance} from './provenance.js'
 import type {ChannelQueue} from './queue.js'
 import type {RepoQuiescenceChecker} from './repo-quiescence.js'
@@ -49,6 +56,7 @@ import {createDiscordApprovalOnPending} from '../approvals/discord-transport.js'
 import {createQuestionCoordinator} from '../approvals/question-coordinator.js'
 import {createRunGrants, scopeAlwaysToRun} from '../approvals/run-grants.js'
 import {sendMessage} from '../discord/io.js'
+import {loadTurn, messageExtras} from '../discord/message-files.js'
 import {setRunReaction} from '../discord/reactions.js'
 import {buildRecoverEntryButton} from '../discord/recover-checkout-button.js'
 import {createStatusController} from '../discord/status-message.js'
@@ -1730,13 +1738,9 @@ async function executeWorkOnHeldSlot(task: RunTask): Promise<void> {
       // ── Execute prompt via OpenCode ─────────────────────────────────────────────────────────────────────────────────────────
 
       // Built before the server starts: a prompt that cannot be built needs no server.
-      const promptText = buildDiscordPrompt({
-        messageText: request.promptText,
-        owner: binding.owner,
-        repo: binding.repo,
-        botUserId,
-        persona,
-      })
+      const buildPrompt = (messageText: string): string =>
+        buildDiscordPrompt({messageText, owner: binding.owner, repo: binding.repo, botUserId, persona})
+      const promptText = buildPrompt(request.promptText)
 
       // ── GitHub access ──────────────────────────────────────────────────────────────
       // A token that cannot be used leaves the task without it: it can still answer, and the thread is told why.
@@ -1753,7 +1757,9 @@ async function executeWorkOnHeldSlot(task: RunTask): Promise<void> {
       // Appended here, AFTER whichever prompt builder just ran (Discord's or a custom
       // one), so no builder can leave it out.
       // The workspace guidance goes in the same way, for the same reason.
-      const promptTextWithProvenance = `${promptText}\n\n${guidance}\n\n${formatProvenanceForPrompt(provenance)}`
+      const checkout = formatProvenanceForPrompt(provenance)
+      const inWorkspace = (prompt: string): string => `${prompt}\n\n${guidance}\n\n${checkout}`
+      const promptTextWithProvenance = inWorkspace(promptText)
 
       // ── Remaining budget — single origin for hard abort AND approval deadline ──
       //
@@ -1931,11 +1937,25 @@ async function executeWorkOnHeldSlot(task: RunTask): Promise<void> {
 
         const fetchNewSession = request.newSession
         try {
+          // Read now that the turn starts, so that a waiting one holds no bytes.
+          const turn =
+            request.extras === undefined
+              ? undefined
+              : await loadTurn(request.extras, {
+                  requestText: request.promptText,
+                  joined: request.sender === undefined,
+                  signal: effectiveSignal,
+                  logger,
+                })
           await runOpenCodeCoreV2({
             client,
             forms: v2Forms,
             directory: sessionDirectory,
-            promptText: promptTextWithProvenance,
+            promptText: turn === undefined ? promptTextWithProvenance : inWorkspace(buildPrompt(turn.text)),
+            attached: turn && {
+              files: turn.files,
+              textWithoutFiles: inWorkspace(buildPrompt(turn.textWithoutFiles)),
+            },
             sink: replySink,
             signal: effectiveSignal,
             logger,
@@ -2587,6 +2607,7 @@ async function executeWorkOnHeldSlot(task: RunTask): Promise<void> {
   }
 }
 
+const NOTHING_TO_DO_REPLY = 'Nothing to do — please include a task in your message.'
 const AT_CAPACITY_REPLY = 'fro-bot is at capacity right now — please try again shortly.'
 
 // ---------------------------------------------------------------------------
@@ -2641,7 +2662,7 @@ export async function launchWork(request: LaunchWorkRequest, deps: RunMentionDep
   // leading mentions via botUserId and throws EmptyPromptError for the
   // non-leading-mention edge case. Both checks are intentional and complementary.
   if (request.promptText.trim().length === 0) {
-    await request.replySink.send('source', {content: 'Nothing to do — please include a task in your message.'})
+    await request.replySink.send('source', {content: NOTHING_TO_DO_REPLY})
     return {accepted: false, reason: 'empty-prompt'}
   }
 
@@ -2683,6 +2704,13 @@ async function admit(
   const binding = request.binding
   const repo = `${binding.owner}/${binding.repo}`
   const coordLogger = toRuntimeLogger(logger)
+
+  // Read here, in the channel's order of arrival: a reply with nothing of its own needs the message it replies to.
+  const own = request.extras?.[0]
+  if (own?.replyIsRequest === true && (await own.repliedTo?.()) === null) {
+    await request.replySink.send('source', {content: NOTHING_TO_DO_REPLY})
+    return {accepted: false, reason: 'empty-prompt'}
+  }
 
   // Once shutdown has begun nothing new is taken up, so the drain's one look at what is in flight misses nothing.
   if (deps.isShuttingDown?.() === true) return refuseForShutdown(request)
@@ -3023,6 +3051,8 @@ export interface ThreadTurn {
   readonly surface: 'discord' | 'web'
   readonly requester: LaunchWorkRequest['requester']
   readonly sender: string
+  /** What the mention brings beside its text. */
+  readonly extras?: MessageExtras
   readonly runId?: string
   readonly guildId: string | undefined
   readonly persistOperatorPrompt?: boolean
@@ -3207,6 +3237,7 @@ export function createThreadRequest(turn: ThreadTurn, deps: RunMentionDeps): Lau
     threadGone,
     ...(web === undefined ? {} : {web}),
     sender: turn.sender,
+    ...(turn.extras === undefined ? {} : {extras: [turn.extras]}),
     ...(existingThread === null
       ? {onSessionTitle: (title: string) => setThreadTitle?.(title)}
       : {
@@ -3222,6 +3253,10 @@ export function createThreadRequest(turn: ThreadTurn, deps: RunMentionDeps): Lau
         }),
   }
 }
+
+/** The request of a mention that is only files, and of a reply that is only the mention. */
+const FILES_ONLY_TEXT = '(No text, only files.)'
+const REPLY_ONLY_TEXT = '(No text, only the message this replies to.)'
 
 /**
  * Thin Discord adapter for mention-triggered runs.
@@ -3273,8 +3308,12 @@ export async function runMention(message: Message, binding: RepoBinding, deps: R
   // thread creation and lock acquisition) for the common bare-mention case.
   const mentionPattern = new RegExp(`<@!?${botUserId}>`, 'g')
   const strippedPrompt = message.content.replace(mentionPattern, '').trim()
-  if (strippedPrompt.length === 0) {
-    await sendMessage(message, {content: 'Nothing to do — please include a task in your message.'}, logger)
+  const extras = messageExtras(message, botUserId)
+  const noContent = strippedPrompt.length === 0 && message.attachments.size === 0
+  // A reply that is only the mention asks about the message it replies to; the engine sees that it can be read.
+  const replyOnly = noContent && message.content.trim() !== '' && extras?.repliedTo !== undefined
+  if (noContent && !replyOnly) {
+    await sendMessage(message, {content: NOTHING_TO_DO_REPLY}, logger)
     return
   }
 
@@ -3282,10 +3321,11 @@ export async function runMention(message: Message, binding: RepoBinding, deps: R
     {
       binding,
       channelId,
-      promptText: strippedPrompt,
+      promptText: strippedPrompt || (replyOnly ? REPLY_ONLY_TEXT : FILES_ONLY_TEXT),
       surface: 'discord',
       requester: {kind: 'discord-user', userId: message.author.id},
       sender: message.member?.displayName ?? message.author.displayName,
+      extras: replyOnly ? {...extras, replyIsRequest: true} : extras,
       guildId: message.guild?.id,
       existingThread,
       openThread: async name => message.startThread({name}),

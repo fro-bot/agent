@@ -47,6 +47,7 @@ import type {TerminalListener} from '../approvals/request-gate.js'
 import type {GatewayLogger} from '../discord/client.js'
 import type {DrainCompletionV2} from './drain-completion-v2.js'
 import type {ExtractedToolPart} from './format-part.js'
+import type {CompletedPrompt} from './launch-types.js'
 import type {ProviderFailure, ProviderFailureReason} from './provider-failure-v2.js'
 import type {FormDirectoryV2} from './question-client-v2.js'
 import type {CoreStreamSink, RunCoreErrorKind} from './run-core-shared.js'
@@ -127,6 +128,8 @@ export interface RunCoreV2Params {
   readonly directory: string
   /** Pre-built prompt text. Must be non-empty — callers validate before calling. */
   readonly promptText: string
+  /** The files that go with `promptText`, and the prompt to send instead when the server refuses them. */
+  readonly attached?: Omit<CompletedPrompt, 'text'>
   /** Streaming sink that receives text deltas. The caller flushes it after this resolves. */
   readonly sink: CoreStreamSink
   /** Abort signal — aborts event iteration when signalled. */
@@ -302,6 +305,7 @@ export async function runOpenCodeCoreV2(params: RunCoreV2Params): Promise<void> 
     client,
     directory,
     promptText,
+    attached,
     sink,
     signal,
     logger,
@@ -716,8 +720,17 @@ export async function runOpenCodeCoreV2(params: RunCoreV2Params): Promise<void> 
   // stop. (What holds once the prompt request has returned, the session listed running, is pinned in
   // `server-v2.integration.test.ts`; the in-flight window is not.)
   try {
-    const text = earlierContext === null ? promptText : `${earlierContext}\n\n${promptText}`
-    const prompted = await client.prompt({sessionId, text, directory, signal: combinedSignal})
+    const send = async (request: string, files?: CompletedPrompt['files']) => {
+      const text = earlierContext === null ? request : `${earlierContext}\n\n${request}`
+      return client.prompt({sessionId, text, files, directory, signal: combinedSignal})
+    }
+    let prompted = await send(promptText, attached?.files)
+    // A file the server cannot take, such as a damaged image, refuses the whole prompt before any of it is admitted.
+    const refused = !prompted.success && prompted.error.kind === 'http' && prompted.error.status === 400
+    if (refused && attached !== undefined && attached.files.length > 0) {
+      logger.warn({sessionId}, 'run-core: prompt refused with its files — sending it with them listed')
+      prompted = await send(attached.textWithoutFiles)
+    }
     if (!prompted.success) {
       const detail = describeCallError(prompted.error)
       if (prompted.error.kind === 'aborted' && combinedSignal.aborted) {

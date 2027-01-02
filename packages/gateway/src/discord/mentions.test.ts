@@ -90,6 +90,7 @@ function makeMessage(
     startThread: startThreadFn,
     reply: replyFn,
     content,
+    attachments: new Map(),
   } as unknown as Message
 }
 

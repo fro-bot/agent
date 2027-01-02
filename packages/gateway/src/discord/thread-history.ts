@@ -77,12 +77,12 @@ export interface ThreadSessionOptions {
 const byId = (a: {readonly id: string}, b: {readonly id: string}): number => Number(BigInt(a.id) - BigInt(b.id))
 
 /** One message as a history entry; `null` for one that is left out, `'empty'` for one that arrived with nothing. */
-function toEntry(message: Message, botUserId: string): string | null | 'empty' {
+export function toEntry(message: Message, botUserId: string): string | null | 'empty' {
   if (message.system) return null
   const own = message.author.id === botUserId
   const text = message.cleanContent.trim()
   if (own && (message.components.length > 0 || text.startsWith('⏳') || NOTICES.has(text))) return null
-  const files = [...message.attachments.values()].map(file => `[attachment: ${file.name}]`)
+  const files = [...message.attachments.values()].map(file => `[attachment: ${file.name} ${file.url}]`)
   const body = [text, ...files].filter(part => part !== '').join(' ')
   if (body === '') return message.author.bot || message.stickers.size > 0 ? null : 'empty'
   // A web launch's prompt is posted by the bot, in the operator's words.
@@ -116,7 +116,8 @@ async function readEarlier(thread: AnyThreadChannel, options: ThreadSessionOptio
   let starterUnreadable = false
   const starter = full
     ? null
-    : await thread.fetchStarterMessage().catch((error: unknown) => {
+    : // Forced: discord.js would answer from its cache, where an attachment's signed link may have expired.
+      await thread.fetchStarterMessage({force: true}).catch((error: unknown) => {
         // Only this answer means the thread was not opened on a message.
         if (error instanceof DiscordAPIError && error.code === RESTJSONErrorCodes.UnknownMessage) return null
         options.logger.warn({threadId: thread.id}, 'thread-history: could not read the thread’s starter message')

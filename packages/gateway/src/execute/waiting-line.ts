@@ -5,7 +5,7 @@
 
 import type {CoordinationConfig, RunState} from '@fro-bot/runtime'
 import type {GatewayLogger} from '../discord/client.js'
-import type {LaunchWorkRequest} from './launch-types.js'
+import type {LaunchWorkRequest, MessageExtras} from './launch-types.js'
 import type {ChannelQueue} from './queue.js'
 import type {RunTask} from './run.js'
 
@@ -67,16 +67,40 @@ export function senderName(name: string): string {
   return name.replaceAll(/[\p{Cc}\p{Cf}]+/gu, ' ').slice(0, 80)
 }
 
-/** A message under its sender's name. No name: the text already carries its labels. */
-function labelled(sender: string | undefined, text: string): string {
-  return sender === undefined ? text : `${senderName(sender)}: ${text}`
+/**
+ * A message under its sender's name, with what it replies to and brought, which the turn otherwise holds for all of
+ * them together. No name: the text already carries its labels.
+ */
+function labelled({sender, promptText, extras}: LaunchWorkRequest): string {
+  if (sender === undefined) return promptText
+  const [own] = extras ?? []
+  const brought = [
+    ...(own?.replyToId === undefined ? [] : [`replies to message ${own.replyToId}`]),
+    ...(own === undefined || own.files.length === 0 ? [] : [`attached ${own.files.map(file => file.name).join(', ')}`]),
+  ]
+  return `${senderName(sender)}${brought.length === 0 ? '' : ` (${brought.join('; ')})`}: ${promptText}`
 }
 
-/** The prompt of `task` with `request` added, or `undefined` when that is too long for one turn. */
-function joinedPrompt(task: RunTask, request: LaunchWorkRequest): string | undefined {
-  const {sender, promptText} = task.request
-  const joined = `${labelled(sender, promptText)}\n\n${labelled(request.sender, request.promptText)}`
-  return joined.length > JOINED_PROMPT_MAX_LENGTH ? undefined : joined
+/** `joining`'s own files under names `waiting`'s do not have yet: Discord calls every pasted image `image.png`. */
+function renamed(waiting: readonly MessageExtras[], joining: readonly MessageExtras[]): readonly MessageExtras[] {
+  const used = new Set(waiting.flatMap(message => message.files.map(file => file.name)))
+  return joining.map(message => ({
+    ...message,
+    files: message.files.map(file => {
+      let {name} = file
+      for (let count = 2; used.has(name); count++) name = file.name.replace(/(\.[^.]*)?$/, ` (${count})$1`)
+      used.add(name)
+      return {...file, name}
+    }),
+  }))
+}
+
+/** `task`'s prompt and extras with `request` added, or `undefined` when that is too long for one turn. */
+function joinedTurn(task: RunTask, request: LaunchWorkRequest) {
+  const waiting = task.request.extras ?? []
+  const joining = renamed(waiting, request.extras ?? [])
+  const promptText = `${labelled(task.request)}\n\n${labelled({...request, extras: joining})}`
+  return promptText.length > JOINED_PROMPT_MAX_LENGTH ? undefined : {promptText, extras: [...waiting, ...joining]}
 }
 
 /** Whether `joinWaiting` would add `request` to a waiting turn now. Changes nothing. */
@@ -88,7 +112,7 @@ export function canJoinWaiting(queue: ChannelQueue<RunTask>, channelId: string, 
     channelId,
     task => task.threadId === threadId,
     task => {
-      fits = joinedPrompt(task, request) !== undefined
+      fits = joinedTurn(task, request) !== undefined
       return undefined
     },
   )
@@ -111,10 +135,11 @@ export function joinWaiting(
     task => task.threadId === threadId,
     task => {
       const {sender, ...waiting} = task.request
-      const promptText = joinedPrompt(task, request)
-      if (promptText === undefined) return undefined
+      const next = joinedTurn(task, request)
+      if (next === undefined) return undefined
+      const {promptText, extras} = next
       const messageIds = [...(waiting.messageIds ?? []), ...(request.messageIds ?? [])]
-      return {...task, request: {...waiting, promptText, messageIds}}
+      return {...task, request: {...waiting, promptText, messageIds, ...(extras.length === 0 ? {} : {extras})}}
     },
   )
   return joined?.runId
