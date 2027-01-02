@@ -682,9 +682,11 @@ describe.skipIf(!hasBinary)('runExecute on OpenCode V2 against the real stock bi
     expect(result.ownershipLedger?.snapshot().filter(entry => entry.sessionId === child?.id)).toEqual([
       {sessionId: child?.id, label: 'code mode agent', state: 'settled'},
     ])
+    const source = result.usageSource
+    if (source === undefined) throw new Error('the run reported no usage source')
     const usage = await collectRunUsageV2({
       fetchRoute: real.fetch,
-      sources: result.usageSources ?? [],
+      source,
       ...(result.ownershipLedger === undefined ? {} : {ledger: result.ownershipLedger}),
       signal: AbortSignal.timeout(10_000),
     })
@@ -903,16 +905,18 @@ describe.skipIf(!hasBinary)('runExecute on OpenCode V2 against the real stock bi
     expect(reply).toEqual({success: false, error: {kind: 'http', status: 404}})
 
     // #and the V2 session reads the Action's continuity and prior-work context use work on the real server: the session
-    // this run created is found by its title in the checkout, and archiving it (the overflow-recovery step) removes it
+    // this run created is found by its title in the checkout, and archiving it removes it
     const reader = createSessionReaderV2(real.fetch)
     const key = {key: 'fixture', entityType: 'issue', entityId: '1'} as const
     await createActionClientV2(real).updateSession({sessionId, title: buildSessionTitle(key)})
     const found = await resolveSessionForLogicalKeyV2(reader, box.repo, key, createMockLogger())
     expect(found).toEqual({status: 'found', sessionId})
-    expect(await createActionClientV2(real).updateSession({sessionId, archived: true})).toEqual({
-      success: true,
-      data: undefined,
+    const archived = await real.fetch(`/api/session/${sessionId}`, {
+      method: 'PATCH',
+      headers: {'content-type': 'application/json'},
+      body: JSON.stringify({archived: true}),
     })
+    expect(archived.ok).toBe(true)
     expect(await resolveSessionForLogicalKeyV2(reader, box.repo, key, createMockLogger())).toEqual({
       status: 'not-found',
     })

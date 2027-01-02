@@ -1,13 +1,12 @@
 ---
 type: subsystem
-last-updated: "2026-12-27"
+last-updated: "2026-12-31"
 updated-by: "ses_d462d3dfbffeFQ6vQWzC4R4BfV"
 sources:
   - src/services/cache/paths.ts
   - src/harness/phases/log-snapshot.ts
   - packages/runtime/src/shared/safe-read.ts
   - packages/runtime/src/agent/server-v2.ts
-  - src/harness/phases/execute-v2.ts
   - packages/runtime/src/session/version.ts
   - packages/runtime/src/session/generation.ts
   - packages/runtime/src/session/backend-v2.ts
@@ -180,7 +179,7 @@ The store distinguishes "nothing there" from "could not read it", for the same r
 
 `apps/workspace-agent/src/database-store.ts` handles the file in transit. Transfers are streamed and capped at 512 MiB. Before a database is offered for download, the workspace prunes it through the live server, stops that server, and removes anything a later server would resume or deliver: execution claims, background-job rows, queued inbox messages, and wake flags (`STORED_DATABASE_STATEMENTS` in `packages/runtime/src/agent/held-claims-v2.ts`). SQLite's `quick_check` then has to pass. A restored database is cleaned and checked again before its server starts, and a damaged one refuses the start instead of being replaced with an empty one.
 
-Within that database, a Discord thread is its session. Every run in a thread uses the session id `ses_discord_<thread id>`, so a new mention there continues the earlier conversation. Only a "not found" answer creates the session; any other read failure ends the run. Ownership records, "always" approval grants, and the reply all start empty each time. Web runs have no thread and create their own session. [[Operator Web Control Surface]] describes the shared line that orders these turns.
+Within that database, a Discord thread is its session. Every run in a thread uses the session id `ses_discord_<thread id>`, so a new mention there continues the earlier conversation. Only a "not found" answer creates the session; any other read failure ends the run. Ownership records, "always" approval grants, and the reply all start empty each time. A web run is a turn in a thread too: the one it names, or one it opens. [[Operator Web Control Surface]] describes the shared line that orders these turns.
 
 ## Session Operations
 
@@ -213,18 +212,18 @@ The local types in `types-v2.ts` are authoritative — they define the canonical
 
 The search module (`packages/runtime/src/session/search-v2.ts`) provides two capabilities consumed by both the prompt builder and the native `session_list` / `session_search` agent tools:
 
-- **`listSessionsV2`** — Returns recent non-child sessions sorted by `updatedAt`. Child sessions (those with a `parentID`, representing agent-spawned branches) are filtered out of the main listing, and so are archived sessions (`session.time.archived` set). A session that has been retired by overflow recovery (below) therefore disappears from the listing while remaining in storage for history.
-- **`searchSessionsV2`** — Full-text search across session message content, reading at most `SEARCH_MAX_SESSIONS` sessions. Returns excerpts with context so the agent can decide which prior sessions are relevant without reading every message. Callers can pass an `excludeSessionIds` set to skip specific sessions — used by recovery flows that must not re-surface the session they are replacing.
+- **`listSessionsV2`** — Returns recent non-child sessions sorted by `updatedAt`. Child sessions (those with a `parentID`, representing agent-spawned branches) are filtered out of the main listing, and so are archived sessions (`session.time.archived` set). An archived session therefore disappears from the listing while remaining in storage for history.
+- **`searchSessionsV2`** — Full-text search across session message content, reading at most `SEARCH_MAX_SESSIONS` sessions. Returns excerpts with context so the agent can decide which prior sessions are relevant without reading every message.
 
 During the session-prep phase of each run (see [[Execution Lifecycle]]), the system searches for sessions related to the current issue or PR. Matching excerpts are injected into the prompt as "Relevant Prior Work," giving the agent a lightweight summary of past interactions. Mid-run, the agent can additionally reach for the same search directly via the native `session_search` tool instead of waiting on the pre-injected excerpts.
 
-### Archiving and Overflow Recovery
+### Long Sessions
 
-When a session grows past the model's context window, continuing to resume it would fail on every attempt. The execution backend (`src/harness/phases/execute-v2.ts`) retires such a session by stamping `time.archived` on it through `updateSession({archived: true})`. The call is bounded and best-effort: a session left unarchived is re-continued next run. Once archived, the session is invisible to `listSessionsV2` and, crucially, to logical-key resolution (below), so the next run resolves to a fresh thread instead of resuming the overflowed one. The retired session is not deleted; it stays in storage for audit until pruning eventually reclaims it.
+OpenCode compacts a session that outgrows the model's context window, and retries the turn. The Action does nothing of its own: it starts no replacement session and archives nothing. If compaction cannot bring the request under the limit, the run fails with `type=provider.invalid-request`. The session is saved as usual, so the next run for the same logical key resumes it and can fail the same way. A new issue or pull request gets a new session.
 
 ## Logical Session Keys
 
-Continuity depends on each run resolving to a stable _logical session key_ derived from the triggering context (`packages/runtime/src/session/logical-key.ts`). For entity-bound events — issue comments, PR reviews, and the like — the key is built from the issue or PR identity, so a follow-up comment resumes the same thread the agent was already working in. The V2 resolver (`resolveSessionForLogicalKeyV2`, `src/harness/phases/session-v2.ts`) lists the unarchived root sessions of the workspace directory and matches by title, so an overflowed session that was archived by recovery can never be re-selected, even though its title still matches; the resolver skips past it to an eligible thread or starts fresh.
+Continuity depends on each run resolving to a stable _logical session key_ derived from the triggering context (`packages/runtime/src/session/logical-key.ts`). For entity-bound events — issue comments, PR reviews, and the like — the key is built from the issue or PR identity, so a follow-up comment resumes the same thread the agent was already working in. The V2 resolver (`resolveSessionForLogicalKeyV2`, `src/harness/phases/session-v2.ts`) lists the unarchived root sessions of the workspace directory and matches by title, so an archived session is never selected, even though its title still matches; the resolver skips past it to an eligible thread or starts fresh.
 
 Time-based triggers are subtler. Earlier, `schedule` runs keyed their logical session on the cron expression alone. Every scheduled run therefore resumed one ever-growing thread. As that single session's history bloated, the agent would read it, conclude the work was already done, and exit without making any tool calls — reporting success while silently doing nothing. To fix this, the schedule key now appends the workflow run ID to the cron-derived hash. Each scheduled run starts a fresh thread, while same-run reruns (which share a run ID) still resume correctly. The key is also qualified by the job's invocation identity (see [Invocation Identity](#invocation-identity-job-qualified-keys)): two jobs of one scheduled run — say, Remediate then Observe — are different tasks, and without the job component the second resolved the first's key and continued its root session. The trade-off is deliberate: scheduled maintenance tasks are expected to be idempotent against the repository state they inspect, not against an accumulating conversation, so cross-run memory flows through persisted conversation text and native session search rather than a shared thread.
 
@@ -243,7 +242,7 @@ The count is a floor, not a cap: the newest 50 survive even once they age out, a
 
 ## Run Summary Writeback
 
-The current `ExecutionBackend` contract in `src/harness/phases/execute-v2.ts` has no summary-write capability. V2 release still observes late work, refreshes usage, and prunes sessions before shutdown; it does not enqueue a synthetic summary. Cross-run discovery therefore relies on delivered conversation text and the session-history tools rather than a harness-generated writeback message. See [[Background Subagents and Ownership]].
+The Action writes no run summary into a session. The release still observes late work, refreshes usage, and prunes sessions before shutdown. Cross-run discovery therefore relies on delivered conversation text and the session-history tools rather than a harness-generated writeback message. See [[Background Subagents and Ownership]].
 
 V2 writes no summary. Its only route for adding text to a session, `POST /api/session/:id/synthetic`, admits the text to the session inbox and delivers it as a message at the next step boundary. With `resume: false` and the server about to shut down, nothing delivers it, so the old V2 write never reached the transcript. It stayed as a queued inbox row in the saved database, and a run that started within ten minutes read that row as queued work on every pass and never drained quiet (#2029). Nothing on V2 read the summary: prior-work search matches message text, and no summary message ever existed.
 

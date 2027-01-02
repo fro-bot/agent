@@ -11,6 +11,9 @@
  *    `{file:/abs/path}`. The service removes the files when that server is gone.
  * 3. `verifyCredentialGate` refuses unless the model's provider has a key file, an inline setting or a connection.
  *
+ * `prepareGithubLogin` writes the `gh` login of a run that was given one, under the same rules as the key files. The
+ * token reaches `gh`, and through it `git`, only from that file.
+ *
  * SECURITY INVARIANTS:
  * - Each file is mode 0400 and owned by the agent uid, in a root-owned 0711 directory below a root-owned 0711 base, so
  *   the server can read it and no agent process can list, add, remove or replace one.
@@ -19,12 +22,18 @@
  * - `JSON.parse` errors quote the input, so they are never forwarded.
  */
 
-import type {CredentialRequestOptions, CredentialResult, ProviderKeyEntryV2} from '@fro-bot/runtime/workspace-v2'
-import type {Logger} from './types.js'
-import {chmod, mkdir, mkdtemp, chown as nodeChown, rm} from 'node:fs/promises'
+import type {
+  CredentialRequestOptions,
+  CredentialResult,
+  OpenCodeV2GitConfigEntry,
+  ProviderKeyEntryV2,
+} from '@fro-bot/runtime/workspace-v2'
+import type {GithubLogin, Logger} from './types.js'
+import {chmod, mkdir, mkdtemp, chown as nodeChown, rm, writeFile} from 'node:fs/promises'
 import path from 'node:path'
 import {
   credentialFailure,
+  ghCredentialHelperGitConfig,
   modelProviderId,
   spawnConfigFromMergedConfig,
   verifyCredentialGate as verifySharedCredentialGate,
@@ -124,6 +133,26 @@ function errorCode(error: unknown): string {
   return typeof error === 'object' && error !== null && 'code' in error ? String(error.code) : 'unknown'
 }
 
+/** A directory of one server start below the root-owned base: the agent can traverse it, not list or change it. */
+async function makeRunDirectory(baseDir: string): Promise<string> {
+  await mkdir(baseDir, {recursive: true, mode: 0o711})
+  // `mkdir` applies the umask; the mode the agent needs is exact.
+  await chmod(baseDir, 0o711)
+  const runDirectory = await mkdtemp(path.join(baseDir, 'run-'))
+  await chmod(runDirectory, 0o711)
+  return runDirectory
+}
+
+/** Removes a run directory. Idempotent; a failure is logged, not thrown. */
+async function removeSecretDirectory(directory: string | undefined, logger: Logger): Promise<void> {
+  if (directory === undefined) return
+  try {
+    await rm(directory, {recursive: true, force: true})
+  } catch (error) {
+    logger.warn('opencode-server-v2: could not remove the run credential files', {code: errorCode(error)})
+  }
+}
+
 /**
  * Writes the key files of one server start into a directory of their own, so removing them touches no other server's.
  * With no entries nothing is created. The files are handed to the agent while their directory is still closed to
@@ -141,22 +170,11 @@ export async function prepareKeyFiles(options: PrepareKeyFilesOptions): Promise<
   const writeFailed = (code: string): CredentialResult<never> =>
     fail('credential-provision-failed', `Could not write the provider key files (${code})`)
   let runDirectory: string | undefined
-  const discard = async (): Promise<void> => {
-    if (runDirectory === undefined) return
-    try {
-      await rm(runDirectory, {recursive: true, force: true})
-    } catch (error) {
-      logger.warn('opencode-server-v2: could not remove the provider key files', {code: errorCode(error)})
-    }
-  }
+  const discard = async (): Promise<void> => removeSecretDirectory(runDirectory, logger)
 
   try {
     if (entries.length === 0) return {success: true, data: {keyFiles: {}, remove: discard}}
-    await mkdir(baseDir, {recursive: true, mode: 0o711})
-    // `mkdir` applies the umask; the mode the agent needs is exact.
-    await chmod(baseDir, 0o711)
-    runDirectory = await mkdtemp(path.join(baseDir, 'run-'))
-    await chmod(runDirectory, 0o711)
+    runDirectory = await makeRunDirectory(baseDir)
     const written = await writeProviderKeyFilesV2({entries, baseDir: runDirectory, prefix: 'spawn-'})
     if (!written.success) {
       await discard()
@@ -172,6 +190,63 @@ export async function prepareKeyFiles(options: PrepareKeyFilesOptions): Promise<
   } catch (error) {
     await discard()
     return writeFailed(errorCode(error))
+  }
+}
+
+/** The `gh` login of one server start. */
+export interface PreparedGithubLogin {
+  /** The server's `GH_CONFIG_DIR`. */
+  readonly configDir: string
+  /** The server's git configuration: `gh` as the credential helper, and the account as the commit identity. */
+  readonly gitConfig: readonly OpenCodeV2GitConfigEntry[]
+  /** Deletes the files. Idempotent; a failure is logged, not thrown. */
+  readonly remove: () => Promise<void>
+}
+
+export interface PrepareGithubLoginOptions extends Omit<PrepareKeyFilesOptions, 'entries'> {
+  readonly github: GithubLogin
+  /** The GitHub host the login is for. Default `github.com`. */
+  readonly host?: string
+}
+
+/**
+ * Writes a `gh` config directory holding the login, beside the key files, so the boot sweep covers it too. The
+ * `version` in `config.yml` is required: without it `gh` migrates the config on every command, cannot write to root's
+ * directory, and fails.
+ */
+export async function prepareGithubLogin(
+  options: PrepareGithubLoginOptions,
+): Promise<CredentialResult<PreparedGithubLogin>> {
+  const {
+    github: {token, login, id},
+    logger,
+    host = 'github.com',
+    baseDir = WORKSPACE_OPENCODE_V2_KEY_DIR,
+    uid = AGENT_UID,
+    gid = AGENT_GID,
+    chown = nodeChown,
+  } = options
+  let configDir: string | undefined
+  const remove = async (): Promise<void> => removeSecretDirectory(configDir, logger)
+  try {
+    configDir = await makeRunDirectory(baseDir)
+    const account = {oauth_token: token}
+    const hosts = {[host]: {...account, user: login, git_protocol: 'https', users: {[login]: account}}}
+    // JSON is YAML, and needs no escaping rules of our own.
+    for (const [name, content] of Object.entries({'config.yml': {version: '1'}, 'hosts.yml': hosts})) {
+      const file = path.join(configDir, name)
+      await writeFile(file, JSON.stringify(content), {mode: 0o400, flag: 'wx'})
+      await chown(file, uid, gid)
+    }
+    const gitConfig = [
+      ...ghCredentialHelperGitConfig(`https://${host}`),
+      {key: 'user.name', value: login},
+      {key: 'user.email', value: `${id}+${login}@users.noreply.github.com`},
+    ]
+    return {success: true, data: {configDir, gitConfig, remove}}
+  } catch (error) {
+    await remove()
+    return fail('credential-provision-failed', `Could not write the gh login (${errorCode(error)})`)
   }
 }
 

@@ -245,10 +245,10 @@ export async function executeOpenCodeV2(
   let usageReadable = config?.continueSessionId == null
   // What the release needs to read this run's usage once it has settled. Nothing is read here: execution decides the
   // interrupt, the retry and the outcome, and none of them may wait on accounting.
-  const usageSources = (): Pick<AgentResultV2, 'usageSources'> =>
+  const usageSource = (): Pick<AgentResultV2, 'usageSource'> =>
     sessionId === null
       ? {}
-      : {usageSources: [{rootSessionId: sessionId, baseline: usageBaseline, since: startTime, vouched: usageReadable}]}
+      : {usageSource: {rootSessionId: sessionId, baseline: usageBaseline, since: startTime, vouched: usageReadable}}
 
   logger.info('Executing OpenCode agent (V2)', {
     agent: config?.agent ?? 'host default',
@@ -273,7 +273,7 @@ export async function executeOpenCodeV2(
       classificationPath: final.classificationPath,
       observationGap,
       ...(sendUncertain ? {sendUncertain} : {}),
-      ...usageSources(),
+      ...usageSource(),
     }
   }
 
@@ -471,7 +471,7 @@ export async function executeOpenCodeV2(
           observationGap,
           ...(result.liveObservation === undefined ? {} : {liveObservation: result.liveObservation}),
           // The turn a notice starts after this return adds to the session's figures; the release reads them once settled.
-          ...usageSources(),
+          ...usageSource(),
         }
       }
 
@@ -524,7 +524,7 @@ export async function executeOpenCodeV2(
       classificationPath: final.classificationPath,
       observationGap,
       ...(sendUncertain ? {sendUncertain} : {}),
-      ...usageSources(),
+      ...usageSource(),
     }
   } catch (error) {
     // An explicit, tagged deadline rejection is the one exception that IS a deadline cause, identified by name.
@@ -555,7 +555,7 @@ export async function executeOpenCodeV2(
       classificationPath: transportFailure ? 'fallback' : 'unclassified',
       observationGap,
       ...(sendUncertain ? {sendUncertain} : {}),
-      ...usageSources(),
+      ...usageSource(),
     }
   } finally {
     // Interrupt the root if and only if the selected stopping cause is 'deadline' and a session exists. This never

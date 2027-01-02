@@ -207,19 +207,21 @@ function asReply(value: unknown): PermissionReply | null {
 
 /**
  * Build a redaction-safe title from the gate category + metadata/patterns.
- * Never throws; falls back through metadata → first pattern → bare category.
+ * Never throws; falls back through metadata → every pattern → bare category. A decision covers all the patterns, so the
+ * title names them all.
  */
 function deriveTitle(permission: string, patterns: readonly string[], metadata: unknown): string {
   const filepath = getStringProperty(metadata, 'filepath')
   const command = getStringProperty(metadata, 'command')
-  const firstPattern = patterns[0] ?? null
+  const named = patterns.filter(pattern => pattern !== '').join(', ')
+  const allPatterns = named === '' ? null : named
   if (permission === 'external_directory') {
-    return `Access outside workspace: ${filepath ?? firstPattern ?? '(unspecified path)'}`
+    return `Access outside workspace: ${filepath ?? allPatterns ?? '(unspecified path)'}`
   }
   if (permission === 'bash') {
-    return `Run command: ${command ?? firstPattern ?? '(unspecified command)'}`
+    return `Run command: ${command ?? allPatterns ?? '(unspecified command)'}`
   }
-  const detail = filepath ?? command ?? firstPattern
+  const detail = filepath ?? command ?? allPatterns
   return detail == null ? permission : `${permission}: ${detail}`
 }
 

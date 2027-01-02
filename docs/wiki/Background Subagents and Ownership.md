@@ -1,6 +1,6 @@
 ---
 type: subsystem
-last-updated: "2026-12-27"
+last-updated: "2026-12-31"
 updated-by: "ses_d462d3dfbffeFQ6vQWzC4R4BfV"
 sources:
   - src/harness/phases/sandbox-lifecycle.ts
@@ -97,8 +97,6 @@ Finally, the server is shut down and its exit confirmed. An unconfirmed director
 An isolated Action adds process-level confirmation after this OpenCode-level release. `src/harness/phases/sandbox-lifecycle.ts` stops the recorded mount namespace as root, confirms it is empty even if the launcher already exited, then kills and checks every process of the sandbox uid before restoring files to the runner. This catches processes outside OpenCode's session and shell accounting. The provider-key proxy is stopped after take-back; uncertain teardown blocks response-file reads, pushes, and session saving rather than treating a drained ledger as sufficient.
 
 On cancellation, a traced isolated server gets up to three seconds to exit after stdin closes, giving its plugin a chance to flush the open turn (exported with outcome `unknown`) before the namespace kill. That wait is for trace delivery; the namespace and uid checks still determine whether take-back is safe.
-
-Overflow recovery uses the same V2 backend and server as the original execution. It refuses to archive and restart when stopping the old session's work cannot be confirmed, preventing a replacement session from racing the old writer.
 
 The Action emits one `Run release verdict` line from `src/features/agent/drain-v2.ts` before pre-shutdown work. It records the drain outcome, whether stopping was needed, directory quietness, observation count and passing quiet streak, successful shell deletions and actual session interruptions, unresolved ownership count, and any decline reason. These are bounded counts and states, not model-controlled shell commands. Quietness still needs a separately confirmed server shutdown before persistence is safe.
 

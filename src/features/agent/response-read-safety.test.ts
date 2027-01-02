@@ -6,7 +6,6 @@ import * as os from 'node:os'
 import * as path from 'node:path'
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest'
 import {createMockLogger, serializeLoggerCalls} from '../../shared/test-helpers.js'
-import {inspectResponseFile} from './response-file.js'
 import {readAndParseResponseFile} from './response-post.js'
 
 const SECRET = 'RUNNER-SECRET-MUST-NEVER-BE-POSTED'
@@ -53,11 +52,11 @@ describe('runner-side response reads refuse what the sandbox could plant', () =>
     const file = path.join(dir, 'regular.md')
     fs.writeFileSync(file, SECRET)
 
-    // #when read through the status inspector
-    const status = await inspectResponseFile(file, 'issue-comment', createMockLogger())
+    // #when the runner reads it for delivery
+    const {result} = await readResponse(file)
 
     // #then it is read and accepted as a deliverable
-    expect(status).toBe('present')
+    expect(result).toMatchObject({success: true, data: {parsed: {body: SECRET}}})
   })
 
   it.each(Object.keys(plant))('refuses a %s at the response path and never reads or logs the sentinel', async kind => {
@@ -72,18 +71,6 @@ describe('runner-side response reads refuse what the sandbox could plant', () =>
     expect(result).toMatchObject({delivered: false, reason: 'file-read-failed'})
     expect(JSON.stringify(result)).not.toContain(SECRET)
     expect(logs).not.toContain(SECRET)
-  })
-
-  it('refuses a symlink at the status inspector without reading the target', async () => {
-    // #given a symlink to the sentinel
-    const file = path.join(dir, 'response.md')
-    fs.symlinkSync(sentinel, file)
-
-    // #when inspected
-    const status = await inspectResponseFile(file, 'issue-comment', createMockLogger())
-
-    // #then it is unknown (recovery declined), not absent and not present
-    expect(status).toBe('unknown')
   })
 
   it('refuses a fallback candidate that is a symlink', async () => {

@@ -2164,6 +2164,37 @@ describe('POST /opencode/start and /opencode/stop', () => {
     expect(await stopped.json()).toEqual({ok: true, server: 'stopped'})
   })
 
+  const GITHUB = {token: 'ghp_serverFIXTURE', login: 'fro-bot', id: 4242}
+
+  it('passes the GitHub login of a start to the run', async () => {
+    const opencodeRuns = runs()
+    const app = appWithoutAuth({opencodeRuns})
+    const body = {owner: 'o', repo: 'r', runId: 'run-1', github: GITHUB}
+
+    await postRun(app, '/opencode/start', JSON.stringify(body))
+
+    expect(opencodeRuns.start).toHaveBeenCalledWith(body)
+  })
+
+  it.each([
+    'ghp_serverFIXTURE',
+    null,
+    {...GITHUB, token: 'ghp_serverFIXTURE\n'},
+    {...GITHUB, token: undefined},
+    {...GITHUB, login: 'fro bot'},
+    {...GITHUB, id: '4242'},
+    {...GITHUB, id: 0},
+  ])('refuses the GitHub login %j without echoing the token', async github => {
+    const opencodeRuns = runs()
+    const app = appWithoutAuth({opencodeRuns})
+
+    const res = await postRun(app, '/opencode/start', JSON.stringify({owner: 'o', repo: 'r', runId: 'run-1', github}))
+
+    expect(res.status).toBe(400)
+    expect(await res.text()).not.toContain('ghp_serverFIXTURE')
+    expect(opencodeRuns.start).not.toHaveBeenCalled()
+  })
+
   it.each([
     [{ok: false, error: 'repository-busy', runId: 'run-9'}, 409],
     [{ok: false, error: 'run-mismatch'}, 409],

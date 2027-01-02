@@ -24,6 +24,7 @@ import type {LaunchWorkRequest} from '../packages/gateway/src/execute/launch-typ
 import type {RunMentionDeps, RunTask} from '../packages/gateway/src/execute/run.js'
 import {Buffer} from 'node:buffer'
 import {execFileSync} from 'node:child_process'
+import {randomUUID} from 'node:crypto'
 import {existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync} from 'node:fs'
 import {readFile} from 'node:fs/promises'
 import http from 'node:http'
@@ -41,6 +42,8 @@ import {createOpencodeProxyV2} from '../apps/workspace-agent/src/opencode-proxy-
 import {createOpencodeRunsV2, prepareRunDatabase} from '../apps/workspace-agent/src/opencode-server-v2.js'
 import {createApp} from '../apps/workspace-agent/src/server.js'
 import {createApprovalRegistry} from '../packages/gateway/src/approvals/registry.js'
+import {makeFakeDiscord} from '../packages/gateway/src/discord/test-helpers.js'
+import {createWebThreads} from '../packages/gateway/src/discord/web-threads.js'
 import {abortRegistry} from '../packages/gateway/src/execute/abort-registry.js'
 import {createConcurrencyRegistry} from '../packages/gateway/src/execute/concurrency.js'
 import {attachOpencodeV2} from '../packages/gateway/src/execute/opencode-attach-v2.js'
@@ -80,6 +83,8 @@ const HOLD_TEXT = 'HOLD-THE-TURN'
 /** A prompt containing this starts the provider's background shell job, then is held like `HOLD_TEXT`. */
 const SHELL_TEXT = 'RUN-A-BACKGROUND-JOB'
 const ANSWER = 'the service answered'
+/** A 1×1 PNG. */
+const DOT_PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=='
 /** A request holding this is refused as longer than the model's context. */
 const OVERFLOW_TEXT = 'TOO-LONG-FOR-THE-MODEL'
 
@@ -304,7 +309,12 @@ async function startWorkspaceService() {
                 models: Object.fromEntries(
                   ['fixture-model', 'second-model'].map(id => [
                     id,
-                    {name: id, tool_call: true, limit: {context: 100_000, output: 8000}},
+                    {
+                      name: id,
+                      tool_call: true,
+                      modalities: {input: ['text', 'image', 'pdf'], output: ['text']},
+                      limit: {context: 100_000, output: 8000},
+                    },
                   ]),
                 ),
               },
@@ -570,7 +580,13 @@ function makeDiscordMentions(repo: string, threadId = `thread-${repo}`) {
     messages: {fetch: async () => new Map(history.map(entry => [entry.id, asHistory(entry)]))},
     fetchStarterMessage: async () => null,
   }
-  const base = {author: {id: 'user-1', bot: false}, guild: null, reply: send, react: async () => {}}
+  const base = {
+    author: {id: 'user-1', bot: false},
+    attachments: new Map<string, unknown>(),
+    guild: null,
+    reply: send,
+    react: async () => {},
+  }
   const message = (content: string, channel: object): Message =>
     ({
       ...base,
@@ -661,6 +677,91 @@ describe.skipIf(!hasBinary)('one server per run: the gateway against the real wo
       ['COMPLETED', discord.threadId],
     ])
     expect(discord.sends.join('\n')).not.toMatch(/wasn’t saved/)
+  }, 90_000)
+
+  it('gives the model an image sent in Discord, and takes the next turn on the saved session', async () => {
+    // #given a mention with a picture, and Discord's file host standing in
+    const {deps, store} = makeGateway(service)
+    const discord = makeDiscordMentions('widget', 'thread-image')
+    const url = 'https://cdn.discordapp.com/attachments/1/2/dot.png?ex=ffffffff'
+    const realFetch = globalThis.fetch
+    vi.stubGlobal('fetch', async (input: string | URL | Request, init?: RequestInit) =>
+      input === url ? new Response(Buffer.from(DOT_PNG, 'base64')) : realFetch(input, init),
+    )
+    const picture = {id: '2', name: 'dot.png', contentType: 'image/png', size: 70, url}
+    const mention = Object.assign(discord.inThread('what is in this picture?'), {
+      attachments: new Map([[picture.id, picture]]),
+    })
+    const image = `"type":"image_url","image_url":{"url":"data:image/png;base64,${DOT_PNG}"`
+
+    // #when
+    try {
+      await runMention(mention, discord.binding, deps)
+    } finally {
+      vi.unstubAllGlobals()
+    }
+
+    // #then the model was given the picture itself
+    expect(service.provider.lastTurn().messages).toContain(image)
+
+    // #when the next turn starts on what was saved, with a picture the server cannot read
+    const damaged = Buffer.concat([Buffer.from('\u0089PNG\r\n\u001A\n', 'latin1'), Buffer.alloc(100, 7)])
+    vi.stubGlobal('fetch', async (input: string | URL | Request, init?: RequestInit) =>
+      input === url ? new Response(damaged) : realFetch(input, init),
+    )
+    const broken = {...picture, id: '3', name: 'broken.png', size: damaged.length}
+    try {
+      await runMention(
+        Object.assign(discord.inThread('and its colour?'), {attachments: new Map([[broken.id, broken]])}),
+        discord.binding,
+        deps,
+      )
+    } finally {
+      vi.unstubAllGlobals()
+    }
+
+    // #then it still has the picture, and the turn went through
+    const turn = service.provider.lastTurn()
+    expect(turn.messages).toContain(image)
+    expect(turn.messages).toContain('and its colour?')
+    // #and the damaged one is listed instead, without failing the turn
+    expect(turn.messages).toContain(`- broken.png (image/png, ${damaged.length} bytes): ${url}`)
+    expect(store.runRecords().map(record => record.phase)).toEqual(['COMPLETED', 'COMPLETED'])
+    expect(discord.sends.join('\n')).not.toMatch(/wasn’t saved/)
+    expect(JSON.stringify(store.runRecords())).not.toContain(DOT_PNG)
+  }, 90_000)
+
+  it('continues a session started on the web from a mention in its thread', async () => {
+    // #given a web launch, which opens the thread
+    const {deps, store} = makeGateway(service)
+    const discord = makeFakeDiscord('channel-widget')
+    const turn = await createWebThreads(discord.client, deps).openTurn({
+      binding: makeDiscordMentions('widget').binding,
+      threadId: undefined,
+      prompt: 'remember the codeword FIG',
+      runId: randomUUID(),
+      operator: {kind: 'web-operator', githubUserId: 1, login: 'octocat', sessionCorrelationId: 'sess-1'},
+    })
+    if (turn.kind !== 'ready') throw new Error(turn.kind)
+    const admission = await launchWork(turn.request, deps)
+    if (!admission.accepted) throw new Error(admission.reason)
+    await admission.runPromise
+    const threadId = turn.threadId() ?? ''
+    expect(discord.threads.get(threadId)?.sent.join('\n')).toContain(ANSWER)
+
+    // #when the thread is mentioned
+    const mentions = makeDiscordMentions('widget', threadId)
+    await runMention(mentions.inThread('what was the codeword?'), mentions.binding, deps)
+
+    // #then the request holds the web turn
+    const asked = service.provider.lastTurn().messages
+    expect(asked).toContain('remember the codeword FIG')
+    expect(asked).toContain('what was the codeword?')
+    expect(store.runRecords().map(record => [record.phase, record.thread_id])).toEqual([
+      ['COMPLETED', threadId],
+      ['COMPLETED', threadId],
+    ])
+    expect(mentions.sends.join('\n')).not.toMatch(/wasn’t saved/)
   }, 90_000)
 
   it('makes a thread people were using into a session named after it, from its earlier messages', async () => {

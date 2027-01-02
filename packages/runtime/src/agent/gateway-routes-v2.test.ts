@@ -42,6 +42,7 @@ const CALLS: ClientCalls = {
   listShells: async client => client.listShells({directory: DIRECTORY}),
   getShell: async client => client.getShell({directory: DIRECTORY, shellId: 'shl_abc123'}),
   deleteShell: async client => client.deleteShell({directory: DIRECTORY, shellId: 'shl_abc123'}),
+  cancelJob: async client => client.cancelJob({jobId: 'shl_abc123'}),
 }
 
 async function recordedRequests(call: (client: RemoteOpenCodeV2Client) => Promise<unknown>): Promise<Seen[]> {
@@ -153,6 +154,7 @@ describe('isGatewayRouteV2', () => {
     ['GET', '/api/shell'],
     ['GET', '/api/shell/shl_1'],
     ['DELETE', '/api/shell/shl_1'],
+    ['POST', '/api/experimental/job/shl_1/cancel'],
   ])('matches %s %s', (method, pathname) => {
     expect(isGatewayRouteV2(method, pathname)).toBe(true)
   })
@@ -170,6 +172,8 @@ describe('isGatewayRouteV2', () => {
     ['POST', '/api/location/reload'],
     ['GET', '/api/session/ses_abc/prompt'],
     ['POST', '/api/session/ses_abc/shell'],
+    ['POST', '/api/experimental/job/shl_1/background'],
+    ['POST', '/api/experimental/session/ses_abc/wait'],
     ['GET', '/api/session/ses_abc/extra/segments/here'],
     ['GET', '/api/session/ses%5Fabc'],
     ['GET', '/api/session/ses abc'],

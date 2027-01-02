@@ -2,11 +2,9 @@ import type {
   AgentContext,
   ParsedResponse,
   ResponseFileErrorReason,
-  ResponseFilePathCandidates,
   ResponseSurface,
   TriggerContext,
 } from '@fro-bot/runtime'
-import type {Logger} from '../../shared/logger.js'
 import * as path from 'node:path'
 import process from 'node:process'
 import {
@@ -18,8 +16,6 @@ import {
 import {toErrorMessage} from '../../shared/errors.js'
 import {isAuthorizedAssociation} from '../triggers/author-utils.js'
 import {ALLOWED_ASSOCIATIONS} from '../triggers/types.js'
-
-export type ResponseFileStatus = 'present' | 'absent' | 'unknown'
 
 type ResponseSurfaceTriggerContext = Pick<TriggerContext, 'eventType'> & {
   readonly author?:
@@ -108,8 +104,7 @@ function bodyWithoutFrontmatter(raw: string): string | null {
 }
 
 /**
- * The response an attempt left behind, as delivery would post it. The overflow gate and delivery both decide from this,
- * so a run is never replayed over an answer that would have been posted. It logs nothing: each caller says its own.
+ * The response an attempt left behind, as delivery would post it. It logs nothing: the caller does.
  *
  * The primary path is read first, and a fallback only while every path before it is missing.
  */
@@ -165,31 +160,4 @@ export async function readResponseFile(
     }
   }
   return {kind: 'rejected', path, error: parsed.error}
-}
-
-export async function inspectResponseFile(
-  responseFilePath: string | null | undefined,
-  surface: ResponseSurface,
-  logger: Logger,
-  candidates?: ResponseFilePathCandidates | null,
-): Promise<ResponseFileStatus> {
-  if (responseFilePath == null) return 'absent'
-
-  const read = await readResponseFile(responseFilePath, candidates?.fallbackPaths ?? [], surface)
-  if (read.kind === 'accepted') return 'present'
-  if (read.kind === 'missing') return 'absent'
-  // Not knowing whether there is an answer is no reason to replay the run.
-  if (read.kind === 'unreadable') {
-    logger.warning('Response-file status is unknown; declining recovery', {
-      responseFilePath: responsePathForLog(read.path),
-      error: readErrorDetail(read.error, [responseFilePath, ...(candidates?.fallbackPaths ?? [])]),
-    })
-    return 'unknown'
-  }
-
-  logger.warning('Response file is not a valid deliverable; allowing recovery', {
-    responseFilePath: responsePathForLog(read.path),
-    reason: read.error.reason,
-  })
-  return 'absent'
 }

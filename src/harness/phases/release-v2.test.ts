@@ -142,7 +142,6 @@ function executed(overrides: Partial<ExecutePhaseResult> = {}): ExecutePhaseResu
     resolvedOutputMode: 'working-dir',
     outputModeMigration: {requested: 'omitted', resolved: 'working-dir'},
     observationGap: false,
-    recoveryBoundaryUnresolved: false,
     executionDurationMs: 10,
     ...overrides,
   }
@@ -329,7 +328,7 @@ describe('runReleaseV2', () => {
       mocks.releaseRunV2.mockImplementation(settledOnce())
 
       // #when
-      const result = await release({executionSucceeded: false, usageSources: [SOURCE]})
+      const result = await release({executionSucceeded: false, usageSource: SOURCE})
 
       // #then
       expect(result.usage).toEqual({
@@ -347,7 +346,7 @@ describe('runReleaseV2', () => {
 
       // #when / #then
       mocks.releaseRunV2.mockImplementation(settledOnce(false))
-      expect((await release({usageSources: [SOURCE]})).usage).toBeNull()
+      expect((await release({usageSource: SOURCE})).usage).toBeNull()
       mocks.releaseRunV2.mockImplementation(settledOnce(true))
       expect((await release()).usage).toBeNull()
       expect(fetch).not.toHaveBeenCalled()
@@ -371,7 +370,7 @@ describe('runReleaseV2', () => {
       )
 
       // #when
-      const result = await release({liveObservation: observation, usageSources: [SOURCE]})
+      const result = await release({liveObservation: observation, usageSource: SOURCE})
 
       // #then the failure is there for the harness, and the usage is simply unknown
       expect(result.usage).toBeNull()
@@ -402,7 +401,7 @@ describe('runReleaseV2', () => {
 
       // #when
       const startedAt = Date.now()
-      const result = await release({liveObservation: observation, usageSources: [SOURCE]})
+      const result = await release({liveObservation: observation, usageSource: SOURCE})
 
       // #then the read ended with the shared deadline (not a request's own bound, seconds later)
       expect(Date.now() - startedAt).toBeLessThan(2_000)

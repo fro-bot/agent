@@ -16,6 +16,11 @@ import {isShellLedgerKey, shellIdFromLedgerKey} from './ownership-ledger.js'
  * shows, owned or not.
  */
 
+/** How long a wait that only background shells hold may last, on both surfaces. */
+export const SHELL_GRACE_MS = 10 * 60_000
+/** How long a stopped shell's notice is awaited before the run goes on without it. */
+export const SHELL_CANCEL_NOTICE_MS = 30_000
+
 /** The three shell calls these functions need; the real V2 client satisfies it. */
 export type ShellApi = Pick<RemoteOpenCodeV2Client, 'getShell' | 'listShells'>
 

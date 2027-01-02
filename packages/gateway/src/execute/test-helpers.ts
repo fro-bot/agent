@@ -78,6 +78,7 @@ vi.mock('../discord/streaming.js', () => ({
 
 vi.mock('./prompt.js', () => ({
   WORKSPACE_GUIDANCE: 'workspace guidance',
+  GITHUB_GUIDANCE: 'github guidance',
   buildDiscordPrompt: vi.fn().mockReturnValue('Repository: acme/widget\n\ndo the thing'),
   EmptyPromptError: class EmptyPromptError extends Error {
     constructor() {
@@ -192,6 +193,7 @@ export function makeMessage(thread?: ReturnType<typeof makeThread>): Message & {
     startThread: vi.fn().mockResolvedValue(t),
     reply: vi.fn().mockResolvedValue(undefined),
     content: 'do the thing',
+    attachments: new Map(),
     _thread: t,
   } as unknown as Message & {
     startThread: ReturnType<typeof vi.fn>
@@ -234,6 +236,7 @@ export function makeDefaultQueue(): ChannelQueue<RunTask> {
     enqueue: vi.fn().mockReturnValue('queued'),
     pendingCount: vi.fn().mockReturnValue(0),
     takeNext: vi.fn().mockReturnValue(undefined),
+    waitingChannels: vi.fn().mockReturnValue([]),
     clear: vi.fn().mockReturnValue([]),
     isFull: vi.fn().mockReturnValue(false),
     updateLast: vi.fn().mockReturnValue(undefined),

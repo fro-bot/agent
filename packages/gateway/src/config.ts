@@ -94,6 +94,11 @@ export interface GatewayConfig {
   readonly identity: string
   readonly logLevel: 'debug' | 'info' | 'warn' | 'error'
   readonly privilegedIntents: readonly GatewayIntentBits[]
+  /**
+   * `fro-bot`'s token (`FRO_BOT_PAT`), the one an Action dispatch runs with. Runs log `gh` and `git` in with it; null
+   * leaves them without a GitHub credential.
+   */
+  readonly githubToken: string | null
   readonly githubAppId: string
   readonly githubAppPrivateKey: string
   readonly gatewayGitHubAppInstallUrl: string
@@ -439,6 +444,8 @@ export function loadGatewayConfig(): GatewayConfig {
     ...objectStoreSettings,
     ...(credentials === undefined ? {} : {credentials}),
   }
+
+  const githubToken = readOptionalSecret('FRO_BOT_PAT')
 
   const githubAppId = readSecret('GITHUB_APP_ID')
   const githubAppPrivateKey = readMultilineSecret('GITHUB_APP_PRIVATE_KEY')
@@ -1020,6 +1027,7 @@ export function loadGatewayConfig(): GatewayConfig {
     approvalMode,
     statusMode,
     persona,
+    githubToken,
     githubAppId,
     githubAppPrivateKey,
     gatewayGitHubAppInstallUrl,

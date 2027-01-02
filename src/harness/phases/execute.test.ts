@@ -1,6 +1,5 @@
-import type {OpenCodeV2ServerHandle, SessionSearchResult} from '@fro-bot/runtime'
+import type {OpenCodeV2ServerHandle} from '@fro-bot/runtime'
 import type {executeOpenCodeV2} from '../../features/agent/execution-v2.js'
-import type {AgentResultV2} from '../../features/agent/live-observation-v2.js'
 import type {AgentResult} from '../../features/agent/types.js'
 import type {MetricsCollector} from '../../features/observability/index.js'
 import type {LifecycleSpan} from '../../shared/lifecycle-tracer.js'
@@ -14,18 +13,12 @@ import {createMockLogger} from '../../shared/test-helpers.js'
 import {computeDrainDeadlineMs, DEFAULT_DRAIN_TEARDOWN_RESERVE_MS, runExecute} from './execute.js'
 
 const mocks = vi.hoisted(() => ({
-  updateSession: vi.fn(),
-  stopAndConfirmQuietV2: vi.fn(),
-  parseResponseFile: vi.fn(),
-  readResponseFile: vi.fn(),
   executeOpenCodeV2: vi.fn<typeof executeOpenCodeV2>(),
-  removeResponseFile: vi.fn(),
   resolveOutputMode: vi.fn(),
   saveState: vi.fn(),
   getInput: vi.fn(),
   setOutput: vi.fn(),
   warning: vi.fn(),
-  searchSessions: vi.fn(),
   logger: {
     debug: vi.fn(),
     info: vi.fn(),
@@ -41,58 +34,30 @@ vi.mock('@actions/core', () => ({
   warning: mocks.warning,
 }))
 
-vi.mock('node:fs/promises', () => ({
-  readFile: mocks.readResponseFile,
-  rm: mocks.removeResponseFile,
-}))
-
-vi.mock('@fro-bot/runtime', async importOriginal => {
-  const original: typeof import('@fro-bot/runtime') = await importOriginal()
-  return {
-    ...original,
-    parseResponseFile: mocks.parseResponseFile,
-    // Routed onto the readFile mock so these tests keep exercising recovery; the real no-follow refusals are tested in
-    // response-read-safety.test.ts.
-    readTextNoFollow: async (file: string): Promise<string> => mocks.readResponseFile(file, 'utf8') as Promise<string>,
-  }
-})
-
-vi.mock('@fro-bot/runtime/session-v2', async importOriginal => {
-  const original: typeof import('@fro-bot/runtime/session-v2') = await importOriginal()
-  return {...original, searchSessionsV2: mocks.searchSessions}
-})
-
 vi.mock('../../features/agent/index.js', () => ({
   resolveOutputMode: mocks.resolveOutputMode,
 }))
 
 vi.mock('../../features/agent/execution-v2.js', () => ({
   executeOpenCodeV2: mocks.executeOpenCodeV2,
-  createActionClientV2: vi.fn(() => ({updateSession: mocks.updateSession})),
 }))
-
-vi.mock('../../features/agent/drain-v2.js', () => ({stopAndConfirmQuietV2: mocks.stopAndConfirmQuietV2}))
 
 vi.mock('../../shared/logger.js', () => ({createLogger: vi.fn(() => mocks.logger)}))
 
 function createAgentResult(overrides: Partial<AgentResult> = {}): AgentResult {
   return {
-    success: false,
-    exitCode: 1,
+    success: true,
+    exitCode: 0,
     duration: 1,
-    sessionId: 'overflowed-session',
-    error: 'context overflow',
+    sessionId: 'session-1',
+    error: null,
     tokenUsage: null,
     model: null,
     cost: null,
     prsCreated: [],
     commitsCreated: [],
     commentsPosted: 0,
-    llmError: {
-      type: 'context_overflow',
-      message: 'The model context window was exceeded.',
-      retryable: false,
-    },
+    llmError: null,
     observationGap: false,
     ...overrides,
   }
@@ -203,7 +168,7 @@ function createSessionPrep(): SessionPrepPhaseResult {
     attachmentResult: null,
     normalizedWorkspace: '/workspace',
     logicalKey: {key: 'pr:42', entityType: 'pr', entityId: '42'},
-    continueSessionId: 'overflowed-session',
+    continueSessionId: 'continued-session',
     isContinuation: true,
     sessionTitle: 'Review pull request',
   }
@@ -240,12 +205,6 @@ function createMetrics(): MetricsCollector {
   }
 }
 
-async function restart(first: AgentResultV2, second: AgentResultV2) {
-  mocks.searchSessions.mockResolvedValue({success: true, data: []})
-  mocks.executeOpenCodeV2.mockResolvedValueOnce(first).mockResolvedValueOnce(second)
-  return runExecute(createBootstrap(0), createRouting(), createCacheRestore(), createSessionPrep(), createMetrics())
-}
-
 async function runWithHook(beforeAgent: () => Promise<void>): Promise<void> {
   await runExecute(
     createBootstrap(1_000),
@@ -259,18 +218,17 @@ async function runWithHook(beforeAgent: () => Promise<void>): Promise<void> {
   )
 }
 
-describe('runExecute overflow recovery', () => {
+describe('runExecute', () => {
   beforeEach(() => {
     vi.clearAllMocks()
     mocks.executeOpenCodeV2.mockReset()
-    mocks.readResponseFile.mockRejectedValue(Object.assign(new Error('ENOENT'), {code: 'ENOENT'}))
-    mocks.parseResponseFile.mockReset()
     mocks.resolveOutputMode.mockReturnValue('branch-pr')
     mocks.getInput.mockReturnValue('branch-pr')
-    mocks.updateSession.mockResolvedValue({success: true, data: undefined})
-    mocks.stopAndConfirmQuietV2.mockResolvedValue({quiet: true})
-    mocks.removeResponseFile.mockResolvedValue(undefined)
-    mocks.searchSessions.mockResolvedValue({success: true, data: []})
+  })
+
+  afterEach(() => {
+    vi.unstubAllEnvs()
+    vi.restoreAllMocks()
   })
 
   it('does not warn on legacy branch/PR language while resolving auto safely', async () => {
@@ -341,26 +299,16 @@ describe('runExecute overflow recovery', () => {
     },
   )
 
-  afterEach(() => {
-    vi.unstubAllEnvs()
-    vi.restoreAllMocks()
-  })
-
   describe('the hook that runs just before the agent starts', () => {
-    it('gets the output-mode state once, before the first execution and not again for a restart', async () => {
-      // #given an overflowing first execution, so the phase starts the agent twice
+    it('gets the output-mode state once, before the execution', async () => {
+      // #given
       mocks.getInput.mockReturnValue('')
       mocks.resolveOutputMode.mockReturnValue('working-dir')
       const order: string[] = []
-      mocks.executeOpenCodeV2
-        .mockImplementationOnce(async () => {
-          order.push('agent')
-          return createAgentResult()
-        })
-        .mockImplementationOnce(async () => {
-          order.push('agent')
-          return createAgentResult({success: true, exitCode: 0, sessionId: 'recovery-session', llmError: null})
-        })
+      mocks.executeOpenCodeV2.mockImplementationOnce(async () => {
+        order.push('agent')
+        return createAgentResult()
+      })
       const beforeAgent = vi.fn(async () => {
         order.push('hook')
       })
@@ -369,7 +317,7 @@ describe('runExecute overflow recovery', () => {
       await runWithHook(beforeAgent)
 
       // #then
-      expect(order).toEqual(['hook', 'agent', 'agent'])
+      expect(order).toEqual(['hook', 'agent'])
       expect(beforeAgent).toHaveBeenCalledExactlyOnceWith({requested: 'omitted', resolved: 'working-dir'})
     })
 
@@ -383,20 +331,24 @@ describe('runExecute overflow recovery', () => {
     })
   })
 
-  it('hands the execution span to every execution it starts, the overflow restart included', async () => {
-    // #given an overflowing first execution and a traced run
+  it('runs the agent once, on the server and ledger of this invocation, whatever it fails with', async () => {
+    // #given a failed attempt
+    mocks.executeOpenCodeV2.mockResolvedValueOnce(
+      createAgentResult({
+        success: false,
+        exitCode: 1,
+        error: 'quota exceeded',
+        llmError: {type: 'quota_exceeded', message: 'quota exceeded', retryable: true},
+      }),
+    )
+    const cacheRestore = createCacheRestore()
     const span = {addEvent: vi.fn()} as unknown as LifecycleSpan
-    mocks.executeOpenCodeV2
-      .mockResolvedValueOnce(createAgentResult())
-      .mockResolvedValueOnce(
-        createAgentResult({success: true, exitCode: 0, error: null, sessionId: 'recovered-session', llmError: null}),
-      )
 
     // #when
-    await runExecute(
+    const result = await runExecute(
       createBootstrap(1_000),
       createRouting(),
-      createCacheRestore(),
+      cacheRestore,
       createSessionPrep(),
       createMetrics(),
       undefined,
@@ -404,662 +356,18 @@ describe('runExecute overflow recovery', () => {
     )
 
     // #then
-    expect(mocks.executeOpenCodeV2).toHaveBeenCalledTimes(2)
+    expect(mocks.executeOpenCodeV2).toHaveBeenCalledOnce()
+    expect(mocks.executeOpenCodeV2.mock.calls[0]?.[3]).toBe(cacheRestore.serverHandle)
+    expect(mocks.executeOpenCodeV2.mock.calls[0]?.[4]).toBe(result.ownershipLedger)
     expect(mocks.executeOpenCodeV2.mock.calls[0]?.[6]).toBe(span)
-    expect(mocks.executeOpenCodeV2.mock.calls[1]?.[6]).toBe(span)
+    expect(result).toMatchObject({success: false, sessionId: 'session-1', llmError: {type: 'quota_exceeded'}})
   })
 
-  it('archives the overflowed session and restarts once with fresh bounded context', async () => {
-    // #given the first execution overflows without delivering a response
-    const recoveryContext: readonly SessionSearchResult[] = [{sessionId: 'prior-session', matches: []}]
-    const firstResult = createAgentResult()
-    const recoveredResult = createAgentResult({
-      success: true,
-      exitCode: 0,
-      error: null,
-      sessionId: 'recovered-session',
-      commentsPosted: 1,
-      llmError: null,
-    })
-    mocks.searchSessions.mockResolvedValue({success: true, data: recoveryContext})
-    mocks.executeOpenCodeV2.mockResolvedValueOnce(firstResult).mockResolvedValueOnce(recoveredResult)
-    // the backend's creation reads the clock once before the execution start does
-    const nowSpy = vi
-      .spyOn(Date, 'now')
-      .mockReturnValueOnce(1_000)
-      .mockReturnValueOnce(1_000)
-      .mockReturnValueOnce(1_100)
-      .mockReturnValue(1_100)
-
-    // #when the execute phase runs
-    let result: Awaited<ReturnType<typeof runExecute>>
-    try {
-      result = await runExecute(
-        createBootstrap(1_000),
-        createRouting(),
-        createCacheRestore(),
-        createSessionPrep(),
-        createMetrics(),
-      )
-    } finally {
-      nowSpy.mockRestore()
-    }
-
-    // #then the overflowed session is archived and the fresh attempt receives bounded recovery state
-    expect(mocks.updateSession).toHaveBeenCalledWith(
-      expect.objectContaining({sessionId: 'overflowed-session', archived: true}),
-    )
-    expect(mocks.searchSessions).toHaveBeenCalledWith(
-      'pr:42',
-      expect.anything(),
-      '/workspace',
-      {limit: 5, excludeSessionIds: ['overflowed-session']},
-      mocks.logger,
-    )
-    expect(mocks.executeOpenCodeV2).toHaveBeenCalledTimes(2)
-
-    const secondPrompt = mocks.executeOpenCodeV2.mock.calls[1]?.[0]
-    const secondConfig = mocks.executeOpenCodeV2.mock.calls[1]?.[2]
-    expect(secondPrompt?.sessionContext?.priorWorkContext).toEqual(recoveryContext)
-    expect(secondPrompt?.currentThreadSessionId).toBeNull()
-    expect(secondPrompt?.isContinuation).toBe(false)
-    expect(secondConfig?.continueSessionId).toBeUndefined()
-    expect(secondConfig?.timeoutMs).toBe(900)
-    expect(result).toMatchObject({
-      success: true,
-      sessionId: 'recovered-session',
-      commentsPosted: 1,
-      overflowRecovery: {recovered: true, archivedSessionId: 'overflowed-session', archiveSucceeded: true},
-    })
-  })
-
-  describe('the usage an overflow restart hands the release', () => {
-    const source = (rootSessionId: string, vouched = true) => ({rootSessionId, baseline: null, since: 1_000, vouched})
-    const recovered = createAgentResult({
-      success: true,
-      exitCode: 0,
-      error: null,
-      sessionId: 'recovered-session',
-      llmError: null,
-    })
-
-    it("keeps both attempts' roots, the first one retained from before the archive, in order", async () => {
-      // #given
-      const result = await restart(
-        {...createAgentResult(), usageSources: [source('overflowed-session')]},
-        {...recovered, usageSources: [source('recovered-session')]},
-      )
-
-      // #then
-      expect(result.usageSources?.map(entry => entry.rootSessionId)).toEqual([
-        'overflowed-session',
-        'recovered-session',
-      ])
-    })
-
-    it("keeps the first attempt's tracked children on its source, taken before the archive", async () => {
-      // #given the first attempt tracked a child in its own ledger, which the restart then replaces
-      mocks.searchSessions.mockResolvedValue({success: true, data: []})
-      mocks.executeOpenCodeV2
-        .mockImplementationOnce(async (_prompt, _logger, _config, _handle, ledger) => {
-          // Settled, so the drain has nothing to stop and the restart is safe.
-          ledger?.adopt('ses_kid', 'child')
-          ledger?.settle('ses_kid')
-          return {...createAgentResult(), usageSources: [source('overflowed-session')]}
-        })
-        .mockResolvedValueOnce({...recovered, usageSources: [source('recovered-session')]})
-
-      // #when
-      const result = await runExecute(
-        createBootstrap(0),
-        createRouting(),
-        createCacheRestore(),
-        createSessionPrep(),
-        createMetrics(),
-      )
-
-      // #then only the first attempt's source carries it
-      expect(result.usageSources?.map(entry => entry.tracked)).toEqual([['ses_kid'], undefined])
-    })
-
-    it('has nothing to read when either attempt has no source', async () => {
-      // #given / #when / #then
-      expect(
-        (await restart(createAgentResult(), {...recovered, usageSources: [source('r')]})).usageSources,
-      ).toBeUndefined()
-      expect(
-        (await restart({...createAgentResult(), usageSources: [source('o')]}, recovered)).usageSources,
-      ).toBeUndefined()
-    })
-
-    it('reads no usage on the launch path: a server whose session reads hang cannot delay or stop the restart', async () => {
-      // #given an eligible overflow under an Action deadline, and a server whose every request hangs
-      const hanging = vi.fn(async (_path: string): Promise<Response> => new Promise<Response>(() => undefined))
-      const cacheRestore = createCacheRestore()
-      const serverHandle = {...cacheRestore.serverHandle, fetch: hanging} as unknown as OpenCodeV2ServerHandle
-      const nowSpy = vi
-        .spyOn(Date, 'now')
-        .mockReturnValueOnce(1_000)
-        .mockReturnValueOnce(1_000)
-        .mockReturnValueOnce(1_100)
-        .mockReturnValue(1_100)
-      mocks.searchSessions.mockResolvedValue({success: true, data: []})
-      mocks.executeOpenCodeV2
-        .mockResolvedValueOnce({...createAgentResult(), usageSources: [source('overflowed-session')]})
-        .mockResolvedValueOnce({...recovered, usageSources: [source('recovered-session')]})
-
-      try {
-        // #when
-        const result = await runExecute(
-          createBootstrap(1_000),
-          createRouting(),
-          {...cacheRestore, serverHandle},
-          createSessionPrep(),
-          createMetrics(),
-        )
-
-        // #then the restart ran with its full remaining budget and nothing was requested of the server
-        expect(mocks.executeOpenCodeV2).toHaveBeenCalledTimes(2)
-        expect(mocks.executeOpenCodeV2.mock.calls[1]?.[2]?.timeoutMs).toBe(900)
-        expect(result).toMatchObject({success: true, overflowRecovery: {recovered: true}})
-        expect(hanging).not.toHaveBeenCalled()
-      } finally {
-        nowSpy.mockRestore()
-      }
-    })
-  })
-
-  it('starts the replacement session through the same execution path with the same operator policy text', async () => {
-    // #given an operator policy input, and a first execution that overflows
-    // `executeOpenCodeV2` is mocked here, so the entry sync itself is asserted in execution-v2.test.ts: a run without
-    // `continueSessionId` (which is what this restart is) creates a session and syncs both entries before its prompt.
-    const bootstrap = createBootstrap(1_000)
-    mocks.searchSessions.mockResolvedValue({success: true, data: []})
-    mocks.executeOpenCodeV2
-      .mockResolvedValueOnce(createAgentResult())
-      .mockResolvedValueOnce(createAgentResult({success: true, exitCode: 0, error: null, llmError: null}))
+  it('keeps an uncertain prompt send on the result', async () => {
+    // #given
+    mocks.executeOpenCodeV2.mockResolvedValueOnce({...createAgentResult(), sendUncertain: true})
 
     // #when
-    await runExecute(
-      {...bootstrap, inputs: {...bootstrap.inputs, systemPromptAppend: 'OPERATOR-POLICY-MARKER'}},
-      createRouting(),
-      createCacheRestore(),
-      createSessionPrep(),
-      createMetrics(),
-    )
-
-    // #then both executions receive the text, and the restart is a new session, so it takes the sync's fresh-session path
-    expect(mocks.executeOpenCodeV2).toHaveBeenCalledTimes(2)
-    expect(mocks.executeOpenCodeV2.mock.calls.map(call => call[0].systemPromptAppend)).toEqual([
-      'OPERATOR-POLICY-MARKER',
-      'OPERATOR-POLICY-MARKER',
-    ])
-    expect(mocks.executeOpenCodeV2.mock.calls[1]?.[2]?.continueSessionId).toBeUndefined()
-  })
-
-  it('still recovers from an overflow when the timeout is 0, and keeps the recovery attempt unbounded', async () => {
-    // #given the `timeout` input is 0 (no Action deadline) and the first execution overflows
-    const recoveredResult = createAgentResult({
-      success: true,
-      exitCode: 0,
-      error: null,
-      sessionId: 'recovered-session',
-      commentsPosted: 1,
-      llmError: null,
-    })
-    mocks.executeOpenCodeV2.mockResolvedValueOnce(createAgentResult()).mockResolvedValueOnce(recoveredResult)
-    // the backend's creation reads the clock once before the execution start does
-    const nowSpy = vi
-      .spyOn(Date, 'now')
-      .mockReturnValueOnce(1_000)
-      .mockReturnValueOnce(1_000)
-      .mockReturnValueOnce(5_000)
-      .mockReturnValue(5_000)
-
-    // #when the execute phase runs, with time having passed since it started
-    let result: Awaited<ReturnType<typeof runExecute>>
-    try {
-      result = await runExecute(
-        createBootstrap(0),
-        createRouting(),
-        createCacheRestore(),
-        createSessionPrep(),
-        createMetrics(),
-      )
-    } finally {
-      nowSpy.mockRestore()
-    }
-
-    // #then recovery ran, and its execution config still means "no deadline" (0), not a finite remainder
-    expect(mocks.executeOpenCodeV2).toHaveBeenCalledTimes(2)
-    expect(mocks.executeOpenCodeV2.mock.calls[1]?.[2]?.timeoutMs).toBe(0)
-    expect(result).toMatchObject({
-      success: true,
-      sessionId: 'recovered-session',
-      overflowRecovery: {recovered: true, archivedSessionId: 'overflowed-session', archiveSucceeded: true},
-    })
-  })
-
-  it('archives the second overflow and does not start a third attempt', async () => {
-    // #given both the original and fresh sessions overflow without delivering a response
-    const secondOverflowResult = createAgentResult({sessionId: 'recovery-overflowed-session'})
-    mocks.executeOpenCodeV2.mockResolvedValueOnce(createAgentResult()).mockResolvedValueOnce(secondOverflowResult)
-    const nowSpy = vi.spyOn(Date, 'now').mockReturnValueOnce(1_000).mockReturnValueOnce(1_100).mockReturnValue(1_100)
-
-    // #when the execute phase runs
-    let result: Awaited<ReturnType<typeof runExecute>>
-    try {
-      result = await runExecute(
-        createBootstrap(1_000),
-        createRouting(),
-        createCacheRestore(),
-        createSessionPrep(),
-        createMetrics(),
-      )
-    } finally {
-      nowSpy.mockRestore()
-    }
-
-    // #then recovery is bounded to exactly one restart and both failed sessions are archived
-    expect(mocks.executeOpenCodeV2).toHaveBeenCalledTimes(2)
-    expect(mocks.updateSession).toHaveBeenNthCalledWith(
-      1,
-      expect.objectContaining({sessionId: 'overflowed-session', archived: true}),
-    )
-    expect(mocks.updateSession).toHaveBeenNthCalledWith(
-      2,
-      expect.objectContaining({sessionId: 'recovery-overflowed-session', archived: true}),
-    )
-    expect(result).toMatchObject({
-      success: false,
-      sessionId: 'recovery-overflowed-session',
-      overflowRecovery: {recovered: false, archivedSessionId: 'overflowed-session', archiveSucceeded: true},
-    })
-  })
-
-  it('records a failed first archive and warns while continuing recovery', async () => {
-    // #given the first archive fails but the fresh attempt succeeds
-    const recoveredResult = createAgentResult({
-      success: true,
-      exitCode: 0,
-      error: null,
-      sessionId: 'recovered-session',
-      llmError: null,
-    })
-    mocks.updateSession
-      .mockResolvedValueOnce({success: false, error: {kind: 'server'}})
-      .mockResolvedValueOnce({success: true, data: undefined})
-    mocks.executeOpenCodeV2.mockResolvedValueOnce(createAgentResult()).mockResolvedValueOnce(recoveredResult)
-    const nowSpy = vi.spyOn(Date, 'now').mockReturnValueOnce(1_000).mockReturnValueOnce(1_100).mockReturnValue(1_100)
-
-    // #when the execute phase runs
-    let result: Awaited<ReturnType<typeof runExecute>>
-    try {
-      result = await runExecute(
-        createBootstrap(1_000),
-        createRouting(),
-        createCacheRestore(),
-        createSessionPrep(),
-        createMetrics(),
-      )
-    } finally {
-      nowSpy.mockRestore()
-    }
-
-    // #then the failed archive is visible in metadata and the run still attempts recovery
-    expect(mocks.logger.warning).toHaveBeenCalledWith(
-      'Overflowed session archive failed; next run may re-continue it',
-      {sessionId: 'overflowed-session'},
-    )
-    expect(result.overflowRecovery).toMatchObject({
-      recovered: true,
-      archivedSessionId: 'overflowed-session',
-      archiveSucceeded: false,
-    })
-  })
-
-  it.each([
-    ['the primary file carries a verdict the surface does not take', {primary: true}],
-    ['the response is only at a fallback path', {primary: false}],
-  ])('does not restart when delivery would post what is there: %s', async (_label, {primary}) => {
-    // #given an overflowed attempt that left an answer, on a comment surface
-    const responseFilePath = '/fixture/fro-bot-response.md'
-    const fallbackPath = '/fixture/workspace/fro-bot-response.md'
-    const {parseResponseFile} = await vi.importActual<typeof import('@fro-bot/runtime')>('@fro-bot/runtime')
-    mocks.parseResponseFile.mockImplementation(parseResponseFile)
-    mocks.readResponseFile.mockImplementation(async (file: string) => {
-      if (primary && file === responseFilePath) return '---\nverdict: approve\n---\nLooks good.\n'
-      if (!primary && file === fallbackPath) return 'Looks good.\n'
-      throw Object.assign(new Error('missing'), {code: 'ENOENT'})
-    })
-    mocks.executeOpenCodeV2.mockResolvedValueOnce(createAgentResult())
-    const bootstrap = createBootstrap(1_000, {delivery: 'file-convention', responseFilePath})
-    const routing = createRouting()
-    const comment = {...routing.triggerResult.context, eventType: 'issue_comment' as const}
-
-    // #when
-    const result = await runExecute(
-      {...bootstrap, responseFilePathCandidates: {expectedPath: responseFilePath, fallbackPaths: [fallbackPath]}},
-      {...routing, triggerResult: {...routing.triggerResult, context: comment}},
-      createCacheRestore(),
-      createSessionPrep(),
-      createMetrics(),
-    )
-
-    // #then the answer is left in place and nothing is replayed
-    expect(mocks.executeOpenCodeV2).toHaveBeenCalledOnce()
-    expect(mocks.removeResponseFile).not.toHaveBeenCalled()
-    expect(result.overflowRecovery).toBeUndefined()
-  })
-
-  it.each([
-    ['the primary file', {primary: true}],
-    ['a fallback path, the primary missing', {primary: false}],
-  ])('restarts over a review without a verdict, which delivery would refuse: %s', async (_label, {primary}) => {
-    // #given an overflowed attempt that left prose alone, on the surface that requires a verdict
-    const responseFilePath = '/fixture/fro-bot-response.md'
-    const fallbackPath = '/fixture/workspace/fro-bot-response.md'
-    const {parseResponseFile} = await vi.importActual<typeof import('@fro-bot/runtime')>('@fro-bot/runtime')
-    mocks.parseResponseFile.mockImplementation(parseResponseFile)
-    mocks.readResponseFile.mockImplementation(async (file: string) => {
-      if (file === (primary ? responseFilePath : fallbackPath)) return 'Looks good.\n'
-      throw Object.assign(new Error('missing'), {code: 'ENOENT'})
-    })
-    const recovered = createAgentResult({success: true, exitCode: 0, error: null, llmError: null, sessionId: 'next'})
-    mocks.executeOpenCodeV2.mockResolvedValueOnce(createAgentResult()).mockResolvedValueOnce(recovered)
-    const bootstrap = createBootstrap(60_000, {delivery: 'file-convention', responseFilePath})
-
-    // #when
-    const result = await runExecute(
-      {...bootstrap, responseFilePathCandidates: {expectedPath: responseFilePath, fallbackPaths: [fallbackPath]}},
-      createRouting(),
-      createCacheRestore(),
-      createSessionPrep(),
-      createMetrics(),
-    )
-
-    // #then
-    expect(mocks.executeOpenCodeV2).toHaveBeenCalledTimes(2)
-    expect(result.sessionId).toBe('next')
-  })
-
-  it('deletes a stale file-convention response before the fresh attempt', async () => {
-    // #given the first attempt overflows after writing a response artifact
-    const responseFilePath = '/fixture/fro-bot-response.md'
-    const recoveredResult = createAgentResult({
-      success: true,
-      exitCode: 0,
-      error: null,
-      sessionId: 'recovered-session',
-      llmError: null,
-    })
-    mocks.executeOpenCodeV2.mockResolvedValueOnce(createAgentResult()).mockResolvedValueOnce(recoveredResult)
-    const nowSpy = vi.spyOn(Date, 'now').mockReturnValueOnce(1_000).mockReturnValueOnce(1_100).mockReturnValue(1_100)
-
-    // #when the execute phase runs in file-convention delivery mode
-    let result: Awaited<ReturnType<typeof runExecute>>
-    try {
-      result = await runExecute(
-        createBootstrap(1_000, {delivery: 'file-convention', responseFilePath}),
-        createRouting(),
-        createCacheRestore(),
-        createSessionPrep(),
-        createMetrics(),
-      )
-    } finally {
-      nowSpy.mockRestore()
-    }
-
-    // #then the stale artifact is removed before the recovery execution starts
-    expect(mocks.removeResponseFile).toHaveBeenCalledWith(responseFilePath, {force: true})
-    const removeCallOrder = mocks.removeResponseFile.mock.invocationCallOrder[0]
-    const recoveryCallOrder = mocks.executeOpenCodeV2.mock.invocationCallOrder[1]
-    expect(removeCallOrder).toBeLessThan(recoveryCallOrder ?? Number.POSITIVE_INFINITY)
-    expect(result.sessionId).toBe('recovered-session')
-  })
-
-  it('continues recovery with empty prior-work context when the recovery search fails', async () => {
-    // #given recovery prior-work search throws after the overflowed session is archived
-    const searchError = new Error('session search unavailable')
-    const recoveredResult = createAgentResult({
-      success: true,
-      exitCode: 0,
-      error: null,
-      sessionId: 'recovered-session',
-      llmError: null,
-    })
-    mocks.searchSessions.mockRejectedValue(searchError)
-    mocks.executeOpenCodeV2.mockResolvedValueOnce(createAgentResult()).mockResolvedValueOnce(recoveredResult)
-    const nowSpy = vi.spyOn(Date, 'now').mockReturnValueOnce(1_000).mockReturnValueOnce(1_100).mockReturnValue(1_100)
-
-    // #when the execute phase runs
-    let result: Awaited<ReturnType<typeof runExecute>>
-    try {
-      result = await runExecute(
-        createBootstrap(1_000),
-        createRouting(),
-        createCacheRestore(),
-        createSessionPrep(),
-        createMetrics(),
-      )
-    } finally {
-      nowSpy.mockRestore()
-    }
-
-    // #then the fresh attempt still runs with no prior-work excerpts
-    const recoveryPrompt = mocks.executeOpenCodeV2.mock.calls[1]?.[0]
-    expect(recoveryPrompt?.sessionContext?.priorWorkContext).toEqual([])
-    expect(mocks.logger.warning).toHaveBeenCalledWith(
-      'Recovery prior-work search failed; proceeding with empty context',
-      {error: searchError},
-    )
-    expect(result.sessionId).toBe('recovered-session')
-  })
-
-  it('keeps the original overflow failure when the shared deadline is exhausted', async () => {
-    // #given the first attempt overflows and all remaining execution budget is consumed
-    const firstResult = createAgentResult()
-    mocks.executeOpenCodeV2.mockResolvedValueOnce(firstResult)
-    // the backend's creation reads the clock once before the execution start does
-    const nowSpy = vi
-      .spyOn(Date, 'now')
-      .mockReturnValueOnce(1_000)
-      .mockReturnValueOnce(1_000)
-      .mockReturnValueOnce(2_000)
-      .mockReturnValue(2_000)
-
-    // #when the execute phase runs with no remaining budget
-    let result: Awaited<ReturnType<typeof runExecute>>
-    try {
-      result = await runExecute(
-        createBootstrap(1_000),
-        createRouting(),
-        createCacheRestore(),
-        createSessionPrep(),
-        createMetrics(),
-      )
-    } finally {
-      nowSpy.mockRestore()
-    }
-
-    // #then the first failure is returned and no fresh execution starts
-    expect(mocks.executeOpenCodeV2).toHaveBeenCalledOnce()
-    expect(mocks.updateSession).toHaveBeenCalledOnce()
-    expect(result).toMatchObject({success: false, sessionId: 'overflowed-session'})
-    expect(result.overflowRecovery).toBeUndefined()
-  })
-
-  it('does not restart an overflow attempt when a response file is already present', async () => {
-    // #given the overflowed attempt has no inferred artifacts but a response file is present
-    const deliveredOverflowResult = createAgentResult({commentsPosted: 0})
-    const recoveredResult = createAgentResult({
-      success: true,
-      exitCode: 0,
-      error: null,
-      sessionId: 'recovered-session',
-      llmError: null,
-    })
-    mocks.executeOpenCodeV2.mockResolvedValueOnce(deliveredOverflowResult).mockResolvedValueOnce(recoveredResult)
-    mocks.readResponseFile.mockResolvedValue('A valid response body')
-    mocks.parseResponseFile.mockReturnValue({success: true, data: {body: 'A valid response body', verdict: 'approve'}})
-
-    // #when the execute phase runs
-    const result = await runExecute(
-      createBootstrap(1_000, {delivery: 'file-convention', responseFilePath: '/fixture/fro-bot-response.md'}),
-      createRouting(),
-      createCacheRestore(),
-      createSessionPrep(),
-      createMetrics(),
-    )
-
-    // #then no second delivery path is opened
-    expect(mocks.executeOpenCodeV2).toHaveBeenCalledOnce()
-    expect(mocks.updateSession).not.toHaveBeenCalled()
-    expect(mocks.searchSessions).not.toHaveBeenCalled()
-    expect(mocks.readResponseFile).toHaveBeenCalledOnce()
-    expect(result.commentsPosted).toBe(0)
-  })
-
-  it('recovers when a response file exists but is not a valid deliverable', async () => {
-    // #given the overflowed attempt left an empty response file
-    const overflowResult = createAgentResult({commentsPosted: 0})
-    const recoveredResult = createAgentResult({
-      success: true,
-      exitCode: 0,
-      error: null,
-      sessionId: 'recovered-session',
-      llmError: null,
-    })
-    mocks.executeOpenCodeV2.mockResolvedValueOnce(overflowResult).mockResolvedValueOnce(recoveredResult)
-    mocks.readResponseFile.mockResolvedValue('')
-    mocks.parseResponseFile.mockReturnValue({
-      success: false,
-      error: {reason: 'empty', message: 'Response file is empty'},
-    })
-
-    // #when the execute phase runs
-    const result = await runExecute(
-      createBootstrap(1_000, {delivery: 'file-convention', responseFilePath: '/fixture/fro-bot-response.md'}),
-      createRouting(),
-      createCacheRestore(),
-      createSessionPrep(),
-      createMetrics(),
-    )
-
-    // #then recovery replaces the invalid artifact
-    expect(mocks.executeOpenCodeV2).toHaveBeenCalledTimes(2)
-    expect(mocks.updateSession).toHaveBeenCalledOnce()
-    expect(result.overflowRecovery?.recovered).toBe(true)
-  })
-
-  it('does not recover when response-file status is unknown', async () => {
-    // #given response-file inspection fails with an error other than missing-file
-    const overflowResult = createAgentResult({commentsPosted: 0})
-    const recoveredResult = createAgentResult({
-      success: true,
-      exitCode: 0,
-      error: null,
-      sessionId: 'recovered-session',
-      llmError: null,
-    })
-    mocks.executeOpenCodeV2.mockResolvedValueOnce(overflowResult).mockResolvedValueOnce(recoveredResult)
-    mocks.readResponseFile.mockRejectedValue(Object.assign(new Error('permission denied'), {code: 'EACCES'}))
-
-    // #when the execute phase runs
-    const result = await runExecute(
-      createBootstrap(1_000, {delivery: 'file-convention', responseFilePath: '/fixture/fro-bot-response.md'}),
-      createRouting(),
-      createCacheRestore(),
-      createSessionPrep(),
-      createMetrics(),
-    )
-
-    // #then unknown delivery status conservatively suppresses recovery
-    expect(mocks.executeOpenCodeV2).toHaveBeenCalledOnce()
-    expect(mocks.updateSession).not.toHaveBeenCalled()
-    expect(mocks.searchSessions).not.toHaveBeenCalled()
-    expect(result.overflowRecovery).toBeUndefined()
-  })
-
-  it('does not recover a credential-provisioned overflow without a response file', async () => {
-    // #given the overflowed attempt has no inferred artifacts and no response file
-    const overflowResult = createAgentResult({commentsPosted: 0})
-    const recoveredResult = createAgentResult({
-      success: true,
-      exitCode: 0,
-      error: null,
-      sessionId: 'recovered-session',
-      llmError: null,
-    })
-    mocks.executeOpenCodeV2.mockResolvedValueOnce(overflowResult).mockResolvedValueOnce(recoveredResult)
-
-    // #when the execute phase runs for a bootstrap that provisioned the credential on a pull_request routing event
-    const result = await runExecute(
-      createBootstrap(1_000, {
-        delivery: 'file-convention',
-        credential: 'provision',
-        responseFilePath: '/fixture/fro-bot-response.md',
-      }),
-      createRouting(),
-      createCacheRestore(),
-      createSessionPrep(),
-      createMetrics(),
-    )
-
-    // #then the bootstrap disposition, not the routing event name, prevents a fresh recovery attempt
-    expect(mocks.executeOpenCodeV2).toHaveBeenCalledOnce()
-    expect(mocks.updateSession).not.toHaveBeenCalled()
-    expect(mocks.searchSessions).not.toHaveBeenCalled()
-    expect(result.commentsPosted).toBe(0)
-  })
-
-  it('recovers an overflow for a bootstrap that withheld the credential, whatever the routing event name is', async () => {
-    // #given the bootstrap withheld the credential and routing reports an event name that would provision it
-    const recoveredResult = createAgentResult({
-      success: true,
-      exitCode: 0,
-      error: null,
-      sessionId: 'recovered-session',
-      llmError: null,
-    })
-    mocks.executeOpenCodeV2.mockResolvedValueOnce(createAgentResult()).mockResolvedValueOnce(recoveredResult)
-    const baseRouting = createRouting()
-    const routing: RoutingPhaseResult = {
-      ...baseRouting,
-      triggerResult: {
-        ...baseRouting.triggerResult,
-        context: {...baseRouting.triggerResult.context, eventType: 'workflow_dispatch', eventName: 'workflow_dispatch'},
-      },
-    }
-    const nowSpy = vi.spyOn(Date, 'now').mockReturnValueOnce(1_000).mockReturnValueOnce(1_100).mockReturnValue(1_100)
-
-    // #when the execute phase runs
-    let result: Awaited<ReturnType<typeof runExecute>>
-    try {
-      result = await runExecute(
-        createBootstrap(1_000, {credential: 'withhold'}),
-        routing,
-        createCacheRestore(),
-        createSessionPrep(),
-        createMetrics(),
-      )
-    } finally {
-      nowSpy.mockRestore()
-    }
-
-    // #then the overflowed attempt is replayed because the bootstrap disposition allows it
-    expect(mocks.executeOpenCodeV2).toHaveBeenCalledTimes(2)
-    expect(result.sessionId).toBe('recovered-session')
-  })
-
-  it('does not recover non-context-overflow terminal errors', async () => {
-    // #given the first attempt returns an unrelated terminal LLM error
-    const nonOverflowResult = createAgentResult({
-      llmError: {type: 'quota_exceeded', message: 'quota exceeded', retryable: true},
-    })
-    mocks.executeOpenCodeV2.mockResolvedValueOnce(nonOverflowResult)
-
-    // #when the execute phase runs
     const result = await runExecute(
       createBootstrap(1_000),
       createRouting(),
@@ -1068,11 +376,8 @@ describe('runExecute overflow recovery', () => {
       createMetrics(),
     )
 
-    // #then existing terminal behavior remains a single execution attempt
-    expect(mocks.executeOpenCodeV2).toHaveBeenCalledOnce()
-    expect(mocks.updateSession).not.toHaveBeenCalled()
-    expect(mocks.searchSessions).not.toHaveBeenCalled()
-    expect(result.llmError?.type).toBe('quota_exceeded')
+    // #then
+    expect(result.sendUncertain).toBe(true)
   })
 
   it('records the suggested action of an LLM error into the run metrics', async () => {
@@ -1101,34 +406,6 @@ describe('runExecute overflow recovery', () => {
       'fallback',
       'Fix the model id',
     )
-  })
-
-  it('leaves a successful first attempt unchanged', async () => {
-    // #given the first attempt completes successfully
-    const successfulResult = createAgentResult({
-      success: true,
-      exitCode: 0,
-      error: null,
-      llmError: null,
-      sessionId: 'successful-session',
-    })
-    mocks.executeOpenCodeV2.mockResolvedValueOnce(successfulResult)
-
-    // #when the execute phase runs
-    const result = await runExecute(
-      createBootstrap(1_000),
-      createRouting(),
-      createCacheRestore(),
-      createSessionPrep(),
-      createMetrics(),
-    )
-
-    // #then the recovery path remains untouched
-    expect(mocks.executeOpenCodeV2).toHaveBeenCalledOnce()
-    expect(mocks.updateSession).not.toHaveBeenCalled()
-    expect(mocks.searchSessions).not.toHaveBeenCalled()
-    expect(result).toMatchObject({success: true, sessionId: 'successful-session', llmError: null})
-    expect(result.overflowRecovery).toBeUndefined()
   })
 })
 
@@ -1233,7 +510,6 @@ describe('runExecute delivery check prompt fields', () => {
     mocks.executeOpenCodeV2.mockReset()
     mocks.resolveOutputMode.mockReturnValue('branch-pr')
     mocks.getInput.mockReturnValue('branch-pr')
-    mocks.searchSessions.mockResolvedValue({success: true, data: []})
   })
 
   it('renders both selector fields for an infer run', async () => {
@@ -1267,7 +543,6 @@ describe('runExecute brokered push prompt flag', () => {
     mocks.executeOpenCodeV2.mockReset()
     mocks.resolveOutputMode.mockReturnValue('branch-pr')
     mocks.getInput.mockReturnValue('branch-pr')
-    mocks.searchSessions.mockResolvedValue({success: true, data: []})
   })
 
   it('tells the prompt builder brokered push will run for an eligible same-repo PR mention', async () => {

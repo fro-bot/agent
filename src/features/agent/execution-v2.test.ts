@@ -146,7 +146,7 @@ describe('executeOpenCodeV2', () => {
     // Execution reads no usage at all: it hands the release what it needs to read once the run has settled. These rows
     // pin that nothing here waits on accounting, and what is passed forward.
     const hangingRoute = () => vi.fn(async (_path: string): Promise<Response> => new Promise<Response>(() => undefined))
-    const sourceOf = (outcome: {readonly usageSources?: readonly unknown[]}) => outcome.usageSources?.[0]
+    const sourceOf = (outcome: {readonly usageSource?: unknown}) => outcome.usageSource
 
     it('hands the release the root, its baseline and its start, and reads nothing itself', async () => {
       // #given a new session

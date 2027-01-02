@@ -1913,25 +1913,6 @@ describe('reject-only requests (truncated detail)', () => {
     }
   })
 
-  it('refuses approve on a request a transport registered as reject-only, while the same request elsewhere is approvable', async () => {
-    // #given a short command, registered reject-only by a transport whose card cannot show it in full
-    const {registry, effects} = registerTruncated({
-      request: makeRequest({permission: 'bash', command: 'echo hi'}),
-      rejectOnly: true,
-    })
-
-    // #when/#then
-    expect(
-      await registry.handleDecision({
-        requestID: 'per_1',
-        approvalScopeId: 'chan_1',
-        decision: 'once',
-        actor: makeActor(),
-      }),
-    ).toBe('reject-only')
-    expect(effects.postReply).not.toHaveBeenCalled()
-  })
-
   it('does not let a run grant auto-approve a truncated request, and leaves it open for the operator', async () => {
     // #given
     const {registry, effects} = registerTruncated()

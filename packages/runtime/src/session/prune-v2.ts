@@ -13,7 +13,7 @@ import {listSessionsForPruningV2} from './storage-v2.js'
  * so one call per root is enough.
  *
  * What it reads: the root sessions created in `directory`, archived ones included, up to the list page bound
- * (`SESSION_LIST_MAX_PAGES` pages of 100 per listing). An overflow-archived session ages out under the same rule as any
+ * (`SESSION_LIST_MAX_PAGES` pages of 100 per listing). An archived session ages out under the same rule as any
  * other; it is not exempt and is not counted twice. A list that cannot be read prunes nothing.
  *
  * It runs only after the run's directory was confirmed quiet and while the server is still up: deleting a session that

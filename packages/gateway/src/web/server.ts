@@ -30,6 +30,7 @@ import type {Context, Env} from 'hono'
 import type {QuestionRegistry} from '../approvals/question-registry.js'
 import type {ApprovalRegistry} from '../approvals/registry.js'
 import type {RepoBinding} from '../bindings/types.js'
+import type {WebThreads} from '../discord/web-threads.js'
 import type {CancelRunDeps} from '../execute/cancel.js'
 import type {RunIndex} from '../execute/run-index.js'
 import type {RunMentionDeps} from '../execute/run.js'
@@ -75,6 +76,7 @@ import {buildPendingQuestionsRoute} from './operator/pending-questions-route.js'
 import {buildQuestionDecisionRoute} from './operator/question-decision-route.js'
 import {buildReposRoute} from './operator/repos-route.js'
 import {buildRunsRoute} from './operator/runs-route.js'
+import {buildThreadRoutes} from './operator/threads-route.js'
 import {
   badRequestResponse,
   notFoundResponse,
@@ -236,6 +238,9 @@ export interface OperatorServerDeps {
    * Required when getBindingByRepo is present; ignored otherwise.
    */
   readonly launchWorkDeps?: RunMentionDeps
+
+  /** The bound channels' Discord threads. Required for the launch route and the thread routes. */
+  readonly webThreads?: WebThreads
   /**
    * Transport-neutral workflow dispatcher for POST /operator/dispatch.
    * Required alongside getBindingByRepo for the dispatch route; omitted in
@@ -409,6 +414,8 @@ function isTrustedPeer(socketAddress: string | undefined, policy: OperatorIngres
  *   - GET /operator/session: when browser guard deps are set
  *   - GET /operator/repos: when browser guard + sessionStore + denylistCache + listBindings are set
  *   - GET /operator/runs: when browser guard + sessionStore + denylistCache + listBindings + runIndex are set
+ *   - GET /operator/repos/:owner/:repo/threads[/:threadId/messages]: when browser guard + denylistCache +
+ *     getBindingByRepo + webThreads are set
  *   - POST /operator/runs: when browser guard + sessionStore + denylistCache + getBindingByRepo + launchWorkDeps are set
  *   - POST /operator/dispatch: when browser guard + sessionStore + denylistCache + getBindingByRepo + dispatchWorkflow are set
  *   - GET /operator/runs/:runId/stream: when browser guard + sessionStore + denylistCache + bindingsLookup + runObservationManager + runIndex are set
@@ -883,14 +890,14 @@ export function buildOperatorApp(deps: OperatorServerDeps, config: OperatorServe
   //   1. Guard (browser/session/allowlist/CSRF) — installed above (POST → requireCsrf=true)
   //   2. Operator rate limit (3/min, 10/hr, operator-keyed)
   //   3. Session identity (requester attribution)
-  //   4. Body parse: {repo, prompt, idempotencyKey?}
+  //   4. Body parse: {repo, prompt, idempotencyKey?, threadId?}
   //   5. Prompt checks, before repo access: length cap (8,000 UTF-16 code units → 400 prompt-too-long),
   //      then empty fail-fast (→ 400 prompt is required)
   //   6. resolveRepoAccess (name validation, one server-owned binding read, then denylist)
-  //   7. Per-operator idempotency guard (reserve before launchWork; the first launch for a key wins)
+  //   7. Per-operator idempotency guard (a repeat waits for the first launch's answer)
   //   8. Generate runId + reserve idempotency key
-  //   9. Await launchWork admission (returns LaunchAdmission, not the full run)
-  //  10. On accepted: commit idempotency + return 202 {runId}
+  //   9. Open the thread turn, then await launchWork admission (returns LaunchAdmission, not the full run)
+  //  10. On accepted: commit idempotency + return 202 {runId, threadId}
   //      On rejected/throw: rollback idempotency + return coarse error
   // launchWork owns run-index registration (via deps.launchWorkDeps.runIndex).
   if (
@@ -899,6 +906,7 @@ export function buildOperatorApp(deps: OperatorServerDeps, config: OperatorServe
     deps.denylistCache !== undefined &&
     deps.getBindingByRepo !== undefined &&
     deps.launchWorkDeps !== undefined &&
+    deps.webThreads !== undefined &&
     deps.allowlist !== undefined &&
     deps.auditLogger !== undefined
   ) {
@@ -911,11 +919,26 @@ export function buildOperatorApp(deps: OperatorServerDeps, config: OperatorServe
       launchWorkDeps: deps.launchWorkDeps,
       logger: deps.logger,
       now: clock,
-      // Wire the observation manager so the web ReplySink pushes output deltas
-      // and the final answer frame to SSE subscribers. Optional — when absent
-      // (e.g. in tests that don't exercise streaming), the sink degrades to a
-      // buffering no-op. Mirrors the optional pattern used by buildRunStreamRoute.
-      runObservationManager: deps.runObservationManager,
+      webThreads: deps.webThreads,
+    })
+  }
+
+  // ── Thread routes ─────────────────────────────────────────────────────────
+  // The bound channel's threads and one thread's messages. Same gates as the launch route for the repository.
+  if (
+    browserGuardDeps !== undefined &&
+    deps.denylistCache !== undefined &&
+    deps.getBindingByRepo !== undefined &&
+    deps.webThreads !== undefined &&
+    deps.allowlist !== undefined &&
+    deps.auditLogger !== undefined
+  ) {
+    buildThreadRoutes(app, {
+      bindingsLookup: {getBindingByRepo: deps.getBindingByRepo},
+      denylistCache: deps.denylistCache,
+      webThreads: deps.webThreads,
+      logger: deps.logger,
+      now: deps.sessionDeps?.clock ?? (() => Date.now()),
     })
   }
 

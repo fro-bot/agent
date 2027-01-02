@@ -52,6 +52,8 @@ export const EXPECTED_OPERATOR_ROUTES: readonly {readonly method: string; readon
   {method: 'GET', path: '/operator/session/csrf'},
   {method: 'GET', path: '/operator/session'},
   {method: 'GET', path: '/operator/repos'},
+  {method: 'GET', path: '/operator/repos/:owner/:repo/threads'},
+  {method: 'GET', path: '/operator/repos/:owner/:repo/threads/:threadId/messages'},
   {method: 'GET', path: '/operator/runs'},
   {method: 'POST', path: '/operator/runs'},
   {method: 'POST', path: '/operator/dispatch'},
@@ -186,6 +188,15 @@ function makeStubLaunchWorkDeps() {
   // Registration only checks `deps.launchWorkDeps !== undefined`; the actual
   // shape is not inspected at construction time.
   return {} as NonNullable<Parameters<typeof buildOperatorApp>[0]['launchWorkDeps']>
+}
+
+function makeStubWebThreads(): NonNullable<Parameters<typeof buildOperatorServerInputs>[0]['webThreads']> {
+  // Registration only checks that the dep is present; no route is called here.
+  return {
+    openTurn: async () => ({kind: 'unavailable' as const}),
+    list: async () => ({kind: 'unavailable' as const}),
+    read: async () => ({kind: 'unavailable' as const}),
+  }
 }
 
 function makeStubOperatorPush(): NonNullable<Parameters<typeof buildOperatorServerInputs>[0]['operatorPush']> {
@@ -411,6 +422,7 @@ export async function runOperatorRouteSmoke(options?: OperatorRouteSmokeOptions)
     // sees the same value as production. When undefined (regression test), the
     // helper passes undefined to deps.launchWorkDeps and POST /operator/runs is absent.
     launchWorkDeps,
+    webThreads: makeStubWebThreads(),
     dispatchWorkflow: makeStubDispatchWorkflow(),
     // operatorPush flows through the helper so the route gate in server.ts sees
     // the same value as production. When undefined (regression test), the helper

@@ -318,6 +318,14 @@ export interface RemoteOpenCodeV2Client {
     readonly shellId: string
     readonly signal?: AbortSignal
   }) => Promise<Result<undefined, V2CallError>>
+  /**
+   * Cancel a background job; a shell's job id is its shell id. Sent without `quiet`, so the owning session gets a
+   * `cancelled` notice that WAKES it. The shell and its output file stay.
+   */
+  readonly cancelJob: (input: {
+    readonly jobId: string
+    readonly signal?: AbortSignal
+  }) => Promise<Result<undefined, V2CallError>>
 }
 
 interface RequestInput {
@@ -660,6 +668,13 @@ export function createRemoteOpenCodeV2Client(options: RemoteOpenCodeV2ClientOpti
         method: 'DELETE',
         path: `/api/shell/${encodeURIComponent(shellId)}`,
         directory,
+        ...(signal === undefined ? {} : {signal}),
+      }),
+
+    cancelJob: async ({jobId, signal}) =>
+      sendNoContent({
+        method: 'POST',
+        path: `/api/experimental/job/${encodeURIComponent(jobId)}/cancel`,
         ...(signal === undefined ? {} : {signal}),
       }),
   }

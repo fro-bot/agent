@@ -1,6 +1,7 @@
 ---
 title: A coordination field written empty at creation and never updated silently breaks every reader
 date: 2026-07-03
+last_updated: 2026-12-27
 category: logic-errors
 module: gateway
 problem_type: logic_error
@@ -60,7 +61,7 @@ const nextState: RunState = {
 }
 ```
 
-Runs with no thread (`threadFactory === undefined`, `threadId` stays `''`) keep an empty `thread_id`, which is correct. Web/GitHub surfaces scope on `run_id` and were never affected. Fixing the one missing write repaired discord approval-scope resolution *and* recovery thread-notes at the root.
+Runs with no thread (`threadFactory === undefined`, `threadId` stays `''`) keep an empty `thread_id`, which is correct. GitHub runs scope on `run_id` and were never affected. Web runs are turns in threads now, so they scope on the thread, as Discord runs do. Fixing the one missing write repaired discord approval-scope resolution *and* recovery thread-notes at the root.
 
 ## Why This Works
 

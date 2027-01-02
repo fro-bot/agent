@@ -49,6 +49,7 @@ function makeDeps(overrides?: Partial<FroBotDeps>): FroBotDeps {
       enqueue: vi.fn(),
       pendingCount: vi.fn(),
       takeNext: vi.fn(),
+      waitingChannels: vi.fn().mockReturnValue([]),
       clear: vi.fn(),
       removeBy: vi.fn(),
       isFull: vi.fn(),

@@ -42,11 +42,16 @@ export type RunCoreErrorKind =
  *
  * `cause` is the underlying error when the failure wraps one (an event stream that rejected, an unexpected
  * throw in the event loop). Like `message`, it is for internal logging only.
+ *
+ * `providerReply` and `waitingFor` are for the user: the reply for a used-up quota, which holds no provider text, and
+ * what a timed-out drain was still waiting for.
  */
 export class RunCoreError extends Error {
   readonly kind: RunCoreErrorKind
   readonly providerFailureReason?: ProviderFailureReason
   readonly conversationTooLong?: true
+  readonly providerReply?: string
+  readonly waitingFor?: string
 
   constructor(
     kind: RunCoreErrorKind,
@@ -54,6 +59,7 @@ export class RunCoreError extends Error {
     providerFailureReason?: ProviderFailureReason,
     cause?: unknown,
     conversationTooLong?: true,
+    forUser: {readonly providerReply?: string; readonly waitingFor?: string} = {},
   ) {
     super(internalMessage, cause === undefined ? undefined : {cause})
     this.name = 'RunCoreError'
@@ -64,6 +70,8 @@ export class RunCoreError extends Error {
     if (conversationTooLong !== undefined) {
       this.conversationTooLong = conversationTooLong
     }
+    this.providerReply = forUser.providerReply
+    this.waitingFor = forUser.waitingFor
   }
 }
 

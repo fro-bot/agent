@@ -494,4 +494,30 @@ describe('createChannelQueue', () => {
       expect(queue.clear('ch')).toEqual(['a'])
     })
   })
+
+  it('lists the waiting channels, longest-waiting first, through joins and removals', () => {
+    // #given
+    const queue = createChannelQueue<string>()
+    queue.enqueue('a', 'a1')
+    queue.enqueue('b', 'b1')
+    queue.enqueue('c', 'c1')
+    queue.enqueue('a', 'a2')
+
+    // #when a task is replaced, it keeps its age
+    queue.updateLast(
+      'b',
+      () => true,
+      () => 'b1 and more',
+    )
+
+    // #then
+    expect(queue.waitingChannels()).toEqual(['a', 'b', 'c'])
+
+    // #and a channel ages by the task now at its head
+    queue.takeNext('a')
+    expect(queue.waitingChannels()).toEqual(['b', 'c', 'a'])
+    queue.removeBy('b', () => true)
+    queue.clear('c')
+    expect(queue.waitingChannels()).toEqual(['a'])
+  })
 })

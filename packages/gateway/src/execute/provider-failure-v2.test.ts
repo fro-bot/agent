@@ -28,6 +28,19 @@ describe('failureFromV2Error', () => {
     expect(failureFromV2Error(error({type: 'provider.unknown', message: 'weird'})).reason).toBe('session error')
   })
 
+  it.each([
+    [40_000, 'in about 40 seconds'],
+    [1_000, 'in about 1 second'],
+    [12 * 60_000, 'in about 12 minutes'],
+    [3 * 3_600_000, 'in about 3 hours'],
+    [2 * 86_400_000, 'in about 2 days'],
+  ])('says when a used-up quota resets in plain words: %i ms', (retryAfterMs, wait) => {
+    // #given / #then
+    expect(failureFromV2Error(error({type: 'provider.quota', retryAfterMs})).reply).toBe(
+      `The model's usage limit is reached. It resets ${wait}.`,
+    )
+  })
+
   it('never returns the upstream type or message', () => {
     // #given
     const failure = failureFromV2Error(error({type: 'provider.auth', message: 'sk-secret-123'}))

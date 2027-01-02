@@ -30,6 +30,7 @@ function makeQueue(): ChannelQueue<RunTask> {
     enqueue: vi.fn(),
     pendingCount: vi.fn(),
     takeNext: vi.fn(),
+    waitingChannels: vi.fn().mockReturnValue([]),
     clear: vi.fn(),
     removeBy: vi.fn(),
     isFull: vi.fn(() => false),

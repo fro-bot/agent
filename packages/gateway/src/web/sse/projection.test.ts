@@ -102,15 +102,12 @@ describe('scopeIdFor', () => {
     expect(scopeId).toBe('run-github-99')
   })
 
-  it('returns run_id for a web run (forward-compat for non-discord surfaces)', () => {
-    // #given a web run
-    const runState = makeRunState({surface: 'web', run_id: 'run-web-77'})
+  it('returns thread_id for a web run, which is a turn in a thread too', () => {
+    expect(scopeIdFor(makeRunState({surface: 'web', thread_id: 'thread-web-7'}))).toBe('thread-web-7')
+  })
 
-    // #when computing the scope id
-    const scopeId = scopeIdFor(runState)
-
-    // #then run_id is returned (web runs use runId scope)
-    expect(scopeId).toBe('run-web-77')
+  it('returns run_id for a gateway run recorded without a thread', () => {
+    expect(scopeIdFor(makeRunState({surface: 'web', run_id: 'run-web-77', thread_id: ''}))).toBe('run-web-77')
   })
 })
 
@@ -219,9 +216,9 @@ describe('overlayWaitingStatus', () => {
     expect(seen).toEqual(['a:scope-9', 'q:scope-9'])
   })
 
-  it('composes with scopeIdFor: discord keys on thread_id, web on run_id', () => {
-    // #given pending entries keyed by thread and by run id
-    const predicates = makePredicates(['thread-d'], ['run-w'])
+  it('composes with scopeIdFor: gateway runs key on their thread', () => {
+    // #given pending entries keyed by thread
+    const predicates = makePredicates(['thread-d'], ['thread-w'])
     const discord = makeRunState({surface: 'discord', thread_id: 'thread-d', run_id: 'run-d'})
     const web = makeRunState({surface: 'web', thread_id: 'thread-w', run_id: 'run-w'})
 

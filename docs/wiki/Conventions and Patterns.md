@@ -1,12 +1,11 @@
 ---
 type: convention
-last-updated: "2026-12-27"
+last-updated: "2026-12-31"
 updated-by: "ses_d462d3dfbffeFQ6vQWzC4R4BfV"
 sources:
   - packages/runtime/src/session/generation.ts
   - packages/runtime/src/agent/event-v2.ts
   - packages/runtime/src/agent/directory-quiescence-v2.ts
-  - src/harness/phases/execute-v2.ts
   - src/features/agent/execution-deadline.ts
   - packages/gateway/src/execute/run-core-shared.ts
   - src/features/agent/prompt-sender-v2.ts
@@ -123,7 +122,7 @@ Normalization preserves event-time facts that a later API lookup cannot reconstr
 
 ## Adapter Pattern
 
-Protocol adapters keep the V2 transport explicit. The shared version parser interprets versions once, and the Action's execution backend keeps prompt submission, overflow recovery, archiving, and search together. The event adapter translates V2's native envelope into the activity and ownership vocabulary rather than leaking raw transport shapes throughout the harness.
+Protocol adapters keep the V2 transport explicit. The shared version parser interprets versions once, and the Action submits each prompt through `executeOpenCodeV2`. The event adapter translates V2's native envelope into the activity and ownership vocabulary rather than leaking raw transport shapes throughout the harness.
 
 This follows the same evidence discipline as named outcomes: a lost V2 prompt acknowledgment means uncertain admission, not permission to retry blindly, and an unreadable directory observation means unknown activity, not quiet. Completion uses consecutive bounded observations instead of equating a successful interrupt response with a stopped writer. [[Background Subagents and Ownership]] describes the release gate.
 

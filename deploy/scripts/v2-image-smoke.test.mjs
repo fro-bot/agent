@@ -61,7 +61,7 @@ process.stdin.on('end', () => process.exit(0))
 
 const scriptPath = fileURLToPath(new URL('./v2-image-smoke.mjs', import.meta.url))
 
-async function runSmoke({pluginDelayMs, boundMs}) {
+async function runSmoke({pluginDelayMs, boundMs, ghBinary = process.execPath}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'v2-image-smoke-'))
   try {
     const binary = path.join(dir, 'opencode')
@@ -72,6 +72,7 @@ async function runSmoke({pluginDelayMs, boundMs}) {
         PATH: process.env.PATH,
         HOME: dir,
         OPENCODE_BIN: binary,
+        SMOKE_GH_BIN: ghBinary,
         SMOKE_EXPECT_UID: String(process.getuid()),
         SMOKE_PORT: String(40_000 + Math.floor(Math.random() * 20_000)),
         SMOKE_BOUND_MS: String(boundMs),
@@ -105,4 +106,14 @@ test('still fails, naming the plugins, when they are not active within the bound
   // #then
   assert.equal(result.code, 1, result.output)
   assert.match(result.output, /plugins not active: systematic, fro-bot\.opencode-plugin/)
+})
+
+test('fails when gh cannot run', async () => {
+  // #given an image without a working gh
+  // #when
+  const result = await runSmoke({pluginDelayMs: 0, boundMs: 20_000, ghBinary: '/nonexistent/gh'})
+
+  // #then
+  assert.equal(result.code, 1, result.output)
+  assert.match(result.output, /FAILED: .*nonexistent\/gh/)
 })

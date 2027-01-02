@@ -14,19 +14,22 @@
 // What it proves that nothing else here can, because Docker is what builds the image:
 // 1. the musl stock binary starts on Alpine as the agent uid (`serve --stdio`, held stdin, explicit port);
 // 2. with no network, both plugins load FROM THE IMAGE'S CACHE, so nothing installs at boot;
-// 3. both are listed `active` under the ids the workspace agent's plugin gate expects.
+// 3. both are listed `active` under the ids the workspace agent's plugin gate expects;
+// 4. `gh`, which agent runs use and log in with, runs as the agent uid.
 //
 // It is the same sequence the workspace agent runs for each start (readiness on /api/agent, then /api/plugin polled
 // until the expected ids are active), minus the
 // permission gate, which needs the TypeScript config builder and is pinned by the agent's own tests and by the
 // real-binary test. Plain Node ESM, no dependencies, so it needs nothing in the image beyond Node.
 
-import {spawn} from 'node:child_process'
+import {execFileSync, spawn} from 'node:child_process'
 import {randomBytes} from 'node:crypto'
 import process from 'node:process'
 import {fileURLToPath} from 'node:url'
 
 const BINARY = process.env.OPENCODE_BIN ?? '/usr/local/bin/opencode'
+// SMOKE_GH_BIN is a seam for running this script outside the image; the image run never sets it.
+const GH_BINARY = process.env.SMOKE_GH_BIN ?? 'gh'
 // SMOKE_EXPECT_UID is a seam for running this script outside the image; the image run never sets it.
 const EXPECTED_UID = Number(process.env.SMOKE_EXPECT_UID ?? 10_001)
 const PORT = Number(process.env.SMOKE_PORT ?? 54_399)
@@ -71,6 +74,8 @@ async function main(specs) {
   if (process.getuid?.() !== EXPECTED_UID) {
     throw new Error(`run this as uid ${EXPECTED_UID}, the identity the workspace agent drops OpenCode to`)
   }
+
+  execFileSync(GH_BINARY, ['--version'], {stdio: 'ignore', env: {...process.env, GH_TELEMETRY: 'false'}})
 
   const password = randomBytes(24).toString('base64url')
   const authorization = `Basic ${Buffer.from(`opencode:${password}`).toString('base64')}`

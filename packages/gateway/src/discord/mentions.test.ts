@@ -90,6 +90,7 @@ function makeMessage(
     startThread: startThreadFn,
     reply: replyFn,
     content,
+    attachments: new Map(),
   } as unknown as Message
 }
 
@@ -133,6 +134,7 @@ function makeRunMentionDeps(): MentionDeps['run'] {
       enqueue: vi.fn().mockReturnValue('queued'),
       pendingCount: vi.fn().mockReturnValue(0),
       takeNext: vi.fn().mockReturnValue(undefined),
+      waitingChannels: vi.fn().mockReturnValue([]),
       clear: vi.fn().mockReturnValue([]),
       removeBy: vi.fn().mockReturnValue(undefined),
       isFull: vi.fn(() => false),

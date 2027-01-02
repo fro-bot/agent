@@ -350,29 +350,27 @@ async function postCard(request: PermissionRequest) {
 }
 
 describe('createDiscordApprovalOnPending — requests the card cannot show in full', () => {
-  it('posts Deny only, and registers the request reject-only, when the Action would be clamped', async () => {
+  it('posts Deny only when the Action would be clamped', async () => {
     // #given — the reviewer's case: the second command sits past the 1024-character clamp
     const command = `${`echo ${'x'.repeat(1100)}`}; rm -rf important-directory`
     const request = makeRequest({command, title: `Run command: ${command}`})
 
     // #when
-    const {approvalRegistry, buttons, buttonCount} = await postCard(request)
+    const {buttons, buttonCount} = await postCard(request)
 
-    // #then — no Approve button, and the registry will refuse an approve that arrives another way
+    // #then — no Approve button
     expect(buttonCount).toBe(1)
     expect(buttons).toContain('fb-deny:per_1')
     expect(buttons).not.toContain('fb-approve:')
-    expect(approvalRegistry.register).toHaveBeenCalledWith(expect.objectContaining({rejectOnly: true}))
   })
 
-  it('posts Approve and Deny, and registers the request approvable, when the Action fits', async () => {
+  it('posts Approve and Deny when the Action fits', async () => {
     // #given/#when
-    const {approvalRegistry, buttons, buttonCount} = await postCard(makeRequest())
+    const {buttons, buttonCount} = await postCard(makeRequest())
 
     // #then
     expect(buttonCount).toBe(2)
     expect(buttons).toContain('fb-approve:per_1')
-    expect(approvalRegistry.register).toHaveBeenCalledWith(expect.objectContaining({rejectOnly: false}))
   })
 })
 

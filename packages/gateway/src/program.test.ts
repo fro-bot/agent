@@ -354,6 +354,7 @@ function makeFakeConfig(overrides: Partial<GatewayConfig> = {}): GatewayConfig {
       region: 'us-east-1',
       prefix: 'test-prefix',
     },
+    githubToken: null,
     githubAppId: 'test-app-id',
     githubAppPrivateKey: '-----BEGIN RSA PRIVATE KEY-----\nfake\n-----END RSA PRIVATE KEY-----',
     gatewayGitHubAppInstallUrl: 'https://github.com/apps/fro-bot-agent/installations/new',
@@ -1471,7 +1472,7 @@ describe('button interaction handler (approval flow)', () => {
     // #then
     expect(interaction.editReply).toHaveBeenCalledWith(
       expect.objectContaining({
-        content: 'This request is too long to show in full, so it can only be rejected.',
+        content: 'This request is too long to show in full here, so it can only be rejected here.',
         allowedMentions: {parse: []},
       }),
     )
@@ -2479,7 +2480,7 @@ describe('launch route wiring — POST /operator/runs', () => {
    * Helper: run the program with operatorWeb configured, capture the
    * OperatorServerDeps passed to startOperatorServer, and return them.
    */
-  // eslint-disable-next-line unicorn/consistent-function-scoping
+
   async function captureOperatorServerDeps(): Promise<import('./web/server.js').OperatorServerDeps> {
     const fakeConfig = makeFakeConfig({
       announce: undefined,
@@ -2619,7 +2620,7 @@ describe('launch route wiring — POST /operator/runs', () => {
     expect(send).toHaveBeenCalledExactlyOnceWith('thread', expect.objectContaining({embeds: ANY_ARRAY}))
   })
 
-  it('a web-launched run gets the SSE frames but no Discord post', async () => {
+  it('a web-launched run gets the SSE frames and the post in its thread', async () => {
     // #given
     const serverDeps = await captureOperatorServerDeps()
     const runDeps = serverDeps.launchWorkDeps
@@ -2668,9 +2669,12 @@ describe('launch route wiring — POST /operator/runs', () => {
       setTimeout(resolve, 0)
     })
 
-    // #then the SSE open frame is emitted and nothing is posted to Discord
+    // #then the SSE open frame is emitted, and the prompt is posted in the run's thread too
     expect(frames.filter(frame => frame.type === 'question')).toHaveLength(1)
-    expect(send).not.toHaveBeenCalled()
+    expect(send).toHaveBeenCalledExactlyOnceWith(
+      'thread',
+      expect.objectContaining({embeds: expect.any(Array) as unknown}),
+    )
   })
 
   it("announces a Discord-launched run's registered approvals on its SSE stream (open, then settled)", async () => {
@@ -2888,6 +2892,36 @@ describe('launch route wiring — POST /operator/runs', () => {
     expect(launchDeps.approvalRegistry).toBe(mentionRunDeps.approvalRegistry)
     expect(launchDeps.runIndex).toBe(mentionRunDeps.runIndex)
     expect(launchDeps.runObserver).toBe(mentionRunDeps.runObserver)
+  })
+
+  it.each([
+    {web: 'on', operatorWeb: makeOperatorWebConfig(), streams: 'function'},
+    {web: 'off', operatorWeb: undefined, streams: 'undefined'},
+  ])('streams run output only when the operator web surface is on ($web)', async ({operatorWeb, streams}) => {
+    // #given
+    const {handleMention} = await import('./discord/mentions.js')
+    const handleMentionMock = vi.mocked(handleMention)
+    handleMentionMock.mockClear()
+    const botUserId = 'bot-user-id'
+    const fakeClient = {...makeFakeClient(), user: {id: botUserId}}
+    const deps = {
+      makeClient: () => fakeClient as unknown as import('discord.js').Client,
+      setupReadinessFlag: vi.fn(),
+      login: vi.fn().mockResolvedValue(undefined),
+      startAnnounceServer: vi.fn(),
+      startOperatorServer: vi.fn().mockReturnValue(makeFakeServerHandle()),
+      runProviderSelfTest: vi.fn(async () => {}),
+    }
+    await Effect.runPromise(makeGatewayProgram(deps, makeFakeConfig({announce: undefined, operatorWeb})))
+
+    // #when
+    const onCalls = (fakeClient.on as ReturnType<typeof vi.fn>).mock.calls as [string, (msg: unknown) => void][]
+    onCalls.find(([event]) => event === 'messageCreate')?.[1](makeFakeMentionMessage(botUserId))
+    await new Promise(resolve => setTimeout(resolve, 0))
+
+    // #then
+    const mentionDeps = handleMentionMock.mock.calls[0]?.[2] as import('./discord/mentions.js').MentionDeps
+    expect(typeof mentionDeps.run.observeRunOutput).toBe(streams)
   })
 
   it('gateway shutdown disposes a pending approval and a pending question through the shared gate, once each', async () => {

@@ -5,15 +5,16 @@
 
 import type {CoordinationConfig, RunState} from '@fro-bot/runtime'
 import type {GatewayLogger} from '../discord/client.js'
-import type {LaunchWorkRequest} from './launch-types.js'
+import type {LaunchWorkRequest, MessageExtras} from './launch-types.js'
 import type {ChannelQueue} from './queue.js'
 import type {RunTask} from './run.js'
 
 import {toErrorMessage, transitionRun} from '@fro-bot/runtime'
 
 import {toRuntimeLogger} from './runtime-logger.js'
+import {endRun} from './web-mirror.js'
 
-export const QUEUED_REPLY = "Queued — I'll start this when the current task finishes."
+export const QUEUED_REPLY = "Queued — I'll start this when it's its turn."
 export const JOINED_REPLY = 'Added to the request already waiting in this thread.'
 export const DROPPED_BY_CANCEL_NOTICE =
   'The running task was cancelled, so your waiting message was not run. Send it again to run it.'
@@ -66,9 +67,56 @@ export function senderName(name: string): string {
   return name.replaceAll(/[\p{Cc}\p{Cf}]+/gu, ' ').slice(0, 80)
 }
 
-/** A message under its sender's name. No name: the text already carries its labels. */
-function labelled(sender: string | undefined, text: string): string {
-  return sender === undefined ? text : `${senderName(sender)}: ${text}`
+/**
+ * A message under its sender's name, with what it replies to and brought, which the turn otherwise holds for all of
+ * them together. No name: the text already carries its labels.
+ */
+function labelled({sender, promptText, extras}: LaunchWorkRequest): string {
+  if (sender === undefined) return promptText
+  const [own] = extras ?? []
+  const brought = [
+    ...(own?.replyToId === undefined ? [] : [`replies to message ${own.replyToId}`]),
+    ...(own === undefined || own.files.length === 0 ? [] : [`attached ${own.files.map(file => file.name).join(', ')}`]),
+  ]
+  return `${senderName(sender)}${brought.length === 0 ? '' : ` (${brought.join('; ')})`}: ${promptText}`
+}
+
+/** `joining`'s own files under names `waiting`'s do not have yet: Discord calls every pasted image `image.png`. */
+function renamed(waiting: readonly MessageExtras[], joining: readonly MessageExtras[]): readonly MessageExtras[] {
+  const used = new Set(waiting.flatMap(message => message.files.map(file => file.name)))
+  return joining.map(message => ({
+    ...message,
+    files: message.files.map(file => {
+      let {name} = file
+      for (let count = 2; used.has(name); count++) name = file.name.replace(/(\.[^.]*)?$/, ` (${count})$1`)
+      used.add(name)
+      return {...file, name}
+    }),
+  }))
+}
+
+/** `task`'s prompt and extras with `request` added, or `undefined` when that is too long for one turn. */
+function joinedTurn(task: RunTask, request: LaunchWorkRequest) {
+  const waiting = task.request.extras ?? []
+  const joining = renamed(waiting, request.extras ?? [])
+  const promptText = `${labelled(task.request)}\n\n${labelled({...request, extras: joining})}`
+  return promptText.length > JOINED_PROMPT_MAX_LENGTH ? undefined : {promptText, extras: [...waiting, ...joining]}
+}
+
+/** Whether `joinWaiting` would add `request` to a waiting turn now. Changes nothing. */
+export function canJoinWaiting(queue: ChannelQueue<RunTask>, channelId: string, request: LaunchWorkRequest): boolean {
+  const {threadId} = request
+  if (threadId === undefined) return false
+  let fits = false
+  queue.updateLast(
+    channelId,
+    task => task.threadId === threadId,
+    task => {
+      fits = joinedTurn(task, request) !== undefined
+      return undefined
+    },
+  )
+  return fits
 }
 
 /**
@@ -87,10 +135,11 @@ export function joinWaiting(
     task => task.threadId === threadId,
     task => {
       const {sender, ...waiting} = task.request
-      const promptText = `${labelled(sender, waiting.promptText)}\n\n${labelled(request.sender, request.promptText)}`
-      if (promptText.length > JOINED_PROMPT_MAX_LENGTH) return undefined
+      const next = joinedTurn(task, request)
+      if (next === undefined) return undefined
+      const {promptText, extras} = next
       const messageIds = [...(waiting.messageIds ?? []), ...(request.messageIds ?? [])]
-      return {...task, request: {...waiting, promptText, messageIds}}
+      return {...task, request: {...waiting, promptText, messageIds, ...(extras.length === 0 ? {} : {extras})}}
     },
   )
   return joined?.runId
@@ -111,8 +160,11 @@ export async function closeDropped(
 ): Promise<void> {
   const {coordinationConfig, identity, logger} = deps
   const threads = new Map<string, RunTask>()
+  /** Every task, with the state its record was closed in; `undefined` when that could not be written. */
+  const records: {readonly task: RunTask; readonly state: RunState | undefined}[] = []
   for (const task of tasks) {
     const {owner, repo} = task.request.binding
+    let state: RunState | undefined
     try {
       const closed = await transitionRun(
         coordinationConfig,
@@ -123,19 +175,28 @@ export async function closeDropped(
         task.adoptionEtag,
         toRuntimeLogger(logger),
       )
-      if (closed.success) await deps.runObserver?.observe(closed.data.state)
+      if (closed.success) state = closed.data.state
       else logger.warn({runId: task.runId, err: closed.error.message}, 'waiting-line: record not closed')
     } catch (error: unknown) {
       logger.warn({runId: task.runId, err: toErrorMessage(error)}, 'waiting-line: record not closed')
     }
+    records.push({task, state})
     if (task.threadId !== '') threads.set(task.threadId, task)
   }
-  if (notice === null) return
-  for (const task of threads.values()) {
+  for (const task of notice === null ? [] : threads.values()) {
     try {
-      await task.request.replySink.send('thread', {content: notice})
+      await task.request.replySink.send('thread', {content: notice ?? ''})
     } catch (error: unknown) {
       logger.warn({runId: task.runId, err: toErrorMessage(error)}, 'waiting-line: could not tell a thread')
+    }
+  }
+  // Told first: a run's web subscribers are closed by its terminal status.
+  for (const {task, state} of records) {
+    try {
+      // Its mirror ends either way; only a stored status is announced.
+      await endRun(task.runId, async () => (state === undefined ? undefined : deps.runObserver?.observe(state)))
+    } catch (error: unknown) {
+      logger.warn({runId: task.runId, err: toErrorMessage(error)}, 'waiting-line: record not observed')
     }
   }
 }

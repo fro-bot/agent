@@ -44,6 +44,7 @@ function makeQueue(clearReturnValue = 0): ChannelQueue<RunTask> {
     enqueue: vi.fn().mockReturnValue('queued'),
     pendingCount: vi.fn().mockReturnValue(0),
     takeNext: vi.fn().mockReturnValue(undefined),
+    waitingChannels: vi.fn().mockReturnValue([]),
     clear: vi.fn().mockReturnValue(Array.from({length: clearReturnValue}, (_, index) => queuedTask(`run-${index}`))),
     removeBy: vi.fn().mockReturnValue(undefined),
     isFull: vi.fn(() => false),
@@ -585,6 +586,7 @@ describe('/fro-bot clear-queue — infra-failure path', () => {
       enqueue: vi.fn().mockReturnValue('queued'),
       pendingCount: vi.fn().mockReturnValue(0),
       takeNext: vi.fn().mockReturnValue(undefined),
+      waitingChannels: vi.fn().mockReturnValue([]),
       clear: vi.fn().mockImplementation(() => {
         throw infraError
       }),

@@ -25,6 +25,8 @@ export const OPERATOR_CONTRACT_ROUTES = [
   {method: 'GET', path: '/operator/session/csrf'},
   {method: 'GET', path: '/operator/session'},
   {method: 'GET', path: '/operator/repos'},
+  {method: 'GET', path: '/operator/repos/:owner/:repo/threads'},
+  {method: 'GET', path: '/operator/repos/:owner/:repo/threads/:threadId/messages'},
   {method: 'GET', path: '/operator/runs'},
   {method: 'POST', path: '/operator/runs'},
   {method: 'POST', path: '/operator/dispatch'},

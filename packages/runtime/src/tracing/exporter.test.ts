@@ -1,6 +1,6 @@
 import type {ServerResponse} from 'node:http'
 import type {Socket} from 'node:net'
-import type {SpanExporter, SpanExporterOptions} from './exporter.js'
+import type {SpanCounts, SpanExporter, SpanExporterOptions} from './exporter.js'
 import type {ScrubbedSpan} from './scrub.js'
 import {Buffer} from 'node:buffer'
 import {createServer as createHttpServer} from 'node:http'
@@ -1546,6 +1546,32 @@ describe('a collector that keeps the socket active past the watchdog', () => {
       await target.stop()
     }
   }, 60_000)
+
+  it('still makes its one try when shutdown arrives while the request that caused the pause is being cancelled', async () => {
+    // #given a collector that stalls the first request and then recovers, and a pause after that one failure
+    const target = await trickler(index => index === 0)
+    try {
+      let closing: Promise<SpanCounts> | undefined
+      const exporter = exporterFor({
+        url: target.url,
+        limits: {...WATCHDOG_LIMITS, maxConsecutiveFailures: 1},
+        // #when shutdown arrives with the pause, before the stalled request has let go
+        onPaused: () => {
+          closing = exporter.close(2_000)
+        },
+      })
+      const sent = [span(), span()]
+      for (const item of sent) exporter.export(item)
+      await vi.waitFor(() => expect(closing).toBeDefined(), {timeout: WATCHDOG_MS + 5_000, interval: 10})
+
+      // #then the end of the old request is not taken for the try: the spans are sent once more, and arrive
+      expect(await closing).toEqual({exported: 2, dropped: 0})
+      expect(target.delivered()).toEqual(sent.map(item => item.spanId))
+      expect(target.requests()).toBe(2)
+    } finally {
+      await target.stop()
+    }
+  }, 30_000)
 
   it('leaves a transport that will not let go and sends everything through a new one, counting each span once', async () => {
     // #given a first request that cannot be cancelled (its socket survives the cancel) and spans queued behind it

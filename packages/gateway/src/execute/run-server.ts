@@ -7,7 +7,7 @@
 import type {Result} from '@fro-bot/runtime'
 import type {GatewayLogger} from '../discord/client.js'
 import type {WorkspaceClient} from '../workspace-api/client.js'
-import type {StartOpencodeError, StopOpencodeError, StoppedServer} from '../workspace-api/types.js'
+import type {GithubLogin, StartOpencodeError, StopOpencodeError, StoppedServer} from '../workspace-api/types.js'
 
 import {err} from '@fro-bot/runtime'
 
@@ -49,6 +49,8 @@ export interface RunServerOptions {
   readonly runId: string
   /** A database was uploaded for this run: the server must start on it. */
   readonly database?: boolean
+  /** What the server's `gh` and `git` log in as. */
+  readonly github?: GithubLogin
   /** Whether this process is still running that run. Such a run's server is never stopped here. */
   readonly isRunOwned: (runId: string) => boolean
   readonly logger: GatewayLogger
@@ -122,7 +124,13 @@ export function createRunServer(options: RunServerOptions): RunServer {
     })
     signal.addEventListener('abort', cancel, {once: true})
     // The race also handles a rejection of the start it leaves behind.
-    const request = {owner, repo, runId, ...(options.database === true ? {database: true as const} : {})}
+    const request = {
+      owner,
+      repo,
+      runId,
+      ...(options.database === true ? {database: true as const} : {}),
+      ...(options.github === undefined ? {} : {github: options.github}),
+    }
     const result = await Promise.race([calls.start(request), stoppedByAbort])
     signal.removeEventListener('abort', cancel)
     // The workspace is ending every process in its container: there is no server to stop, and no one to ask.

@@ -1,14 +1,14 @@
 /**
  * fro-bot/agent#2002: a V2 `permission.asked` carries no `metadata`, so the command or path being approved reached no
  * operator surface. These tests run real V2 frames through the whole chain — the event mapper, the run loop, the real
- * permission coordinator, the real approval registry, the web transport that builds the operator frame, and the
- * Discord card — and assert what the operator is shown.
+ * permission coordinator, the real approval registry, the Discord transport with the web announce hook that builds
+ * the operator frame, and the Discord card — and assert what the operator is shown.
  *
  * The frames are captures except where marked `derived`; a derived frame is built from the cited line of the OpenCode
  * 2.2.5 source (`packages/core/src`), as no wire capture exists for it.
  */
 
-import type {ApprovalTransportContext, ReplySink} from '../execute/launch-types.js'
+import type {ReplySink} from '../execute/launch-types.js'
 import type {ApprovalFrameData} from '../operator-contract/approval-frame.js'
 
 import {
@@ -22,7 +22,7 @@ import {createPermissionCoordinator} from '../approvals/coordinator.js'
 import {createDiscordApprovalOnPending} from '../approvals/discord-transport.js'
 import {createApprovalRegistry} from '../approvals/registry.js'
 import {buildApprovalEmbed} from '../discord/approvals.js'
-import {createWebApprovalOnPending} from '../web/operator/web-approval.js'
+import {createWebApprovalOnRegistered} from '../web/operator/web-approval.js'
 import {makeLogger, onSession, ROOT, startRun} from './run-core-v2.fixture.js'
 
 afterEach(() => {
@@ -39,20 +39,26 @@ async function askThroughRun(frame: object) {
   const registry = createApprovalRegistry({logger})
   const observed: OpenApprovalFrame[] = []
   const requests: Parameters<typeof buildApprovalEmbed>[0][] = []
-  const context = {
+  const onPending = createDiscordApprovalOnPending({
     approvalRegistry: registry,
+    replySink: {
+      send: vi.fn(async () => ({success: true, data: {id: 'msg_1', edit: vi.fn()}})),
+      markVisibleOutputPending: vi.fn().mockReturnValue(vi.fn()),
+    } as unknown as ReplySink,
+    threadId: 'thread_1',
+    runId: RUN_ID,
+    onRegistered: createWebApprovalOnRegistered({
+      observeApproval: (_runId, data) => {
+        if (!data.settled) observed.push(data)
+      },
+      logger,
+    })({approvalRegistry: registry, runId: RUN_ID, repo: 'o/r'}),
     directory: '/workspace/o/r',
     approvalDeadlineMs: 60_000,
-    runId: RUN_ID,
-    repo: 'o/r',
+    onDeadlineSettled: undefined,
     postReplyFactory: () => async () => ({ok: true as const}),
-  } as unknown as ApprovalTransportContext
-  const onPending = createWebApprovalOnPending({
-    observeApproval: (_runId, data) => {
-      if (!data.settled) observed.push(data)
-    },
     logger,
-  })(context)
+  })
   const coordinator = createPermissionCoordinator({
     logger,
     onPending: request => {
@@ -73,7 +79,7 @@ async function askThroughRun(frame: object) {
   return {
     request,
     frame: observed[0],
-    pending: registry.describePendingForScope(RUN_ID),
+    pending: registry.describePendingForRun(RUN_ID),
     card: JSON.stringify(buildApprovalEmbed(request).toJSON()),
     logs: JSON.stringify(vi.mocked(logger.info).mock.calls),
   }
@@ -175,10 +181,11 @@ describe('what the operator is shown for a V2 approval', () => {
     // #when
     const shown = await askThroughRun(frame)
 
-    // #then — `patterns` stays the detail, and the Discord title still falls back to it
+    // #then — `patterns` stays the detail: the dashboard's `target`, and the Discord title falls back to it
     expect(shown.frame).toEqual({
       requestID: 'per_183893b940016SU8uCIJklSPOY',
       permission: 'grep',
+      target: 'TODO|FIXME',
       settled: false,
     })
     expect(shown.request.patterns).toEqual(['TODO|FIXME'])
@@ -209,16 +216,13 @@ describe('what the operator is shown for a V2 approval', () => {
 })
 
 /**
- * Pushes `frame` through one run whose ask reaches both operator surfaces, each with its own real registry: the web
- * transport (scope = the run) and the Discord transport (scope = the thread, with a recording reply sink). Then drives
- * a decision through each surface's registry, the path its button or route takes.
+ * Pushes `frame` through one run, whose ask is one registry entry shown on both surfaces (the Discord transport
+ * registers it, with a recording reply sink). The returned `decide` takes the path each surface's button or route does.
  */
-async function askAndDecideOnBothSurfaces(frame: object) {
+async function askAndDecide(frame: object) {
   const logger = makeLogger()
-  const webRegistry = createApprovalRegistry({logger})
-  const discordRegistry = createApprovalRegistry({logger})
-  const webReply = vi.fn(async () => ({ok: true as const}))
-  const discordReply = vi.fn(async () => ({ok: true as const}))
+  const registry = createApprovalRegistry({logger})
+  const reply = vi.fn(async () => ({ok: true as const}))
   const cards: {
     embeds?: readonly unknown[]
     components?: readonly {toJSON: () => {components: readonly unknown[]}}[]
@@ -231,23 +235,15 @@ async function askAndDecideOnBothSurfaces(frame: object) {
     markVisibleOutputPending: vi.fn().mockReturnValue(vi.fn()),
   } as unknown as ReplySink
 
-  const onWebPending = createWebApprovalOnPending({observeApproval: () => {}, logger})({
-    approvalRegistry: webRegistry,
-    directory: '/workspace/o/r',
-    approvalDeadlineMs: 60_000,
-    runId: RUN_ID,
-    repo: 'o/r',
-    postReplyFactory: () => webReply,
-  } as unknown as ApprovalTransportContext)
-  const onDiscordPending = createDiscordApprovalOnPending({
-    approvalRegistry: discordRegistry,
+  const onPending = createDiscordApprovalOnPending({
+    approvalRegistry: registry,
     replySink,
     threadId: 'thread_1',
     runId: RUN_ID,
     directory: '/workspace/o/r',
     approvalDeadlineMs: 60_000,
     onDeadlineSettled: undefined,
-    postReplyFactory: () => discordReply,
+    postReplyFactory: () => reply,
     logger,
   })
   let requestID = ''
@@ -255,8 +251,7 @@ async function askAndDecideOnBothSurfaces(frame: object) {
     logger,
     onPending: request => {
       requestID = request.requestID
-      onWebPending(request)
-      onDiscordPending(request)
+      onPending(request)
     },
   })
 
@@ -272,21 +267,22 @@ async function askAndDecideOnBothSurfaces(frame: object) {
   const buttons = JSON.stringify(card?.components?.[0]?.toJSON().components ?? [])
   const decide = {
     web: async (decision: 'once' | 'always' | 'reject') =>
-      webRegistry.handleDecision({
+      registry.handleDecision({
         requestID,
         approvalScopeId: RUN_ID,
+        runId: RUN_ID,
         decision,
         actor: {kind: 'web-operator', githubUserId: 1, login: 'alice', sessionCorrelationId: 'sess'},
       }),
     discord: async (decision: 'once' | 'always' | 'reject') =>
-      discordRegistry.handleDecision({
+      registry.handleDecision({
         requestID,
         approvalScopeId: 'thread_1',
         decision,
         actor: {kind: 'discord-user', userId: 'u1'},
       }),
   }
-  return {buttons, card: JSON.stringify(card?.embeds), decide, webReply, discordReply}
+  return {buttons, card: JSON.stringify(card?.embeds), decide, reply}
 }
 
 function shellAsk(resources: readonly string[]) {
@@ -294,63 +290,47 @@ function shellAsk(resources: readonly string[]) {
 }
 
 describe('a V2 approval whose command the operator cannot see in full', () => {
-  it('offers Deny only on Discord and refuses an approve that reaches it, when a later command is past the clamp', async () => {
-    // #given — the review finding: the second command sits past the 1024-character Action clamp
-    const shown = await askAndDecideOnBothSurfaces(shellAsk([`echo ${'x'.repeat(1100)}`, 'rm -rf important-directory']))
+  it('offers Deny only on the card, and leaves the approval to the dashboard, when a command is past the clamp', async () => {
+    // #given — the second command sits past the 1024-character Action clamp, within what the frame carries
+    const shown = await askAndDecide(shellAsk([`echo ${'x'.repeat(1100)}`, 'rm -rf important-directory']))
 
     // #then — the card posts, with no Approve button, and says why
     expect(shown.buttons).toContain('fb-deny:')
     expect(shown.buttons).not.toContain('fb-approve:')
     expect(shown.card).toContain('Too long to show here, so it can only be rejected.')
 
-    // #when an approve reaches the registry anyway (a stale or forged button id)
+    // #when an approve arrives from Discord anyway (a stale or forged button id)
     // #then it is refused and nothing goes upstream
     expect(await shown.decide.discord('once')).toBe('reject-only')
-    expect(shown.discordReply).not.toHaveBeenCalled()
+    expect(shown.reply).not.toHaveBeenCalled()
 
-    // #and a reject still settles it
-    expect(await shown.decide.discord('reject')).toBe('ok')
-    expect(shown.discordReply).toHaveBeenCalledExactlyOnceWith(expect.any(String), '/workspace/o/r', 'reject')
+    // #and the dashboard, which is shown all of it, may approve
+    expect(await shown.decide.web('once')).toBe('ok')
+    expect(shown.reply).toHaveBeenCalledExactlyOnceWith(expect.any(String), '/workspace/o/r', 'once')
   })
 
-  it('refuses approve on both the web route and Discord when the command is cut at 4 KB', async () => {
+  it('refuses approve when the command is cut at 4 KB, and lets the web operator reject', async () => {
     // #given — the second command is hidden by the frame's own 4 KB cut, on every surface
-    const shown = await askAndDecideOnBothSurfaces(shellAsk([`echo ${'x'.repeat(5000)}`, 'rm -rf important-directory']))
+    const shown = await askAndDecide(shellAsk([`echo ${'x'.repeat(5000)}`, 'rm -rf important-directory']))
 
     // #when/#then
     for (const decision of ['once', 'always'] as const) {
       expect(await shown.decide.web(decision)).toBe('reject-only')
-      expect(await shown.decide.discord(decision)).toBe('reject-only')
     }
-    expect(shown.webReply).not.toHaveBeenCalled()
-    expect(shown.discordReply).not.toHaveBeenCalled()
-    expect(shown.buttons).not.toContain('fb-approve:')
-    expect(shown.card).toContain('Too long to show here, so it can only be rejected.')
-
-    // #and the web operator can still reject
+    expect(shown.reply).not.toHaveBeenCalled()
     expect(await shown.decide.web('reject')).toBe('ok')
   })
 
-  it('offers the normal buttons for a command under 1024 characters', async () => {
+  it('offers the normal buttons for a command under 1024 characters, and the first answer wins', async () => {
     // #given/#when
-    const shown = await askAndDecideOnBothSurfaces(shellAsk(['echo hi']))
+    const shown = await askAndDecide(shellAsk(['echo hi']))
 
     // #then
     expect(shown.buttons).toContain('fb-approve:')
     expect(shown.buttons).toContain('fb-deny:')
     expect(shown.card).not.toContain('Too long to show here')
-    expect(await shown.decide.discord('once')).toBe('ok')
     expect(await shown.decide.web('once')).toBe('ok')
-  })
-
-  it('shows Deny only on Discord but lets the web operator approve a command between 1024 characters and 4 KB', async () => {
-    // #given — the web frame carries the whole 2000-character command; the Discord Action cannot
-    const shown = await askAndDecideOnBothSurfaces(shellAsk([`echo ${'x'.repeat(2000)}`]))
-
-    // #then
-    expect(shown.buttons).not.toContain('fb-approve:')
-    expect(await shown.decide.discord('once')).toBe('reject-only')
-    expect(await shown.decide.web('once')).toBe('ok')
-    expect(shown.webReply).toHaveBeenCalledOnce()
+    expect(await shown.decide.discord('reject')).not.toBe('ok')
+    expect(shown.reply).toHaveBeenCalledExactlyOnceWith(expect.any(String), '/workspace/o/r', 'once')
   })
 })

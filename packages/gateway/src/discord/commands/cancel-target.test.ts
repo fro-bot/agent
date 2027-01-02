@@ -162,34 +162,17 @@ describe('resolveCancelTarget — bound channel', () => {
     expect(target).toEqual({kind: 'refused', reason: 'no-executing-run'})
   })
 
-  it('never reaches a dashboard-launched run (web channel scope, web surface)', async () => {
-    // #given — an executing run launched from the dashboard for the same repo
-    const dashboardRun = makeRun({
-      run_id: 'run-web',
-      surface: 'web',
-      thread_id: '',
-      channelId: 'web:acme/widget',
-    })
-    const deps = makeDeps([dashboardRun])
-
-    // #when — from the bound channel and from a thread whose id the web run could never have
-    const fromChannel = await resolveCancelTarget({channelId: 'ch-bound', parentId: null}, deps)
-    const fromThread = await resolveCancelTarget({channelId: 'thread-1', parentId: 'ch-bound'}, deps)
-
-    // #then
-    expect(fromChannel).toEqual({kind: 'refused', reason: 'no-executing-run'})
-    expect(fromThread).toEqual({kind: 'refused', reason: 'not-a-run-thread'})
-  })
-
-  it('never reaches a web-surface run even when its details claim this channel', async () => {
-    // #given — defense in depth: the surface check does not depend on the channel string
+  it('reaches a run launched from the web in its thread, like any other there', async () => {
+    // #given
     const deps = makeDeps([makeRun({surface: 'web'})])
 
     // #when
-    const target = await resolveCancelTarget({channelId: 'ch-bound', parentId: null}, deps)
+    const fromThread = await resolveCancelTarget({channelId: 'thread-1', parentId: 'ch-bound'}, deps)
+    const fromChannel = await resolveCancelTarget({channelId: 'ch-bound', parentId: null}, deps)
 
     // #then
-    expect(target).toEqual({kind: 'refused', reason: 'no-executing-run'})
+    expect(fromThread).toMatchObject({kind: 'run', runId: 'run-1'})
+    expect(fromChannel).toMatchObject({kind: 'run', runId: 'run-1'})
   })
 
   it('refuses a run that belongs to another channel of the same repo', async () => {

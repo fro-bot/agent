@@ -260,6 +260,18 @@ describe('what the thread and the agent are told', () => {
     expect(sentTo(channel).filter(content => content === COMPACTED_NOTICE)).toHaveLength(1)
   })
 
+  it('says in the thread what the run reports while it is still going', async () => {
+    // #given
+    const {deps, runMention} = await setup()
+    const {message, channel} = makeThreadMessage()
+    mockRunOpenCodeCoreV2.mockImplementationOnce(async params => params.onNotice?.('A-NOTICE'))
+
+    // #when
+    await runMention(message, makeBinding(), deps)
+
+    // #then
+    expect(sentTo(channel)).toContain('A-NOTICE')
+  })
   it('fails with a readable message when the conversation no longer fits the model', async () => {
     // #given
     const {deps, store, runMention} = await setup()

@@ -68,8 +68,7 @@ export function parseRecoverEntryCustomId(customId: string): RecoverEntryData | 
 /**
  * Builds the action row carrying the single Recover button for a refusal reply.
  *
- * Attached ONLY on the Discord transport (`run.ts` gates this on `request.surface === 'discord'`)
- * — a web-launched run has no button surface, and persists `checkoutPreparation` alone.
+ * The refusal is posted in the run's thread, whichever surface started the run.
  */
 export function buildRecoverEntryButton(data: RecoverEntryData): ActionRowBuilder<ButtonBuilder> {
   const button = new ButtonBuilder()
