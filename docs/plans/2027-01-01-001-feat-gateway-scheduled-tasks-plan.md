@@ -163,7 +163,7 @@ flowchart TB
 |---|---|---|
 | none | the launch is under way: wait | launch it |
 | waiting | wait | it never began: launch it with a new id |
-| began | wait | wait: the recovery of runs closes it as failed |
+| began | wait | save it as failed, tell the owner: with one gateway per store it is not running |
 | completed | save the outcome; the answer counts | the same |
 | failed or cancelled, marked "never began" | launch it with a new id | the same |
 | failed | save the outcome, tell the owner | the same |

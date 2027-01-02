@@ -11,12 +11,13 @@ import type {GatewayLogger} from '../discord/client.js'
 import type {RunMentionDeps} from '../execute/run.js'
 import type {Schedule, ScheduleRun, ScheduleStore, StoredSchedule} from './store.js'
 
-import {getRunKey, parseRunState, toErrorMessage} from '@fro-bot/runtime'
+import {getRunKey, parseRunState, readLock, toErrorMessage} from '@fro-bot/runtime'
 import {ChannelType, RESTJSONErrorCodes} from 'discord.js'
 
 import {sendMessage} from '../discord/io.js'
 import {checkTriggerRole} from '../discord/mentions.js'
 import {splitMessage} from '../discord/web-prompt.js'
+import {isRunLive, isRunQuarantined} from '../execute/live-run-registry.js'
 import {createThreadRequest, launchWork, threadSessionId} from '../execute/run.js'
 import {earlierRuns} from './earlier-runs.js'
 import {isMissing} from './store.js'
@@ -159,7 +160,11 @@ export function createScheduler(deps: SchedulerDeps): Scheduler {
     await store.update(stored, {...schedule, skippedAt: schedule.nextRunAt, nextRunAt: after(schedule, now)})
   }
 
-  /** The settling table. Returns the schedule when its run has ended and is saved, so that it may be due again. */
+  /**
+   * The settling table. Returns the schedule when its run has ended and is saved, so that it may be due again.
+   * A run that began and that this process did not launch counts as failed at once: with one gateway per store it is
+   * not running, whether or not its record can be closed. The repo lock keeps the next run from starting too early.
+   */
   async function settle(stored: StoredSchedule, claim: Claim): Promise<StoredSchedule | null> {
     const record = await readRun(stored.schedule, claim.runId)
     if (record === null) return null
@@ -167,7 +172,8 @@ export function createScheduler(deps: SchedulerDeps): Scheduler {
     if (isEnded(phase)) return recordOutcome(stored, claim, phase, record)
 
     const launch = launches.get(claim.runId)
-    if ((launch === 'failed' && phase !== 'began') || (launch === 'ended' && phase === 'waiting')) {
+    const over = (launch === 'failed' && phase !== 'began') || (launch === 'ended' && phase === 'waiting')
+    if (over || (launch === undefined && phase === 'began')) {
       const threadId = record.threadId ?? threads.get(claim.runId) ?? null
       return recordOutcome(stored, claim, 'failed', {threadId, startedAt: record.startedAt})
     }
@@ -213,10 +219,24 @@ export function createScheduler(deps: SchedulerDeps): Scheduler {
     return {kind: 'allowed', binding, channel, connected: client} as const
   }
 
-  async function pause(stored: StoredSchedule, reason: PauseReason): Promise<void> {
+  /**
+   * Whether somebody else holds the repo: an unexpired lease of a run that is not working here, or that is held in
+   * quarantine. A run working here is waited for in the line. `null` when the lock could not be read.
+   */
+  async function repoHeld({repository: {owner, repo}}: Schedule): Promise<boolean | null> {
+    const lock = await readLock(run.coordinationConfig, `${owner}/${repo}`)
+    if (!lock.success) return null
+    if (lock.data === null) return false
+    const {run_id: holder, acquired_at: since, ttl_seconds: ttl} = lock.data.record
+    const working = isRunLive(holder) && !isRunQuarantined(holder)
+    return !working && Date.parse(since) + ttl * 1000 > Date.now()
+  }
+
+  /** `false` when the pause could not be saved. */
+  async function pause(stored: StoredSchedule, reason: PauseReason): Promise<boolean> {
     const {schedule} = stored
     const saved = await store.update(stored, {...schedule, state: {status: 'paused', reason}, claim: null})
-    if (!saved.success) return
+    if (!saved.success) return false
     if (schedule.claim !== null) forget(schedule.claim.runId)
     const why =
       reason === 'owner-not-allowed'
@@ -224,11 +244,12 @@ export function createScheduler(deps: SchedulerDeps): Scheduler {
         : `this channel is no longer bound to ${schedule.repository.owner}/${schedule.repository.repo}`
     try {
       const channel = await client.channels.fetch(schedule.channelId)
-      if (channel === null || !('send' in channel)) return
+      if (channel === null || !('send' in channel)) return true
       await sendMessage(channel, {content: `Paused the scheduled task "${titleOf(schedule.task)}": ${why}.`}, logger)
     } catch (error: unknown) {
       logger.warn({scheduleId: schedule.id, err: toErrorMessage(error)}, 'schedules: could not say a pause')
     }
+    return true
   }
 
   /**
@@ -251,10 +272,10 @@ export function createScheduler(deps: SchedulerDeps): Scheduler {
 
     const gate = await admissible(schedule)
     if (gate.kind === 'refused') {
-      await pause(stored, gate.reason)
-      return {kind: 'paused', reason: gate.reason}
+      return (await pause(stored, gate.reason)) ? {kind: 'paused', reason: gate.reason} : {kind: 'unavailable'}
     }
-    if (gate.kind === 'unknown' || stopped) return {kind: 'unavailable'}
+    const held = gate.kind === 'unknown' ? null : await repoHeld(schedule)
+    if (gate.kind === 'unknown' || held === null || stopped) return {kind: 'unavailable'}
 
     const now = clock()
     const due = !keepNext && schedule.nextRunAt <= now
@@ -272,6 +293,11 @@ export function createScheduler(deps: SchedulerDeps): Scheduler {
       return {kind: 'unavailable'}
     }
     if (previous !== undefined && previous !== runId) forget(previous)
+    // No thread is opened for a run that could only be refused: it stays due, as with no room.
+    if (held) {
+      launches.set(runId, 'no-room')
+      return {kind: 'waiting'}
+    }
     return launch(claimed.data.schedule, runId, gate)
   }
 
@@ -320,7 +346,13 @@ export function createScheduler(deps: SchedulerDeps): Scheduler {
         run,
       )
       const onAnswer = async (text: string): Promise<void> => saveAnswer(id, runId, text)
-      const admission = await launchWork({...request, scheduleId: id, onAnswer}, run)
+      // For a run that waited: the role read again, and the binding it was launched with.
+      const mayStillRun = async (): Promise<boolean> => {
+        const current = store.get(id)?.schedule
+        if (current?.claim?.runId !== runId || current.state.status !== 'active') return false
+        return (await admissible({...current, owner, repository: schedule.repository})).kind === 'allowed'
+      }
+      const admission = await launchWork({...request, scheduleId: id, onAnswer, mayStillRun}, run)
       if (admission.accepted) {
         // `runPromise` never rejects. Only a run that took a slot at once has one.
         // eslint-disable-next-line no-void

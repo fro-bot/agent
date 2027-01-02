@@ -106,12 +106,12 @@ import {
 } from './provenance.js'
 import {formatTimeoutDuration} from './provider-failure-v2.js'
 import {createFormDirectoryV2, createQuestionEffectsV2} from './question-client-v2.js'
-import {NEVER_BEGAN, SCHEDULED_UNRUN_NOTE, UNRUN_NOTE} from './recovery.js'
+import {NEVER_BEGAN, SCHEDULED_NOT_STARTED_NOTE, SCHEDULED_UNRUN_NOTE, UNRUN_NOTE} from './recovery.js'
 import {RunCoreError} from './run-core-shared.js'
 import {runOpenCodeCoreV2} from './run-core-v2.js'
 import {createRunServer, formatStartFailureReply, needsOperator} from './run-server.js'
 import {toRuntimeLogger} from './runtime-logger.js'
-import {SESSION_NOT_SAVED_REPLY, SESSIONS_UNREADABLE_REPLY, type SessionStore} from './session-store.js'
+import {SESSION_NOT_SAVED_REPLY, SESSIONS_UNREADABLE_REPLY, unlessAborted, type SessionStore} from './session-store.js'
 import {TERMINAL_WRITE_RETRY, transitionRetryingStaleEtag} from './stale-etag-transition.js'
 import {isRunOwnedByThisProcess} from './stranded-run-sweep.js'
 import {
@@ -933,6 +933,9 @@ function scheduleQuarantineRelease(opts: ScheduleQuarantineReleaseOpts): void {
 // executeWorkOnHeldSlot — the private slot-holding execution pipeline
 // ---------------------------------------------------------------------------
 
+/** How long a run waits for its caller to keep the answer. */
+const ANSWER_SAVE_LIMIT_MS = 15_000
+
 /**
  * Execute the post-acquire pipeline for a task.
  *
@@ -1072,6 +1075,15 @@ async function executeWorkOnHeldSlot(task: RunTask): Promise<void> {
 
     const {threadId} = task
 
+    // A scheduled run that cannot start is closed as never begun, and the scheduler decides what becomes of it.
+    const closeAsNeverBegun = async (): Promise<void> =>
+      closeDropped(deps, [task], SCHEDULED_NOT_STARTED_NOTE, NEVER_BEGAN)
+    if (task.waited === true && (await request.mayStillRun?.()) === false) {
+      logger.info({repo, runId}, 'run: a waiting scheduled run may not start now')
+      await closeAsNeverBegun()
+      return
+    }
+
     // ── Acquire repo lock ─────────────────────────────────────────────────────────────────────────
 
     const lockResult = await acquireLock(coordinationConfig, repo, identity, request.surface, runId, coordLogger, {
@@ -1094,6 +1106,11 @@ async function executeWorkOnHeldSlot(task: RunTask): Promise<void> {
         {repo, runId, outcome: lockResult.data.outcome, holder: lockResult.data.holder?.holder_id ?? 'unknown'},
         blocked ? 'run: expired lease not corroborated — not taking over' : 'run: lock held by another',
       )
+      // Not for an expired lease nobody can vouch for: an operator has to look at that, so it stays a failure.
+      if (request.scheduleId !== undefined && !blocked) {
+        await closeAsNeverBegun()
+        return
+      }
       // Gate 3 (lock not acquired) failure: terminalize the admitted run to FAILED before replying.
       await failAdmittedRun(deps, repo, runId, task.adoptionEtag)
       await request.replySink.send('thread', {
@@ -2012,7 +2029,10 @@ async function executeWorkOnHeldSlot(task: RunTask): Promise<void> {
       // Before COMPLETED is written, so that a restart in between cannot lose it, and before anything is added to it.
       if (request.onAnswer !== undefined) {
         try {
-          await request.onAnswer(replySink.buffered())
+          // Bounded: the repo and the slot are held. A caller that did not finish keeps what it was given.
+          const limit = AbortSignal.timeout(ANSWER_SAVE_LIMIT_MS)
+          await unlessAborted(request.onAnswer(replySink.buffered()), limit)
+          if (limit.aborted) logger.warn({repo, runId}, 'run: the answer could not be kept in time')
         } catch (error: unknown) {
           logger.warn({repo, runId, err: errorNameOf(error)}, 'run: the answer could not be kept')
         }
