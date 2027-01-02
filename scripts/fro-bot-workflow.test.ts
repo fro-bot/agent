@@ -3,6 +3,7 @@ import {execFileSync} from 'node:child_process'
 import {mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
+import {runInNewContext} from 'node:vm'
 import {describe, expect, it} from 'vitest'
 import {parse} from 'yaml'
 
@@ -1203,12 +1204,9 @@ describe.each([
 })
 
 describe('example workflow — maintenance concurrency', () => {
-  it('serializes scheduled and manual runs in one non-cancelling group', () => {
+  it('serializes scheduled and manual runs in one group', () => {
     // #given the example concurrency block
-    const concurrency = loadRawWorkflow(EXAMPLE_WORKFLOW_PATH).concurrency as {
-      readonly group: string
-      readonly 'cancel-in-progress': boolean
-    }
+    const concurrency = loadRawWorkflow(EXAMPLE_WORKFLOW_PATH).concurrency as {readonly group: string}
     const group = concurrency.group.replaceAll(/\s+/g, ' ')
 
     // #then schedule and workflow_dispatch map to a constant shared group, never to run_id
@@ -1216,7 +1214,6 @@ describe('example workflow — maintenance concurrency', () => {
       "(github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && 'maintenance' ||",
     )
     expect(group.indexOf("&& 'maintenance'")).toBeLessThan(group.indexOf('github.run_id'))
-    expect(concurrency['cancel-in-progress']).toBe(false)
 
     // #then the other triggers keep their per-thread keys
     expect(group).toContain('github.event.issue.number')
@@ -1804,5 +1801,90 @@ describe('issues job gate: mention prefilter', () => {
         issueBody: 'hey @triage-helper please look',
       }),
     ).toBe(true)
+  })
+})
+
+describe('example workflow concurrency', () => {
+  interface ConcurrencyEvent {
+    readonly name: string
+    readonly payload?: Record<string, unknown>
+    readonly runAttempt?: string
+  }
+
+  // Evaluates a concurrency expression as Actions would for the operators it uses; an absent payload path is null.
+  function evaluate(key: 'group' | 'cancel-in-progress', event: ConcurrencyEvent): unknown {
+    const concurrency = loadRawWorkflow(EXAMPLE_WORKFLOW_PATH).concurrency as Record<string, unknown>
+    const body = String(concurrency[key])
+      .trim()
+      .replace(/^[^$]*\$\{\{/, '')
+      .replace(/\}\}$/, '')
+      .replaceAll(/github\.event\.([\w.]+)/g, "ev('$1')")
+      .replaceAll(/([=!])=/g, '$1==')
+    const ev = (path: string): unknown =>
+      path
+        .split('.')
+        .reduce<unknown>(
+          (node, part) => (typeof node === 'object' && node !== null ? (node as Record<string, unknown>)[part] : null),
+          event.payload ?? {},
+        ) ?? null
+    const format = (template: string, value: unknown): string => template.replace('{0}', String(value))
+    const github = {event_name: event.name, run_id: 987654, run_attempt: event.runAttempt ?? '1'}
+    return runInNewContext(body, {github, ev, format}) as unknown
+  }
+
+  // The whole group as GitHub builds it: the literal text of the YAML followed by the expression's value.
+  const groupFor = (event: ConcurrencyEvent): string => {
+    const {group} = loadRawWorkflow(EXAMPLE_WORKFLOW_PATH).concurrency as {readonly group: string}
+    return `${group.slice(0, group.indexOf('$'))}${String(evaluate('group', event))}`
+  }
+  const cancels = (event: ConcurrencyEvent): unknown => evaluate('cancel-in-progress', event)
+  const pullRequest = (action: string, number = 7): ConcurrencyEvent => ({
+    name: 'pull_request',
+    payload: {action, pull_request: {number}},
+  })
+
+  it.each([7, 12])('cancels the outdated review of pull request %i on a new commit', number => {
+    expect(groupFor(pullRequest('synchronize', number))).toBe(`fro-bot-review-${number}`)
+    expect(cancels(pullRequest('synchronize', number))).toBe(true)
+  })
+
+  it.each(['opened', 'reopened', 'ready_for_review', 'review_requested'])(
+    'queues %s behind a running review instead of cancelling it',
+    action => {
+      expect(groupFor(pullRequest(action))).toBe('fro-bot-review-7')
+      expect(cancels(pullRequest(action))).toBe(false)
+    },
+  )
+
+  it('gives a re-run of an earlier push a group of its own, which cancels nothing', () => {
+    const rerun = {...pullRequest('synchronize'), runAttempt: '2'}
+
+    expect(groupFor(rerun)).toBe('fro-bot-987654')
+    expect(groupFor(rerun)).not.toBe(groupFor(pullRequest('synchronize')))
+    expect(cancels(rerun)).toBe(false)
+  })
+
+  it('keeps a re-run of a mention in its thread group', () => {
+    const rerun = {name: 'issue_comment', payload: {action: 'created', issue: {number: 7}}, runAttempt: '2'}
+
+    expect(groupFor(rerun)).toBe('fro-bot-7')
+  })
+
+  // A run is cancelled only by a newer run of its own group that cancels. A push is the one run that cancels, so its
+  // group must hold no other kind of run.
+  it.each<[string, ConcurrencyEvent, string]>([
+    ['a mention', {name: 'issue_comment', payload: {action: 'created', issue: {number: 7}}}, 'fro-bot-7'],
+    [
+      'a review thread mention',
+      {name: 'pull_request_review_comment', payload: {action: 'created', pull_request: {number: 7}}},
+      'fro-bot-7',
+    ],
+    ['a discussion mention', {name: 'discussion_comment', payload: {discussion: {number: 7}}}, 'fro-bot-7'],
+    ['an issue event', {name: 'issues', payload: {action: 'edited', issue: {number: 7}}}, 'fro-bot-7'],
+    ['a scheduled run', {name: 'schedule'}, 'fro-bot-maintenance'],
+    ['a manual dispatch', {name: 'workflow_dispatch'}, 'fro-bot-maintenance'],
+  ])('never lets a push cancel %s', (_name, event, group) => {
+    expect(groupFor(event)).toBe(group)
+    expect(cancels(event)).toBe(false)
   })
 })
