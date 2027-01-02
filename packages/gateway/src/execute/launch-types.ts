@@ -390,6 +390,8 @@ export interface MessageExtras {
    */
   readonly repliedTo?: (signal?: AbortSignal) => Promise<{
     readonly messageId: string
+    /** What it said and carried, links aside: two reads of an unedited message give the same. */
+    readonly version: string
     readonly entry: string
     readonly files: readonly TurnFile[]
   } | null>
