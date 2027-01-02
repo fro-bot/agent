@@ -1816,7 +1816,7 @@ describe('example workflow concurrency', () => {
     const concurrency = loadRawWorkflow(EXAMPLE_WORKFLOW_PATH).concurrency as Record<string, unknown>
     const body = String(concurrency[key])
       .trim()
-      .replace(/^(?:fro-bot-)?\$\{\{/, '')
+      .replace(/^[^$]*\$\{\{/, '')
       .replace(/\}\}$/, '')
       .replaceAll(/github\.event\.([\w.]+)/g, "ev('$1')")
       .replaceAll(/([=!])=/g, '$1==')
@@ -1832,16 +1832,20 @@ describe('example workflow concurrency', () => {
     return runInNewContext(body, {github, ev, format}) as unknown
   }
 
-  const groupFor = (event: ConcurrencyEvent): string => `fro-bot-${String(evaluate('group', event))}`
+  // The whole group as GitHub builds it: the literal text of the YAML followed by the expression's value.
+  const groupFor = (event: ConcurrencyEvent): string => {
+    const {group} = loadRawWorkflow(EXAMPLE_WORKFLOW_PATH).concurrency as {readonly group: string}
+    return `${group.slice(0, group.indexOf('$'))}${String(evaluate('group', event))}`
+  }
   const cancels = (event: ConcurrencyEvent): unknown => evaluate('cancel-in-progress', event)
-  const pullRequest = (action: string): ConcurrencyEvent => ({
+  const pullRequest = (action: string, number = 7): ConcurrencyEvent => ({
     name: 'pull_request',
-    payload: {action, pull_request: {number: 7}},
+    payload: {action, pull_request: {number}},
   })
 
-  it('cancels the outdated review of a pull request on a new commit', () => {
-    expect(groupFor(pullRequest('synchronize'))).toBe('fro-bot-review-7')
-    expect(cancels(pullRequest('synchronize'))).toBe(true)
+  it.each([7, 12])('cancels the outdated review of pull request %i on a new commit', number => {
+    expect(groupFor(pullRequest('synchronize', number))).toBe(`fro-bot-review-${number}`)
+    expect(cancels(pullRequest('synchronize', number))).toBe(true)
   })
 
   it.each(['opened', 'reopened', 'ready_for_review', 'review_requested'])(
@@ -1852,8 +1856,12 @@ describe('example workflow concurrency', () => {
     },
   )
 
-  it('does not cancel for a re-run of an earlier push', () => {
-    expect(cancels({...pullRequest('synchronize'), runAttempt: '2'})).toBe(false)
+  it('gives a re-run of an earlier push a group of its own, which cancels nothing', () => {
+    const rerun = {...pullRequest('synchronize'), runAttempt: '2'}
+
+    expect(groupFor(rerun)).toBe('fro-bot-987654')
+    expect(groupFor(rerun)).not.toBe(groupFor(pullRequest('synchronize')))
+    expect(cancels(rerun)).toBe(false)
   })
 
   // A run is cancelled only by a newer run of its own group that cancels. A push is the one run that cancels, so its
