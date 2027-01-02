@@ -17,7 +17,7 @@ import type {ReplyCapable} from './io.js'
 import {Effect} from 'effect'
 import {assert, describe, expect, it, vi} from 'vitest'
 
-import {editInteraction, editMessage, replyInteraction, sendMessage} from './io.js'
+import {editInteraction, editMessage, notifyUser, replyInteraction, sendMessage} from './io.js'
 
 // ---------------------------------------------------------------------------
 // Test doubles
@@ -713,5 +713,32 @@ describe('never throws in any branch', () => {
 
     // #when / #then
     await expect(Effect.runPromise(editInteraction(interaction, {content: 'hi'}, logger))).resolves.toBeDefined()
+  })
+})
+
+describe('notifyUser', () => {
+  it('sends a new message that mentions one user and may notify nobody else', async () => {
+    // #given
+    const send = vi.fn(async () => ({id: 'm'}))
+
+    // #when
+    const result = await notifyUser({send}, '222', {content: '@everyone <@&1> <@999> look'}, makeLogger())
+
+    // #then
+    expect(result).toEqual({success: true, data: {id: 'm'}})
+    expect(send).toHaveBeenCalledExactlyOnceWith({
+      content: '<@222> @everyone <@&1> <@999> look',
+      allowedMentions: {parse: [], users: ['222']},
+    })
+  })
+
+  it('returns an error instead of throwing', async () => {
+    const send = vi.fn(async () => {
+      throw new Error('Missing Access')
+    })
+
+    const result = await notifyUser({send}, '222', {}, makeLogger())
+
+    expect(result.success).toBe(false)
   })
 })

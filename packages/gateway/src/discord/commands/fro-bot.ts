@@ -11,6 +11,7 @@
  * - `cancel` — request cancellation of the executing run for this channel or run thread
  * - `force-release-lock` — corroborated force-release of an expired per-repo lock
  * - `dispatch` — ask GitHub Actions to run the fixed repository workflow
+ * - `schedule new` / `schedule list` — tasks the gateway runs on a schedule
  */
 
 import type {CoordinationConfig, ForceReleaseStaleLockResult} from '@fro-bot/runtime'
@@ -24,6 +25,8 @@ import type {RunTask} from '../../execute/run.js'
 import type {DispatchWorkflow} from '../../github/dispatch.js'
 import type {DenylistCache} from '../../redaction/denylist.js'
 import type {ConfirmExpiredHolder, LockCoordinationLogger} from '../../runtime-effect.js'
+import type {Scheduler} from '../../schedule/scheduler.js'
+import type {ScheduleStore} from '../../schedule/store.js'
 import type {GatewayLogger} from '../client.js'
 import type {AddProjectDeps} from './add-project.js'
 import type {SlashCommand} from './index.js'
@@ -40,6 +43,7 @@ import {buildDispatchSpec} from './dispatch.js'
 import {INTERNAL_ERROR_COPY, makeGuildCommand} from './guild-command.js'
 import {executePing} from './ping.js'
 import {createRecoverCheckoutCommand} from './recover-checkout.js'
+import {createScheduleCommand} from './schedule.js'
 
 // ---------------------------------------------------------------------------
 // Types
@@ -107,6 +111,8 @@ export interface FroBotDeps extends AddProjectDeps {
   readonly runIndex: Pick<RunIndex, 'listRunsForRepo' | 'readRun'>
   /** The runs this process still runs: the authority for what `cancel` may target. */
   readonly listLiveRuns: () => readonly LiveRun[]
+  /** Scheduled tasks: the records, and "run now". */
+  readonly schedules: {readonly store: ScheduleStore; readonly runNow: Scheduler['runNow']}
 }
 
 // ---------------------------------------------------------------------------
@@ -177,6 +183,15 @@ export function createFroBotCommand(deps: FroBotDeps): SlashCommand {
             .setName('delete')
             .setDescription('Delete one preserved checkout by id')
             .addStringOption(opt => opt.setName('id').setDescription('Backup id to delete').setRequired(true)),
+        ),
+    )
+    .addSubcommandGroup(group =>
+      group
+        .setName('schedule')
+        .setDescription('Tasks that run on a schedule')
+        .addSubcommand(sub => sub.setName('new').setDescription('Schedule a task in this channel'))
+        .addSubcommand(sub =>
+          sub.setName('list').setDescription('Show and manage the scheduled tasks of this channel'),
         ),
     ) as SlashCommandBuilder
 
@@ -405,12 +420,16 @@ export function createFroBotCommand(deps: FroBotDeps): SlashCommand {
 
   const executeRecoverCheckout = createRecoverCheckoutCommand(deps)
   const executeCheckoutBackup = createCheckoutBackupCommand(deps)
+  const executeSchedule = createScheduleCommand(deps)
 
   const execute = (interaction: ChatInputCommandInteraction): Effect.Effect<void, Error> => {
     // checkout-backup lives under a subcommand GROUP; check it before getSubcommand(true), which
     // would still resolve to 'list'/'delete' but loses the group discriminant we need here.
     if (interaction.options.getSubcommandGroup(false) === 'checkout-backup') {
       return executeCheckoutBackup(interaction)
+    }
+    if (interaction.options.getSubcommandGroup(false) === 'schedule') {
+      return executeSchedule(interaction)
     }
 
     const subcommand = interaction.options.getSubcommand(true)

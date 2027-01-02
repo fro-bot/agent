@@ -4,6 +4,13 @@
 
 import type {Schedule} from './store.js'
 
+/** What every scheduled run is told: the runs before it, and when to mention its owner. */
+export function runContext(schedule: Schedule): string {
+  const {owner} = schedule
+  const rule = `This is a scheduled run, and nobody is watching it. Put the full result in your final answer. Write <@${owner.id}> in it only if ${owner.name} has to do or decide something: that notifies them. If there is nothing to report, say so.`
+  return [earlierRuns(schedule), rule].filter(part => part !== null).join('\n\n')
+}
+
 /** `null` for a schedule that has no earlier run. */
 export function earlierRuns({owner, timeZone, runs, lastAnswer}: Schedule): string | null {
   if (runs.length === 0 && lastAnswer === null) return null

@@ -174,6 +174,8 @@ export interface RunCoreV2Params {
   readonly onCompacted?: () => void
   /** Posts one line to the thread while the run is still going. Does not throw. */
   readonly onNotice?: (content: string) => void
+  /** Told each piece of text the agent writes, as it goes to the sink: none of the lines about its tools. */
+  readonly onText?: (text: string) => void
   /** Overrides how long a drain held only by background shells waits before it stops them — for tests only. */
   readonly shellGraceMs?: number
   /**
@@ -796,7 +798,9 @@ export async function runOpenCodeCoreV2(params: RunCoreV2Params): Promise<void> 
 
   function appendSegmentText(segmentKey: string | null, text: string): void {
     const emit = textBoundary.append(segmentKey, text)
-    if (emit.length > 0) sink.append(emit)
+    if (emit.length === 0) return
+    sink.append(emit)
+    params.onText?.(emit)
   }
 
   function markActivity(): void {

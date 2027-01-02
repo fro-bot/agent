@@ -1234,6 +1234,47 @@ describe('button interaction handler (approval flow)', () => {
     expect(interaction.deferReply).not.toHaveBeenCalled()
   })
 
+  it.each([
+    ['button', 'fb-sched:run:one', 'deferReply'],
+    ['menu', 'fb-sched:pick', 'deferUpdate'],
+    ['form', 'fb-sched:save', 'deferReply'],
+  ])("routes a scheduled task %s to its handler, with the program's own deps", async (kind, customId, deferred) => {
+    // #given
+    const {interactionHandler} = await runAndCaptureHandler()
+    const {handleQuestionInteraction} = await import('./discord/question-interactions.js')
+    vi.mocked(handleQuestionInteraction).mockClear()
+    const {makeFakeInteraction} = await import('./discord/schedule-interactions.fixture.js')
+    const fake = makeFakeInteraction({
+      customId,
+      kind: kind === 'menu' ? 'select' : kind === 'form' ? 'modal' : 'button',
+      values: ['one'],
+    })
+
+    // #when
+    await interactionHandler(fake.interaction)
+    await vi.waitFor(() => expect(fake.shown).not.toHaveLength(0))
+
+    // #then: the handler acknowledged it first, and answered from the program's store, which has not loaded here
+    expect(fake.calls).toEqual([deferred, 'editReply'])
+    expect(fake.content()).toContain('Scheduled tasks are not loaded yet.')
+    expect(handleQuestionInteraction).not.toHaveBeenCalled()
+  })
+
+  it('routes /fro-bot schedule new to the form', async () => {
+    // #given
+    const {interactionHandler} = await runAndCaptureHandler()
+    const {makeFakeInteraction} = await import('./discord/schedule-interactions.fixture.js')
+    const fake = makeFakeInteraction({subcommand: 'new'})
+    Object.assign(fake.interaction, {isButton: () => false, isChatInputCommand: () => true, commandName: 'fro-bot'})
+
+    // #when
+    await interactionHandler(fake.interaction)
+    await vi.waitFor(() => expect(fake.modals).toHaveLength(1))
+
+    // #then
+    expect(fake.calls).toEqual(['showModal'])
+  })
+
   it('a non-question button is not routed to handleQuestionInteraction', async () => {
     const {interactionHandler} = await runAndCaptureHandler()
     const {handleQuestionInteraction} = await import('./discord/question-interactions.js')

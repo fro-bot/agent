@@ -157,9 +157,9 @@ export function createDiscordQuestionOnRegistered(
       const message =
         plan.kind === 'prompt' ? {embeds: [plan.embed], components: [...plan.components]} : {content: content ?? ''}
 
+      const post = replySink.sendCard ?? (async options => replySink.send('thread', options))
       // eslint-disable-next-line no-void
-      void replySink
-        .send('thread', message)
+      void post(message)
         .then(result => {
           const sent = result as Result<Message, Error> | undefined
           if (sent?.success === true) {

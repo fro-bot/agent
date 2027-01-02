@@ -55,7 +55,7 @@ import {createPermissionCoordinator} from '../approvals/coordinator.js'
 import {createDiscordApprovalOnPending} from '../approvals/discord-transport.js'
 import {createQuestionCoordinator} from '../approvals/question-coordinator.js'
 import {createRunGrants, scopeAlwaysToRun} from '../approvals/run-grants.js'
-import {sendMessage} from '../discord/io.js'
+import {notifyUser, sendMessage, type MessageContentOptions} from '../discord/io.js'
 import {loadTurn, messageExtras} from '../discord/message-files.js'
 import {setRunReaction} from '../discord/reactions.js'
 import {buildRecoverEntryButton} from '../discord/recover-checkout-button.js'
@@ -1405,6 +1405,8 @@ async function executeWorkOnHeldSlot(task: RunTask): Promise<void> {
     // Confirmed until one is asked for: a run that never started a server has nothing to stop.
     let runServer: RunServer | undefined
     let serverStop: RunServerStop = {confirmed: true, exited: false, restarting: false}
+    /** What the agent wrote, without the tool lines the reply also holds. */
+    let agentText = ''
     let startFailure: Exclude<RunServerStartFailure, {readonly kind: 'cancelled'}> | undefined
     let sessionsUnreadable = false
     /** Set once a server runs on the channel's database: what the restore found, and so the condition of the save. */
@@ -1968,6 +1970,9 @@ async function executeWorkOnHeldSlot(task: RunTask): Promise<void> {
                   logger,
                 })
           await runOpenCodeCoreV2({
+            onText: text => {
+              agentText += text
+            },
             client,
             forms: v2Forms,
             directory: sessionDirectory,
@@ -2032,7 +2037,7 @@ async function executeWorkOnHeldSlot(task: RunTask): Promise<void> {
         try {
           // Bounded: the repo and the slot are held. A caller that did not finish keeps what it was given.
           const limit = AbortSignal.timeout(ANSWER_SAVE_LIMIT_MS)
-          await unlessAborted(request.onAnswer(replySink.buffered()), limit)
+          await unlessAborted(request.onAnswer(replySink.buffered(), agentText), limit)
           if (limit.aborted) logger.warn({repo, runId}, 'run: the answer could not be kept in time')
         } catch (error: unknown) {
           logger.warn({repo, runId, err: errorNameOf(error)}, 'run: the answer could not be kept')
@@ -3096,6 +3101,8 @@ export interface ThreadTurn {
   readonly guildId: string | undefined
   readonly persistOperatorPrompt?: boolean
   readonly existingThread: AnyThreadChannel | null
+  /** Whom approvals and questions of this turn mention: the owner of a scheduled run. */
+  readonly askUserId?: string
   /** Creates the turn's thread under `name`. Called only when there is no `existingThread`. */
   readonly openThread: (name: string) => Promise<AnyThreadChannel>
   /**
@@ -3135,6 +3142,7 @@ export function createThreadRequest(turn: ThreadTurn, deps: RunMentionDeps): Lau
   // and no-op everything else. After threadFactory runs, real sinks take over.
   let realStatusSink: StatusSink | null = null
   let realReplySink: ReplySink | null = null
+  const {askUserId} = turn
   let setThreadTitle: ((title: string) => void) | null = null
   let openedThreadId: string | undefined
 
@@ -3190,6 +3198,14 @@ export function createThreadRequest(turn: ThreadTurn, deps: RunMentionDeps): Lau
         /* no-op settle handle — thread not yet created */
       }
     },
+    ...(askUserId === undefined
+      ? {}
+      : {
+          sendCard: async (options: MessageContentOptions) => {
+            if (options.content !== undefined && options.embeds === undefined) web?.notice(options.content)
+            return realReplySink?.sendCard?.(options)
+          },
+        }),
   }
 
   // Called by the engine at admission, before the run record. The engine never imports Discord types.
@@ -3246,6 +3262,9 @@ export function createThreadRequest(turn: ThreadTurn, deps: RunMentionDeps): Lau
       hasVisibleOutput: () => streamSink.hasVisibleOutput(),
       markVisibleOutputSent: () => streamSink.markVisibleOutputSent(),
       markVisibleOutputPending: () => streamSink.markVisibleOutputPending(),
+      ...(askUserId === undefined
+        ? {}
+        : {sendCard: async (options: MessageContentOptions) => notifyUser(rawThread, askUserId, options, logger)}),
     }
 
     return {ok: true, threadId: rawThread.id}

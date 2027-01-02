@@ -84,6 +84,7 @@ function makeMockDeps(): FroBotDeps {
     cancelRunDeps: {} as FroBotDeps['cancelRunDeps'],
     runIndex: {listRunsForRepo: vi.fn().mockResolvedValue([]), readRun: vi.fn().mockResolvedValue(undefined)},
     listLiveRuns: vi.fn().mockReturnValue([]),
+    schedules: {store: {} as never, runNow: vi.fn()},
   }
 }
 
@@ -328,5 +329,23 @@ describe('registerSlashCommands', () => {
     expect(Routes.applicationGuildCommands).toHaveBeenCalledWith(applicationId, guildId)
     expect(Routes.applicationCommands).not.toHaveBeenCalled()
     expect(restPutMock).toHaveBeenCalledWith('GUILD:app-123:guild-456', {body: [{name: 'cmd'}]})
+  })
+})
+
+describe('the schedule commands', () => {
+  it('are registered next to the existing ones', () => {
+    // #when
+    const [command] = getCommandRegistry(makeMockDeps())
+    const options = command?.data.toJSON().options ?? []
+
+    // #then
+    expect(options.map(option => option.name)).toEqual(
+      expect.arrayContaining(['ping', 'add-project', 'checkout-backup', 'schedule']),
+    )
+    const schedule = options.find(option => option.name === 'schedule')
+    expect(schedule && 'options' in schedule ? schedule.options?.map(option => option.name) : []).toEqual([
+      'new',
+      'list',
+    ])
   })
 })

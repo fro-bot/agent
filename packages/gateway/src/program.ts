@@ -43,11 +43,13 @@ import {createDiscordClient, withLogContext} from './discord/client.js'
 import {handleBackupDeleteConfirmOrCancelClick} from './discord/commands/checkout-backup.js'
 import {dispatchCommand, getCommandRegistry, registerSlashCommands} from './discord/commands/index.js'
 import {handleRecoverConfirmOrCancelClick} from './discord/commands/recover-checkout.js'
+import {SCHEDULE_ID_PREFIX} from './discord/commands/schedule.js'
 import {editInteractionAsync} from './discord/io.js'
 import {handleMention, userIsAuthorized} from './discord/mentions.js'
 import {handleQuestionInteraction} from './discord/question-interactions.js'
 import {parseQuestionCustomId} from './discord/questions.js'
 import {handleRecoverEntryButtonClick, parseRecoverEntryCustomId} from './discord/recover-checkout-button.js'
+import {handleScheduleInteraction} from './discord/schedule-interactions.js'
 import {createWebThreads} from './discord/web-threads.js'
 import {abortRegistry} from './execute/abort-registry.js'
 import {createInFlightCancels} from './execute/cancel.js'
@@ -585,8 +587,21 @@ export function makeGatewayProgram(deps: GatewayProgramDeps, config: GatewayConf
       runObserver: runObservationManager,
     }
 
+    const scheduleStore = createScheduleStore({
+      adapter: s3Adapter,
+      storeConfig: config.objectStore,
+      identity: config.identity,
+      logger,
+    })
+    // Created further down, from the run deps. Until then nothing is loaded, so no command reaches it.
+    let scheduler: ReturnType<typeof createScheduler> | undefined
+
     const commandDeps = {
       bindingsStore,
+      schedules: {
+        store: scheduleStore,
+        runNow: async (scheduleId: string) => scheduler?.runNow(scheduleId) ?? ({kind: 'unavailable'} as const),
+      },
       appClient,
       workspaceClient,
       installUrl: config.gatewayGitHubAppInstallUrl,
@@ -702,6 +717,13 @@ export function makeGatewayProgram(deps: GatewayProgramDeps, config: GatewayConf
 
       // ── Agent-question interactions: option / skip / text buttons, select menu, answer modal ──
       if (interaction.isButton() || interaction.isStringSelectMenu() || interaction.isModalSubmit()) {
+        if (interaction.customId.startsWith(SCHEDULE_ID_PREFIX)) {
+          // eslint-disable-next-line no-void
+          void handleScheduleInteraction(interaction, commandDeps).catch((error: unknown) => {
+            logger.error({err: String(error)}, 'interaction: unexpected error handling a scheduled task')
+          })
+          return
+        }
         const questionParsed = parseQuestionCustomId(interaction.customId)
         if (questionParsed !== null) {
           // eslint-disable-next-line no-void
@@ -802,9 +824,6 @@ export function makeGatewayProgram(deps: GatewayProgramDeps, config: GatewayConf
     // up the dispatcher once it exists, while staying undefined (fully inert)
     // for the rest of program startup and for any deployment with push disabled.
     let operatorPushDispatcher: PushDispatcher | undefined
-
-    // Created from the run deps below, which already need to tell it about threads people go on in.
-    let scheduler: ReturnType<typeof createScheduler> | undefined
 
     // Aborted during shutdown, so runs still working stop their servers while there is time to say so.
     const runShutdown = new AbortController()
@@ -927,12 +946,7 @@ export function makeGatewayProgram(deps: GatewayProgramDeps, config: GatewayConf
 
     // Created here, so that a shutdown during startup recovery stops it before it has started.
     scheduler = createScheduler({
-      store: createScheduleStore({
-        adapter: s3Adapter,
-        storeConfig: config.objectStore,
-        identity: config.identity,
-        logger,
-      }),
+      store: scheduleStore,
       bindingsStore,
       client,
       run: runEngineDeps,

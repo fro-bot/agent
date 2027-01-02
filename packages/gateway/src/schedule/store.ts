@@ -7,6 +7,7 @@
 import type {ObjectStoreAdapter, ObjectStoreConfig, ObjectStoreOperationError, Result} from '@fro-bot/runtime'
 import type {GatewayLogger} from '../discord/client.js'
 
+import {isDeepStrictEqual} from 'node:util'
 import {buildObjectStoreKey, err, isPreconditionFailedError, ok} from '@fro-bot/runtime'
 import {Either, Schema} from 'effect'
 
@@ -58,6 +59,10 @@ const ScheduleSchema = Schema.Struct({
       runId: Schema.String,
       plannedAt: Schema.Number,
       answer: Schema.NullOr(Schema.String),
+      /** The answer mentioned the owner, who is told when the run is settled. */
+      needsOwner: Schema.optionalWith(Schema.Boolean, {default: () => false}),
+      /** Who the run was launched for, and who is told of it. Null in a claim written before this was kept. */
+      ownerId: Schema.optionalWith(Schema.NullOr(Schema.String), {default: () => null}),
       continued: Schema.Boolean,
     }),
   ),
@@ -80,6 +85,15 @@ export interface StoredSchedule {
   readonly etag: string
 }
 
+/** What became of a {@link ScheduleStore.change}. */
+export type ScheduleChange = 'saved' | 'unchanged' | 'gone' | 'failed'
+
+/** What a schedule is called where its whole task does not fit. */
+export function scheduleTitle(task: string): string {
+  const line = task.trim().split('\n', 1)[0]?.trim() ?? ''
+  return line.length > 100 ? `${line.slice(0, 99)}…` : line
+}
+
 export type ScheduleWriteError =
   /** The stored record was no longer that version. It has been reloaded; `current` is null when there is none. */
   {readonly kind: 'refused'; readonly current: StoredSchedule | null} | {readonly kind: 'failed'; readonly error: Error}
@@ -87,6 +101,10 @@ export type ScheduleWriteError =
 export interface ScheduleStore {
   /** Reads every schedule into memory, or fails when the store could not be read completely. */
   readonly load: () => Promise<Result<void, Error>>
+  /** Whether a load has succeeded. Until then the schedules here are not all there are. */
+  readonly loaded: () => boolean
+  /** Writes what `edit` makes of the schedule as it is now, again when another write got in between. `null`: leave it. */
+  readonly change: (id: string, edit: (schedule: Schedule) => Schedule | null) => Promise<ScheduleChange>
   readonly get: (id: string) => StoredSchedule | null
   readonly list: () => readonly StoredSchedule[]
   readonly listForChannel: (channelId: string) => readonly StoredSchedule[]
@@ -120,6 +138,7 @@ const unsupported = (): Error => new Error('Object store adapter does not suppor
 
 export function createScheduleStore({adapter, storeConfig, identity, logger}: ScheduleStoreDeps): ScheduleStore {
   const records = new Map<string, StoredSchedule>()
+  let complete = false
 
   function keyFor({id}: Schedule): Result<string, Error> {
     return buildObjectStoreKey(storeConfig, identity, FOLDER, 'schedules', `${id}.json`)
@@ -159,6 +178,7 @@ export function createScheduleStore({adapter, storeConfig, identity, logger}: Sc
     for (const record of found) {
       if (records.has(record.schedule.id) === false) records.set(record.schedule.id, record)
     }
+    complete = true
     return ok(undefined)
   }
 
@@ -182,7 +202,11 @@ export function createScheduleStore({adapter, storeConfig, identity, logger}: Sc
     const written = await adapter.conditionalPut(key.data, JSON.stringify(saved), condition)
     if (written.success === false) {
       const refused = isPreconditionFailedError(written.error) || isMissing(written.error)
-      return refused ? reloadAfterRefusal(key.data, saved.id) : failed(written.error)
+      if (!refused) return failed(written.error)
+      const reloaded = await reloadAfterRefusal(key.data, saved.id)
+      // Already as asked: the write was made, its answer was lost, and the retry of it was refused.
+      const current = !reloaded.success && reloaded.error.kind === 'refused' ? reloaded.error.current : null
+      return current !== null && isDeepStrictEqual(current.schedule, saved) ? ok(current) : reloaded
     }
 
     const stored = {schedule: saved, etag: written.data.etag}
@@ -205,8 +229,23 @@ export function createScheduleStore({adapter, storeConfig, identity, logger}: Sc
     return ok(undefined)
   }
 
+  async function change(id: string, edit: (schedule: Schedule) => Schedule | null): Promise<ScheduleChange> {
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const stored = records.get(id)
+      if (stored === undefined) return 'gone'
+      const next = edit(stored.schedule)
+      if (next === null) return 'unchanged'
+      const written = await put(next, {ifMatch: stored.etag})
+      if (written.success) return 'saved'
+      if (written.error.kind === 'failed') return 'failed'
+    }
+    return 'failed'
+  }
+
   return {
     load,
+    loaded: () => complete,
+    change,
     get: id => records.get(id) ?? null,
     list: () => [...records.values()],
     listForChannel: channelId => [...records.values()].filter(record => record.schedule.channelId === channelId),

@@ -63,12 +63,20 @@ export function makeFakeDiscord(channelId: string) {
 
   function addThread(init: FakeThreadInit = {}) {
     const sent: string[] = []
+    /** Who each message could notify, for those that could notify anybody. */
+    const notified: {readonly content: string; readonly users: readonly string[]}[] = []
     const id = init.id ?? String(1_000_000_000_000_000_000n + BigInt(++nextId))
     const history = (init.history ?? []).map((message, index) => asMessage(message, snowflakeAt(index + 1)))
     let posted = history.length
     // What is posted is part of the thread's history from then on.
-    const post = async (options: {readonly content?: string; readonly flags?: number}) => {
+    const post = async (options: {
+      readonly content?: string
+      readonly flags?: number
+      readonly allowedMentions?: {readonly users?: readonly string[]}
+    }) => {
       sent.push(options.content ?? '')
+      const users = options.allowedMentions?.users
+      if (users !== undefined) notified.push({content: options.content ?? '', users})
       const id = snowflakeAt(++posted)
       history.push(asMessage({content: options.content ?? '', bot: true, flags: options.flags}, id))
       const remove = async () => {
@@ -91,6 +99,8 @@ export function makeFakeDiscord(channelId: string) {
       isThread: () => true as const,
       /** What was sent to it, oldest first. */
       sent,
+      notified,
+      isSendable: () => true,
       guild: {members: {fetchMe: async () => ({id: BOT_ID})}},
       permissionsFor: () =>
         new PermissionsBitField(init.unreadable === true ? 0n : PermissionFlagsBits.ReadMessageHistory),

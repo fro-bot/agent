@@ -71,6 +71,35 @@ describe('runOpenCodeCoreV2: a plain turn', () => {
     )
   })
 
+  it('tells the text the agent writes apart from the lines about its tools', async () => {
+    // #given
+    let text = ''
+    const run = startRun({
+      onText: piece => {
+        text += piece
+      },
+    })
+
+    // #when: a shell command that holds a mention runs between two messages
+    await vi.advanceTimersByTimeAsync(10)
+    run.emit(
+      frames.started(),
+      frames.delta('Looking.', ROOT, 0, 'msg_1'),
+      frames.toolStarted('shell', 'call_1'),
+      frames.toolCalled('call_1', {command: 'gh pr comment 1 --body "<@222>"'}),
+      frames.toolSuccess('call_1'),
+      frames.delta('Nothing to do.', ROOT, 0, 'msg_2'),
+      frames.succeeded(),
+    )
+    await vi.advanceTimersByTimeAsync(10)
+
+    // #then
+    expect(run.sink.text()).toContain('<@222>')
+    expect(text).toContain('Looking.')
+    expect(text).toContain('Nothing to do.')
+    expect(text).not.toContain('<@222>')
+  })
+
   it.each([
     ['a damaged file', 400, ['Fix the bug please', 'files listed'], true],
     ['anything else', 500, ['Fix the bug please'], false],

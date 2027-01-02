@@ -427,12 +427,12 @@ export function createDiscordApprovalOnPending(
     // it's a clean Discord concern). Widen ReplySink.send to return a typed
     // result when a web transport needs the posted message reference.
     const settleEmbed = replySink.markVisibleOutputPending()
+    const post = replySink.sendCard ?? (async options => replySink.send('thread', options))
     // eslint-disable-next-line no-void
-    void replySink
-      .send('thread', {
-        embeds: [buildApprovalEmbed(req, operatorOrigin)],
-        components: [buildApprovalButtons(requestID, rejectOnly)],
-      })
+    void post({
+      embeds: [buildApprovalEmbed(req, operatorOrigin)],
+      components: [buildApprovalButtons(requestID, rejectOnly)],
+    })
       .then(result => {
         const r = result as Result<Message, Error> | undefined
         if (r?.success === true) {

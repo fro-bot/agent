@@ -66,6 +66,7 @@ function makeDeps(overrides?: Partial<FroBotDeps>): FroBotDeps {
     cancelRunDeps: {} as FroBotDeps['cancelRunDeps'],
     runIndex: {listRunsForRepo: vi.fn().mockResolvedValue([]), readRun: vi.fn().mockResolvedValue(undefined)},
     listLiveRuns: vi.fn().mockReturnValue([]),
+    schedules: {store: {} as never, runNow: vi.fn()},
     ...overrides,
   }
 }
